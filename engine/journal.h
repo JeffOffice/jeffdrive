@@ -1,0 +1,123 @@
+// A computer's journal: the batches of changes it wrote, one object each,
+// under its own name in the bucket. No two computers ever write the same
+// object, so nothing here needs a referee.
+#pragma once
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+#include "filestore.h"
+#include "store.h"
+
+namespace jd {
+
+using DeviceId = std::array<uint8_t, 16>;
+std::string toHex(const DeviceId &d);
+bool deviceFromHex(const std::string &hex, DeviceId &out);
+DeviceId randomDeviceId();
+
+// One change of one path, named by where it was written. Sequence numbers
+// start at 1, so sequence 0 is free to mean "no version".
+struct VersionId {
+    DeviceId device{};
+    uint64_t sequence = 0;
+    uint32_t index = 0;
+    bool none() const { return sequence == 0; }
+    bool operator==(const VersionId &o) const {
+        return device == o.device && sequence == o.sequence && index == o.index;
+    }
+    bool operator!=(const VersionId &o) const { return !(*this == o); }
+    bool operator<(const VersionId &o) const {
+        if (device != o.device) return device < o.device;
+        if (sequence != o.sequence) return sequence < o.sequence;
+        return index < o.index;
+    }
+};
+
+struct Change {
+    enum Kind : uint8_t { Put = 1, Delete = 2, Folder = 3 };
+    Kind kind = Put;
+    std::string path;
+    // The version of this path that the writing computer had in its state
+    // when it made the change, or none. Always none for a folder.
+    VersionId base;
+    Recipe recipe;          // Put only
+    int64_t mtimeMs = 0;    // Put only: modification time, ms since 1970 UTC
+    bool executable = false;  // Put only
+};
+
+constexpr uint32_t kJournalVersion = 1;
+constexpr size_t kMaxPathBytes = 4096;
+constexpr size_t kMaxNameBytes = 256;
+constexpr size_t kMaxChangesPerBatch = 1000000;
+
+struct Batch {
+    uint32_t version = kJournalVersion;
+    DeviceId device{};
+    std::string deviceName;
+    uint64_t sequence = 0;
+    uint64_t lamport = 0;
+    int64_t timeMs = 0;  // wall clock of the writer, ms since 1970 UTC
+    std::vector<Change> changes;
+};
+
+// A path is UTF-8, relative, parts separated by "/", with no empty part, no
+// "." or ".." part, and no control character.
+bool validPath(const std::string &path);
+bool validDeviceName(const std::string &name);
+
+constexpr const char *kJournalPrefix = "journal/";
+std::string journalPrefix(const DeviceId &d);  // "journal/<hex>/"
+std::string journalKey(const DeviceId &d, uint64_t sequence);
+// False unless the key is exactly a journal key (12 digits, sequence >= 1).
+bool parseJournalKey(const std::string &key, DeviceId &d, uint64_t &sequence);
+
+// Both check everything: encoding refuses a batch that decoding would refuse.
+Result<Bytes> encodeBatch(const Batch &b);
+// `key` is where the bytes were read from; a batch whose header does not
+// name that device and sequence is refused. Nothing is allocated from a
+// number in the bytes before it is checked against the bytes that remain.
+Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key);
+
+class JournalWriter {
+public:
+    // `nextSequence` and `lamportSeen` come from resume() or, for a new
+    // device, are 1 and 0.
+    JournalWriter(ObjectStore &store, DeviceId device, std::string name, uint64_t nextSequence = 1,
+                  uint64_t lamportSeen = 0);
+    // Learns where this device's own journal ends (after a restart).
+    Status resume();
+    // Call with every batch read from any device, so the next batch's clock
+    // is one more than the largest clock seen.
+    void observe(uint64_t lamport) { if (lamport > lamportSeen_) lamportSeen_ = lamport; }
+    // Writes the next batch and returns it as written. Refuses to replace an
+    // object that already exists: that would be two writers on one key.
+    Result<Batch> append(std::vector<Change> changes, int64_t timeMs);
+    uint64_t nextSequence() const { return next_; }
+    uint64_t lamportSeen() const { return lamportSeen_; }
+    const DeviceId &device() const { return device_; }
+
+private:
+    ObjectStore &store_;
+    DeviceId device_;
+    std::string name_;
+    uint64_t next_;
+    uint64_t lamportSeen_;
+};
+
+class JournalReader {
+public:
+    explicit JournalReader(ObjectStore &store) : store_(store) {}
+    // Every device that has at least one journal object.
+    Result<std::vector<DeviceId>> devices();
+    // The batches of `device` after sequence `after`, in order, up to
+    // `maxBatches`. It stops at the first missing sequence: that batch has
+    // not arrived yet, and the ones after it wait. If a batch is damaged the
+    // status says so and `value` holds the good batches before it.
+    Result<std::vector<Batch>> readAfter(const DeviceId &device, uint64_t after, size_t maxBatches = SIZE_MAX);
+
+private:
+    ObjectStore &store_;
+};
+
+}  // namespace jd

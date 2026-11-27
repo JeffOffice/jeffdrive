@@ -15,8 +15,8 @@ using jdtest::MemStore;
 // Watches the biggest single allocation, so a test can prove that a crafted
 // number was never turned into a big buffer. Replacing operator new affects
 // the whole test program, which is fine: it only counts.
+std::atomic<size_t> gBiggestAlloc{0};  // read by the journal tests too
 namespace {
-std::atomic<size_t> gBiggestAlloc{0};
 void *counted(size_t n) {
     size_t seen = gBiggestAlloc.load(std::memory_order_relaxed);
     while (n > seen && !gBiggestAlloc.compare_exchange_weak(seen, n)) {}

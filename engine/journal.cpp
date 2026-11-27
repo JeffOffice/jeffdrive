@@ -1,0 +1,395 @@
+#include "journal.h"
+#include <algorithm>
+#include <cstring>
+#include <random>
+
+namespace jd {
+namespace {
+
+constexpr uint8_t kMagic[8] = {'J', 'D', 'J', 'R', 'N', 'L', 0x1A, '\n'};
+constexpr size_t kSequenceDigits = 12;
+constexpr uint64_t kMaxSequence = 999999999999ULL;
+// Bytes of a change that no valid change is shorter than (kind, a path length,
+// and at least one path byte): bounds how many changes an object can hold.
+constexpr size_t kSmallestChange = 6;
+constexpr size_t kEncodedPiece = 36;
+
+Status corrupt(const std::string &what) { return Status::error(Status::Corrupt, "damaged journal batch: " + what); }
+Status bad(const std::string &what) { return Status::error(Status::BadArgument, what); }
+
+void put32(Bytes &b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+void put64(Bytes &b, uint64_t v) { for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+void putStr(Bytes &b, const std::string &s) {
+    put32(b, uint32_t(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+}
+void putVersion(Bytes &b, const VersionId &v) {
+    if (v.none()) {
+        b.insert(b.end(), 28, 0);
+        return;
+    }
+    b.insert(b.end(), v.device.begin(), v.device.end());
+    put64(b, v.sequence);
+    put32(b, v.index);
+}
+
+// Reads from a byte range, checking every step against what is left.
+class Cursor {
+public:
+    Cursor(const Bytes &b) : p_(b.data()), n_(b.size()) {}
+    size_t left() const { return n_ - pos_; }
+    bool take(size_t k, const uint8_t *&out) {
+        if (k > left()) return false;
+        out = p_ + pos_;
+        pos_ += k;
+        return true;
+    }
+    bool u8(uint8_t &v) {
+        const uint8_t *q;
+        if (!take(1, q)) return false;
+        v = *q;
+        return true;
+    }
+    bool u32(uint32_t &v) {
+        const uint8_t *q;
+        if (!take(4, q)) return false;
+        v = 0;
+        for (int i = 3; i >= 0; --i) v = (v << 8) | q[i];
+        return true;
+    }
+    bool u64(uint64_t &v) {
+        const uint8_t *q;
+        if (!take(8, q)) return false;
+        v = 0;
+        for (int i = 7; i >= 0; --i) v = (v << 8) | q[i];
+        return true;
+    }
+    bool str(std::string &s, size_t maxLen) {
+        uint32_t len;
+        const uint8_t *q;
+        if (!u32(len) || len > maxLen || !take(len, q)) return false;
+        s.assign(reinterpret_cast<const char *>(q), len);
+        return true;
+    }
+    bool version(VersionId &v) {
+        const uint8_t *q;
+        uint32_t idx;
+        uint64_t seq;
+        if (!take(16, q)) return false;
+        std::memcpy(v.device.data(), q, 16);
+        if (!u64(seq) || !u32(idx)) return false;
+        v.sequence = seq;
+        v.index = idx;
+        if (seq == 0) {
+            // one way to say "none", so equal batches are equal bytes
+            if (idx != 0 || v.device != DeviceId{}) return false;
+        }
+        return true;
+    }
+
+private:
+    const uint8_t *p_;
+    size_t n_;
+    size_t pos_ = 0;
+};
+
+// Whole-string UTF-8 check: no overlong forms, no surrogates, nothing above
+// U+10FFFF. Also says whether any character is a control character
+// (U+0000 to U+001F, U+007F, U+0080 to U+009F).
+bool utf8NoControls(const std::string &s) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        uint8_t c = uint8_t(s[i]);
+        uint32_t cp;
+        size_t len;
+        if (c < 0x80) { cp = c; len = 1; }
+        else if (c >= 0xC2 && c <= 0xDF) { cp = c & 0x1F; len = 2; }
+        else if (c >= 0xE0 && c <= 0xEF) { cp = c & 0x0F; len = 3; }
+        else if (c >= 0xF0 && c <= 0xF4) { cp = c & 0x07; len = 4; }
+        else return false;
+        if (i + len > n) return false;
+        for (size_t k = 1; k < len; ++k) {
+            uint8_t d = uint8_t(s[i + k]);
+            if ((d & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (d & 0x3F);
+        }
+        if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF) return false;
+        if (cp >= 0xD800 && cp <= 0xDFFF) return false;
+        if (cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)) return false;
+        i += len;
+    }
+    return true;
+}
+
+Status checkRecipe(const Recipe &r) {
+    uint64_t sum = 0;
+    for (const RecipePiece &p : r.pieces) {
+        if (p.length == 0 || p.length > kMaxPiece) return corrupt("bad piece length");
+        if (sum > UINT64_MAX - p.length) return corrupt("sizes overflow");
+        sum += p.length;
+    }
+    if (sum != r.size) return corrupt("recipe size does not match its pieces");
+    return Status::good();
+}
+
+}  // namespace
+
+std::string toHex(const DeviceId &d) {
+    static const char *digits = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : d) { s += digits[b >> 4]; s += digits[b & 15]; }
+    return s;
+}
+
+bool deviceFromHex(const std::string &hex, DeviceId &out) {
+    if (hex.size() != 32) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        char c = hex[i];
+        int v = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+        if (v < 0) return false;
+        if (i % 2 == 0) out[i / 2] = uint8_t(v << 4); else out[i / 2] |= uint8_t(v);
+    }
+    return true;
+}
+
+DeviceId randomDeviceId() {
+    std::random_device rd;
+    DeviceId d;
+    for (auto &b : d) b = uint8_t(rd());
+    return d;
+}
+
+bool validPath(const std::string &path) {
+    if (path.empty() || path.size() > kMaxPathBytes) return false;
+    if (!utf8NoControls(path)) return false;
+    size_t start = 0;
+    for (size_t i = 0; i <= path.size(); ++i) {
+        if (i == path.size() || path[i] == '/') {
+            size_t len = i - start;
+            if (len == 0) return false;
+            if (len == 1 && path[start] == '.') return false;
+            if (len == 2 && path[start] == '.' && path[start + 1] == '.') return false;
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+bool validDeviceName(const std::string &name) {
+    return !name.empty() && name.size() <= kMaxNameBytes && utf8NoControls(name);
+}
+
+std::string journalPrefix(const DeviceId &d) { return std::string(kJournalPrefix) + toHex(d) + "/"; }
+
+std::string journalKey(const DeviceId &d, uint64_t sequence) {
+    std::string digits = std::to_string(sequence);
+    if (digits.size() < kSequenceDigits) digits.insert(0, kSequenceDigits - digits.size(), '0');
+    return journalPrefix(d) + digits;
+}
+
+bool parseJournalKey(const std::string &key, DeviceId &d, uint64_t &sequence) {
+    const size_t pre = std::strlen(kJournalPrefix);
+    if (key.size() != pre + 32 + 1 + kSequenceDigits) return false;
+    if (key.compare(0, pre, kJournalPrefix) != 0 || key[pre + 32] != '/') return false;
+    if (!deviceFromHex(key.substr(pre, 32), d)) return false;
+    uint64_t v = 0;
+    for (size_t i = pre + 33; i < key.size(); ++i) {
+        if (key[i] < '0' || key[i] > '9') return false;
+        v = v * 10 + uint64_t(key[i] - '0');
+    }
+    if (v == 0) return false;
+    sequence = v;
+    return true;
+}
+
+Result<Bytes> encodeBatch(const Batch &b) {
+    Result<Bytes> r;
+    auto fail = [&](const std::string &m) { r.status = bad(m); return r; };
+    if (b.version != kJournalVersion) return fail("unknown journal version");
+    if (!validDeviceName(b.deviceName)) return fail("bad device name");
+    if (b.sequence == 0 || b.sequence > kMaxSequence) return fail("bad sequence");
+    if (b.lamport == 0) return fail("bad clock value");
+    if (b.changes.size() > kMaxChangesPerBatch) return fail("too many changes");
+    Bytes &o = r.value;
+    o.insert(o.end(), kMagic, kMagic + 8);
+    put32(o, b.version);
+    o.insert(o.end(), b.device.begin(), b.device.end());
+    put64(o, b.sequence);
+    put64(o, b.lamport);
+    put64(o, uint64_t(b.timeMs));
+    putStr(o, b.deviceName);
+    put32(o, uint32_t(b.changes.size()));
+    for (const Change &c : b.changes) {
+        if (!validPath(c.path)) return fail("bad path: " + c.path);
+        if (c.kind != Change::Put && c.kind != Change::Delete && c.kind != Change::Folder) return fail("bad change kind");
+        if (c.kind == Change::Folder && !c.base.none()) return fail("a folder has no base");
+        o.push_back(uint8_t(c.kind));
+        putStr(o, c.path);
+        if (c.kind != Change::Folder) putVersion(o, c.base);
+        if (c.kind == Change::Put) {
+            Status s = checkRecipe(c.recipe);
+            if (!s.ok()) return fail(s.message);
+            put64(o, c.recipe.size);
+            put64(o, uint64_t(c.mtimeMs));
+            o.push_back(c.executable ? 1 : 0);
+            put32(o, uint32_t(c.recipe.pieces.size()));
+            for (const RecipePiece &p : c.recipe.pieces) {
+                o.insert(o.end(), p.fp.begin(), p.fp.end());
+                put32(o, p.length);
+            }
+        }
+    }
+    return r;
+}
+
+Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key) {
+    Result<Batch> r;
+    auto fail = [&](const std::string &m) { r.status = corrupt(m); r.value = Batch(); return r; };
+    DeviceId keyDevice;
+    uint64_t keySeq;
+    if (!parseJournalKey(key, keyDevice, keySeq)) return fail("not a journal key");
+    Cursor c(bytes);
+    const uint8_t *q;
+    if (!c.take(8, q) || std::memcmp(q, kMagic, 8) != 0) return fail("wrong magic");
+    Batch &b = r.value;
+    uint32_t count;
+    if (!c.u32(b.version)) return fail("truncated header");
+    if (b.version != kJournalVersion) return fail("unknown version");
+    uint64_t time;
+    if (!c.take(16, q)) return fail("truncated header");
+    std::memcpy(b.device.data(), q, 16);
+    if (!c.u64(b.sequence) || !c.u64(b.lamport) || !c.u64(time)) return fail("truncated header");
+    b.timeMs = int64_t(time);
+    if (!c.str(b.deviceName, kMaxNameBytes)) return fail("bad device name length");
+    if (!validDeviceName(b.deviceName)) return fail("bad device name");
+    if (!c.u32(count)) return fail("truncated header");
+    if (b.device != keyDevice || b.sequence != keySeq) return fail("header does not match its key");
+    if (b.lamport == 0) return fail("bad clock value");
+    if (count > kMaxChangesPerBatch || count > c.left() / kSmallestChange) return fail("change count exceeds the object");
+    for (uint32_t i = 0; i < count; ++i) {
+        Change ch;
+        uint8_t kind;
+        if (!c.u8(kind) || kind < Change::Put || kind > Change::Folder) return fail("bad change kind");
+        ch.kind = Change::Kind(kind);
+        if (!c.str(ch.path, kMaxPathBytes)) return fail("bad path length");
+        if (!validPath(ch.path)) return fail("bad path");
+        if (ch.kind != Change::Folder && !c.version(ch.base)) return fail("bad base");
+        if (ch.kind == Change::Put) {
+            uint8_t flags;
+            uint32_t pieces;
+            uint64_t mtime;
+            if (!c.u64(ch.recipe.size) || !c.u64(mtime) || !c.u8(flags) || !c.u32(pieces)) return fail("truncated change");
+            ch.mtimeMs = int64_t(mtime);
+            if (flags > 1) return fail("unknown flags");
+            ch.executable = flags == 1;
+            if (pieces > c.left() / kEncodedPiece) return fail("piece count exceeds the object");
+            ch.recipe.pieces.resize(pieces);
+            for (RecipePiece &p : ch.recipe.pieces) {
+                if (!c.take(32, q)) return fail("truncated piece");
+                std::memcpy(p.fp.data(), q, 32);
+                if (!c.u32(p.length)) return fail("truncated piece");
+            }
+            Status s = checkRecipe(ch.recipe);
+            if (!s.ok()) return fail(s.message.substr(s.message.find(": ") + 2));
+        }
+        b.changes.push_back(std::move(ch));
+    }
+    if (c.left() != 0) return fail("bytes after the last change");
+    return r;
+}
+
+JournalWriter::JournalWriter(ObjectStore &store, DeviceId device, std::string name, uint64_t nextSequence,
+                             uint64_t lamportSeen)
+    : store_(store), device_(device), name_(std::move(name)), next_(nextSequence), lamportSeen_(lamportSeen) {}
+
+Status JournalWriter::resume() {
+    JournalReader reader(store_);
+    uint64_t after = 0;
+    for (;;) {
+        auto got = reader.readAfter(device_, after, 256);
+        for (const Batch &b : got.value) {
+            after = b.sequence;
+            observe(b.lamport);
+        }
+        if (!got.ok()) return got.status;
+        if (got.value.empty()) break;
+    }
+    next_ = after + 1;
+    return Status::good();
+}
+
+Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs) {
+    Result<Batch> r;
+    if (changes.empty()) { r.status = bad("a batch needs at least one change"); return r; }
+    if (next_ > kMaxSequence) { r.status = bad("journal is full"); return r; }
+    Batch b;
+    b.device = device_;
+    b.deviceName = name_;
+    b.sequence = next_;
+    b.lamport = lamportSeen_ + 1;
+    b.timeMs = timeMs;
+    b.changes = std::move(changes);
+    auto bytes = encodeBatch(b);
+    if (!bytes.ok()) { r.status = bytes.status; return r; }
+    const std::string key = journalKey(device_, b.sequence);
+    auto there = store_.exists(key);
+    if (!there.ok()) { r.status = there.status; return r; }
+    if (there.value) { r.status = bad("journal object already exists: " + key); return r; }
+    Status s = store_.put(key, bytes.value);
+    if (!s.ok()) { r.status = s; return r; }
+    ++next_;
+    lamportSeen_ = b.lamport;
+    r.value = std::move(b);
+    return r;
+}
+
+Result<std::vector<DeviceId>> JournalReader::devices() {
+    Result<std::vector<DeviceId>> r;
+    std::string after;
+    const size_t pre = std::strlen(kJournalPrefix);
+    for (;;) {
+        auto l = store_.list(kJournalPrefix, after, 1);
+        if (!l.ok()) { r.status = l.status; return r; }
+        if (l.value.empty()) break;
+        const std::string &k = l.value[0];
+        DeviceId d;
+        if (k.size() >= pre + 33 && k[pre + 32] == '/' && deviceFromHex(k.substr(pre, 32), d)) {
+            r.value.push_back(d);
+            // '~' sorts after every digit, so this skips the rest of that
+            // device's journal in one step
+            after = k.substr(0, pre + 33) + "~";
+        } else {
+            after = k;
+        }
+    }
+    return r;
+}
+
+Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint64_t after, size_t maxBatches) {
+    Result<std::vector<Batch>> r;
+    uint64_t expect = after + 1;
+    std::string cursor = after == 0 ? "" : journalKey(device, after);
+    const std::string prefix = journalPrefix(device);
+    while (r.value.size() < maxBatches) {
+        size_t want = std::min<size_t>(maxBatches - r.value.size(), 500);
+        auto l = store_.list(prefix, cursor, want);
+        if (!l.ok()) { r.status = l.status; return r; }
+        if (l.value.empty()) return r;
+        for (const std::string &k : l.value) {
+            DeviceId d;
+            uint64_t seq;
+            if (!parseJournalKey(k, d, seq) || seq != expect) return r;  // a gap: the rest has not arrived
+            auto got = store_.get(k);
+            if (got.status.code == Status::NotFound) return r;
+            if (!got.ok()) { r.status = got.status; return r; }
+            auto b = decodeBatch(got.value, k);
+            if (!b.ok()) { r.status = b.status; return r; }
+            r.value.push_back(std::move(b.value));
+            ++expect;
+            cursor = k;
+        }
+    }
+    return r;
+}
+
+}  // namespace jd

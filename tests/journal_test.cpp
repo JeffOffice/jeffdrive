@@ -1,0 +1,353 @@
+#include <atomic>
+#include <random>
+#include "check.h"
+#include "journal.h"
+#include "memstore.h"
+
+using namespace jd;
+using jdtest::MemStore;
+
+extern std::atomic<size_t> gBiggestAlloc;  // counted in pack_test.cpp
+
+namespace {
+
+DeviceId dev(uint8_t n) {
+    DeviceId d{};
+    d[0] = n;
+    d[15] = uint8_t(n * 7 + 1);
+    return d;
+}
+
+Fingerprint fp(uint8_t n) {
+    Fingerprint f{};
+    f.fill(n);
+    return f;
+}
+
+Recipe recipe(uint8_t seed, int pieces = 2) {
+    Recipe r;
+    for (int i = 0; i < pieces; ++i) {
+        r.pieces.push_back({fp(uint8_t(seed + i)), uint32_t(1000 + i)});
+        r.size += 1000 + uint64_t(i);
+    }
+    return r;
+}
+
+Change put(const std::string &path, uint8_t seed, VersionId base = {}) {
+    Change c;
+    c.kind = Change::Put;
+    c.path = path;
+    c.base = base;
+    c.recipe = recipe(seed);
+    c.mtimeMs = 1700000000123LL + seed;
+    c.executable = seed % 2 == 1;
+    return c;
+}
+Change del(const std::string &path, VersionId base = {}) {
+    Change c;
+    c.kind = Change::Delete;
+    c.path = path;
+    c.base = base;
+    return c;
+}
+Change folder(const std::string &path) {
+    Change c;
+    c.kind = Change::Folder;
+    c.path = path;
+    return c;
+}
+
+Batch sample() {
+    Batch b;
+    b.device = dev(1);
+    b.deviceName = "Jeff's laptop \xC3\xA9";
+    b.sequence = 3;
+    b.lamport = 9;
+    b.timeMs = 1700000000000LL;
+    VersionId base;
+    base.device = dev(2);
+    base.sequence = 4;
+    base.index = 5;
+    b.changes = {put("docs/a.txt", 1, base), del("old/b.txt", base), folder("empty/dir"), put("z", 2)};
+    b.changes[3].recipe = Recipe{};  // an empty file
+    return b;
+}
+
+bool same(const Change &a, const Change &b) {
+    return a.kind == b.kind && a.path == b.path && a.base == b.base && a.recipe.size == b.recipe.size &&
+           a.recipe.pieces.size() == b.recipe.pieces.size() &&
+           std::equal(a.recipe.pieces.begin(), a.recipe.pieces.end(), b.recipe.pieces.begin(),
+                      [](const RecipePiece &x, const RecipePiece &y) { return x.fp == y.fp && x.length == y.length; }) &&
+           a.mtimeMs == b.mtimeMs && a.executable == b.executable;
+}
+
+}  // namespace
+
+TEST(journal_key_rule) {
+    DeviceId d = dev(0xAB);
+    std::string k = journalKey(d, 42);
+    CHECK_EQ(k.size(), size_t(8 + 32 + 1 + 12));
+    CHECK_EQ(k.substr(0, 8), "journal/");
+    CHECK_EQ(k.substr(8, 2), "ab");
+    CHECK_EQ(k.substr(k.size() - 13), "/000000000042");
+    DeviceId d2;
+    uint64_t s;
+    CHECK(parseJournalKey(k, d2, s));
+    CHECK(d2 == d);
+    CHECK_EQ(s, uint64_t(42));
+    CHECK(!parseJournalKey(journalKey(d, 0), d2, s));  // sequences start at 1
+    CHECK(!parseJournalKey(k + "0", d2, s));
+    CHECK(!parseJournalKey("journal/xyz/000000000042", d2, s));
+    // keys sort in sequence order, which listing relies on
+    CHECK(journalKey(d, 9) < journalKey(d, 10));
+}
+
+TEST(journal_batch_round_trip) {
+    Batch b = sample();
+    auto enc = encodeBatch(b);
+    CHECK(enc.ok());
+    auto dec = decodeBatch(enc.value, journalKey(b.device, b.sequence));
+    CHECK(dec.ok());
+    const Batch &d = dec.value;
+    CHECK_EQ(d.version, kJournalVersion);
+    CHECK(d.device == b.device);
+    CHECK_EQ(d.deviceName, b.deviceName);
+    CHECK_EQ(d.sequence, b.sequence);
+    CHECK_EQ(d.lamport, b.lamport);
+    CHECK_EQ(d.timeMs, b.timeMs);
+    CHECK_EQ(d.changes.size(), b.changes.size());
+    for (size_t i = 0; i < d.changes.size() && i < b.changes.size(); ++i) CHECK(same(d.changes[i], b.changes[i]));
+    // the same batch always makes the same bytes
+    CHECK(encodeBatch(d).value == enc.value);
+}
+
+TEST(journal_bad_paths_refused_on_write_and_read) {
+    const char *bad[] = {"", "/abs", "a//b", "a/", "./a", "a/./b", "a/../b", "..", ".", "a/b/", "tab\there",
+                         "nul\x01x", "del\x7f", "\xC2\x85next", "bad\xFF" "utf8", "over\xC0\xAF", "sur\xED\xA0\x80"};
+    for (const char *p : bad) {
+        CHECK(!validPath(p));
+        Batch b = sample();
+        b.changes = {folder(p)};
+        CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
+    }
+    CHECK(validPath("a/b.txt"));
+    CHECK(validPath("..a/.b/c.."));
+    CHECK(validPath("caf\xC3\xA9/\xE2\x82\xAC"));
+    CHECK(!validPath(std::string(kMaxPathBytes + 1, 'a')));
+    // a crafted object with a bad path is refused on read: patch a valid one
+    Batch b = sample();
+    b.changes = {folder("abc")};
+    Bytes enc = encodeBatch(b).value;
+    std::string key = journalKey(b.device, b.sequence);
+    CHECK(decodeBatch(enc, key).ok());
+    Bytes evil = enc;
+    evil[evil.size() - 2] = '/';  // "a/c" is still fine
+    CHECK(decodeBatch(evil, key).ok());
+    evil[evil.size() - 1] = '/';  // "a//" has an empty part
+    CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+    evil = enc;
+    evil[evil.size() - 1] = 0x01;
+    CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+}
+
+TEST(journal_bad_batches_refused_on_write) {
+    Batch b = sample();
+    b.deviceName = "";
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.deviceName = "line\nbreak";
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.sequence = 0;
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.changes[0].recipe.size += 1;  // does not match its pieces
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.changes[2].base = b.changes[0].base;  // a folder has no base
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.version = 2;
+    CHECK(!encodeBatch(b).ok());
+}
+
+TEST(journal_writer_refuses_to_overwrite) {
+    MemStore s;
+    JournalWriter w(s, dev(1), "A");
+    auto r1 = w.append({put("a", 1)}, 1000);
+    CHECK(r1.ok());
+    CHECK_EQ(r1.value.sequence, uint64_t(1));
+    CHECK_EQ(r1.value.lamport, uint64_t(1));
+    CHECK(s.objects.count(journalKey(dev(1), 1)) == 1);
+    // a second writer for the same device that thinks it is at sequence 1
+    JournalWriter again(s, dev(1), "A");
+    auto bad = again.append({put("b", 2)}, 1000);
+    CHECK_EQ(bad.status.code, Status::BadArgument);
+    CHECK_EQ(s.objects.size(), size_t(1));
+    // resume() finds the end of its own journal and the clock
+    CHECK(again.resume().ok());
+    CHECK_EQ(again.nextSequence(), uint64_t(2));
+    CHECK_EQ(again.lamportSeen(), uint64_t(1));
+    CHECK(again.append({put("b", 2)}, 2000).ok());
+    CHECK(!w.append({}, 1).ok());  // an empty batch is refused
+}
+
+TEST(journal_clock_is_one_more_than_largest_seen) {
+    MemStore s;
+    JournalWriter w(s, dev(1), "A");
+    CHECK_EQ(w.append({put("a", 1)}, 1).value.lamport, uint64_t(1));
+    w.observe(10);
+    w.observe(4);
+    CHECK_EQ(w.append({put("a", 2)}, 2).value.lamport, uint64_t(11));
+    CHECK_EQ(w.append({put("a", 3)}, 3).value.lamport, uint64_t(12));
+}
+
+TEST(journal_reader_stops_at_a_gap_and_continues) {
+    MemStore s;
+    JournalWriter w(s, dev(1), "A");
+    for (int i = 0; i < 5; ++i) CHECK(w.append({put("f" + std::to_string(i), uint8_t(i))}, 100 + i).ok());
+    JournalWriter other(s, dev(2), "B");
+    CHECK(other.append({folder("x")}, 5).ok());
+    Bytes held = s.objects[journalKey(dev(1), 3)];
+    s.objects.erase(journalKey(dev(1), 3));
+    JournalReader r(s);
+    auto devs = r.devices();
+    CHECK(devs.ok());
+    CHECK_EQ(devs.value.size(), size_t(2));
+    CHECK(devs.value[0] == dev(1));
+    CHECK(devs.value[1] == dev(2));
+    auto got = r.readAfter(dev(1), 0);
+    CHECK(got.ok());
+    CHECK_EQ(got.value.size(), size_t(2));  // 1 and 2; 4 and 5 wait for 3
+    s.objects[journalKey(dev(1), 3)] = held;
+    got = r.readAfter(dev(1), 2);
+    CHECK_EQ(got.value.size(), size_t(3));
+    CHECK_EQ(got.value[0].sequence, uint64_t(3));
+    CHECK_EQ(got.value[2].sequence, uint64_t(5));
+    CHECK_EQ(r.readAfter(dev(1), 5).value.size(), size_t(0));
+    CHECK_EQ(r.readAfter(dev(1), 1, 2).value.size(), size_t(2));
+    CHECK_EQ(r.readAfter(dev(9), 0).value.size(), size_t(0));
+    // a gap right at the start: nothing is read
+    s.objects.erase(journalKey(dev(2), 1));
+    CHECK(r.devices().value.size() == 1);
+    s.objects.erase(journalKey(dev(1), 1));
+    CHECK_EQ(r.readAfter(dev(1), 0).value.size(), size_t(0));
+}
+
+TEST(journal_reader_reports_a_damaged_batch_after_the_good_ones) {
+    MemStore s;
+    JournalWriter w(s, dev(1), "A");
+    for (int i = 0; i < 3; ++i) CHECK(w.append({put("f", uint8_t(i))}, i).ok());
+    s.objects[journalKey(dev(1), 2)][0] ^= 0xFF;
+    auto got = JournalReader(s).readAfter(dev(1), 0);
+    CHECK_EQ(got.status.code, Status::Corrupt);
+    CHECK_EQ(got.value.size(), size_t(1));
+}
+
+TEST(journal_reader_ignores_other_objects_and_lists_each_device_once) {
+    MemStore s;
+    s.put("packs/abc", Bytes{1});
+    s.put("journal/notadevice/000000000001", Bytes{1});
+    for (uint8_t i = 1; i <= 4; ++i) {
+        JournalWriter w(s, dev(i), "D");
+        CHECK(w.append({put("a", i)}, 1).ok());
+        CHECK(w.append({put("a", i)}, 2).ok());
+    }
+    auto d = JournalReader(s).devices();
+    CHECK(d.ok());
+    CHECK_EQ(d.value.size(), size_t(4));
+}
+
+TEST(journal_damage_is_refused_cleanly) {
+    Batch b = sample();
+    Bytes ok = encodeBatch(b).value;
+    std::string key = journalKey(b.device, b.sequence);
+    // every truncation
+    for (size_t n = 0; n < ok.size(); ++n) {
+        Bytes t(ok.begin(), ok.begin() + long(n));
+        CHECK_EQ(decodeBatch(t, key).status.code, Status::Corrupt);
+    }
+    Bytes extra = ok;
+    extra.push_back(0);
+    CHECK_EQ(decodeBatch(extra, key).status.code, Status::Corrupt);
+    Bytes m = ok;
+    m[0] ^= 1;
+    CHECK_EQ(decodeBatch(m, key).status.code, Status::Corrupt);
+    Bytes v = ok;
+    v[8] = 2;  // unknown version
+    CHECK_EQ(decodeBatch(v, key).status.code, Status::Corrupt);
+    // the header must match its own key: another device, another sequence
+    CHECK_EQ(decodeBatch(ok, journalKey(dev(9), b.sequence)).status.code, Status::Corrupt);
+    CHECK_EQ(decodeBatch(ok, journalKey(b.device, b.sequence + 1)).status.code, Status::Corrupt);
+    CHECK_EQ(decodeBatch(ok, "journal/garbage").status.code, Status::Corrupt);
+}
+
+TEST(journal_lying_counts_do_not_allocate) {
+    Batch b = sample();
+    std::string key = journalKey(b.device, b.sequence);
+    Bytes ok = encodeBatch(b).value;
+    // header: magic 8, version 4, device 16, seq 8, lamport 8, time 8, name len 4
+    const size_t nameLenAt = 8 + 4 + 16 + 8 + 8 + 8;
+    const size_t countAt = nameLenAt + 4 + b.deviceName.size();
+    for (uint32_t lie : {0xFFFFFFFFu, 0x7FFFFFFFu, 1000000u, 100000u}) {
+        Bytes x = ok;
+        for (int i = 0; i < 4; ++i) x[countAt + size_t(i)] = uint8_t(lie >> (8 * i));
+        gBiggestAlloc = 0;
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+        CHECK(gBiggestAlloc <= ok.size() * 4 + 1024);
+        Bytes n = ok;
+        for (int i = 0; i < 4; ++i) n[nameLenAt + size_t(i)] = uint8_t(lie >> (8 * i));
+        gBiggestAlloc = 0;
+        CHECK_EQ(decodeBatch(n, key).status.code, Status::Corrupt);
+        CHECK(gBiggestAlloc <= ok.size() * 4 + 1024);
+    }
+    // a path length and a piece count that lie
+    Batch one;
+    one.device = b.device;
+    one.deviceName = "A";
+    one.sequence = b.sequence;
+    one.lamport = 1;
+    one.changes = {put("p", 1)};
+    Bytes o = encodeBatch(one).value;
+    const size_t c0 = 8 + 4 + 16 + 8 + 8 + 8 + 4 + 1 + 4;  // the first change starts here
+    for (size_t at : {c0 + 1, o.size() - 2 * 36 - 4}) {     // path length, piece count
+        Bytes x = o;
+        for (int i = 0; i < 4; ++i) x[at + size_t(i)] = 0xFF;
+        gBiggestAlloc = 0;
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+        CHECK(gBiggestAlloc <= o.size() * 4 + 1024);
+    }
+}
+
+TEST(journal_random_corruption_is_survived) {
+    Batch b = sample();
+    for (int i = 0; i < 20; ++i) b.changes.push_back(put("dir/file" + std::to_string(i), uint8_t(i + 3)));
+    std::string key = journalKey(b.device, b.sequence);
+    Bytes ok = encodeBatch(b).value;
+    std::mt19937_64 g(20261127);
+    size_t worst = 0;
+    int accepted = 0;
+    // 2,000 random byte changes in all: a few per round
+    for (int round = 0; round < 700; ++round) {
+        Bytes x = ok;
+        for (size_t i = 0, n = 1 + g() % 5; i < n; ++i) x[g() % x.size()] = uint8_t(g());
+        gBiggestAlloc = 0;
+        auto r = decodeBatch(x, key);
+        worst = std::max<size_t>(worst, gBiggestAlloc);
+        if (r.ok()) {
+            ++accepted;
+            CHECK(encodeBatch(r.value).ok());  // whatever is accepted is a valid batch
+        } else {
+            CHECK_EQ(r.status.code, Status::Corrupt);
+        }
+    }
+    CHECK(worst <= ok.size() * 4 + 1024);
+    CHECK(accepted < 700);
+    // one object with 2,000 bytes changed at once
+    Bytes big = ok;
+    big.insert(big.end(), 4000, 7);
+    for (int i = 0; i < 2000; ++i) big[g() % big.size()] = uint8_t(g());
+    gBiggestAlloc = 0;
+    CHECK(decodeBatch(big, key).status.code == Status::Corrupt);
+    CHECK(gBiggestAlloc <= big.size() * 4 + 1024);
+}

@@ -18,6 +18,7 @@ add_library(jdengine STATIC
   engine/fingerprint.cpp
   engine/filestore.cpp
   engine/folderstore.cpp
+  engine/journal.cpp
   engine/pack.cpp
   engine/pieceindex.cpp)
 if(WIN32)
@@ -40,7 +41,9 @@ add_executable(jdtests
   tests/store_test.cpp
   tests/cutter_test.cpp
   tests/pack_test.cpp
-  tests/filestore_test.cpp)
+  tests/filestore_test.cpp
+  tests/journal_test.cpp
+  tests/drivestate_test.cpp)
 target_link_libraries(jdtests PRIVATE jdengine)
 target_compile_definitions(jdtests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")
