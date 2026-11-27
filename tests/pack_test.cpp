@@ -85,26 +85,37 @@ __attribute__((noinline))
 #endif
 Bytes copyOf(const Bytes &b) { return b; }
 
-// Puts `pack` in a fresh store, tries to read it as a pack and then every
-// piece in it, and returns the status of the first failure (or good).
-// Reports the biggest allocation seen through `biggest`.
-Status readEverything(const Bytes &pack, size_t *biggest = nullptr) {
-    MemStore s;
-    s.put("packs/x", pack);
+// What reading a pack did: how it ended, whether it ended before any piece was
+// read (the index itself was refused), the biggest single allocation, and the
+// biggest range any request asked of the store.
+struct Outcome {
+    Status status;
+    bool refusedAtIndex = false;
+    size_t biggestAlloc = 0;
+    uint64_t biggestRange = 0;
+};
+
+// Puts `pack` in a fresh store, reads it as a pack, then every piece in it.
+Outcome readEverything(const Bytes &pack) {
+    MemStore mem;
+    mem.put("packs/x", pack);
+    jdtest::CountingStore s(mem);
+    Outcome o;
     gBiggestAlloc = 0;
-    Status st;
     auto idx = readPackIndex(s, "packs/x");
     if (!idx.ok()) {
-        st = idx.status;
+        o.status = idx.status;
+        o.refusedAtIndex = true;
     } else {
         for (auto &e : idx.value) {
             PieceLocation loc{"packs/x", e.offset, e.length};
             auto p = readPiece(s, loc, e.fp);
-            if (!p.ok()) { st = p.status; break; }
+            if (!p.ok()) { o.status = p.status; break; }
         }
     }
-    if (biggest) *biggest = gBiggestAlloc;
-    return st;
+    o.biggestAlloc = gBiggestAlloc;
+    o.biggestRange = s.biggestRangeAsked;
+    return o;
 }
 
 }  // namespace
@@ -283,14 +294,18 @@ TEST(pack_index_rebuilds_from_store) {
 
 TEST(pack_hostile_trailers_and_indexes) {
     const Good g = goodPack();
-    CHECK(readEverything(g.bytes).ok());
+    CHECK(readEverything(g.bytes).status.ok());
     const size_t t = g.trailerAt();
     const size_t idxAt = g.dataSize;
-    size_t big = 0;
+    // Each of these is damage in the trailer or index, so the index itself
+    // must be refused (not left for the piece check to catch later), without
+    // a large buffer and without asking the bucket for more than the object holds.
     auto expectCorrupt = [&](const char *what, Bytes b) {
-        Status st = readEverything(b, &big);
-        if (st.code != Status::Corrupt) jdtest::fail(__FILE__, __LINE__, std::string("not a clean Corrupt error: ") + what);
-        if (big > 64 * 1024) jdtest::fail(__FILE__, __LINE__, std::string("large allocation: ") + what);
+        Outcome o = readEverything(b);
+        if (o.status.code != Status::Corrupt || !o.refusedAtIndex)
+            jdtest::fail(__FILE__, __LINE__, std::string("index not refused cleanly: ") + what);
+        if (o.biggestAlloc > 64 * 1024) jdtest::fail(__FILE__, __LINE__, std::string("large allocation: ") + what);
+        if (o.biggestRange > b.size()) jdtest::fail(__FILE__, __LINE__, std::string("asked for too much: ") + what);
     };
     { Bytes b = copyOf(g.bytes); b[t + kTrMagic] ^= 1; expectCorrupt("wrong magic", b); }
     { Bytes b = copyOf(g.bytes); put32(b, t + kTrVersion, 2); expectCorrupt("unknown version", b); }
@@ -319,9 +334,9 @@ TEST(pack_hostile_trailers_and_indexes) {
     // truncated at every length: always an error, never a crash
     for (size_t n = 0; n < g.bytes.size(); n += 7) {
         Bytes b(g.bytes.begin(), g.bytes.begin() + long(n));
-        Status st = readEverything(b, &big);
-        CHECK(!st.ok());
-        CHECK(big <= 64 * 1024);
+        Outcome o = readEverything(b);
+        CHECK(!o.status.ok());
+        CHECK(o.biggestAlloc <= 64 * 1024);
     }
     // the trailer of a pack missing from the store
     MemStore s;
@@ -384,11 +399,11 @@ TEST(pack_random_corruption_never_crashes) {
             }
         }
         if (round % 5 == 0) b.resize(size_t(rng() % (b.size() + 1)));
-        size_t big = 0;
-        Status st = readEverything(b, &big);
-        worst = std::max(worst, big);
-        (st.ok() ? accepted : errors)++;
-        CHECK(st.code == Status::Ok || st.code == Status::Corrupt);
+        Outcome o = readEverything(b);
+        worst = std::max(worst, o.biggestAlloc);
+        (o.status.ok() ? accepted : errors)++;
+        CHECK(o.status.code == Status::Ok || o.status.code == Status::Corrupt);
+        CHECK(o.biggestRange <= b.size());
     }
     CHECK(worst <= 64 * 1024);
     CHECK(errors > 1000);  // most damage is caught (the rest is in data bytes that were hit only by chance of no-op edits)

@@ -62,10 +62,12 @@ class CountingStore : public jd::ObjectStore {
 public:
     explicit CountingStore(jd::ObjectStore &inner) : inner_(inner) {}
     int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0;
+    uint64_t biggestRangeAsked = 0;  // the largest length any range request asked for
     jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.put(k, d); }
     jd::Result<jd::Bytes> get(const std::string &k) override { ++gets; return inner_.get(k); }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         ++ranges;
+        biggestRangeAsked = std::max(biggestRangeAsked, l);
         return inner_.getRange(k, o, l);
     }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { ++tails; return inner_.getTail(k, l); }
