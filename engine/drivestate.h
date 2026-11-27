@@ -1,0 +1,109 @@
+// Putting journals together: the state of the drive, as a pure function of
+// the set of batches read. Every computer that has read the same batches gets
+// the same state, in whatever order it read them, with nothing written to
+// settle a conflict.
+#pragma once
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include "journal.h"
+
+namespace jd {
+
+// A file in the state. A conflict copy is a file too, but is marked, and
+// remembers which version it is and which path it was a head of. A computer
+// that keeps a conflict copy, or deletes it, names `version` as the base of
+// that change; that is how the conflict is settled.
+struct FileEntry {
+    std::string path;
+    VersionId version;
+    uint64_t size = 0;
+    int64_t mtimeMs = 0;
+    bool executable = false;
+    bool conflictCopy = false;
+    std::string conflictOf;  // the path this was a head of; empty if not a copy
+    std::shared_ptr<const Batch> batch;  // where the version was written
+    uint32_t changeIndex = 0;
+    const Recipe &recipe() const { return batch->changes[changeIndex].recipe; }
+    bool operator==(const FileEntry &o) const;
+};
+
+struct State {
+    std::map<std::string, FileEntry> files;
+    std::set<std::string> folders;  // explicit folder records plus every folder holding a file
+    bool operator==(const State &o) const { return files == o.files && folders == o.folders; }
+};
+
+struct HistoryEntry {
+    VersionId version;
+    Change::Kind kind = Change::Put;
+    uint64_t lamport = 0;
+    int64_t timeMs = 0;
+    std::string deviceName;
+    Recipe recipe;
+    int64_t mtimeMs = 0;
+    bool executable = false;
+};
+
+class DriveState {
+public:
+    // Adds one batch. Batches may come in any order; a batch already added
+    // (same device and sequence) is ignored. Returns false for such a repeat.
+    bool addBatch(Batch batch);
+    // The state of the drive now. Cheap to call again: only paths touched
+    // since the last call are worked out again.
+    State state();
+    // The same computation using only batches written at or before `timeMs`.
+    State stateAsOf(int64_t timeMs) const;
+    // Every version ever written for a path, oldest first by (clock, device,
+    // sequence, index). Empty if the path was never mentioned.
+    std::vector<HistoryEntry> history(const std::string &path) const;
+
+    size_t batchCount() const { return batches_.size(); }
+    size_t versionCount() const { return vers_.size(); }
+    uint64_t maxLamport() const { return maxLamport_; }
+    bool hasBatch(const DeviceId &d, uint64_t sequence) const { return applied_.count({d, sequence}) != 0; }
+    size_t approxBytes() const;
+
+private:
+    struct Ver {
+        uint32_t batch, index, path;
+        bool superseded = false;
+    };
+    struct PathRec {
+        std::string path;
+        std::vector<uint32_t> versions;
+        bool dirty = true;
+        int64_t main = -1;            // the version that keeps the path, or -1
+        std::vector<uint32_t> copies;  // other heads, to appear at conflict names
+        bool folderRecord = false;
+    };
+    struct IdHash {
+        size_t operator()(const VersionId &v) const;
+    };
+    struct Key;
+
+    bool addShared(const std::shared_ptr<const Batch> &b);
+    const Change &changeOf(uint32_t v) const { return batches_[vers_[v].batch]->changes[vers_[v].index]; }
+    const Batch &batchOf(uint32_t v) const { return *batches_[vers_[v].batch]; }
+    VersionId idOf(uint32_t v) const;
+    Key keyOf(uint32_t v) const;
+    void resolve(PathRec &p) const;
+    State assemble() const;
+
+    std::vector<std::shared_ptr<const Batch>> batches_;
+    std::set<std::pair<DeviceId, uint64_t>> applied_;
+    std::vector<Ver> vers_;
+    std::unordered_map<VersionId, uint32_t, IdHash> byId_;
+    // versions whose base has not arrived yet, by the base they wait for
+    std::unordered_map<VersionId, std::vector<uint32_t>, IdHash> waiting_;
+    std::unordered_map<std::string, uint32_t> pathIndex_;
+    std::vector<PathRec> paths_;
+    uint64_t maxLamport_ = 0;
+    size_t bytes_ = 0;
+};
+
+}  // namespace jd

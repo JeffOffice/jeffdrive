@@ -1,6 +1,6 @@
 # JeffDrive format
 
-This note says exactly how JeffDrive lays out what it stores, so that another program can read or write the same drive. It grows as the engine is built. So far it covers cutting files into pieces, naming them, and packing them into objects. Journals and encryption are not written down yet.
+This note says exactly how JeffDrive lays out what it stores, so that another program can read or write the same drive. It grows as the engine is built. So far it covers cutting files into pieces, naming them, packing them into objects, and the journals and the rules for putting them together. Encryption is not written down yet.
 
 All numbers are unsigned. "Byte" means 8 bits. KB and MB here are 1,024 and 1,048,576 bytes.
 
@@ -78,3 +78,75 @@ A pack is one object that holds many pieces, so that a hundred thousand small fi
 - A piece read from the pack is used only if the SHA-256 of its bytes equals its fingerprint.
 
 A reader that finds any of these wrong treats the pack as damaged and does not use it. It may still use the other packs. A later version of this format may add per-piece data to each entry (a larger entry size) and will change the version number to say so.
+
+
+## Journals
+
+**The rule: no two computers ever write the same object.** Each computer (a "device") has a random 16-byte id, written as 32 lowercase hexadecimal digits where a name is needed, and a display name. It writes only under its own id, and it never replaces a journal object. A computer learns the state of the drive by reading every device's journal.
+
+**Journal key.** A device's *n*-th batch (*n* starts at 1) is the object
+
+    journal/<device id, 32 hex digits>/<n as 12 decimal digits, zero-padded>
+
+for example `journal/00112233445566778899aabbccddeeff/000000000042`. The keys of one device sort in sequence order. Sequence 0 and numbers past 999,999,999,999 are not used. A reader lists a device's batches after the last one it has and takes them in order; **it stops at the first missing number**, because that batch has not arrived yet and the later ones wait for it.
+
+**The clock.** Each batch carries a Lamport clock value. A device's next batch carries one more than the largest clock value in any batch it has read, its own included, so a batch always has a larger clock than every batch whose changes it knew about. The first batch of a new drive has clock 1. Wall-clock time in a batch is for people (the date in a conflict name, Version History, "restore to a day"), never for deciding anything except the "state as of a time" below.
+
+### Paths
+
+A path is UTF-8 text, at most 4,096 bytes, relative, with parts separated by `/`. No part is empty, `.`, or `..`. No character is a control character (U+0000 to U+001F, U+007F, U+0080 to U+009F). The text must be well-formed UTF-8 (no overlong forms, no surrogates, nothing above U+10FFFF). A writer and a reader both check this; a batch with a bad path is refused whole.
+
+### The batch
+
+All integers are little-endian and unsigned unless said to be signed. A string is a 4-byte length followed by that many bytes. A batch is one object:
+
+| Field | Size | Notes |
+|---|---|---|
+| magic | 8 | the bytes `4A 44 4A 52 4E 4C 1A 0A` ("JDJRNL", then 1A and a newline) |
+| format version | 4 | 1 |
+| device id | 16 | must equal the id in the key |
+| sequence | 8 | at least 1; must equal the number in the key |
+| clock | 8 | at least 1 |
+| wall-clock time | 8 | signed, milliseconds since 1970-01-01 UTC |
+| device display name | string | 1 to 256 bytes, UTF-8, no control characters |
+| change count | 4 | at most 1,000,000 |
+| the changes | | one after another |
+
+A change starts with a 1-byte kind and the path as a string, then:
+
+* **put** (kind 1): the base (28 bytes, below); file size (8); modification time (8, signed, milliseconds since 1970 UTC); flags (1: bit 0 is the executable flag, other bits 0); piece count (4); then for each piece its 32-byte fingerprint and 4-byte length. Each length is 1 to 4,194,304 and the lengths add up exactly to the file size. An empty file has size 0 and no pieces.
+* **delete** (kind 2): the base (28 bytes).
+* **folder** (kind 3): nothing more. A folder change has no base.
+
+The **base** names the version of a path that the writing device had in its state when it made the change: 16 bytes device id, 8 bytes sequence, 4 bytes index. "No base" is 28 zero bytes (sequence 0 with everything else 0; any other form with sequence 0 is refused). The id of a version is (device id, sequence, index), where the index is the change's position in its batch, counting from 0. A rename is a delete plus a put.
+
+**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A damaged batch is not used; the batches before it still are.
+
+## Putting journals together
+
+The state of the drive is a pure function of the **set** of batches read: two computers that have read the same batches get the same state, whatever order they read them in. Nothing is written to settle a conflict. A batch read twice counts once.
+
+**Order of versions.** Versions are ordered by (clock of their batch, device id compared as 16 bytes, sequence, index). Everything below that says "earliest" or "latest" means this order.
+
+**Which bases count.** A base counts only if the version it names has been read **and** sorts before the version that names it. A base that names a version not read yet counts for nothing for now; when that batch arrives, the state is exactly what it would have been had it been there from the start. (The second condition costs an honest device nothing, since it wrote the base after reading it, and it makes a crafted loop of bases harmless.) A base may name a version of a different path; that is how a conflict copy is kept or deleted (below).
+
+**Heads.** A put or delete version is *superseded* if any version that counts names it as its base. The put and delete versions of a path that are not superseded are its **heads**. Folder changes are never heads and never superseded.
+
+**The state of a file path.**
+
+1. Take the heads that are puts. Of those with the same content (same size and the same pieces in the same order; the modification time and flag do not matter), keep only the earliest. A delete never beats a put: if any put head remains, every delete head is ignored. (If no put head remains, the path has no file.)
+2. The earliest remaining put head keeps the path. Each other one is a **conflict copy**.
+
+**Conflict copies** are files in the state, marked as copies, each recording the version it is and the path it was a head of. Their name is the original path with the last part changed: split the last part into stem and extension (the extension is from the last `.` to the end, unless that dot is the first character of the part or the last character of the path, in which case there is no extension), and write
+
+    <directories>/<stem> (changed on <device name>, <YYYY-MM-DD>)<extension>
+
+where the device name is the display name in the copy's batch with each of `/ \ : * ? " < > |` replaced by `_`, and the date is the UTC date of that batch's wall-clock time. If that name is taken, write ` 2`, then ` 3`, and so on after the closing parenthesis and before the extension, until it is free. A name is taken if a path has a file in the state (not a copy), or an earlier copy has it. Copies are named in the order of their versions, after every real path is settled, so every computer gives the same names.
+
+A computer that keeps a conflict copy writes a put at the copy's path with the base set to the copy's version; one that deletes it writes a delete at the copy's path with that base. Either makes the version at the original path superseded, and the conflict is over. Until someone does one of these, the other head stays a head, so an edit of the winner alone makes a new conflict, and the older head, which has the earlier clock, takes the path back.
+
+**Folders.** A path has an explicit folder record if, among its folder changes and its delete changes (all of them, superseded or not), the latest is a folder change. The folders of the state are the explicit records and every folder that contains a file of the state (copies included, at every level up to the top). A delete of a folder path therefore removes only the explicit record; the files inside go away by their own deletes.
+
+**State as of a time.** The same computation using only the batches whose wall-clock time is at or before the moment. (A batch with a skewed clock is simply in or out; versions that name a base outside the set count as having no base.)
+
+**History of a path** is every version (put, delete, and folder) written for the path, in version order, with the device name and wall-clock time of its batch.

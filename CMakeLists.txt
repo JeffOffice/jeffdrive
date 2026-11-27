@@ -18,6 +18,7 @@ add_library(jdengine STATIC
   engine/fingerprint.cpp
   engine/filestore.cpp
   engine/folderstore.cpp
+  engine/drivestate.cpp
   engine/journal.cpp
   engine/pack.cpp
   engine/pieceindex.cpp)

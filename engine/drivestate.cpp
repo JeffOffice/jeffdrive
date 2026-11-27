@@ -1,0 +1,292 @@
+#include "drivestate.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace jd {
+
+// The order every computer agrees on. A version's clock is its batch's clock;
+// ties go to the device id, then to where it was written. A base always sorts
+// before the version that names it (the writer saw it first), which is also
+// how a crafted loop of bases is refused.
+struct DriveState::Key {
+    uint64_t lamport;
+    DeviceId device;
+    uint64_t sequence;
+    uint32_t index;
+    bool operator<(const Key &o) const {
+        if (lamport != o.lamport) return lamport < o.lamport;
+        if (device != o.device) return device < o.device;
+        if (sequence != o.sequence) return sequence < o.sequence;
+        return index < o.index;
+    }
+};
+
+namespace {
+
+bool sameRecipe(const Recipe &a, const Recipe &b) {
+    if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
+    for (size_t i = 0; i < a.pieces.size(); ++i)
+        if (a.pieces[i].length != b.pieces[i].length || a.pieces[i].fp != b.pieces[i].fp) return false;
+    return true;
+}
+
+// Days since 1970-01-01 to a civil date (proleptic Gregorian, UTC).
+void civilFromDays(int64_t z, int64_t &y, unsigned &m, unsigned &d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = unsigned(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = int64_t(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) ++y;
+}
+
+std::string dateOf(int64_t timeMs) {
+    int64_t days = timeMs / 86400000;
+    if (timeMs % 86400000 < 0) --days;  // floor, for times before 1970
+    int64_t y;
+    unsigned m, d;
+    civilFromDays(days, y, m, d);
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%04lld-%02u-%02u", static_cast<long long>(y), m, d);
+    return buf;
+}
+
+// A device name goes into a file name, so characters that no file system
+// accepts in one become underscores.
+std::string safeName(const std::string &name) {
+    std::string s = name;
+    for (char &c : s)
+        if (std::strchr("/\\:*?\"<>|", c)) c = '_';
+    return s;
+}
+
+// "dir/name.ext" -> "dir/name" and ".ext". A dot that starts the name, or
+// ends it, does not begin an extension.
+void splitExtension(const std::string &path, std::string &stem, std::string &ext) {
+    size_t slash = path.rfind('/');
+    size_t nameStart = slash == std::string::npos ? 0 : slash + 1;
+    size_t dot = path.rfind('.');
+    if (dot == std::string::npos || dot <= nameStart || dot + 1 == path.size()) {
+        stem = path;
+        ext.clear();
+    } else {
+        stem = path.substr(0, dot);
+        ext = path.substr(dot);
+    }
+}
+
+}  // namespace
+
+bool FileEntry::operator==(const FileEntry &o) const {
+    return path == o.path && version == o.version && size == o.size && mtimeMs == o.mtimeMs &&
+           executable == o.executable && conflictCopy == o.conflictCopy && conflictOf == o.conflictOf &&
+           sameRecipe(recipe(), o.recipe());
+}
+
+size_t DriveState::IdHash::operator()(const VersionId &v) const {
+    uint64_t h = 1469598103934665603ULL;
+    for (uint8_t b : v.device) h = (h ^ b) * 1099511628211ULL;
+    h = (h ^ v.sequence) * 1099511628211ULL;
+    h = (h ^ v.index) * 1099511628211ULL;
+    return size_t(h);
+}
+
+VersionId DriveState::idOf(uint32_t v) const {
+    const Batch &b = batchOf(v);
+    VersionId id;
+    id.device = b.device;
+    id.sequence = b.sequence;
+    id.index = vers_[v].index;
+    return id;
+}
+
+DriveState::Key DriveState::keyOf(uint32_t v) const {
+    const Batch &b = batchOf(v);
+    return Key{b.lamport, b.device, b.sequence, vers_[v].index};
+}
+
+bool DriveState::addBatch(Batch batch) { return addShared(std::make_shared<const Batch>(std::move(batch))); }
+
+bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
+    if (!applied_.insert({b->device, b->sequence}).second) return false;
+    const uint32_t batchIdx = uint32_t(batches_.size());
+    batches_.push_back(b);
+    maxLamport_ = std::max(maxLamport_, b->lamport);
+    bytes_ += sizeof(Batch) + b->deviceName.capacity() + b->changes.capacity() * sizeof(Change);
+    const uint32_t first = uint32_t(vers_.size());
+    for (uint32_t i = 0; i < b->changes.size(); ++i) {
+        const Change &c = b->changes[i];
+        bytes_ += c.path.capacity() + c.recipe.pieces.capacity() * sizeof(RecipePiece);
+        auto it = pathIndex_.find(c.path);
+        if (it == pathIndex_.end()) {
+            it = pathIndex_.emplace(c.path, uint32_t(paths_.size())).first;
+            paths_.emplace_back();
+            paths_.back().path = c.path;
+            bytes_ += sizeof(PathRec) + 2 * c.path.capacity() + 64;
+        }
+        PathRec &p = paths_[it->second];
+        p.versions.push_back(uint32_t(vers_.size()));
+        p.dirty = true;
+        bytes_ += sizeof(Ver) + 4 + 80;  // the version, its slot in the path, and its map entry
+        vers_.push_back(Ver{batchIdx, i, it->second, false});
+        byId_.emplace(idOf(uint32_t(vers_.size() - 1)), uint32_t(vers_.size() - 1));
+    }
+    // Links are made after every version of the batch exists, so a base
+    // inside this same batch, or one that arrived earlier or later, all work.
+    for (uint32_t v = first; v < vers_.size(); ++v) {
+        // someone was waiting for this version
+        auto w = waiting_.find(idOf(v));
+        if (w != waiting_.end()) {
+            for (uint32_t waiter : w->second)
+                if (keyOf(v) < keyOf(waiter)) vers_[v].superseded = true;
+            waiting_.erase(w);
+        }
+        const Change &c = changeOf(v);
+        if (c.kind == Change::Folder || c.base.none()) continue;
+        auto it = byId_.find(c.base);
+        if (it == byId_.end()) {
+            waiting_[c.base].push_back(v);
+            bytes_ += 100;
+        } else if (keyOf(it->second) < keyOf(v)) {
+            vers_[it->second].superseded = true;
+            paths_[vers_[it->second].path].dirty = true;  // the base may be at another path
+        }
+    }
+    return true;
+}
+
+// Works out one path: its heads, which of them keeps the name, which become
+// conflict copies, and whether an explicit folder record is there.
+void DriveState::resolve(PathRec &p) const {
+    p.main = -1;
+    p.copies.clear();
+    p.folderRecord = false;
+    std::vector<uint32_t> puts;
+    bool haveEvent = false;
+    Key latestEvent{};
+    bool latestIsFolder = false;
+    for (uint32_t v : p.versions) {
+        const Change &c = changeOf(v);
+        if (c.kind != Change::Put) {
+            // The folder record follows the latest folder change or delete.
+            Key k = keyOf(v);
+            if (!haveEvent || latestEvent < k) {
+                haveEvent = true;
+                latestEvent = k;
+                latestIsFolder = c.kind == Change::Folder;
+            }
+        }
+        if (c.kind == Change::Put && !vers_[v].superseded) puts.push_back(v);
+    }
+    p.folderRecord = haveEvent && latestIsFolder;
+    // Delete heads never matter: a delete does not beat a put, and with no
+    // put head the path is gone anyway.
+    if (puts.empty()) return;
+    std::sort(puts.begin(), puts.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
+    std::vector<uint32_t> distinct;
+    for (uint32_t v : puts) {
+        bool twin = false;
+        for (uint32_t k : distinct) twin = twin || sameRecipe(changeOf(k).recipe, changeOf(v).recipe);
+        if (!twin) distinct.push_back(v);
+    }
+    p.main = distinct[0];
+    p.copies.assign(distinct.begin() + 1, distinct.end());
+}
+
+State DriveState::state() {
+    for (PathRec &p : paths_)
+        if (p.dirty) {
+            resolve(p);
+            p.dirty = false;
+        }
+    return assemble();
+}
+
+State DriveState::assemble() const {
+    State s;
+    auto entry = [&](uint32_t v, const std::string &path) {
+        const Change &c = changeOf(v);
+        FileEntry e;
+        e.path = path;
+        e.version = idOf(v);
+        e.size = c.recipe.size;
+        e.mtimeMs = c.mtimeMs;
+        e.executable = c.executable;
+        e.batch = batches_[vers_[v].batch];
+        e.changeIndex = vers_[v].index;
+        return e;
+    };
+    struct Copy {
+        Key key;
+        uint32_t ver;
+    };
+    std::vector<Copy> copies;
+    for (const PathRec &p : paths_) {
+        if (p.main >= 0) s.files.emplace(p.path, entry(uint32_t(p.main), p.path));
+        for (uint32_t v : p.copies) copies.push_back({keyOf(v), v});
+    }
+    // Copies are named in the order of their keys, so a name that two want
+    // goes to the same one everywhere.
+    std::sort(copies.begin(), copies.end(), [](const Copy &a, const Copy &b) { return a.key < b.key; });
+    for (const Copy &c : copies) {
+        const std::string &orig = paths_[vers_[c.ver].path].path;
+        const Batch &b = batchOf(c.ver);
+        std::string stem, ext;
+        splitExtension(orig, stem, ext);
+        std::string name = stem + " (changed on " + safeName(b.deviceName) + ", " + dateOf(b.timeMs) + ")";
+        std::string candidate = name + ext;
+        for (int n = 2; s.files.count(candidate); ++n) candidate = name + " " + std::to_string(n) + ext;
+        FileEntry e = entry(c.ver, candidate);
+        e.conflictCopy = true;
+        e.conflictOf = orig;
+        s.files.emplace(candidate, std::move(e));
+    }
+    for (const auto &kv : s.files) {
+        std::string dir = kv.first;
+        for (size_t slash = dir.rfind('/'); slash != std::string::npos; slash = dir.rfind('/')) {
+            dir.resize(slash);
+            if (!s.folders.insert(dir).second) break;  // it and its parents are in already
+        }
+    }
+    for (const PathRec &p : paths_)
+        if (p.folderRecord) s.folders.insert(p.path);
+    return s;
+}
+
+State DriveState::stateAsOf(int64_t timeMs) const {
+    DriveState t;
+    for (const auto &b : batches_)
+        if (b->timeMs <= timeMs) t.addShared(b);
+    return t.state();
+}
+
+std::vector<HistoryEntry> DriveState::history(const std::string &path) const {
+    std::vector<HistoryEntry> out;
+    auto it = pathIndex_.find(path);
+    if (it == pathIndex_.end()) return out;
+    std::vector<uint32_t> vs = paths_[it->second].versions;
+    std::sort(vs.begin(), vs.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
+    for (uint32_t v : vs) {
+        const Change &c = changeOf(v);
+        HistoryEntry h;
+        h.version = idOf(v);
+        h.kind = c.kind;
+        h.lamport = batchOf(v).lamport;
+        h.timeMs = batchOf(v).timeMs;
+        h.deviceName = batchOf(v).deviceName;
+        h.recipe = c.recipe;
+        h.mtimeMs = c.mtimeMs;
+        h.executable = c.executable;
+        out.push_back(std::move(h));
+    }
+    return out;
+}
+
+size_t DriveState::approxBytes() const { return bytes_; }
+
+}  // namespace jd

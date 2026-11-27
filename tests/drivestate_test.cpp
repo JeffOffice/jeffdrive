@@ -1,2 +1,506 @@
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <random>
 #include "check.h"
-TEST(drivestate_placeholder) { CHECK(true); }
+#include "drivestate.h"
+#include "memstore.h"
+
+using namespace jd;
+
+namespace {
+
+constexpr int64_t kT0 = 1700000000000LL;  // 2023-11-14 22:13:20 UTC
+constexpr int64_t kHour = 3600LL * 1000;
+
+DeviceId dev(uint8_t n) {
+    DeviceId d{};
+    d[0] = n;
+    return d;
+}
+
+Recipe recipe(uint8_t content) {
+    Recipe r;
+    Fingerprint f{};
+    f.fill(content);
+    r.pieces.push_back({f, 100u + content});
+    r.size = 100u + content;
+    return r;
+}
+
+VersionId vid(uint8_t d, uint64_t seq, uint32_t idx = 0) {
+    VersionId v;
+    v.device = dev(d);
+    v.sequence = seq;
+    v.index = idx;
+    return v;
+}
+
+Change put(const std::string &path, uint8_t content, VersionId base = {}) {
+    Change c;
+    c.kind = Change::Put;
+    c.path = path;
+    c.base = base;
+    c.recipe = recipe(content);
+    c.mtimeMs = kT0 + content;
+    c.executable = content % 5 == 0;
+    return c;
+}
+Change del(const std::string &path, VersionId base = {}) {
+    Change c;
+    c.kind = Change::Delete;
+    c.path = path;
+    c.base = base;
+    return c;
+}
+Change folder(const std::string &path) {
+    Change c;
+    c.kind = Change::Folder;
+    c.path = path;
+    return c;
+}
+
+Batch batch(uint8_t d, uint64_t seq, uint64_t lamport, int64_t time, std::vector<Change> changes,
+            const char *name = nullptr) {
+    Batch b;
+    b.device = dev(d);
+    b.deviceName = name ? name : std::string(1, char('A' + d - 1));
+    b.sequence = seq;
+    b.lamport = lamport;
+    b.timeMs = time;
+    b.changes = std::move(changes);
+    return b;
+}
+
+State build(const std::vector<Batch> &bs) {
+    DriveState s;
+    for (const Batch &b : bs) s.addBatch(b);
+    return s.state();
+}
+
+const FileEntry *file(const State &s, const std::string &path) {
+    auto it = s.files.find(path);
+    return it == s.files.end() ? nullptr : &it->second;
+}
+bool hasContent(const FileEntry *e, uint8_t content) { return e && e->size == 100u + content; }
+size_t copies(const State &s) {
+    size_t n = 0;
+    for (auto &kv : s.files) n += kv.second.conflictCopy;
+    return n;
+}
+
+}  // namespace
+
+TEST(state_edit_then_edit_on_one_device) {
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                     batch(1, 2, 2, kT0 + 1, {put("f.txt", 2, vid(1, 1))})});
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "f.txt"), 2));
+    CHECK(file(s, "f.txt")->version == vid(1, 2));
+    CHECK(!file(s, "f.txt")->conflictCopy);
+}
+
+TEST(state_edit_seen_by_the_other_device_is_no_conflict) {
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                     batch(2, 1, 2, kT0 + 1, {put("f.txt", 2, vid(1, 1))}),
+                     batch(1, 2, 3, kT0 + 2, {put("f.txt", 3, vid(2, 1))})});
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "f.txt"), 3));
+}
+
+TEST(state_two_edits_from_one_base_make_a_conflict_copy) {
+    // A's clock is earlier, so A keeps the name; B's version is beside it.
+    State s = build({batch(1, 1, 1, kT0, {put("dir/f.txt", 1)}),
+                     batch(1, 2, 2, kT0 + 1, {put("dir/f.txt", 2, vid(1, 1))}),
+                     batch(2, 1, 5, kT0 + 2 * kHour, {put("dir/f.txt", 3, vid(1, 1))}, "Kitchen PC")});
+    CHECK_EQ(s.files.size(), size_t(2));
+    CHECK(hasContent(file(s, "dir/f.txt"), 2));
+    const FileEntry *c = file(s, "dir/f (changed on Kitchen PC, 2023-11-15).txt");
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(c->conflictCopy);
+        CHECK_EQ(c->conflictOf, "dir/f.txt");
+        CHECK(c->version == vid(2, 1));
+        CHECK(hasContent(c, 3));
+    }
+    CHECK(s.folders.count("dir") == 1);
+    // the other way round: B's clock is earlier, so B keeps the name
+    s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+               batch(1, 2, 9, kT0, {put("f.txt", 2, vid(1, 1))}),
+               batch(2, 1, 4, kT0, {put("f.txt", 3, vid(1, 1))})});
+    CHECK(hasContent(file(s, "f.txt"), 3));
+    CHECK(hasContent(file(s, "f (changed on A, 2023-11-14).txt"), 2));
+    // the same clock: the lower device id keeps the name
+    s = build({batch(2, 1, 4, kT0, {put("f.txt", 3)}), batch(1, 1, 4, kT0, {put("f.txt", 2)})});
+    CHECK(hasContent(file(s, "f.txt"), 2));
+    CHECK(file(s, "f (changed on B, 2023-11-14).txt") != nullptr);
+}
+
+TEST(state_three_way_conflict) {
+    State s = build({batch(1, 1, 3, kT0, {put("f", 1)}), batch(2, 1, 1, kT0, {put("f", 2)}),
+                     batch(3, 1, 2, kT0, {put("f", 3)})});
+    CHECK_EQ(s.files.size(), size_t(3));
+    CHECK(hasContent(file(s, "f"), 2));  // the earliest clock
+    CHECK(hasContent(file(s, "f (changed on C, 2023-11-14)"), 3));
+    CHECK(hasContent(file(s, "f (changed on A, 2023-11-14)"), 1));
+    CHECK_EQ(copies(s), size_t(2));
+}
+
+TEST(state_identical_edits_are_one) {
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                     batch(1, 2, 2, kT0, {put("f.txt", 7, vid(1, 1))}),
+                     batch(2, 1, 3, kT0, {put("f.txt", 7, vid(1, 1))})});
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(file(s, "f.txt")->version == vid(1, 2));  // the earliest of the twins
+}
+
+TEST(state_a_delete_never_beats_an_edit) {
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}), batch(1, 2, 2, kT0, {del("f.txt", vid(1, 1))}),
+                     batch(2, 1, 2, kT0, {put("f.txt", 5, vid(1, 1))})});
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "f.txt"), 5));
+    CHECK_EQ(copies(s), size_t(0));
+    // delete and edit by the same pair, in the other clock order
+    s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}), batch(1, 2, 9, kT0, {del("f.txt", vid(1, 1))}),
+               batch(2, 1, 2, kT0, {put("f.txt", 5, vid(1, 1))})});
+    CHECK(hasContent(file(s, "f.txt"), 5));
+    CHECK_EQ(s.files.size(), size_t(1));
+}
+
+TEST(state_both_delete) {
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}), batch(1, 2, 2, kT0, {del("f.txt", vid(1, 1))}),
+                     batch(2, 1, 2, kT0, {del("f.txt", vid(1, 1))})});
+    CHECK(s.files.empty());
+}
+
+TEST(state_delete_then_put_again_by_another_device) {
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}), batch(1, 2, 2, kT0, {del("f.txt", vid(1, 1))}),
+                     batch(2, 1, 3, kT0, {put("f.txt", 2, vid(1, 2))})});
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "f.txt"), 2));
+}
+
+TEST(state_keeping_a_conflict_copy_settles_it_and_the_main_path_moves_on) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(2, 1, 3, kT0, {put("f.txt", 3, vid(1, 1))})};
+    State s = build(bs);
+    const std::string copy = "f (changed on B, 2023-11-14).txt";
+    CHECK(hasContent(file(s, "f.txt"), 2));
+    CHECK(file(s, copy) && file(s, copy)->conflictCopy);
+    // C keeps the copy: a put at the copy's name whose base is the copy's version
+    bs.push_back(batch(3, 1, 4, kT0, {put(copy, 3, file(s, copy)->version)}));
+    s = build(bs);
+    CHECK_EQ(copies(s), size_t(0));
+    CHECK(hasContent(file(s, copy), 3));  // an ordinary file now
+    CHECK(hasContent(file(s, "f.txt"), 2));
+    // A edits f.txt from the winner: the main path moves on, the kept copy stays
+    bs.push_back(batch(1, 3, 5, kT0, {put("f.txt", 4, vid(1, 2))}));
+    s = build(bs);
+    CHECK_EQ(s.files.size(), size_t(2));
+    CHECK(hasContent(file(s, "f.txt"), 4));
+    CHECK(hasContent(file(s, copy), 3));
+    CHECK_EQ(copies(s), size_t(0));
+}
+
+TEST(state_deleting_a_conflict_copy_settles_it) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(2, 1, 3, kT0, {put("f.txt", 3, vid(1, 1))})};
+    bs.push_back(batch(1, 3, 4, kT0, {del("f (changed on B, 2023-11-14).txt", vid(2, 1))}));
+    State s = build(bs);
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "f.txt"), 2));
+}
+
+TEST(state_editing_the_winner_alone_leaves_the_other_head) {
+    // Without settling the copy first, the other head still stands, and its
+    // earlier clock takes the name from the newer edit. Known, see the report.
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}), batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                     batch(2, 1, 3, kT0, {put("f.txt", 3, vid(1, 1))}),
+                     batch(1, 3, 6, kT0, {put("f.txt", 4, vid(1, 2))})});
+    CHECK(hasContent(file(s, "f.txt"), 3));
+    CHECK(hasContent(file(s, "f (changed on A, 2023-11-14).txt"), 4));
+}
+
+TEST(state_conflict_name_collisions) {
+    // a real file already has the conflict name
+    State s = build({batch(1, 1, 1, kT0, {put("f.txt", 1)}), batch(2, 1, 2, kT0, {put("f.txt", 2)}),
+                     batch(3, 1, 1, kT0, {put("f (changed on B, 2023-11-14).txt", 9)})});
+    CHECK(hasContent(file(s, "f (changed on B, 2023-11-14).txt"), 9));
+    CHECK(hasContent(file(s, "f (changed on B, 2023-11-14) 2.txt"), 2));
+    CHECK_EQ(copies(s), size_t(1));
+    // two copies with the same device name and day
+    s = build({batch(1, 1, 1, kT0, {put("g", 1)}), batch(2, 1, 2, kT0, {put("g", 2)}, "Same"),
+               batch(3, 1, 3, kT0, {put("g", 3)}, "Same"), batch(4, 1, 4, kT0, {put("g", 4)}, "Same")});
+    CHECK(hasContent(file(s, "g"), 1));
+    CHECK(hasContent(file(s, "g (changed on Same, 2023-11-14)"), 2));
+    CHECK(hasContent(file(s, "g (changed on Same, 2023-11-14) 2"), 3));
+    CHECK(hasContent(file(s, "g (changed on Same, 2023-11-14) 3"), 4));
+    // a name without an extension, a hidden file, and a device name with a slash
+    s = build({batch(1, 1, 1, kT0, {put(".rc", 1)}), batch(2, 1, 2, kT0, {put(".rc", 2)}, "a/b")});
+    CHECK(file(s, ".rc (changed on a_b, 2023-11-14)") != nullptr);
+    s = build({batch(1, 1, 1, 0, {put("x.tar.gz", 1)}), batch(2, 1, 2, -1, {put("x.tar.gz", 2)})});
+    CHECK(file(s, "x.tar (changed on B, 1969-12-31).gz") != nullptr);
+}
+
+TEST(state_rename_is_a_delete_and_a_put) {
+    State s = build({batch(1, 1, 1, kT0, {put("old.txt", 1)}),
+                     batch(1, 2, 2, kT0, {del("old.txt", vid(1, 1)), put("new/name.txt", 1)})});
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "new/name.txt"), 1));
+    CHECK(s.folders.count("new") == 1);
+}
+
+TEST(state_folders_empty_and_implied) {
+    State s = build({batch(1, 1, 1, kT0, {folder("empty/inner"), put("a/b/c.txt", 1)})});
+    CHECK(s.folders.count("empty/inner") == 1);
+    CHECK(s.folders.count("a") == 1);
+    CHECK(s.folders.count("a/b") == 1);
+    CHECK_EQ(s.folders.size(), size_t(3));
+    // deleting the folder path removes only the explicit record; the file keeps its folders
+    s = build({batch(1, 1, 1, kT0, {folder("empty/inner"), folder("a/b"), put("a/b/c.txt", 1)}),
+               batch(1, 2, 2, kT0, {del("empty/inner"), del("a/b")})});
+    CHECK(s.folders.count("empty/inner") == 0);
+    CHECK(s.folders.count("a/b") == 1);
+    CHECK(file(s, "a/b/c.txt") != nullptr);
+    // a later folder change brings the record back; the latest one wins
+    s = build({batch(1, 1, 1, kT0, {folder("x")}), batch(1, 2, 2, kT0, {del("x")}),
+               batch(2, 1, 3, kT0, {folder("x")})});
+    CHECK(s.folders.count("x") == 1);
+    s = build({batch(1, 1, 1, kT0, {folder("x")}), batch(2, 1, 3, kT0, {del("x")})});
+    CHECK(s.folders.count("x") == 0);
+    // a file's folders disappear with the file
+    s = build({batch(1, 1, 1, kT0, {put("p/q.txt", 1)}), batch(1, 2, 2, kT0, {del("p/q.txt", vid(1, 1))})});
+    CHECK(s.folders.empty());
+}
+
+TEST(state_a_version_whose_base_has_not_arrived) {
+    Batch a1 = batch(1, 1, 1, kT0, {put("f.txt", 1)});
+    Batch a2 = batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))});
+    Batch b1 = batch(2, 1, 3, kT0, {put("f.txt", 3, vid(1, 2))});
+    DriveState s;
+    s.addBatch(b1);  // its base, A's second batch, is not here yet
+    State early = s.state();
+    CHECK_EQ(early.files.size(), size_t(1));
+    CHECK(hasContent(file(early, "f.txt"), 3));
+    s.addBatch(a1);
+    s.addBatch(a2);
+    State late = s.state();
+    CHECK(late == build({a1, a2, b1}));
+    CHECK_EQ(late.files.size(), size_t(1));
+    CHECK(hasContent(file(late, "f.txt"), 3));
+    CHECK(s.addBatch(a2) == false);  // a repeat is ignored
+    CHECK(s.state() == late);
+    CHECK_EQ(s.batchCount(), size_t(3));
+}
+
+TEST(state_a_crafted_loop_of_bases_does_not_lose_the_file) {
+    State s = build({batch(1, 1, 1, kT0, {put("f", 1, vid(2, 1))}), batch(2, 1, 1, kT0, {put("f", 2, vid(1, 1))})});
+    CHECK(file(s, "f") != nullptr);
+    // a base naming itself, or a later version, counts for nothing
+    s = build({batch(1, 1, 1, kT0, {put("f", 1, vid(1, 1)), put("f", 2, vid(1, 1, 5))})});
+    CHECK(file(s, "f") != nullptr);
+    CHECK_EQ(s.files.size(), size_t(2));
+}
+
+TEST(state_history_of_a_path) {
+    DriveState s;
+    s.addBatch(batch(2, 1, 4, kT0 + 5, {put("f", 3, vid(1, 1))}, "Kitchen PC"));
+    s.addBatch(batch(1, 1, 1, kT0, {put("f", 1), put("other", 9)}, "Laptop"));
+    s.addBatch(batch(1, 2, 5, kT0 + 9, {del("f", vid(1, 1))}, "Laptop"));
+    auto h = s.history("f");
+    CHECK_EQ(h.size(), size_t(3));
+    if (h.size() == 3) {
+        CHECK(h[0].version == vid(1, 1));
+        CHECK_EQ(h[0].deviceName, "Laptop");
+        CHECK_EQ(h[0].timeMs, kT0);
+        CHECK(h[0].kind == Change::Put);
+        CHECK_EQ(h[0].recipe.size, uint64_t(101));
+        CHECK(h[1].version == vid(2, 1));
+        CHECK_EQ(h[1].deviceName, "Kitchen PC");
+        CHECK(h[2].kind == Change::Delete);
+    }
+    CHECK(s.history("nothing").empty());
+}
+
+TEST(state_as_of_a_time) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}), batch(1, 2, 2, kT0 + 10, {put("f", 2, vid(1, 1))}),
+                             batch(2, 1, 3, kT0 + 20, {put("f", 3, vid(1, 1)), folder("d")}),
+                             batch(1, 3, 4, kT0 + 30, {del("f", vid(1, 2))})};
+    DriveState s;
+    for (auto &b : bs) s.addBatch(b);
+    CHECK(s.stateAsOf(kT0 - 1).files.empty());
+    CHECK(hasContent(file(s.stateAsOf(kT0 + 5), "f"), 1));
+    CHECK(hasContent(file(s.stateAsOf(kT0 + 10), "f"), 2));
+    State at20 = s.stateAsOf(kT0 + 20);
+    CHECK_EQ(at20.files.size(), size_t(2));
+    CHECK(at20.folders.count("d") == 1);
+    CHECK(at20 == build({bs[0], bs[1], bs[2]}));
+    State now = s.stateAsOf(kT0 + 1000);
+    CHECK(now == s.state());
+    CHECK(hasContent(file(now, "f"), 3));  // the delete does not beat B's edit
+}
+
+// ---- the key property: the same batches always give the same state ----
+
+namespace {
+
+struct Simulation {
+    std::vector<std::vector<Batch>> log;  // by device, in sequence order
+    std::vector<Batch> all() const {
+        std::vector<Batch> v;
+        for (auto &l : log) v.insert(v.end(), l.begin(), l.end());
+        return v;
+    }
+};
+
+Simulation simulate(uint64_t seed, int devices, int steps, int pathCount) {
+    std::mt19937_64 g(seed);
+    jdtest::MemStore store;
+    std::vector<DriveState> views{size_t(devices)};
+    std::vector<JournalWriter> writers;
+    for (int d = 0; d < devices; ++d)
+        writers.emplace_back(store, dev(uint8_t(d + 1)), std::string("Computer ") + char('A' + d));
+    Simulation sim;
+    sim.log.resize(size_t(devices));
+    std::vector<std::vector<size_t>> delivered(size_t(devices), std::vector<size_t>(size_t(devices), 0));
+    std::vector<std::string> pool;
+    for (int i = 0; i < pathCount; ++i) {
+        std::string dir = "d" + std::to_string(i % 7) + "/";
+        pool.push_back(i % 3 == 0 ? "f" + std::to_string(i) : dir + "f" + std::to_string(i) + (i % 2 ? ".txt" : ""));
+    }
+    int64_t clock = kT0;
+    for (int step = 0; step < steps; ++step) {
+        size_t d = size_t(g() % uint64_t(devices));
+        clock += int64_t(g() % 90000);
+        if (g() % 100 < 35) {  // a sync: read some of another device's batches
+            size_t o = size_t(g() % uint64_t(devices));
+            if (o == d) continue;
+            size_t upto = std::min(sim.log[o].size(), delivered[d][o] + 1 + size_t(g() % 4));
+            for (; delivered[d][o] < upto; ++delivered[d][o]) {
+                const Batch &b = sim.log[o][delivered[d][o]];
+                views[d].addBatch(b);
+                writers[d].observe(b.lamport);
+            }
+            continue;
+        }
+        State st = views[d].state();
+        std::vector<Change> changes;
+        for (int n = 1 + int(g() % 3); n > 0; --n) {
+            std::string path = pool[g() % pool.size()];
+            if (g() % 100 < 12 && !st.files.empty()) {  // act on a file the state shows, a copy included
+                auto it = st.files.begin();
+                std::advance(it, long(g() % st.files.size()));
+                path = it->first;
+            }
+            auto it = st.files.find(path);
+            VersionId base = it == st.files.end() ? VersionId{} : it->second.version;
+            uint64_t k = g() % 100;
+            if (k < 60) changes.push_back(put(path, uint8_t(g() % 6), base));
+            else if (k < 85) changes.push_back(del(path, base));
+            else changes.push_back(folder(path + "_dir"));
+        }
+        auto r = writers[d].append(std::move(changes), clock + int64_t(d) * 20000);
+        CHECK(r.ok());
+        if (!r.ok()) return sim;
+        views[d].addBatch(r.value);
+        sim.log[d].push_back(r.value);
+    }
+    return sim;
+}
+
+}  // namespace
+
+TEST(state_same_batches_same_state_whatever_the_order) {
+    Simulation sim = simulate(20261127, 3, 3500, 300);
+    std::vector<Batch> all = sim.all();
+    size_t changeCount = 0;
+    for (auto &b : all) changeCount += b.changes.size();
+    CHECK(changeCount > 4000);
+    State ref = build(all);
+    size_t conflicts = copies(ref);
+    CHECK(conflicts >= 30);  // the test would mean little without conflicts
+    CHECK(ref.files.size() > 50);
+    std::printf("  simulation: %zu batches, %zu changes, %zu files, %zu conflict copies, %zu folders\n", all.size(),
+                changeCount, ref.files.size(), conflicts, ref.folders.size());
+
+    std::mt19937_64 g(99);
+    // (b) 20 interleavings that keep each device's own order
+    for (int round = 0; round < 20; ++round) {
+        std::vector<size_t> next(sim.log.size(), 0);
+        DriveState s;
+        for (size_t left = all.size(); left > 0; --left) {
+            size_t d;
+            do d = size_t(g() % sim.log.size()); while (next[d] == sim.log[d].size());
+            s.addBatch(sim.log[d][next[d]++]);
+        }
+        CHECK(s.state() == ref);
+    }
+    // (c) incrementally, reading in random chunk sizes and asking for the state in between
+    for (int round = 0; round < 5; ++round) {
+        std::vector<size_t> next(sim.log.size(), 0);
+        DriveState s;
+        size_t added = 0;
+        while (added < all.size()) {
+            size_t d = size_t(g() % sim.log.size());
+            size_t chunk = 1 + size_t(g() % 40);
+            for (; chunk > 0 && next[d] < sim.log[d].size(); --chunk, ++added) s.addBatch(sim.log[d][next[d]++]);
+            if (g() % 3 == 0) s.state();
+        }
+        CHECK(s.state() == ref);
+    }
+    // not required, but true of this design: any order at all, even within a device
+    std::vector<Batch> shuffled = all;
+    for (int round = 0; round < 5; ++round) {
+        std::shuffle(shuffled.begin(), shuffled.end(), g);
+        CHECK(build(shuffled) == ref);
+    }
+    // state as of a time equals the state built from only the batches up to it
+    DriveState full;
+    for (auto &b : all) full.addBatch(b);
+    for (int i = 0; i < 6; ++i) {
+        int64_t t = kT0 + int64_t(g() % uint64_t(all.back().timeMs - kT0 + 100000));
+        std::vector<Batch> upto;
+        for (auto &b : all)
+            if (b.timeMs <= t) upto.push_back(b);
+        CHECK(full.stateAsOf(t) == build(upto));
+    }
+}
+
+TEST(state_speed_200000_changes) {
+    // Printed, not asserted. Three devices, 100 changes a batch, each mostly in its own third of the paths.
+    std::mt19937_64 g(5);
+    const int perBatch = 100, batchesPerDevice = 667, paths = 60000;
+    std::vector<Batch> all;
+    std::vector<std::vector<VersionId>> last(3, std::vector<VersionId>(paths));
+    for (int s = 1; s <= batchesPerDevice; ++s)
+        for (int d = 0; d < 3; ++d) {
+            Batch b = batch(uint8_t(d + 1), uint64_t(s), uint64_t(s), kT0 + s * 1000, {});
+            for (int i = 0; i < perBatch; ++i) {
+                int p = g() % 10 ? int(g() % (paths / 3)) * 3 + d : int(g() % paths);
+                Change c;
+                c.kind = g() % 10 ? Change::Put : Change::Delete;
+                c.path = "dir" + std::to_string(p % 500) + "/file" + std::to_string(p);
+                c.base = last[size_t(d)][size_t(p)];
+                if (c.kind == Change::Put) {
+                    Fingerprint f{};
+                    for (int k = 0; k < 8; ++k) f[size_t(k)] = uint8_t(g());
+                    c.recipe.pieces.push_back({f, 5000});
+                    c.recipe.size = 5000;
+                }
+                last[size_t(d)][size_t(p)] = vid(uint8_t(d + 1), uint64_t(s), uint32_t(i));
+                b.changes.push_back(std::move(c));
+            }
+            all.push_back(std::move(b));
+        }
+    size_t changes = all.size() * size_t(perBatch);
+    auto t0 = std::chrono::steady_clock::now();
+    DriveState st;
+    for (auto &b : all) st.addBatch(std::move(b));
+    State s = st.state();
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  speed: %zu changes, 3 devices: %.2f s to put together (%zu files, %zu copies); about %.0f MB held\n",
+                changes, secs, s.files.size(), copies(s), double(st.approxBytes()) / 1e6);
+    CHECK(s.files.size() > 1000);
+}
