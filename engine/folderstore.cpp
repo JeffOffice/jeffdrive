@@ -119,6 +119,32 @@ Result<Bytes> FolderStore::getRange(const std::string &key, uint64_t offset, uin
     return r;
 }
 
+Result<Tail> FolderStore::getTail(const std::string &key, uint64_t length) {
+    Result<Tail> r;
+    if (!keyIsValid(key)) { r.status = badKey(); return r; }
+    fs::path p = pathFor(key);
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) {
+        r.status = Status::error(Status::NotFound, "no such object");
+        return r;
+    }
+    uint64_t size = fs::file_size(p, ec);
+    if (ec) { r.status = ioError("cannot get size", ec); return r; }
+    r.value.objectSize = size;
+    uint64_t n = std::min(length, size);
+    if (n == 0) return r;
+    std::ifstream in(p, std::ios::binary);
+    if (!in) { r.status = ioError("cannot open object"); return r; }
+    in.seekg(std::streamoff(size - n));
+    r.value.bytes.resize(size_t(n));
+    in.read(reinterpret_cast<char *>(r.value.bytes.data()), std::streamsize(n));
+    if (uint64_t(in.gcount()) != n) {
+        r.value = Tail();
+        r.status = ioError("short read");
+    }
+    return r;
+}
+
 Result<bool> FolderStore::exists(const std::string &key) {
     Result<bool> r;
     if (!keyIsValid(key)) { r.status = badKey(); return r; }

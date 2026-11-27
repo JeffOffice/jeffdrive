@@ -56,6 +56,30 @@ TEST(store_ranges) {
     CHECK(s.getRange("missing", 0, 1).status.code == Status::NotFound);
 }
 
+TEST(store_tail) {
+    FolderStore s(freshDir("tail"));
+    s.put("o", bytes("0123456789"));
+    auto t = s.getTail("o", 4);
+    CHECK(t.ok());
+    CHECK_EQ(str(t.value.bytes), std::string("6789"));
+    CHECK_EQ(t.value.objectSize, uint64_t(10));
+    auto all = s.getTail("o", 100);  // longer than the object: the whole object
+    CHECK_EQ(str(all.value.bytes), std::string("0123456789"));
+    CHECK_EQ(all.value.objectSize, uint64_t(10));
+    auto none = s.getTail("o", 0);
+    CHECK(none.ok() && none.value.bytes.empty());
+    CHECK_EQ(none.value.objectSize, uint64_t(10));
+    auto huge = s.getTail("o", UINT64_MAX);
+    CHECK(huge.ok());
+    CHECK_EQ(huge.value.bytes.size(), size_t(10));
+    s.put("empty", Bytes());
+    auto e = s.getTail("empty", 8);
+    CHECK(e.ok() && e.value.bytes.empty());
+    CHECK_EQ(e.value.objectSize, uint64_t(0));
+    CHECK(s.getTail("missing", 1).status.code == Status::NotFound);
+    CHECK(s.getTail("../x", 1).status.code == Status::InvalidKey);
+}
+
 TEST(store_list) {
     FolderStore s(freshDir("list"));
     for (const char *k : {"b/2", "a/1", "b/1", "c", "a/2", "ab"}) s.put(k, bytes("x"));

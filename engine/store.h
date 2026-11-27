@@ -12,7 +12,9 @@ namespace jd {
 using Bytes = std::vector<uint8_t>;
 
 struct Status {
-    enum Code { Ok, NotFound, InvalidKey, IoError };
+    // Corrupt: bytes read back do not match what they must be (damaged or
+    // crafted data). BadArgument: the caller asked for something impossible.
+    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument };
     Code code = Ok;
     std::string message;
     bool ok() const { return code == Ok; }
@@ -27,6 +29,13 @@ struct Result {
     bool ok() const { return status.ok(); }
 };
 
+// The last bytes of an object, and the object's whole size, learned in one
+// request (S3 answers a suffix range with the total size).
+struct Tail {
+    Bytes bytes;
+    uint64_t objectSize = 0;
+};
+
 class ObjectStore {
 public:
     virtual ~ObjectStore() = default;
@@ -38,6 +47,9 @@ public:
     // cut at the end; an offset at or past the end gives zero bytes. Only a
     // missing object is an error.
     virtual Result<Bytes> getRange(const std::string &key, uint64_t offset, uint64_t length) = 0;
+    // The last `length` bytes (fewer if the object is shorter) plus the size
+    // of the whole object. Lets a reader find a pack's trailer with one request.
+    virtual Result<Tail> getTail(const std::string &key, uint64_t length) = 0;
     virtual Result<bool> exists(const std::string &key) = 0;
     // Keys that begin with `prefix` and sort after `startAfter` (byte order),
     // in key order, at most `limit` of them. An empty startAfter means "from

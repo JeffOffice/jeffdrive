@@ -20,6 +20,7 @@ public:
     Status put(const std::string &key, const Bytes &data) override;
     Result<Bytes> get(const std::string &key) override;
     Result<Bytes> getRange(const std::string &key, uint64_t offset, uint64_t length) override;
+    Result<Tail> getTail(const std::string &key, uint64_t length) override;
     Result<bool> exists(const std::string &key) override;
     Result<std::vector<std::string>> list(const std::string &prefix, const std::string &startAfter,
                                           size_t limit) override;
