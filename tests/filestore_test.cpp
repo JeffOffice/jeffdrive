@@ -1,0 +1,319 @@
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include "check.h"
+#include "filestore.h"
+#include "folderstore.h"
+#include "memstore.h"
+
+using namespace jd;
+using jdtest::CountingStore;
+using jdtest::MemStore;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path freshDir(const char *name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+
+// Bytes from a fixed seed. Uses the engine's raw output only, which is the
+// same on every compiler (the distributions in <random> are not).
+Bytes randomBytes(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v = g();
+        for (int k = 0; k < 8; ++k) b[i + size_t(k)] = uint8_t(v >> (8 * k));
+    }
+    for (; i < n; ++i) b[i] = uint8_t(g());
+    return b;
+}
+
+void writeFile(const fs::path &p, const Bytes &b) {
+    fs::create_directories(p.parent_path());
+    std::ofstream o(p, std::ios::binary);
+    if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+}
+
+bool sameContents(const fs::path &a, const fs::path &b) {
+    std::error_code ec;
+    if (fs::file_size(a, ec) != fs::file_size(b, ec)) return false;
+    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    Bytes bx(1 << 20), by(1 << 20);
+    while (x && y) {
+        x.read(reinterpret_cast<char *>(bx.data()), std::streamsize(bx.size()));
+        y.read(reinterpret_cast<char *>(by.data()), std::streamsize(by.size()));
+        if (x.gcount() != y.gcount()) return false;
+        if (!std::equal(bx.begin(), bx.begin() + x.gcount(), by.begin())) return false;
+    }
+    return true;
+}
+
+// A tree with a fixed seed: a few thousand small files (some empty) in nested
+// folders, one 40 MB file, and two identical 5 MB files.
+std::vector<std::string> makeTree(const fs::path &root, int smallFiles) {
+    std::mt19937_64 g(424242);
+    std::vector<std::string> names;
+    for (int i = 0; i < smallFiles; ++i) {
+        size_t size = (i % 20 == 0) ? 0 : 1 + size_t(g() % 30000);
+        std::string name = "d" + std::to_string(i % 37) + "/s" + std::to_string(i % 5) + "/f" + std::to_string(i) + ".dat";
+        writeFile(root / name, randomBytes(1000 + uint64_t(i), size));
+        names.push_back(name);
+    }
+    writeFile(root / "big/forty.bin", randomBytes(40, 40u << 20));
+    Bytes five = randomBytes(5, 5u << 20);
+    writeFile(root / "big/five-a.bin", five);
+    writeFile(root / "big/five-b.bin", five);
+    for (const char *n : {"big/forty.bin", "big/five-a.bin", "big/five-b.bin"}) names.push_back(n);
+    return names;
+}
+
+Status storeAll(FileStore &fsr, const fs::path &root, const std::vector<std::string> &names,
+                std::map<std::string, Recipe> &recipes) {
+    for (auto &n : names) {
+        auto r = fsr.storeFile(root / n);
+        if (!r.ok()) return r.status;
+        recipes[n] = r.value;
+    }
+    return fsr.flush();
+}
+
+size_t leftoversIn(const fs::path &dir) {
+    size_t n = 0;
+    std::error_code ec;
+    for (auto &e : fs::recursive_directory_iterator(dir, ec)) {
+        (void)e;
+        ++n;
+    }
+    return n;
+}
+
+}  // namespace
+
+TEST(filestore_tree_round_trip_dedup_and_rebuild) {
+    fs::path src = freshDir("fs-src"), out = freshDir("fs-out"), bucket = freshDir("fs-bucket");
+    auto names = makeTree(src, 3000);
+    FolderStore store(bucket);
+    CountingStore counted(store);
+    PieceIndex index;
+    FileStore fsr(counted, index);
+    std::map<std::string, Recipe> recipes;
+    CHECK(storeAll(fsr, src, names, recipes).ok());
+    CHECK(counted.puts >= 1);
+    std::printf("filestore: %zu files stored in %d packs, %zu distinct pieces\n", names.size(), counted.puts, index.size());
+
+    // every file comes back byte for byte
+    int bad = 0;
+    for (auto &n : names) {
+        Status st = fsr.restoreFile(recipes[n], out / n);
+        if (!st.ok() || !sameContents(src / n, out / n)) {
+            if (++bad < 4) jdtest::fail(__FILE__, __LINE__, "file differs after restore: " + n + " " + st.message);
+        }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(recipes["big/forty.bin"].size, uint64_t(40) << 20);
+    CHECK_EQ(recipes["d0/s0/f0.dat"].size, uint64_t(0));  // an empty file has no pieces
+    CHECK(recipes["d0/s0/f0.dat"].pieces.empty());
+    CHECK(fs::exists(out / "d0/s0/f0.dat") && fs::file_size(out / "d0/s0/f0.dat") == 0);
+
+    // the two identical files are one set of pieces
+    const Recipe &a = recipes["big/five-a.bin"], &b = recipes["big/five-b.bin"];
+    CHECK_EQ(a.pieces.size(), b.pieces.size());
+    CHECK(a.pieces.size() >= 2);
+    for (size_t i = 0; i < a.pieces.size() && i < b.pieces.size(); ++i) CHECK(a.pieces[i].fp == b.pieces[i].fp);
+    size_t totalPieces = 0;
+    for (auto &kv : recipes) totalPieces += kv.second.pieces.size();
+    CHECK_EQ(index.size(), totalPieces - a.pieces.size());  // everything else is distinct random data
+
+    // storing the whole tree again puts nothing
+    int putsBefore = counted.puts;
+    std::map<std::string, Recipe> again;
+    CHECK(storeAll(fsr, src, names, again).ok());
+    CHECK_EQ(counted.puts, putsBefore);
+    for (auto &n : names) CHECK(again[n].pieces.size() == recipes[n].pieces.size() && again[n].size == recipes[n].size);
+    // a second computer, which has only the bucket: also puts nothing
+    PieceIndex index2;
+    CHECK(index2.rebuild(counted).ok());
+    CHECK_EQ(index2.size(), index.size());
+    FileStore other(counted, index2);
+    std::map<std::string, Recipe> third;
+    CHECK(storeAll(other, src, names, third).ok());
+    CHECK_EQ(counted.puts, putsBefore);
+
+    // the rebuilt index restores the same files
+    fs::path out2 = freshDir("fs-out2");
+    bad = 0;
+    for (auto &n : names) {
+        if (!other.restoreFile(third[n], out2 / n).ok() || !sameContents(src / n, out2 / n)) ++bad;
+    }
+    CHECK_EQ(bad, 0);
+    fs::remove_all(src);
+    fs::remove_all(out);
+    fs::remove_all(out2);
+    fs::remove_all(bucket);
+}
+
+TEST(filestore_few_requests_for_many_small_files) {
+    fs::path src = freshDir("fs-many");
+    std::mt19937_64 g(99);
+    std::vector<std::string> names;
+    uint64_t total = 0;
+    for (int i = 0; i < 5000; ++i) {
+        size_t size = 1024 + size_t(g() % (19 * 1024 + 1));
+        std::string n = "d" + std::to_string(i % 50) + "/f" + std::to_string(i);
+        writeFile(src / n, randomBytes(50000 + uint64_t(i), size));
+        names.push_back(n);
+        total += size;
+    }
+    MemStore mem;
+    CountingStore s(mem);
+    PieceIndex index;
+    FileStore fsr(s, index);
+    std::map<std::string, Recipe> recipes;
+    CHECK(storeAll(fsr, src, names, recipes).ok());
+    std::printf("requests: 5000 files, %llu KB, stored with %d puts\n", (unsigned long long)(total / 1024), s.puts);
+    CHECK(s.puts < 20);
+    CHECK(s.puts >= 1);
+    CHECK_EQ(s.gets, 0);
+    // and they all restore, from the packs, with one range request per piece
+    fs::path out = freshDir("fs-many-out");
+    s.ranges = 0;
+    size_t pieces = 0;
+    int bad = 0;
+    for (auto &n : names) {
+        pieces += recipes[n].pieces.size();
+        if (!fsr.restoreFile(recipes[n], out / n).ok() || !sameContents(src / n, out / n)) ++bad;
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(size_t(s.ranges), pieces);
+    fs::remove_all(src);
+    fs::remove_all(out);
+}
+
+TEST(filestore_damaged_pack_leaves_no_file) {
+    fs::path src = freshDir("fs-dmg-src"), bucket = freshDir("fs-dmg-bucket"), out = freshDir("fs-dmg-out");
+    writeFile(src / "f", randomBytes(31, 3u << 20));
+    FolderStore store(bucket);
+    PieceIndex index;
+    FileStore fsr(store, index);
+    auto r = fsr.storeFile(src / "f");
+    CHECK(r.ok());
+    CHECK(fsr.flush().ok());
+    Recipe recipe = r.value;
+    auto keys = store.list("packs/", "", 10).value;
+    CHECK_EQ(keys.size(), size_t(1));
+    fs::path packFile = bucket / keys[0];
+    CHECK(fsr.restoreFile(recipe, out / "ok").ok());
+    CHECK(sameContents(src / "f", out / "ok"));
+    fs::remove(out / "ok");
+
+    Bytes good = store.get(keys[0]).value;
+    // one flipped byte in the middle of the data, so the last piece is fine
+    // and the failure comes after good pieces were already written
+    Bytes bad = good;
+    bad[good.size() / 2] ^= 0x01;
+    CHECK(store.put(keys[0], bad).ok());
+    Status st = fsr.restoreFile(recipe, out / "target");
+    CHECK(st.code == Status::Corrupt);
+    CHECK(!fs::exists(out / "target"));
+    CHECK_EQ(leftoversIn(out), size_t(0));  // not even a temporary file
+
+    // an older file already at the target is left alone
+    writeFile(out / "target", Bytes{1, 2, 3});
+    CHECK(!fsr.restoreFile(recipe, out / "target").ok());
+    CHECK_EQ(fs::file_size(out / "target"), uintmax_t(3));
+    fs::remove(out / "target");
+
+    // truncated pack
+    Bytes cut(good.begin(), good.begin() + long(good.size() / 3));
+    CHECK(store.put(keys[0], cut).ok());
+    CHECK(!fsr.restoreFile(recipe, out / "target").ok());
+    CHECK(!fs::exists(out / "target"));
+    CHECK_EQ(leftoversIn(out), size_t(0));
+
+    // pack gone
+    CHECK(store.remove(keys[0]).ok());
+    CHECK(fsr.restoreFile(recipe, out / "target").code == Status::NotFound);
+    CHECK(!fs::exists(out / "target"));
+    CHECK_EQ(leftoversIn(out), size_t(0));
+
+    // and a repaired bucket restores again
+    CHECK(store.put(keys[0], good).ok());
+    CHECK(fsr.restoreFile(recipe, out / "target").ok());
+    CHECK(sameContents(src / "f", out / "target"));
+    fs::remove_all(src);
+    fs::remove_all(bucket);
+    fs::remove_all(out);
+}
+
+TEST(filestore_refuses_a_false_recipe) {
+    fs::path src = freshDir("fs-rec-src"), out = freshDir("fs-rec-out");
+    writeFile(src / "f", randomBytes(8, 600000));
+    MemStore mem;
+    PieceIndex index;
+    FileStore fsr(mem, index);
+    auto r = fsr.storeFile(src / "f");
+    CHECK(r.ok() && fsr.flush().ok());
+    const Recipe good = r.value;
+    auto expectRefused = [&](const char *what, const Recipe &rc) {
+        Status st = fsr.restoreFile(rc, out / "t");
+        if (st.ok() || fs::exists(out / "t") || leftoversIn(out) != 0)
+            jdtest::fail(__FILE__, __LINE__, std::string("false recipe accepted: ") + what);
+    };
+    { Recipe x = good; x.size += 1; expectRefused("size too big", x); }
+    { Recipe x = good; x.size -= 1; expectRefused("size too small", x); }
+    { Recipe x = good; x.pieces[0].length += 1; expectRefused("length differs from the index", x); }
+    { Recipe x = good; x.pieces[0].length = 0xFFFFFFFFu; x.size = 0xFFFFFFFFull; expectRefused("huge length", x); }
+    { Recipe x = good; x.pieces[0].fp[0] ^= 1; expectRefused("unknown piece", x); }
+    { Recipe x = good; x.pieces.push_back(x.pieces[0]); expectRefused("extra piece", x); }
+    { Recipe x = good; x.pieces.clear(); expectRefused("no pieces, size says more", x); }
+    { Recipe x; x.size = 0; x.pieces = good.pieces; expectRefused("size says empty, pieces say more", x); }
+    { Recipe x = good; x.pieces.push_back(RecipePiece{x.pieces[0].fp, 0xFFFFFFFFu}); x.size = UINT64_MAX; expectRefused("sizes that wrap", x); }
+    CHECK(fsr.restoreFile(good, out / "t").ok());
+    fs::remove_all(src);
+    fs::remove_all(out);
+}
+
+TEST(filestore_unreadable_source) {
+    fs::path src = freshDir("fs-nosrc");
+    MemStore mem;
+    PieceIndex index;
+    FileStore fsr(mem, index);
+    CHECK(!fsr.storeFile(src / "missing").ok());
+    CHECK(!fsr.storeFile(src).ok());  // a folder is not a file
+    // and a failure does not disturb the next file
+    writeFile(src / "ok", randomBytes(1, 1000));
+    CHECK(fsr.storeFile(src / "ok").ok());
+    fs::remove_all(src);
+}
+
+TEST(filestore_speed_line) {
+    fs::path src = freshDir("fs-speed-src"), bucket = freshDir("fs-speed-bucket"), out = freshDir("fs-speed-out");
+    writeFile(src / "forty", randomBytes(40, 40u << 20));
+    FolderStore store(bucket);
+    PieceIndex index;
+    FileStore fsr(store, index);
+    using Clock = std::chrono::steady_clock;
+    auto t0 = Clock::now();
+    auto r = fsr.storeFile(src / "forty");
+    CHECK(r.ok() && fsr.flush().ok());
+    auto t1 = Clock::now();
+    CHECK(fsr.restoreFile(r.value, out / "forty").ok());
+    auto t2 = Clock::now();
+    CHECK(sameContents(src / "forty", out / "forty"));
+    double store_s = std::chrono::duration<double>(t1 - t0).count();
+    double restore_s = std::chrono::duration<double>(t2 - t1).count();
+    std::printf("speed: store 40 MB %.0f MB/s, restore %.0f MB/s (folder bucket; Release build only means anything)\n",
+                40 / store_s, 40 / restore_s);
+    fs::remove_all(src);
+    fs::remove_all(bucket);
+    fs::remove_all(out);
+}

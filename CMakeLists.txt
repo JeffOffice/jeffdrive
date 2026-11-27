@@ -16,6 +16,7 @@ include(cmake/libsodium.cmake)
 add_library(jdengine STATIC
   engine/cutter.cpp
   engine/fingerprint.cpp
+  engine/filestore.cpp
   engine/folderstore.cpp
   engine/pack.cpp
   engine/pieceindex.cpp)
@@ -38,7 +39,8 @@ add_executable(jdtests
   tests/fingerprint_test.cpp
   tests/store_test.cpp
   tests/cutter_test.cpp
-  tests/pack_test.cpp)
+  tests/pack_test.cpp
+  tests/filestore_test.cpp)
 target_link_libraries(jdtests PRIVATE jdengine)
 target_compile_definitions(jdtests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")

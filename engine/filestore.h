@@ -1,0 +1,56 @@
+// Storing a file as pieces in packs, and putting it back together.
+#pragma once
+#include <filesystem>
+#include <vector>
+#include "cutter.h"
+#include "pack.h"
+#include "pieceindex.h"
+#include "store.h"
+
+namespace jd {
+
+struct RecipePiece {
+    Fingerprint fp;
+    uint32_t length = 0;
+};
+
+// Everything needed to rebuild a file from the pieces: its size and the
+// ordered pieces. Small enough to keep in a journal entry.
+struct Recipe {
+    uint64_t size = 0;
+    std::vector<RecipePiece> pieces;
+};
+
+class FileStore {
+public:
+    FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget = kPackTarget);
+
+    // Streams the file through the cutter into the pack writer; the file is
+    // never held whole in memory. The pieces reach the bucket as packs fill,
+    // so a recipe can be restored only after flush() has put the last pack.
+    // Many small files share packs, which is what keeps the request count low.
+    Result<Recipe> storeFile(const std::filesystem::path &path);
+    // Puts the pack being built. Call after the last storeFile of a batch.
+    Status flush() { return writer_.flush(); }
+    size_t packsPut() const { return writer_.packsPut(); }
+
+    // Fetches each piece by byte range, checks it against its fingerprint,
+    // and writes a temporary file beside `outPath`. Only when the whole file
+    // checked out is it renamed into place, so a failure leaves any file
+    // already at `outPath` as it was, and no partial file behind. Missing
+    // parent folders are made. The recipe is checked too: it may come from a
+    // journal that was damaged.
+    Status restoreFile(const Recipe &recipe, const std::filesystem::path &outPath);
+
+private:
+    void onPiece(const uint8_t *data, size_t size);
+    ObjectStore &store_;
+    PieceIndex &index_;
+    PackWriter writer_;
+    Cutter cutter_;
+    Bytes buffer_;
+    Recipe *current_ = nullptr;
+    Status error_;
+};
+
+}  // namespace jd
