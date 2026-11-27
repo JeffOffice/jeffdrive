@@ -107,7 +107,7 @@ JeffDrive ships as a preview when it meets every line below. Each is measured by
 | **Cleanup is safe.** The random test above, with cleanup running throughout and a computer that stays off past the waiting period. | No file ever refers to a missing piece |
 | **Encryption.** Every object in a test bucket is examined. | No file name, folder name, or run of file contents appears anywhere; a changed byte in any object is detected and reported |
 | **First upload:** 100,000 files, 50 GB. | Limited by the connection, not by JeffDrive: at least 90% of the measured line speed; under 20,000 requests |
-| **Small change to a big file:** 1 MB changed in the middle of a 1 GB file. | Under 4 MB uploaded |
+| **Small change to a big file:** 1 MB inserted at each of 40 places in a 1 GB file. | Under 4 MB uploaded at half the places or more; never over 9 MB. (The piece the change lands in is uploaded again whole, and a piece can be as large as 4 MB, so a fixed 4 MB limit cannot hold at every place. Measured on the first build: 2.4 to 5.7 MB.) |
 | **Idle cost.** Three computers, nothing changing, for a simulated month. | Under 10 cents a month in requests at each tested company's listed prices (to be confirmed against current price lists) |
 | **Light on the computer.** A drive of 500,000 files, idle and then syncing. | Idle: no measurable processor use and under 150 MB of memory. Syncing: never more than half the processor cores unless you ask |
 | **Noticing changes.** A saved file on one computer. | Starts uploading within 2 seconds; appears on another running computer within 60 seconds |

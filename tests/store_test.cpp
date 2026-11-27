@@ -1,0 +1,134 @@
+#include <filesystem>
+#include <fstream>
+#include "check.h"
+#include "folderstore.h"
+
+using namespace jd;
+namespace fs = std::filesystem;
+
+namespace {
+fs::path freshDir(const char *name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+Bytes bytes(const std::string &s) { return Bytes(s.begin(), s.end()); }
+std::string str(const Bytes &b) { return std::string(b.begin(), b.end()); }
+}  // namespace
+
+TEST(store_round_trip) {
+    FolderStore s(freshDir("rt"));
+    CHECK(s.put("packs/ab/cd", bytes("hello")).ok());
+    auto g = s.get("packs/ab/cd");
+    CHECK(g.ok());
+    CHECK_EQ(str(g.value), std::string("hello"));
+    auto e = s.exists("packs/ab/cd");
+    CHECK(e.ok() && e.value);
+    auto n = s.exists("packs/none");
+    CHECK(n.ok() && !n.value);
+    CHECK(s.get("packs/none").status.code == Status::NotFound);
+    CHECK(s.put("empty", Bytes()).ok());
+    auto z = s.get("empty");
+    CHECK(z.ok() && z.value.empty());
+    CHECK(s.remove("packs/ab/cd").ok());
+    CHECK(!s.exists("packs/ab/cd").value);
+    CHECK(s.remove("packs/ab/cd").ok());  // removing twice is fine
+}
+
+TEST(store_ranges) {
+    FolderStore s(freshDir("range"));
+    s.put("o", bytes("0123456789"));
+    CHECK_EQ(str(s.getRange("o", 0, 4).value), std::string("0123"));
+    CHECK_EQ(str(s.getRange("o", 3, 3).value), std::string("345"));
+    CHECK_EQ(str(s.getRange("o", 8, 100).value), std::string("89"));   // past the end: cut
+    CHECK_EQ(str(s.getRange("o", 9, 1).value), std::string("9"));      // last byte
+    auto at = s.getRange("o", 10, 5);                                  // at the end
+    CHECK(at.ok() && at.value.empty());
+    auto past = s.getRange("o", 1000, 5);
+    CHECK(past.ok() && past.value.empty());
+    auto zero = s.getRange("o", 2, 0);
+    CHECK(zero.ok() && zero.value.empty());
+    auto huge = s.getRange("o", 1, UINT64_MAX);                        // no overflow
+    CHECK(huge.ok());
+    CHECK_EQ(str(huge.value), std::string("123456789"));
+    CHECK(s.getRange("missing", 0, 1).status.code == Status::NotFound);
+}
+
+TEST(store_list) {
+    FolderStore s(freshDir("list"));
+    for (const char *k : {"b/2", "a/1", "b/1", "c", "a/2", "ab"}) s.put(k, bytes("x"));
+    auto all = s.list("", "", 100);
+    CHECK(all.ok());
+    std::vector<std::string> want = {"a/1", "a/2", "ab", "b/1", "b/2", "c"};
+    CHECK(all.value == want);
+    CHECK((s.list("a/", "", 100).value == std::vector<std::string>{"a/1", "a/2"}));
+    CHECK((s.list("a", "", 100).value == std::vector<std::string>{"a/1", "a/2", "ab"}));
+    CHECK((s.list("", "a/2", 100).value == std::vector<std::string>{"ab", "b/1", "b/2", "c"}));
+    CHECK((s.list("b/", "b/1", 100).value == std::vector<std::string>{"b/2"}));
+    CHECK((s.list("", "", 2).value == std::vector<std::string>{"a/1", "a/2"}));
+    CHECK((s.list("", "a/2", 2).value == std::vector<std::string>{"ab", "b/1"}));
+    CHECK(s.list("", "", 0).value.empty());
+    CHECK(s.list("zzz", "", 10).value.empty());
+    CHECK(s.list("", "c", 10).value.empty());
+    // paging through everything one at a time reproduces the full list
+    std::vector<std::string> paged;
+    std::string after;
+    for (int i = 0; i < 20; ++i) {
+        auto r = s.list("", after, 1);
+        if (r.value.empty()) break;
+        paged.push_back(r.value[0]);
+        after = r.value[0];
+    }
+    CHECK(paged == want);
+}
+
+TEST(store_refuses_bad_keys) {
+    FolderStore s(freshDir("keys"));
+    std::vector<std::string> bad = {
+        "", "..", "../x", "a/../b", "a/..", "/abs", "a//b", "a/", "./a", "a/./b", ".",
+        "a\\b", "\\a", "C:/x", "C:x", std::string("a\0b", 3), "a\nb", ".jdtmp/x", ".jdtmp",
+        "dir/trail.", "dir/trail ", std::string(FolderStore::kMaxKeyLength + 1, 'k')};
+    for (const auto &k : bad) {
+        CHECK(!FolderStore::keyIsValid(k));
+        CHECK(s.put(k, bytes("x")).code == Status::InvalidKey);
+        CHECK(s.get(k).status.code == Status::InvalidKey);
+        CHECK(s.getRange(k, 0, 1).status.code == Status::InvalidKey);
+        CHECK(s.exists(k).status.code == Status::InvalidKey);
+        CHECK(s.remove(k).code == Status::InvalidKey);
+    }
+    CHECK(FolderStore::keyIsValid(std::string(FolderStore::kMaxKeyLength, 'k')));
+    CHECK(FolderStore::keyIsValid("journal/laptop/0000000042"));
+    CHECK(FolderStore::keyIsValid("a.b/c-d_e"));
+    // nothing was written outside the folder or inside it
+    CHECK(s.list("", "", 100).value.empty());
+    CHECK(!fs::exists(fs::path(JD_TEST_TMP) / "x"));
+}
+
+TEST(store_put_replaces_whole) {
+    FolderStore s(freshDir("replace"));
+    s.put("k", bytes("a long first version"));
+    s.put("k", bytes("short"));
+    CHECK_EQ(str(s.get("k").value), std::string("short"));
+    s.put("k", bytes("a much longer second version than before"));
+    CHECK_EQ(str(s.get("k").value), std::string("a much longer second version than before"));
+    CHECK_EQ(s.list("", "", 10).value.size(), size_t(1));
+}
+
+TEST(store_ignores_killed_put) {
+    fs::path root = freshDir("killed");
+    FolderStore s(root);
+    s.put("real", bytes("ok"));
+    // what a put killed between "write temp file" and "rename" leaves behind
+    fs::create_directories(root / FolderStore::kTempDir);
+    std::ofstream(root / FolderStore::kTempDir / "half-1234", std::ios::binary) << "partial";
+    std::ofstream(root / FolderStore::kTempDir / "real", std::ios::binary) << "partial";
+    CHECK((s.list("", "", 100).value == std::vector<std::string>{"real"}));
+    CHECK_EQ(str(s.get("real").value), std::string("ok"));
+    CHECK(!s.exists("half-1234").value);
+    CHECK(s.get(std::string(FolderStore::kTempDir) + "/half-1234").status.code == Status::InvalidKey);
+    // a later put still works with the leftovers present
+    CHECK(s.put("other", bytes("fine")).ok());
+    CHECK_EQ(s.list("", "", 100).value.size(), size_t(2));
+}
