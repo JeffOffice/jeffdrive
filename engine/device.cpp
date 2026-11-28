@@ -824,9 +824,125 @@ Status Device::pullInner(PullSummary &sum) {
         if (Status st = applied(); !st.ok()) return finish(st, false);
     }
 
-    // 4. Files, parents before children.
+    // 4. Files, parents before children. They are restored a group at a time
+    // (as many as one snapshot save covers): all to temporary names, then ONE
+    // call makes the whole group durable, then each is checked once more and
+    // renamed, then the snapshot is saved. Durable before the rename is what
+    // keeps a power cut from leaving an empty file that publish would journal
+    // as the user's edit; doing it once per group instead of once per file is
+    // what makes thousands of small files fast.
     FileStore fstore(*store_, index_, options_.packTarget);
     bool indexRefreshed = false;
+    struct Pending {
+        std::string path;
+        const FileEntry *fe;
+        fs::path dest, tmp;
+    };
+    std::vector<Pending> group;
+    const size_t groupMax = std::max<size_t>(1, options_.saveEvery);
+    Status groupStatus;
+    bool groupKilled = false;
+    // Runs the pending group. True: the pull must end now, with groupStatus.
+    auto runGroup = [&]() -> bool {
+        if (group.empty()) return false;
+        std::vector<Pending> work;
+        work.swap(group);
+        std::error_code ec;
+        auto dropAll = [&]() {
+            for (const Pending &w : work) fs::remove(w.tmp, ec);
+        };
+        std::vector<FileStore::RestoreJob> jobs;
+        for (const Pending &w : work) jobs.push_back({&w.fe->recipe(), w.tmp});
+        std::vector<Status> got = fstore.restoreMany(jobs);
+        std::vector<Pending> ready;
+        for (size_t i = 0; i < work.size(); ++i) {
+            if (got[i].ok()) { ready.push_back(work[i]); continue; }
+            if (got[i].code == Status::IoError) {
+                dropAll();
+                groupStatus = got[i];
+                return true;
+            }
+            ++sum.failed;  // damaged or missing pieces: this file cannot be built; the others go on
+        }
+        std::vector<fs::path> toSync;
+        std::vector<Pending> synced;
+        for (const Pending &w : ready) {
+            if (!setModifiedTime(w.tmp, w.fe->mtimeMs) || !setExecutable(w.tmp, w.fe->executable)) {
+                ++sum.failed;
+                fs::remove(w.tmp, ec);
+                continue;
+            }
+            synced.push_back(w);
+            toSync.push_back(w.tmp);
+        }
+        if (hooks.stopAfterGroupRestored && hooks.stopAfterGroupRestored()) {
+            groupStatus = kStopped;
+            groupKilled = true;
+            return true;
+        }
+        const bool durable = !synced.empty() && !(hooks.failGroupSync && hooks.failGroupSync()) && syncFiles(toSync);
+        if (!synced.empty() && !durable) {
+            // Nothing is renamed: a file not known to be on stable storage must not take a name.
+            for (const Pending &w : synced) fs::remove(w.tmp, ec);
+            groupStatus = io("cannot make the restored files durable");
+            return true;
+        }
+        if (hooks.stopAfterGroupDurable && hooks.stopAfterGroupDurable()) {
+            groupStatus = kStopped;
+            groupKilled = true;
+            return true;
+        }
+        std::set<fs::path> parentsToSync;
+        size_t renamed = 0;
+        for (const Pending &w : synced) {
+            const std::string &path = w.path;
+            const FileEntry &fe = *w.fe;
+            if (hooks.beforeRename) hooks.beforeRename(path);
+            // Look again: the user may have changed it while the pieces came in.
+            // (A change in the instant between this look and the rename is not
+            // caught; the rename itself cannot refuse to replace a file that
+            // appeared. It is the one gap, and it is as small as the system allows.)
+            auto h = snap_.files.find(path);
+            const FileFacts f = fileFacts(w.dest);
+            const bool safe = h == snap_.files.end() ? f.kind == FileFacts::Missing
+                                                     : sameAsRecorded(f, h->second.recipe.size, h->second.mtimeMs, h->second.executable);
+            if (!safe) {
+                waiting.insert(path);
+                fs::remove(w.tmp, ec);
+                continue;
+            }
+            fs::rename(w.tmp, w.dest, ec);
+            if (ec) {
+                fs::remove(w.tmp, ec);
+                waiting.insert(path);
+                continue;
+            }
+            parentsToSync.insert(w.dest.parent_path());
+            if (stopped(path)) {
+                groupStatus = kStopped;
+                groupKilled = true;
+                return true;
+            }
+            const FileFacts now = fileFacts(w.dest);
+            Entry e;
+            e.mtimeMs = now.mtimeMs;
+            e.executable = now.executable;
+            e.version = fe.version;
+            e.recipe = fe.recipe();
+            e.conflictCopy = fe.conflictCopy;
+            snap_.files[path] = std::move(e);
+            ++sum.fetched;
+            ++renamed;
+        }
+        // The renames are made durable before the snapshot may say they happened.
+        for (const fs::path &d : parentsToSync) syncFolder(d);
+        for (size_t i = 0; i < renamed; ++i)
+            if (Status s2 = applied(); !s2.ok()) {
+                groupStatus = s2;
+                return true;
+            }
+        return false;
+    };
     for (const auto &kv : drive.files) {
         const std::string &path = kv.first;
         const FileEntry &fe = kv.second;
@@ -868,44 +984,10 @@ Status Device::pullInner(PullSummary &sum) {
             waiting.insert(path);
             continue;
         }
-        const fs::path tmp = dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_));
-        Status st = fstore.restoreFile(fe.recipe(), tmp);
-        if (!st.ok()) {
-            if (st.code == Status::IoError) return finish(st, false);
-            ++sum.failed;  // damaged or missing pieces: this file cannot be built; the others go on
-            continue;
-        }
-        if (hooks.beforeRename) hooks.beforeRename(path);
-        // Look again: the user may have changed it while the pieces came in.
-        // (A change in the instant between this look and the rename is not
-        // caught; the rename itself cannot refuse to replace a file that
-        // appeared. It is the one gap, and it is as small as the system allows.)
-        f = fileFacts(dest);
-        std::error_code ec;
-        if (!safe(f) || !setModifiedTime(tmp, fe.mtimeMs) || !setExecutable(tmp, fe.executable)) {
-            if (safe(f)) ++sum.failed; else waiting.insert(path);
-            fs::remove(tmp, ec);
-            continue;
-        }
-        fs::rename(tmp, dest, ec);
-        if (ec) {
-            fs::remove(tmp, ec);
-            waiting.insert(path);
-            continue;
-        }
-        syncFolder(dest.parent_path());
-        if (stopped(path)) return finish(kStopped, true);
-        const FileFacts now = fileFacts(dest);
-        Entry e;
-        e.mtimeMs = now.mtimeMs;
-        e.executable = now.executable;
-        e.version = fe.version;
-        e.recipe = fe.recipe();
-        e.conflictCopy = fe.conflictCopy;
-        snap_.files[path] = std::move(e);
-        ++sum.fetched;
-        if (Status s2 = applied(); !s2.ok()) return finish(s2, false);
+        group.push_back({path, &fe, dest, dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_))});
+        if (group.size() >= groupMax && runGroup()) return finish(groupStatus, groupKilled);
     }
+    if (runGroup()) return finish(groupStatus, groupKilled);
 
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return finish(kStopped, true);
     if (dirty_) {

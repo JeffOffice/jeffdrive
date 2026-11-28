@@ -1,4 +1,5 @@
 #include "pieceindex.h"
+#include <algorithm>
 #include "pack.h"
 
 namespace jd {
@@ -18,11 +19,23 @@ void PieceIndex::add(const Fingerprint &f, const std::string &packKey, uint64_t 
     if (id == packIds_.end()) {
         id = packIds_.emplace(packKey, uint32_t(packKeys_.size())).first;
         packKeys_.push_back(packKey);
+        packFacts_.emplace_back();
     }
+    PackFacts &pf = packFacts_[id->second];
+    pf.dataEnd = std::max<uint64_t>(pf.dataEnd, offset + length);
+    ++pf.entries;
     pieces_.emplace(f, Slot{offset, id->second, length});
 }
 
+uint64_t PieceIndex::packSizeEstimate(const std::string &packKey) const {
+    auto id = packIds_.find(packKey);
+    if (id == packIds_.end()) return 0;
+    const PackFacts &pf = packFacts_[id->second];
+    return pf.dataEnd + pf.entries * kPackEntrySize + kPackTrailerSize;
+}
+
 void PieceIndex::clear() {
+    packFacts_.clear();
     pieces_.clear();
     packKeys_.clear();
     packIds_.clear();

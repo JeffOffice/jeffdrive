@@ -72,6 +72,13 @@ public:
         // pull(): the disk has just changed (renamed into place, deleted, a folder made or
         // removed) and the snapshot does not know yet. true: stop here, as if killed.
         std::function<bool(const std::string &path)> afterDiskChange;
+        // pull(): a group of files is restored to temporary names, not yet made durable.
+        // true: stop here, as if killed.
+        std::function<bool()> stopAfterGroupRestored;
+        // pull(): the group is durable, nothing renamed yet. true: stop here, as if killed.
+        std::function<bool()> stopAfterGroupDurable;
+        // pull(): true makes the group's durable step fail (the disk refused).
+        std::function<bool()> failGroupSync;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.

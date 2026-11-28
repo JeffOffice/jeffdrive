@@ -547,9 +547,9 @@ struct StopWorld {
     FailingStore failing;
     Node a, b;
     Bytes userEdit = randomBytes(99, 640);
-    explicit StopWorld(const std::string &name)
+    explicit StopWorld(const std::string &name, int files = 12)
         : w(name), failing(w.mem), a(w.base, "A", w.mem, smallOptions()), b(w.base, "B", failing, smallOptions()) {
-        makeTree(a.root, 21, 40);
+        makeTree(a.root, 21, files);
         writeFile(a.root / "mine/keep.txt", randomBytes(5, 300));
         a.sync();
         b.sync();
@@ -580,10 +580,11 @@ struct StopWorld {
 
 }  // namespace
 
-TEST(sync_stopped_at_any_request_of_a_pull_loses_and_repeats_nothing) {
+namespace {
+void stopAtAnyRequestOfAPull(int files) {
     int covered = 0;
     for (int n = 1; n < 2000; ++n) {
-        StopWorld s("sync_stop_request");
+        StopWorld s("sync_stop_request", files);
         s.failing.arm(n);
         auto r = s.b.dev->pull();
         if (!s.failing.failed) {
@@ -597,13 +598,18 @@ TEST(sync_stopped_at_any_request_of_a_pull_loses_and_repeats_nothing) {
         s.recover();
     }
     std::printf("  a pull stopped at each of %d requests\n", covered);
-    CHECK(covered >= 20);
+    CHECK(covered >= 10);
 }
+}  // namespace
 
-TEST(sync_stopped_between_a_change_on_disk_and_the_snapshot_loses_and_repeats_nothing) {
+TEST(sync_stopped_at_any_request_of_a_pull_loses_and_repeats_nothing) { stopAtAnyRequestOfAPull(12); }
+SLOW_TEST(sync_slow_stopped_at_any_request_of_a_pull_with_a_bigger_tree) { stopAtAnyRequestOfAPull(40); }
+
+namespace {
+void stopAfterEachChangeOnDisk(int files) {
     int covered = 0;
     for (int k = 1; k < 500; ++k) {
-        StopWorld s("sync_stop_disk");
+        StopWorld s("sync_stop_disk", files);
         int count = 0;
         s.b.dev->hooks.afterDiskChange = [&](const std::string &) { return ++count == k; };
         auto r = s.b.dev->pull();
@@ -617,7 +623,7 @@ TEST(sync_stopped_between_a_change_on_disk_and_the_snapshot_loses_and_repeats_no
     }
     // and just before the last snapshot is saved
     {
-        StopWorld s("sync_stop_snapshot");
+        StopWorld s("sync_stop_snapshot", files);
         s.b.dev->hooks.stopBeforeSnapshot = [] { return true; };
         CHECK(!s.b.dev->pull().ok());
         ++covered;
@@ -625,6 +631,47 @@ TEST(sync_stopped_between_a_change_on_disk_and_the_snapshot_loses_and_repeats_no
     }
     std::printf("  a pull stopped after each of %d changes on disk, and before its last snapshot\n", covered);
     CHECK(covered >= 10);
+}
+}  // namespace
+
+TEST(sync_stopped_between_a_change_on_disk_and_the_snapshot_loses_and_repeats_nothing) { stopAfterEachChangeOnDisk(12); }
+SLOW_TEST(sync_slow_stopped_between_a_change_on_disk_and_the_snapshot_with_a_bigger_tree) { stopAfterEachChangeOnDisk(40); }
+
+// A pull restores a group of files, makes the group durable with one call, then renames each.
+// Stopped just after the group is restored, or just after it is durable: nothing is lost or repeated.
+TEST(sync_stopped_before_and_after_a_groups_durable_step_loses_and_repeats_nothing) {
+    for (int stage = 0; stage < 2; ++stage) {
+        StopWorld s("sync_stop_group");
+        int renamedFiles = 0;
+        s.b.dev->hooks.afterDiskChange = [&](const std::string &path) {
+            if (fs::is_regular_file(s.b.root / path)) ++renamedFiles;
+            return false;
+        };
+        if (stage == 0) s.b.dev->hooks.stopAfterGroupRestored = [] { return true; };
+        else s.b.dev->hooks.stopAfterGroupDurable = [] { return true; };
+        CHECK(!s.b.dev->pull().ok());
+        CHECK_EQ(renamedFiles, 0);  // stopped before any rename
+        s.b.dev->hooks = Device::TestHooks();
+        s.recover();
+    }
+}
+
+// If the disk refuses to make the group durable, no file of the group is renamed into place.
+TEST(sync_a_group_whose_durable_step_fails_renames_nothing) {
+    StopWorld s("sync_durable_fails");
+    int renamedFiles = 0;
+    s.b.dev->hooks.afterDiskChange = [&](const std::string &path) {
+        if (fs::is_regular_file(s.b.root / path)) ++renamedFiles;
+        return false;
+    };
+    s.b.dev->hooks.failGroupSync = [] { return true; };
+    auto r = s.b.dev->pull();
+    CHECK(!r.ok());
+    CHECK_EQ(renamedFiles, 0);
+    CHECK(!fs::exists(s.b.root / "new/a.txt"));  // a file the pull would have made
+    CHECK(!leftoverTemp(s.b.root));
+    s.b.dev->hooks = Device::TestHooks();
+    s.recover();
 }
 
 TEST(sync_stopped_pull_adopts_what_it_did_and_journals_nothing_for_it) {
@@ -717,7 +764,8 @@ std::string fpHex(const Bytes &b) { return toHex(fingerprint(b.data(), b.size())
 
 }  // namespace
 
-TEST(sync_three_devices_converge_over_150_random_rounds) {
+namespace {
+void threeDevicesOverRandomRounds(int totalRounds) {
     World w("sync_random");
     Device::Options o;
     o.changesPerBatch = 7;
@@ -744,7 +792,7 @@ TEST(sync_three_devices_converge_over_150_random_rounds) {
         return p.value.batchesWritten + g.value.fetched + g.value.deleted + g.value.adopted + g.value.foldersMade +
                g.value.foldersRemoved + p.value.adopted;
     };
-    for (int round = 0; round < 150; ++round) {
+    for (int round = 0; round < totalRounds; ++round) {
         for (auto &n : nodes)
             for (uint64_t k = 1 + chaos.g() % 4; k > 0; --k) chaos.step(n->root);
         for (auto &n : nodes)
@@ -794,11 +842,17 @@ TEST(sync_three_devices_converge_over_150_random_rounds) {
     std::printf("  %zu published versions checked, %zu conflict copies at the end, %llu copies kept, %llu waits, %zu batches\n",
                 published.size(), copies, (unsigned long long)keeps, (unsigned long long)waitingSeen, journalObjects(w.mem));
 }
+}  // namespace
 
-TEST(sync_speed_pull_5000_small_files_from_nothing) {
+TEST(sync_three_devices_converge_over_60_random_rounds) { threeDevicesOverRandomRounds(60); }
+SLOW_TEST(sync_slow_three_devices_converge_over_150_random_rounds) { threeDevicesOverRandomRounds(150); }
+
+namespace {
+// A device pulls `count` small files from nothing; returns what the pull did and its seconds.
+double pullSmallFilesFromNothing(int count, PullSummary &out) {
     World w("sync_speed");
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
-    for (int i = 0; i < 5000; ++i) {
+    for (int i = 0; i < count; ++i) {
         fs::path p = a.root / ("d" + std::to_string(i % 50)) / ("f" + std::to_string(i));
         fs::create_directories(p.parent_path());
         std::ofstream o(p, std::ios::binary);
@@ -809,7 +863,25 @@ TEST(sync_speed_pull_5000_small_files_from_nothing) {
     auto r = b.dev->pull();
     auto t1 = std::chrono::steady_clock::now();
     CHECK(r.ok());
-    CHECK_EQ(r.value.fetched, uint64_t(5000));
+    out = r.value;
+    CHECK(same(a.image(), b.image(), false, "small files"));
+    return std::chrono::duration<double>(t1 - t0).count();
+}
+}  // namespace
+
+// Requests are what a storage company charges for: the count must not grow with the number of files.
+TEST(sync_pull_of_1000_small_files_makes_under_40_requests) {
+    PullSummary p;
+    pullSmallFilesFromNothing(1000, p);
+    CHECK_EQ(p.fetched, uint64_t(1000));
+    CHECK(p.storeRequests < 40);
+}
+
+SLOW_TEST(sync_speed_pull_5000_small_files_from_nothing) {
+    PullSummary p;
+    double secs = pullSmallFilesFromNothing(5000, p);
+    CHECK_EQ(p.fetched, uint64_t(5000));
+    CHECK(p.storeRequests < 40);
     std::printf("  speed: a device pulled 5000 small files from nothing in %.2f s (%llu requests; Release build only means anything)\n",
-                std::chrono::duration<double>(t1 - t0).count(), (unsigned long long)r.value.storeRequests);
+                secs, (unsigned long long)p.storeRequests);
 }

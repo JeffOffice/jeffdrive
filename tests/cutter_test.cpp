@@ -164,7 +164,7 @@ TEST(cutter_zeros_cut_at_maximum) {
     for (auto &x : p) CHECK_EQ(x.size, kMaxPiece);
 }
 
-TEST(cutter_speed_line) {
+SLOW_TEST(cutter_speed_line) {
     auto t0 = std::chrono::steady_clock::now();
     auto p = cut(big(), 0);
     double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

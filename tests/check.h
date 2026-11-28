@@ -9,10 +9,10 @@
 #include <vector>
 
 namespace jdtest {
-struct Case { const char *name; void (*fn)(); };
+struct Case { const char *name; void (*fn)(); bool slow; };
 inline std::vector<Case> &registry() { static std::vector<Case> r; return r; }
 inline int &failuresInCurrent() { static int n = 0; return n; }
-struct Registrar { Registrar(const char *n, void (*f)()) { registry().push_back({n, f}); } };
+struct Registrar { Registrar(const char *n, void (*f)(), bool slow = false) { registry().push_back({n, f, slow}); } };
 inline void fail(const char *file, int line, const std::string &what) {
     ++failuresInCurrent();
     std::cout << "FAIL " << file << ":" << line << ": " << what << "\n";
@@ -30,6 +30,12 @@ void checkEq(const A &a, const B &b, const char *as, const char *bs, const char 
 #define TEST(name)                                                        \
     static void jdtest_##name();                                          \
     static ::jdtest::Registrar jdtest_reg_##name(#name, &jdtest_##name);  \
+    static void jdtest_##name()
+// A test that takes more than about 2 seconds (or a speed line): it runs only
+// under `drivetests --slow`.
+#define SLOW_TEST(name)                                                        \
+    static void jdtest_##name();                                               \
+    static ::jdtest::Registrar jdtest_reg_##name(#name, &jdtest_##name, true); \
     static void jdtest_##name()
 #define CHECK(c) do { if (!(c)) ::jdtest::fail(__FILE__, __LINE__, #c); } while (0)
 #define CHECK_EQ(a, b) ::jdtest::checkEq((a), (b), #a, #b, __FILE__, __LINE__)

@@ -42,6 +42,22 @@ public:
     // journal that was damaged.
     Status restoreFile(const Recipe &recipe, const std::filesystem::path &outPath);
 
+    // One file to rebuild for restoreMany(): where it goes (a temporary name).
+    struct RestoreJob {
+        const Recipe *recipe = nullptr;
+        std::filesystem::path tmp;
+    };
+    // Rebuilds several files at once with few requests. The pieces wanted are
+    // grouped by pack. A pack from which more than a third of its size is
+    // wanted comes whole in one request; otherwise ranges are fetched, those
+    // within 64 KB of each other as one request. One pack (or one range, never
+    // more than a pack) is in memory at a time, and every piece is checked
+    // against its fingerprint before it is written. Each file is written to its
+    // `tmp` name and is NOT synced and NOT renamed: the caller makes the group
+    // durable with syncFiles() and then moves each into place. A job that
+    // fails is removed and has its own status; the others go on.
+    std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs);
+
 private:
     void onPiece(const uint8_t *data, size_t size);
     ObjectStore &store_;

@@ -1,6 +1,9 @@
 #include "filestore.h"
+#include <algorithm>
 #include <atomic>
 #include <fstream>
+#include <map>
+#include <tuple>
 #include "platform.h"
 
 namespace jd {
@@ -112,6 +115,140 @@ Status FileStore::restoreFile(const Recipe &recipe, const fs::path &outPath) {
     }
     if (!result.ok()) fs::remove(tmp, ec);
     return result;
+}
+
+namespace {
+constexpr uint64_t kRangeGap = 64 * 1024;  // ranges this close are fetched as one
+constexpr size_t kWholePackShare = 3;      // whole pack when wanted * 3 > its size
+
+struct Dest {
+    size_t job;
+    uint64_t at;  // offset in the file being rebuilt
+};
+struct Want {
+    Fingerprint fp;
+    std::vector<Dest> dests;
+};
+}  // namespace
+
+std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) {
+    std::vector<Status> status(jobs.size());
+    std::vector<std::fstream> files(jobs.size());
+    // pack -> (offset, length) -> who wants that piece
+    std::map<std::string, std::map<std::pair<uint64_t, uint32_t>, Want>> wanted;
+    auto fail = [&](size_t j, Status st) {
+        if (status[j].ok()) status[j] = std::move(st);
+    };
+    std::error_code ec;
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        const Recipe &recipe = *jobs[j].recipe;
+        uint64_t sum = 0;
+        for (const RecipePiece &p : recipe.pieces) {
+            if (p.length == 0 || p.length > kMaxPiece) { fail(j, Status::error(Status::Corrupt, "recipe has a bad piece length")); break; }
+            if (sum > UINT64_MAX - p.length) { fail(j, Status::error(Status::Corrupt, "recipe sizes overflow")); break; }
+            sum += p.length;
+        }
+        if (status[j].ok() && sum != recipe.size) fail(j, Status::error(Status::Corrupt, "recipe size does not match its pieces"));
+        if (!status[j].ok()) continue;
+        uint64_t at = 0;
+        std::vector<std::pair<PieceLocation, Dest>> locs;
+        for (const RecipePiece &p : recipe.pieces) {
+            PieceLocation where;
+            if (!index_.find(p.fp, where)) {
+                fail(j, Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index"));
+                break;
+            }
+            if (where.length != p.length) {
+                fail(j, Status::error(Status::Corrupt, "index and recipe disagree on a piece's length"));
+                break;
+            }
+            locs.push_back({where, Dest{j, at}});
+            at += p.length;
+        }
+        if (!status[j].ok()) continue;
+        if (jobs[j].tmp.has_parent_path()) {
+            fs::create_directories(jobs[j].tmp.parent_path(), ec);
+            if (ec) { fail(j, io("cannot create folder: " + ec.message())); continue; }
+        }
+        files[j].open(jobs[j].tmp, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!files[j]) { fail(j, io("cannot create " + jobs[j].tmp.string())); continue; }
+        for (auto &l : locs) {
+            Want &w = wanted[l.first.packKey][{l.first.offset, l.first.length}];
+            w.fp = recipe.pieces[size_t(&l - locs.data())].fp;
+            w.dests.push_back(l.second);
+        }
+    }
+
+    // Writes one piece, already in memory, to everyone who wants it.
+    auto deliver = [&](const std::pair<uint64_t, uint32_t> &loc, const Want &w, const uint8_t *data, size_t have) {
+        if (have < loc.second) {
+            for (const Dest &d : w.dests) fail(d.job, Status::error(Status::Corrupt, "piece is cut short"));
+            return;
+        }
+        if (fingerprint(data, loc.second) != w.fp) {
+            for (const Dest &d : w.dests) fail(d.job, Status::error(Status::Corrupt, "piece does not match its fingerprint"));
+            return;
+        }
+        for (const Dest &d : w.dests) {
+            if (!status[d.job].ok()) continue;
+            std::fstream &f = files[d.job];
+            f.seekp(std::streamoff(d.at));
+            f.write(reinterpret_cast<const char *>(data), std::streamsize(loc.second));
+            if (!f) fail(d.job, io("write failed: " + jobs[d.job].tmp.string()));
+        }
+    };
+    auto failAll = [&](const Want &w, const Status &st) {
+        for (const Dest &d : w.dests) fail(d.job, st);
+    };
+
+    for (auto &pk : wanted) {
+        const std::string &key = pk.first;
+        auto &pieces = pk.second;
+        uint64_t total = 0;
+        for (auto &pw : pieces) total += pw.first.second;
+        const uint64_t size = index_.packSizeEstimate(key);
+        if (size != 0 && total * kWholePackShare > size) {
+            auto got = store_.get(key);
+            for (auto &pw : pieces) {
+                if (!got.ok()) { failAll(pw.second, got.status); continue; }
+                const uint64_t off = pw.first.first;
+                if (off > got.value.size()) { failAll(pw.second, Status::error(Status::Corrupt, "piece is cut short")); continue; }
+                deliver(pw.first, pw.second, got.value.data() + off, got.value.size() - size_t(off));
+            }
+            continue;
+        }
+        // Ranges, merged when they touch or lie within kRangeGap.
+        auto it = pieces.begin();
+        while (it != pieces.end()) {
+            auto last = it;
+            uint64_t start = it->first.first, end = start + it->first.second;
+            for (auto nx = std::next(it); nx != pieces.end() && nx->first.first <= end + kRangeGap; ++nx) {
+                end = std::max<uint64_t>(end, nx->first.first + nx->first.second);
+                last = nx;
+            }
+            auto got = store_.getRange(key, start, end - start);
+            for (auto at = it;; ++at) {
+                if (!got.ok()) failAll(at->second, got.status);
+                else {
+                    const uint64_t rel = at->first.first - start;
+                    if (rel > got.value.size()) failAll(at->second, Status::error(Status::Corrupt, "piece is cut short"));
+                    else deliver(at->first, at->second, got.value.data() + rel, got.value.size() - size_t(rel));
+                }
+                if (at == last) break;
+            }
+            it = std::next(last);
+        }
+    }
+
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        if (files[j].is_open()) {
+            files[j].flush();
+            if (!files[j]) fail(j, io("write failed: " + jobs[j].tmp.string()));
+            files[j].close();
+        }
+        if (!status[j].ok()) fs::remove(jobs[j].tmp, ec);
+    }
+    return status;
 }
 
 }  // namespace jd

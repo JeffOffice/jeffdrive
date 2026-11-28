@@ -546,7 +546,7 @@ TEST(state_same_batches_same_state_whatever_the_order) {
     }
 }
 
-TEST(state_speed_200000_changes) {
+SLOW_TEST(state_speed_200000_changes) {
     // Printed, not asserted. Three devices, 100 changes a batch, each mostly in its own third of the paths.
     std::mt19937_64 g(5);
     const int perBatch = 100, batchesPerDevice = 667, paths = 60000;

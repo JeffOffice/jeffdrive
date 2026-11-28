@@ -328,15 +328,16 @@ TEST(device_follows_edit_delete_rename_new_folder_and_touch) {
     checkJournal(mem, dev.id());
 }
 
-TEST(device_alone_over_30_rounds_of_random_changes_makes_no_conflict) {
+namespace {
+void aloneOverRandomRounds(int files, int rounds) {
     Rig rig("dev_rounds");
-    buildTree(rig.root, 15, 120, 0);
+    buildTree(rig.root, 15, files, 0);
     MemStore mem;
     Device dev(mem, rig.root, rig.state);
     CHECK(dev.publish().ok());
     std::mt19937_64 g(424242);
     int renames = 0;
-    for (int round = 0; round < 30; ++round) {
+    for (int round = 0; round < rounds; ++round) {
         for (int step = 1 + int(g() % 6); step > 0; --step) {
             Disk d = readDisk(rig.root);
             if (d.files.empty()) break;
@@ -371,6 +372,10 @@ TEST(device_alone_over_30_rounds_of_random_changes_makes_no_conflict) {
     State s = stateOf(mem);
     for (auto &kv : s.files) CHECK(!kv.second.conflictCopy);
 }
+}  // namespace
+
+TEST(device_alone_over_10_rounds_of_random_changes_makes_no_conflict) { aloneOverRandomRounds(40, 10); }
+SLOW_TEST(device_slow_alone_over_30_rounds_of_random_changes_makes_no_conflict) { aloneOverRandomRounds(120, 30); }
 
 namespace {
 
@@ -396,10 +401,10 @@ struct StopRig {
     MemStore mem;
     FailingStore failing{mem};
     Device::Options options;
-    explicit StopRig(const std::string &name) : rig(name) {
+    explicit StopRig(const std::string &name, int files = 14) : rig(name) {
         options.changesPerBatch = 4;     // several batches in a round
         options.packTarget = 40 * 1024;  // and several packs
-        buildTree(rig.root, 21, 40, 0);
+        buildTree(rig.root, 21, files, 0);
         Device dev(failing, rig.root, rig.state, options);
         CHECK(dev.publish().ok());
         changeTree(rig.root);
@@ -423,10 +428,11 @@ void checkAfterRecovery(StopRig &s, uint64_t changesInTotal) {
 
 }  // namespace
 
-TEST(device_stopped_at_any_request_loses_and_repeats_nothing) {
+namespace {
+void stoppedAtAnyRequest(int files) {
     int covered = 0;
     for (int n = 1; n < 400; ++n) {
-        StopRig s("dev_stop_request");
+        StopRig s("dev_stop_request", files);
         {
             Device dev(s.failing, s.rig.root, s.rig.state, s.options);
             s.failing.arm(n);
@@ -444,6 +450,10 @@ TEST(device_stopped_at_any_request_loses_and_repeats_nothing) {
     std::printf("  stopped at each of %d requests of one round\n", covered);
     CHECK(covered >= 10);
 }
+}  // namespace
+
+TEST(device_stopped_at_any_request_loses_and_repeats_nothing) { stoppedAtAnyRequest(14); }
+SLOW_TEST(device_slow_stopped_at_any_request_with_a_bigger_tree) { stoppedAtAnyRequest(40); }
 
 TEST(device_stopped_between_batches_and_before_the_snapshot_repeats_nothing) {
     // after batch k, for every k; then after the last batch, just before the snapshot is saved
@@ -551,7 +561,7 @@ TEST(device_skips_invalid_names_and_counts_them) {
     CHECK(r.value.skippedInvalidName >= 2);
 }
 
-TEST(device_speed_unchanged_tree_of_20000_files) {
+SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
     Rig rig("dev_speed");
     for (int i = 0; i < 20000; ++i) {
         fs::path p = rig.root / ("d" + std::to_string(i % 100)) / ("f" + std::to_string(i));

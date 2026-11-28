@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <set>
 
 namespace jd {
 
@@ -14,6 +15,29 @@ static bool syncPath(const std::filesystem::path &p, int flags) {
 }
 
 bool syncFile(const std::filesystem::path &file) { return syncPath(file, O_RDONLY); }
+bool syncFiles(const std::vector<std::filesystem::path> &files) {
+    if (files.empty()) return true;
+#ifdef __linux__
+    // One syncfs per file system; a file that is somewhere odd falls back to its own fsync.
+    std::set<dev_t> done;
+    bool all = true;
+    for (const auto &f : files) {
+        struct stat st;
+        if (::stat(f.c_str(), &st) != 0) { all = false; break; }
+        if (done.count(st.st_dev)) continue;
+        int fd = ::open(f.c_str(), O_RDONLY);
+        if (fd < 0) { all = false; break; }
+        bool ok = ::syncfs(fd) == 0;
+        ::close(fd);
+        if (!ok) { all = false; break; }
+        done.insert(st.st_dev);
+    }
+    if (all) return true;
+#endif
+    bool ok = true;
+    for (const auto &f : files) ok = syncFile(f) && ok;
+    return ok;
+}
 bool syncFolder(const std::filesystem::path &dir) { return syncPath(dir, O_RDONLY); }
 
 FileFacts fileFacts(const std::filesystem::path &path) {

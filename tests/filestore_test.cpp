@@ -98,9 +98,10 @@ size_t leftoversIn(const fs::path &dir) {
 
 }  // namespace
 
-TEST(filestore_tree_round_trip_dedup_and_rebuild) {
+namespace {
+void treeRoundTripDedupAndRebuild(int smallFiles) {
     fs::path src = freshDir("fs-src"), out = freshDir("fs-out"), bucket = freshDir("fs-bucket");
-    auto names = makeTree(src, 3000);
+    auto names = makeTree(src, smallFiles);
     FolderStore store(bucket);
     CountingStore counted(store);
     PieceIndex index;
@@ -162,6 +163,10 @@ TEST(filestore_tree_round_trip_dedup_and_rebuild) {
     fs::remove_all(out2);
     fs::remove_all(bucket);
 }
+}  // namespace
+
+TEST(filestore_tree_round_trip_dedup_and_rebuild) { treeRoundTripDedupAndRebuild(300); }
+SLOW_TEST(filestore_slow_tree_of_3000_small_files_round_trip) { treeRoundTripDedupAndRebuild(3000); }
 
 TEST(filestore_few_requests_for_many_small_files) {
     fs::path src = freshDir("fs-many");
@@ -298,7 +303,7 @@ TEST(filestore_unreadable_source) {
     fs::remove_all(src);
 }
 
-TEST(filestore_speed_line) {
+SLOW_TEST(filestore_speed_line) {
     fs::path src = freshDir("fs-speed-src"), bucket = freshDir("fs-speed-bucket"), out = freshDir("fs-speed-out");
     writeFile(src / "forty", randomBytes(40, 40u << 20));
     FolderStore store(bucket);
@@ -319,4 +324,73 @@ TEST(filestore_speed_line) {
     fs::remove_all(src);
     fs::remove_all(bucket);
     fs::remove_all(out);
+}
+
+namespace {
+struct ManyRig {
+    fs::path src = freshDir("fs-many-src"), out = freshDir("fs-many-out2");
+    MemStore mem;
+    CountingStore counted{mem};
+    PieceIndex index;
+    FileStore fsr{counted, index};
+    std::vector<std::string> names;
+    std::map<std::string, Recipe> recipes;
+    ManyRig() {
+        for (int i = 0; i < 30; ++i) names.push_back("f" + std::to_string(i));
+        names.push_back("big");
+        for (int i = 0; i < 30; ++i) writeFile(src / names[size_t(i)], randomBytes(700 + uint64_t(i), 10000));
+        writeFile(src / "big", randomBytes(777, 1000000));
+        CHECK(storeAll(fsr, src, names, recipes).ok());
+        counted.gets = counted.ranges = 0;
+    }
+    ~ManyRig() {
+        fs::remove_all(src);
+        fs::remove_all(out);
+    }
+    std::vector<Status> restore(const std::vector<std::string> &which) {
+        std::vector<FileStore::RestoreJob> jobs;
+        for (const std::string &n : which) jobs.push_back({&recipes[n], out / n});
+        return fsr.restoreMany(jobs);
+    }
+};
+}  // namespace
+
+TEST(filestore_restore_many_uses_ranges_when_little_is_wanted_and_merges_close_ones) {
+    ManyRig r;
+    auto st = r.restore({"f0", "f1", "f2", "f20"});
+    for (const Status &s : st) CHECK(s.ok());
+    CHECK_EQ(r.counted.gets, 0);
+    CHECK_EQ(r.counted.ranges, 2);  // f0 to f2 touch: one request; f20 is far off: another
+    for (const char *n : {"f0", "f1", "f2", "f20"}) CHECK(sameContents(r.src / n, r.out / n));
+}
+
+TEST(filestore_restore_many_gets_the_whole_pack_when_over_a_third_is_wanted) {
+    ManyRig r;
+    std::vector<std::string> all(r.names.begin(), r.names.end());
+    auto st = r.restore(all);
+    for (const Status &s : st) CHECK(s.ok());
+    CHECK_EQ(r.counted.gets, 1);
+    CHECK_EQ(r.counted.ranges, 0);
+    for (const std::string &n : all) CHECK(sameContents(r.src / n, r.out / n));
+}
+
+TEST(filestore_restore_many_checks_every_piece_and_fails_only_the_damaged_file) {
+    ManyRig r;
+    auto keys = r.mem.list(kPackPrefix, "", 10);
+    CHECK_EQ(keys.value.size(), size_t(1));
+    auto pack = r.mem.get(keys.value[0]);
+    PieceLocation where;
+    CHECK(r.index.find(r.recipes["f5"].pieces[0].fp, where));
+    pack.value[size_t(where.offset) + 3] ^= 0x55;
+    CHECK(r.mem.put(keys.value[0], pack.value).ok());
+    auto st = r.restore({"f4", "f5", "f6"});  // by ranges
+    CHECK(st[0].ok() && st[2].ok());
+    CHECK_EQ(int(st[1].code), int(Status::Corrupt));
+    CHECK(!fs::exists(r.out / "f5"));
+    CHECK(sameContents(r.src / "f4", r.out / "f4") && sameContents(r.src / "f6", r.out / "f6"));
+    std::vector<std::string> all(r.names.begin(), r.names.end());
+    auto st2 = r.restore(all);  // the whole pack
+    int bad = 0;
+    for (size_t i = 0; i < st2.size(); ++i) bad += st2[i].ok() ? 0 : 1;
+    CHECK_EQ(bad, 1);
 }

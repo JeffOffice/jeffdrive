@@ -4,12 +4,19 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 namespace jd {
 
 // Forces a file's contents to stable storage, so a power cut after a put
 // returns cannot leave an empty object behind.
 bool syncFile(const std::filesystem::path &file);
+// Makes every one of these files durable, for the price of one call where the
+// system allows (Linux: one syncfs per file system the files are on); anywhere
+// else, or if that call fails, each file is synced on its own. False if any
+// file could not be made durable. Replaces N fsyncs with one when N files were
+// just written: the files are renamed into place only after this returns.
+bool syncFiles(const std::vector<std::filesystem::path> &files);
 // Same for a folder's entries (makes a rename durable). Where the system has
 // no such step, this does nothing and returns true.
 bool syncFolder(const std::filesystem::path &dir);

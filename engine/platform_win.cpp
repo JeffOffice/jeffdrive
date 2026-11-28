@@ -15,6 +15,12 @@ bool syncFile(const std::filesystem::path &file) {
     return ok;
 }
 
+bool syncFiles(const std::vector<std::filesystem::path> &files) {
+    bool ok = true;
+    for (const auto &f : files) ok = syncFile(f) && ok;
+    return ok;
+}
+
 // Windows has no way to flush a folder; the rename itself is journaled.
 bool syncFolder(const std::filesystem::path &) { return true; }
 

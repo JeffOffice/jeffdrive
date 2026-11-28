@@ -36,6 +36,10 @@ public:
     void add(const Fingerprint &f, const std::string &packKey, uint64_t offset, uint32_t length);
     size_t size() const { return pieces_.size(); }
     size_t packCount() const { return packKeys_.size(); }
+    // About how big a pack object is, from the pieces recorded for it (the end
+    // of the furthest piece plus its index and trailer). Only a guess for
+    // choosing between one whole-pack request and several ranges; 0 if unknown.
+    uint64_t packSizeEstimate(const std::string &packKey) const;
     void clear();
 
     // Forgets everything, then lists packs/ and reads each pack's trailer and
@@ -53,6 +57,11 @@ private:
     std::unordered_map<Fingerprint, Slot, FingerprintHash> pieces_;
     std::vector<std::string> packKeys_;
     std::unordered_map<std::string, uint32_t> packIds_;
+    struct PackFacts {
+        uint64_t dataEnd = 0;
+        uint64_t entries = 0;
+    };
+    std::vector<PackFacts> packFacts_;  // by position in packKeys_
 };
 
 }  // namespace jd
