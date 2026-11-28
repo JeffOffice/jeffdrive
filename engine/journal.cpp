@@ -236,8 +236,8 @@ Result<Bytes> encodeBatch(const Batch &b) {
     auto fail = [&](const std::string &m) { r.status = bad(m); return r; };
     if (b.version != kJournalVersion) return fail("unknown journal version");
     if (!validDeviceName(b.deviceName)) return fail("bad device name");
-    if (b.sequence == 0 || b.sequence > kMaxSequence) return fail("bad sequence");
-    if (b.lamport == 0) return fail("bad clock value");
+    if (b.sequence == 0 || b.sequence > kMaxSequence || b.sequence > kMaxClock) return fail("bad sequence");
+    if (b.lamport == 0 || b.lamport > kMaxClock) return fail("bad clock value");
     if (b.changes.size() > kMaxChangesPerBatch) return fail("too many changes");
     Bytes &o = r.value;
     o.insert(o.end(), kMagic, kMagic + 8);
@@ -293,7 +293,8 @@ Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key) {
     if (!validDeviceName(b.deviceName)) return fail("bad device name");
     if (!c.u32(count)) return fail("truncated header");
     if (b.device != keyDevice || b.sequence != keySeq) return fail("header does not match its key");
-    if (b.lamport == 0) return fail("bad clock value");
+    if (b.lamport == 0 || b.lamport > kMaxClock) return fail("bad clock value");
+    if (b.sequence > kMaxClock) return fail("bad sequence");
     if (count > kMaxChangesPerBatch || count > c.left() / kSmallestChange) return fail("change count exceeds the object");
     for (uint32_t i = 0; i < count; ++i) {
         Change ch;

@@ -200,6 +200,35 @@ TEST(path_rules_are_the_same_on_every_system) {
     CHECK_EQ(decodeBatch(enc, key).status.code, Status::Corrupt);
 }
 
+TEST(journal_clock_and_sequence_have_a_ceiling) {
+    const uint64_t top = uint64_t(1) << 62;
+    Batch b = sample();
+    b.lamport = top;
+    auto enc = encodeBatch(b);
+    CHECK(enc.ok());
+    const std::string key = journalKey(b.device, b.sequence);
+    CHECK(decodeBatch(enc.value, key).ok());
+    b.lamport = top + 1;
+    CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
+    // a crafted object: the clock field (after magic 8, version 4, device 16, sequence 8) set to 2^64 - 1
+    b.lamport = 5;
+    Bytes evil = encodeBatch(b).value;
+    CHECK(decodeBatch(evil, key).ok());
+    for (int i = 0; i < 8; ++i) evil[36 + size_t(i)] = 0xFF;
+    CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+    // just above the ceiling is refused, the ceiling itself is not
+    for (int i = 0; i < 8; ++i) evil[36 + size_t(i)] = uint8_t((top + 1) >> (8 * i));
+    CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+    for (int i = 0; i < 8; ++i) evil[36 + size_t(i)] = uint8_t(top >> (8 * i));
+    CHECK(decodeBatch(evil, key).ok());
+    // the sequence in the header (and the key) above the ceiling
+    Bytes seqEvil = encodeBatch(b).value;
+    for (int i = 0; i < 8; ++i) seqEvil[28 + size_t(i)] = uint8_t((top + 1) >> (8 * i));
+    CHECK_EQ(decodeBatch(seqEvil, key).status.code, Status::Corrupt);
+    b.sequence = top + 1;
+    CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
+}
+
 TEST(journal_bad_batches_refused_on_write) {
     Batch b = sample();
     b.deviceName = "";

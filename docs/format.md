@@ -92,7 +92,7 @@ A reader that finds any of these wrong treats the pack as damaged and does not u
 
 for example `journal/00112233445566778899aabbccddeeff/000000000042`. The keys of one device sort in sequence order. Sequence 0 and numbers past 999,999,999,999 are not used. A reader lists a device's batches after the last one it has and takes them in order; **it stops at the first missing number**, because that batch has not arrived yet and the later ones wait for it.
 
-**The clock.** Each batch carries a Lamport clock value. A device's next batch carries one more than the largest clock value in any batch it has read, its own included, so a batch always has a larger clock than every batch whose changes it knew about. The first batch of a new drive has clock 1. Wall-clock time in a batch is for people (the date in a conflict name, Version History, "restore to a day"), never for deciding anything except the "state as of a time" below.
+**The clock.** Each batch carries a Lamport clock value. A device's next batch carries one more than the largest clock value in any batch it has read, its own included, so a batch always has a larger clock than every batch whose changes it knew about. The first batch of a new drive has clock 1. A reader refuses a batch whose clock is above 2^62 (4,611,686,018,427,387,904), and one whose sequence is above 2^62, so that a forged value cannot make the next clock wrap around to 0. Wall-clock time in a batch is for people (the date in a conflict name, Version History, "restore to a day"), never for deciding anything except the "state as of a time" below.
 
 ### Paths
 
@@ -117,8 +117,8 @@ All integers are little-endian and unsigned unless said to be signed. A string i
 | magic | 8 | the bytes `4A 44 4A 52 4E 4C 1A 0A` ("JDJRNL", then 1A and a newline) |
 | format version | 4 | 1 |
 | device id | 16 | must equal the id in the key |
-| sequence | 8 | at least 1; must equal the number in the key |
-| clock | 8 | at least 1 |
+| sequence | 8 | at least 1 and at most 2^62; must equal the number in the key |
+| clock | 8 | at least 1 and at most 2^62 |
 | wall-clock time | 8 | signed, milliseconds since 1970-01-01 UTC |
 | device display name | string | 1 to 256 bytes, UTF-8, no control characters |
 | change count | 4 | at most 100,000 (a writer writes at most 10,000 and splits longer lists across batches) |

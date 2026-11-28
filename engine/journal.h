@@ -48,6 +48,10 @@ struct Change {
 
 constexpr uint32_t kJournalVersion = 1;
 constexpr size_t kMaxPathBytes = 4096;
+// No clock value or sequence number above this is read or written: a forged
+// batch with the largest 64-bit clock would otherwise make the next clock
+// wrap around to 0.
+constexpr uint64_t kMaxClock = uint64_t(1) << 62;
 constexpr size_t kMaxNameBytes = 256;
 // What a reader accepts, and what a writer writes: callers split a longer
 // list of changes across batches, so no batch is ever near the limit.
