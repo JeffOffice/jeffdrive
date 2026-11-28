@@ -82,4 +82,15 @@ bool setExecutable(const std::filesystem::path &file, bool executable) {
     return want == mode || ::chmod(file.c_str(), want) == 0;
 }
 
+FreeSpace freeSpace(const std::filesystem::path &path) {
+    FreeSpace out;
+    std::error_code ec;
+    const std::filesystem::space_info info = std::filesystem::space(path, ec);
+    if (ec) return out;
+    out.known = true;
+    out.available = uint64_t(info.available);
+    out.total = uint64_t(info.capacity);
+    return out;
+}
+
 }  // namespace jd

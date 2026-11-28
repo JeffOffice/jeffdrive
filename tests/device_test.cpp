@@ -652,6 +652,115 @@ TEST(device_its_own_damaged_batch_is_not_written_over) {
     CHECK(mem.objects[journalKey(id, 2)] == (Bytes{9, 9}));
 }
 
+namespace {
+FreeSpace fakeSpace(uint64_t available, uint64_t total) {
+    FreeSpace f;
+    f.known = true;
+    f.available = available;
+    f.total = total;
+    return f;
+}
+}  // namespace
+
+TEST(device_pull_checks_the_disk_has_room) {
+    Rig a("dev_room_a"), b("dev_room_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "a.bin", randomBytes(1, 100000));
+    writeFile(a.root / "b.bin", randomBytes(2, 100000));
+    writeFile(a.root / "c.bin", randomBytes(3, 100000));
+    CHECK(da.publish().ok());
+    Device::Options o;
+    o.reserveBytes = 10000;
+    Device db(mem, b.root, b.state, o);
+    uint64_t available = 250000;
+    db.hooks.freeSpace = [&](const fs::path &) { return fakeSpace(available, uint64_t(1) << 30); };
+    auto g = db.pull();
+    CHECK(g.ok());
+    // 250,000 - 10,000 reserve leaves room for two of the three
+    CHECK_EQ(g.value.fetched, uint64_t(2));
+    CHECK_EQ(g.value.noRoom, uint64_t(1));
+    CHECK(fs::exists(b.root / "a.bin") && fs::exists(b.root / "b.bin") && !fs::exists(b.root / "c.bin"));
+    // with room again, the next pull brings the rest
+    available = uint64_t(1) << 30;
+    g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.fetched, uint64_t(1));
+    CHECK_EQ(g.value.noRoom, uint64_t(0));
+    CHECK(fs::exists(b.root / "c.bin"));
+}
+
+TEST(device_pull_default_reserve_is_the_larger_of_1_gb_or_5_percent) {
+    const uint64_t gb = uint64_t(1) << 30;
+    Rig a("dev_room2_a");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "f.bin", randomBytes(1, 200000));
+    CHECK(da.publish().ok());
+    struct Case { uint64_t total, available; bool fetched; };
+    // 100 GB: 5 GB kept free; 10 GB: 1 GB kept free
+    const Case cases[] = {{100 * gb, 5 * gb + 100000, false}, {100 * gb, 5 * gb + 300000, true},
+                          {10 * gb, gb + 100000, false},       {10 * gb, gb + 300000, true}};
+    int n = 0;
+    for (const Case &c : cases) {
+        Rig b("dev_room2_b" + std::to_string(n++));
+        Device db(mem, b.root, b.state);
+        db.hooks.freeSpace = [&](const fs::path &) { return fakeSpace(c.available, c.total); };
+        auto g = db.pull();
+        CHECK(g.ok());
+        CHECK_EQ(g.value.fetched, uint64_t(c.fetched ? 1 : 0));
+        CHECK_EQ(g.value.noRoom, uint64_t(c.fetched ? 0 : 1));
+        CHECK_EQ(fs::exists(b.root / "f.bin"), c.fetched);
+    }
+    // a disk that cannot say how much room it has does not stop the pull
+    Rig b("dev_room2_unknown");
+    Device db(mem, b.root, b.state);
+    db.hooks.freeSpace = [&](const fs::path &) { return FreeSpace{}; };
+    CHECK_EQ(db.pull().value.fetched, uint64_t(1));
+}
+
+TEST(device_pull_refuses_a_file_that_repeats_one_piece_past_the_room) {
+    // 1,000 copies of one 200,000-byte piece: a journal object of 36 KB that
+    // claims a file of 200 MB
+    Rig a("dev_bomb_a"), v("dev_bomb_v");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "small.bin", Bytes(200000, 'z'));
+    CHECK(da.publish().ok());
+    JournalReader jr(mem);
+    auto devs = jr.devices();
+    CHECK_EQ(devs.value.size(), size_t(1));
+    auto bs = jr.readAfter(devs.value[0], 0);
+    CHECK(!bs.value.empty() && !bs.value[0].changes.empty());
+    if (bs.value.empty() || bs.value[0].changes.empty()) return;
+    RecipePiece piece = bs.value[0].changes[0].recipe.pieces[0];
+    Batch b;
+    b.device.fill(9);
+    b.deviceName = "evil";
+    b.sequence = 1;
+    b.lamport = 50;
+    b.timeMs = 1;
+    Change c;
+    c.kind = Change::Put;
+    c.path = "bomb.bin";
+    for (int i = 0; i < 1000; ++i) c.recipe.pieces.push_back(piece);
+    c.recipe.size = uint64_t(piece.length) * 1000;
+    b.changes.push_back(c);
+    Bytes enc = encodeBatch(b).value;
+    CHECK(enc.size() < 40000);
+    mem.put(journalKey(b.device, 1), enc);
+    Device::Options o;
+    o.reserveBytes = 1 << 20;
+    Device dv(mem, v.root, v.state, o);
+    dv.hooks.freeSpace = [&](const fs::path &) { return fakeSpace(100u << 20, uint64_t(1) << 40); };
+    auto g = dv.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.noRoom, uint64_t(1));
+    CHECK_EQ(g.value.fetched, uint64_t(1));  // the small file is fine
+    CHECK(!fs::exists(v.root / "bomb.bin"));
+    CHECK(fs::exists(v.root / "small.bin"));
+}
+
 SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
     Rig rig("dev_speed");
     for (int i = 0; i < 20000; ++i) {

@@ -890,9 +890,29 @@ Status Device::pullInner(PullSummary &sum) {
     // Runs the pending group. True: the pull must end now, with groupStatus.
     auto runGroup = [&]() -> bool {
         if (group.empty()) return false;
-        std::vector<Pending> work;
-        work.swap(group);
+        std::vector<Pending> all;
+        all.swap(group);
         std::error_code ec;
+        // Is there room? A small journal object can describe a huge file (one
+        // stored piece repeated), so the sizes a pull is about to write are
+        // checked against the disk first; what does not fit waits.
+        std::vector<Pending> work;
+        {
+            const FreeSpace space = hooks.freeSpace ? hooks.freeSpace(folder_) : freeSpace(folder_);
+            uint64_t room = space.available;
+            const uint64_t reserve =
+                options_.reserveBytes ? options_.reserveBytes : std::max<uint64_t>(uint64_t(1) << 30, space.total / 20);
+            for (const Pending &w : all) {
+                const uint64_t need = w.fe->recipe().size;
+                if (space.known && (room < reserve || need > room - reserve)) {
+                    ++sum.noRoom;
+                    continue;
+                }
+                room -= std::min(room, need);
+                work.push_back(w);
+            }
+        }
+        if (work.empty()) return false;
         auto dropAll = [&]() {
             for (const Pending &w : work) fs::remove(w.tmp, ec);
         };

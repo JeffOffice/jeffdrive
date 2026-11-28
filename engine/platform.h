@@ -39,6 +39,15 @@ struct FileFacts {
     bool executable = false;
 };
 FileFacts fileFacts(const std::filesystem::path &path);
+// How much room the file system holding `path` has. `available` is what a
+// program running as this user may still write; `total` is the file system's
+// size. `known` is false if the system would not say.
+struct FreeSpace {
+    bool known = false;
+    uint64_t available = 0;
+    uint64_t total = 0;
+};
+FreeSpace freeSpace(const std::filesystem::path &path);
 // Sets a file's modification time (ms since 1970 UTC) and, where the system
 // has such a flag, its executable flag. Both return false if they could not.
 bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs);

@@ -16,6 +16,7 @@
 #include "drivestate.h"
 #include "journal.h"
 #include "pieceindex.h"
+#include "platform.h"
 #include "store.h"
 
 namespace jd {
@@ -50,6 +51,7 @@ struct PullSummary {
     uint64_t foldersMade = 0;
     uint64_t foldersRemoved = 0;
     uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces
+    uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
     std::vector<std::string> damagedJournalKeys;  // as for publish()
@@ -67,6 +69,9 @@ public:
         size_t changesPerBatch = kChangesPerWrittenBatch;
         size_t packTarget = kPackTarget;  // small in tests, to make many packs
         size_t saveEvery = 200;           // pull() saves its snapshot after this many applied files
+        // pull() fetches a file only if that leaves at least this much of the
+        // disk free. 0 is the rule: the larger of 1 GB or 5% of the disk.
+        uint64_t reserveBytes = 0;
     };
     // Only for tests: ways to stop or disturb publish() at exact moments.
     struct TestHooks {
@@ -85,6 +90,8 @@ public:
         std::function<bool()> stopAfterGroupDurable;
         // pull(): true makes the group's durable step fail (the disk refused).
         std::function<bool()> failGroupSync;
+        // pull(): replaces the system's answer about the room on the folder's disk.
+        std::function<FreeSpace(const std::filesystem::path &)> freeSpace;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.

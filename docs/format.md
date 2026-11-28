@@ -168,3 +168,7 @@ A computer that keeps a conflict copy writes a put at the copy's path with the b
 **State as of a time.** The same computation using only the batches whose wall-clock time is at or before the moment. (A batch with a skewed clock is simply in or out; versions that name a base outside the set count as having no base.)
 
 **History of a path** is every version (put, delete, and folder) written for the path, in version order, with the device name and wall-clock time of its batch.
+
+## What a reader does about a recipe that is too big for the disk
+
+A put names a file by its pieces, and a piece may be named many times in one recipe (a large file of zeros is one stored piece repeated), so a small journal object can describe a very large file. A reader cannot refuse repeats. Before it restores a group of files it adds up their sizes and compares them with the room on the disk that holds the folder. A file that would leave less than a reserve free is not fetched in that round, and is counted. The reserve is the larger of 1 GB (1,073,741,824 bytes) or 5% of the size of the disk. When the room grows, a later round fetches it. The size a put states must always equal the sum of its piece lengths; a batch where it does not is refused whole.
