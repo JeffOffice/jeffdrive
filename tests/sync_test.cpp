@@ -751,7 +751,7 @@ void stopAtAnyRequestOfAPull(int files) {
         auto r = s.b.dev->pull();
         if (!s.failing.failed) {
             CHECK(r.ok());
-            CHECK(n > 10);
+            CHECK(n > 6);  // (each pack is asked for once now, so a pull of this tree makes about 8 requests, not 10 or more)
             break;
         }
         CHECK(!r.ok());
@@ -760,7 +760,7 @@ void stopAtAnyRequestOfAPull(int files) {
         s.recover();
     }
     std::printf("  a pull stopped at each of %d requests\n", covered);
-    CHECK(covered >= 10);
+    CHECK(covered >= 6);
 }
 }  // namespace
 
