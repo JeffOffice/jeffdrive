@@ -1405,3 +1405,22 @@ TEST(sync_a_file_named_like_a_conflict_copy_is_not_taken_for_a_kept_one) {
     CHECK(!fs::exists(b.root / name));
     CHECK(!fs::exists(a.root / name));
 }
+
+// A pack another computer wrote after this one listed the bucket: a failed piece is looked for again in the pull itself.
+TEST(sync_a_pull_looks_again_at_the_packs_when_a_piece_fails_its_check) {
+    World w("sync_pull_relist");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes data = randomBytes(31, 2500);
+    writeFile(a.root / "f", data);
+    CHECK(a.dev->publish().ok());
+    CHECK(b.sync().ok());  // B's list of packs now has the first one only
+    for (auto &kv : w.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) kv.second[20] ^= 0x21;
+    CHECK(a.dev->verify().ok());  // A has the file: the piece goes up again, in a second pack
+    writeFile(a.root / "g", data);  // a second file with the same piece
+    CHECK(a.dev->publish().ok());
+    auto r = b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.failed, uint64_t(0));
+    CHECK(readFile(b.root / "g") == data);
+}

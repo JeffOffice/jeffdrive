@@ -394,3 +394,50 @@ TEST(filestore_restore_many_checks_every_piece_and_fails_only_the_damaged_file) 
     for (size_t i = 0; i < st2.size(); ++i) bad += st2[i].ok() ? 0 : 1;
     CHECK_EQ(bad, 1);
 }
+
+// A piece may be in two packs. When every location is on the bad list, each is looked at once more: a pack
+// that was written again under its own name is good again, and the first one tried may still be rotten.
+TEST(filestore_restore_many_tries_every_location_of_a_piece_whose_locations_are_all_bad) {
+    fs::path dir = freshDir("fs_bad_locations");
+    MemStore store;
+    PieceIndex index;
+    const Bytes data = randomBytes(5, 2000);  // one piece
+    writeFile(dir / "src", data);
+    Recipe recipe;
+    {
+        FileStore fsx(store, index);
+        auto r = fsx.storeFile(dir / "src");
+        CHECK(r.ok());
+        recipe = r.value;
+        CHECK(fsx.flush().ok());
+    }
+    CHECK_EQ(recipe.pieces.size(), size_t(1));
+    PieceLocation first;
+    CHECK(index.find(recipe.pieces[0].fp, first));
+    // a second pack with the same piece, then the first one rots
+    Bytes pack2 = data;  // with another piece after it, so that it is not the very same pack
+    const Bytes other = randomBytes(6, 300);
+    pack2.insert(pack2.end(), other.begin(), other.end());
+    PackEntry e, e2;
+    e.fp = recipe.pieces[0].fp;
+    e.length = uint32_t(data.size());
+    e2.fp = fingerprint(other.data(), other.size());
+    e2.offset = data.size();
+    e2.length = uint32_t(other.size());
+    sealPack(pack2, {e, e2});
+    const std::string key2 = packKeyFor(pack2);
+    CHECK(store.put(key2, pack2).ok());
+    index.add(e.fp, key2, 0, e.length);
+    store.objects[first.packKey][10] ^= 0x40;
+    index.markBad(e.fp, first.packKey);
+    index.markBad(e.fp, key2);  // marked while it too was damaged; it has healed since
+    FileStore fsx(store, index);
+    std::vector<FileStore::RestoreJob> jobs;
+    jobs.push_back({&recipe, dir / "out.part"});
+    auto got = fsx.restoreMany(jobs);
+    CHECK(got[0].ok());
+    if (!got[0].ok()) std::printf("  restoreMany: %s\n", got[0].message.c_str());
+    CHECK(sameContents(dir / "src", dir / "out.part"));
+    CHECK(!index.isBad(e.fp, key2));   // it verified, so it is off the list
+    CHECK(index.isBad(e.fp, first.packKey));
+}

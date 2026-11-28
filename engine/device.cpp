@@ -1267,6 +1267,7 @@ Status Device::pullInner(PullSummary &sum) {
     // what makes thousands of small files fast.
     FileStore fstore(*store_, index_, options_.packTarget);
     bool indexRefreshed = false;
+    bool retriedAfterFailure = false;
     struct Pending {
         std::string path;
         const FileEntry *fe;
@@ -1308,6 +1309,25 @@ Status Device::pullInner(PullSummary &sum) {
         std::vector<FileStore::RestoreJob> jobs;
         for (const Pending &w : work) jobs.push_back({&w.fe->recipe(), w.tmp});
         std::vector<Status> got = fstore.restoreMany(jobs);
+        // A piece that failed its check may have been stored again by another computer, in a pack this
+        // one has not listed yet: look once more at the packs, and try the failed files again.
+        if (!retriedAfterFailure) {
+            std::vector<size_t> again;
+            for (size_t i = 0; i < got.size(); ++i)
+                if (got[i].code == Status::Corrupt || got[i].code == Status::NotFound) again.push_back(i);
+            if (!again.empty()) {
+                retriedAfterFailure = true;
+                if (Status st = index_.rebuild(*store_); !st.ok()) {
+                    dropAll();
+                    groupStatus = st;
+                    return true;
+                }
+                std::vector<FileStore::RestoreJob> retry;
+                for (size_t i : again) retry.push_back(jobs[i]);
+                std::vector<Status> second = fstore.restoreMany(retry);
+                for (size_t k = 0; k < again.size(); ++k) got[again[k]] = second[k];
+            }
+        }
         std::vector<Pending> ready;
         for (size_t i = 0; i < work.size(); ++i) {
             if (got[i].ok()) { ready.push_back(work[i]); continue; }

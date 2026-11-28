@@ -433,6 +433,17 @@ struct Sim {
         readAll(ds);
         for (const HistoryEntry &h : ds.history(path))
             if (h.kind == Change::Put && keyOfRecipe(h.recipe) == key) return true;
+        // A conflict copy the user only touched (a flag toggled back, a time set) is the version of
+        // the path it is a copy of: its bytes are in some put of the journals, under another path.
+        if (isCopyName(path)) {
+            JournalReader reader(mem);
+            for (const DeviceId &id : reader.devices().value) {
+                if (junkIds.count(id)) continue;
+                for (const Batch &b : reader.readAfter(id, 0).value)
+                    for (const Change &c : b.changes)
+                        if (c.kind == Change::Put && keyOfRecipe(c.recipe) == key) return true;
+            }
+        }
         return false;
     }
     void readAll(DriveState &ds) {
@@ -456,6 +467,8 @@ struct Sim {
             if (f.kind == FileFacts::Unknown) { ++it; continue; }  // never from the sim's own looks; kept for safety
             bool same = f.kind == FileFacts::File && f.size == it->second.size && f.mtimeMs == it->second.mtime &&
                         f.executable == it->second.exec;
+            // A change that keeps size and time (the quiet-edit step) is a different version all the same.
+            if (same && keyOfBytes(readFile(d.root / it->first)) != it->second.key) same = false;
             if (same) { ++it; continue; }
             if (!inJournals(it->first, it->second.key))
                 fail("pull-keeps", it->first, std::string(when) + ": " + d.name + " lost a version that was never published",

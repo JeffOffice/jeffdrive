@@ -191,6 +191,7 @@ struct Want {
 // with the next location, if the piece has one. Each pass adds at least one
 // location to the list, so this ends.
 std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) {
+    triedBad_.clear();
     std::vector<Status> status(jobs.size());
     std::vector<size_t> todo(jobs.size());
     for (size_t i = 0; i < todo.size(); ++i) todo[i] = i;
@@ -234,13 +235,24 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         for (const RecipePiece &p : recipe.pieces) {
             PieceLocation where;
             if (!index_.find(p.fp, where)) {
-                // Every location is on the bad list: one more look, which clears the mark if the pack has healed.
+                // Every location is on the bad list: a look at each, once, which clears the mark of a
+                // pack that has healed (written again under its own name).
                 const std::vector<PieceLocation> any = index_.locations(p.fp);
                 if (any.empty()) {
                     fail(j, Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index"));
                     break;
                 }
-                where = any.front();
+                bool chosen = false;
+                for (const PieceLocation &l : any)
+                    if (triedBad_.insert({p.fp, l.packKey}).second) {
+                        where = l;
+                        chosen = true;
+                        break;
+                    }
+                if (!chosen) {
+                    fail(j, Status::error(Status::Corrupt, "no copy of piece " + toHex(p.fp) + " matches its fingerprint"));
+                    break;
+                }
             }
             if (where.length != p.length) {
                 if (index_.markBad(p.fp, where.packKey) && index_.contains(p.fp)) retry[j] = true;
@@ -269,9 +281,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // that has another location for the piece is run again.
     auto condemn = [&](const std::string &key, const Want &w, Status st) {
         const bool fresh = index_.markBad(w.fp, key);
+        bool another = fresh && index_.contains(w.fp);
+        if (!another)
+            for (const PieceLocation &l : index_.locations(w.fp))
+                if (triedBad_.count({w.fp, l.packKey}) == 0) another = true;  // a bad one not looked at yet
         for (const Dest &d : w.dests) {
             fail(d.job, st);
-            if (fresh && index_.contains(w.fp)) retry[d.job] = true;
+            if (another) retry[d.job] = true;
         }
     };
     auto deliver = [&](const std::string &key, const std::pair<uint64_t, uint32_t> &loc, const Want &w, const uint8_t *data, size_t have) {

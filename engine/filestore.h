@@ -1,6 +1,7 @@
 // Storing a file as pieces in packs, and putting it back together.
 #pragma once
 #include <filesystem>
+#include <set>
 #include <vector>
 #include "cutter.h"
 #include "pack.h"
@@ -65,6 +66,8 @@ public:
 private:
     std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, std::vector<bool> &retry);
     Result<Bytes> readAnyLocation(const RecipePiece &p);
+    // (piece, pack) pairs on the bad list that one restoreMany() has already looked at once more.
+    std::set<std::pair<Fingerprint, std::string>> triedBad_;
     void onPiece(const uint8_t *data, size_t size);
     ObjectStore &store_;
     PieceIndex &index_;
