@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include "store.h"
 
@@ -105,6 +106,7 @@ public:
     int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0, existsCalls = 0, removes = 0;
     int total() const { return puts + gets + ranges + tails + lists + existsCalls + removes; }
     uint64_t bytesPut = 0;  // bytes sent by put and putIfAbsent
+    std::map<std::string, int> asked;  // how many get, range, tail, and exists requests each key got
     RequestCounts counts() const {
         RequestCounts c;
         c.list = lists; c.get = gets; c.range = ranges + tails; c.head = existsCalls; c.put = puts; c.del = removes;
@@ -121,12 +123,14 @@ public:
     }
     jd::Result<jd::Bytes> get(const std::string &k) override {
         ++gets;
+        ++asked[k];
         auto r = inner_.get(k);
         bytesGot += r.value.size();
         return r;
     }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         ++ranges;
+        ++asked[k];
         biggestRangeAsked = std::max(biggestRangeAsked, l);
         auto r = inner_.getRange(k, o, l);
         bytesGot += r.value.size();
@@ -134,11 +138,12 @@ public:
     }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override {
         ++tails;
+        ++asked[k];
         auto r = inner_.getTail(k, l);
         bytesGot += r.value.bytes.size();
         return r;
     }
-    jd::Result<bool> exists(const std::string &k) override { ++existsCalls; return inner_.exists(k); }
+    jd::Result<bool> exists(const std::string &k) override { ++existsCalls; ++asked[k]; return inner_.exists(k); }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         ++lists;
         return inner_.list(p, a, n);
@@ -152,6 +157,42 @@ public:
     jd::Status remove(const std::string &k) override { ++removes; return inner_.remove(k); }
 
 private:
+    jd::ObjectStore &inner_;
+};
+
+// A bucket whose key may not list a missing object's absence the honest way:
+// a get, range, tail, or exists of a key that is not there answers
+// AccessRefused (what Amazon does when the key cannot list the bucket).
+// `denied` keys answer so even though they exist.
+class ForbiddenMissingStore : public jd::ObjectStore {
+public:
+    explicit ForbiddenMissingStore(jd::ObjectStore &inner) : inner_(inner) {}
+    std::set<std::string> denied;
+    jd::Status put(const std::string &k, const jd::Bytes &d) override { return inner_.put(k, d); }
+    jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    jd::Result<jd::Bytes> get(const std::string &k) override { return fix(k, inner_.get(k)); }
+    jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return fix(k, inner_.getRange(k, o, l)); }
+    jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { return fix(k, inner_.getTail(k, l)); }
+    jd::Result<bool> exists(const std::string &k) override {
+        if (denied.count(k)) return refused<jd::Result<bool>>();
+        auto r = inner_.exists(k);
+        if (r.ok() && !r.value) return refused<jd::Result<bool>>();
+        return r;
+    }
+    jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    jd::Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    template <class T> static T refused() {
+        T t;
+        t.status = jd::Status::error(jd::Status::AccessRefused, "the service refused access");
+        return t;
+    }
+    template <class T> T fix(const std::string &k, T r) {
+        if (denied.count(k) || r.status.code == jd::Status::NotFound) return refused<T>();
+        return r;
+    }
     jd::ObjectStore &inner_;
 };
 

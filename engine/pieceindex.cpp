@@ -97,27 +97,44 @@ void PieceIndex::clear() {
     more_.clear();
     packKeys_.clear();
     packIds_.clear();
+    unreadable_.clear();
 }
 
 Status PieceIndex::rebuild(ObjectStore &store, std::vector<std::string> *damaged, const DriveCrypto *crypto, std::vector<std::string> *unknownKey) {
     clear();
     if (damaged) damaged->clear();
     if (unknownKey) unknownKey->clear();
+    Status st = scanPacks(store, false, damaged, crypto, unknownKey);
+    if (!st.ok()) clear();
+    return st;
+}
+
+Status PieceIndex::addNewPacks(ObjectStore &store, std::vector<std::string> *damaged, const DriveCrypto *crypto, std::vector<std::string> *unknownKey) {
+    if (damaged) damaged->clear();
+    if (unknownKey) unknownKey->clear();
+    return scanPacks(store, true, damaged, crypto, unknownKey);
+}
+
+Status PieceIndex::scanPacks(ObjectStore &store, bool onlyNew, std::vector<std::string> *damaged, const DriveCrypto *crypto, std::vector<std::string> *unknownKey) {
+    constexpr size_t kPage = 1000;
     std::string after;
     for (;;) {
-        auto page = store.list(kPackPrefix, after, 1000);
-        if (!page.ok()) { clear(); return page.status; }
-        if (page.value.empty()) break;
+        auto page = store.list(kPackPrefix, after, kPage);
+        if (!page.ok()) return page.status;
         for (const std::string &key : page.value) {
+            if (onlyNew && (packIds_.count(key) || unreadable_.count(key))) continue;
             auto entries = readPackIndex(store, key, crypto);
             if (entries.status.code == Status::Corrupt) {
                 if (unknownKey && isUnknownKey(entries.status)) unknownKey->push_back(key);
                 else if (damaged) damaged->push_back(key);
+                unreadable_.insert(key);
                 continue;
             }
-            if (!entries.ok()) { clear(); return entries.status; }
+            if (!entries.ok()) return entries.status;
+            if (entries.value.empty()) unreadable_.insert(key);
             for (const PackEntry &e : entries.value) add(e.fp, key, e.offset, e.length);
         }
+        if (page.value.size() < kPage) break;  // a short page is the last: no list for "nothing more"
         after = page.value.back();
     }
     return Status::good();

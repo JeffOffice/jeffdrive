@@ -54,6 +54,7 @@ struct IdleRig {
             c.store.reset(new CountingStore(through ? *through : static_cast<jd::ObjectStore &>(mem)));
             jd::Device::Options o;
             o.reserveBytes = 1 << 20;
+            o.packTarget = 64 << 10;  // many packs: a pack index rebuilt whole shows in the count
             o.displayName = "pc" + std::to_string(i);
             c.dev.reset(new jd::Device(*c.store, c.root, c.state, o));
         }

@@ -83,6 +83,16 @@ struct OpenReport {
     uint64_t quarantineKeptAside = 0;   // the name was taken and the file is not: kept under a visible name
 };
 
+// What poll() learned.
+struct PollSummary {
+    bool somethingNew = false;   // another computer's batches (or a computer not seen before) were read
+    uint64_t newBatches = 0;     // batches of other computers read now
+    uint64_t newDevices = 0;     // computers heard of for the first time (only when asked to look)
+    bool listed = false;         // the poll also looked for computers it did not know
+    uint64_t storeRequests = 0;
+    std::vector<std::string> damagedJournalKeys;  // as for publish()
+};
+
 struct SyncSummary {
     PublishSummary published;
     PullSummary pulled;
@@ -159,6 +169,14 @@ public:
     Result<PullSummary> pull();
     // publish(), then pull().
     Result<SyncSummary> sync();
+    // The cheap "anything new?": one small request for the next batch of each
+    // other computer this one knows (no list), and, when `findNewDevices`, one
+    // list of the journal folders to hear of computers it has never seen. A
+    // batch found is read into the drive's state then and there, so the
+    // pull() that follows does not ask for it again; that pull() also skips
+    // its own look at the journals, once: it applies what this poll found.
+    // Nothing is changed on disk. See PollSchedule for when to call it.
+    Result<PollSummary> poll(bool findNewDevices = false);
     // Reads every piece the files of this device's snapshot need, whole packs
     // one at a time, and notes each location that fails its fingerprint (or
     // whose pack is gone) on the bad list. A file with a piece that then has no
@@ -231,7 +249,10 @@ private:
     // at open(), so the sequences read so far need no file of their own: one
     // saved without the state it belongs to could only make a restart skip
     // batches. (A saved state is a later step, for very large drives.)
-    Status refresh();
+    // `findNew`: list the journal folders first and take in the computers not known yet (they are read from
+    // sequence 1). `ownToo`: read this computer's own journal as well (at open; afterward its batches are
+    // added as they are written).
+    Status refresh(bool findNew, bool ownToo);
     const State &currentState();
     std::vector<std::string> damagedKeys() const;
 
@@ -248,6 +269,10 @@ private:
     std::unique_ptr<JournalWriter> writer_;
     std::unique_ptr<DriveState> drive_;
     std::map<DeviceId, uint64_t> readSeq_;  // the last batch read of each device
+    ProbeMemory probeMemory_;      // what a 403 on a missing batch means in this bucket
+    uint64_t batchesReadOfOthers_ = 0;  // running counts, for poll()
+    uint64_t devicesFound_ = 0;
+    bool pollFound_ = false;       // a poll found something that no pull has applied yet
     std::map<DeviceId, std::string> damaged_;  // each device's damaged journal object, if the last read met one
     State state_cache_;
     bool stateStale_ = true;

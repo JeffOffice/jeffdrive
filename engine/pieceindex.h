@@ -77,7 +77,19 @@ public:
     Status rebuild(ObjectStore &store, std::vector<std::string> *damaged = nullptr,
                    const DriveCrypto *crypto = nullptr, std::vector<std::string> *unknownKey = nullptr);
 
+    // Like rebuild(), but keeps what it has: lists packs/ and reads the trailer
+    // and index only of packs it has not read before (a pack's name is made
+    // from its bytes, so a known name needs no second look). The cost is one
+    // list per 1,000 packs, and two reads per new pack. For when a piece is
+    // needed that no known pack holds: another computer has put it in a pack
+    // since this one looked. A pack that was damaged is not read again until
+    // rebuild(). Errors are as for rebuild(), but the index keeps what it had.
+    Status addNewPacks(ObjectStore &store, std::vector<std::string> *damaged = nullptr,
+                       const DriveCrypto *crypto = nullptr, std::vector<std::string> *unknownKey = nullptr);
+
 private:
+    Status scanPacks(ObjectStore &store, bool onlyNew, std::vector<std::string> *damaged, const DriveCrypto *crypto,
+                     std::vector<std::string> *unknownKey);
     struct Slot {
         uint64_t offset;
         uint32_t pack;  // position in packKeys_
@@ -97,6 +109,7 @@ private:
         uint64_t entries = 0;
     };
     std::vector<PackFacts> packFacts_;  // by position in packKeys_
+    std::set<std::string> unreadable_;  // packs addNewPacks() read and found damaged (or empty)
 };
 
 }  // namespace jd

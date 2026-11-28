@@ -531,7 +531,7 @@ Status Device::open() {
     dirty_ = false;
     // Batches this device wrote after the snapshot was saved.
     damaged_.clear();
-    JournalReader reader(*store_, crypto());
+    JournalReader reader(*store_, crypto(), &probeMemory_);
     uint64_t nextSequence = 0;  // 0: right after the snapshot
     std::vector<std::pair<std::string, VersionId>> keepCandidates;  // puts folded here that name a base
     for (;;) {
@@ -600,7 +600,8 @@ Status Device::open() {
     drive_.reset(new DriveState);
     readSeq_.clear();
     stateStale_ = true;
-    if (Status st = refresh(); !st.ok()) return st;
+    pollFound_ = false;
+    if (Status st = refresh(true, true); !st.ok()) return st;
     // A keep of a copy this device had not fetched is journaled before the snapshot
     // is saved, and the normal path drops it from the snapshot again. After a stop
     // between the two, the snapshot would claim a copy that is not on the disk, pull
@@ -622,30 +623,55 @@ Status Device::open() {
     return Status::good();
 }
 
-Status Device::refresh() {
-    JournalReader reader(*store_, crypto());
-    auto devs = reader.devices();
-    if (!devs.ok()) return devs.status;
-    for (const DeviceId &d : devs.value) {
-        uint64_t &seq = readSeq_[d];
-        for (;;) {
-            std::string damagedKey;
-            auto got = reader.readAfter(d, seq, 256, &damagedKey);
-            const size_t n = got.value.size();
-            for (Batch &b : got.value) {
-                seq = std::max(seq, b.sequence);
-                writer_->observe(b.lamport);
-                if (drive_->addBatch(std::move(b))) stateStale_ = true;
+Status Device::refresh(bool findNew, bool ownToo) {
+    JournalReader reader(*store_, crypto(), &probeMemory_);
+    if (findNew) {
+        auto devs = reader.devices();
+        if (!devs.ok()) return devs.status;
+        for (const DeviceId &d : devs.value)
+            if (readSeq_.emplace(d, 0).second && d != id_) ++devicesFound_;
+    }
+    // Each known computer is asked for its next batch by name: one small request when there is none.
+    JournalReader strict(*store_, crypto());  // no memory: a refused batch is checked with a list every time
+    for (auto &known : readSeq_) {
+        const DeviceId &d = known.first;
+        if (d == id_ && !ownToo) continue;
+        uint64_t &seq = known.second;
+        JournalReader *rd = &reader;
+        // Where "403" has been taken to mean "not there", the searches double as a check that it still does:
+        // a batch that a list shows and a get refuses is an error, not "nothing new".
+        bool verify = findNew && probeMemory_.forbiddenMeansMissing;
+        for (bool again = true; again;) {
+            again = false;
+            for (;;) {
+                std::string damagedKey;
+                auto got = rd->readAfter(d, seq, 256, &damagedKey);
+                const size_t n = got.value.size();
+                for (Batch &b : got.value) {
+                    seq = std::max(seq, b.sequence);
+                    writer_->observe(b.lamport);
+                    if (d != id_) ++batchesReadOfOthers_;
+                    if (drive_->addBatch(std::move(b))) stateStale_ = true;
+                }
+                if (!got.ok()) {
+                    if (damagedKey.empty()) return got.status;  // the store failed
+                    // One damaged object stops the reading of this device only: its
+                    // later batches wait, as for a gap, and the others go on.
+                    damaged_[d] = damagedKey;
+                    break;
+                }
+                damaged_.erase(d);
+                if (n < 256) break;
             }
-            if (!got.ok()) {
-                if (damagedKey.empty()) return got.status;  // the store failed
-                // One damaged object stops the reading of this device only: its
-                // later batches wait, as for a gap, and the others go on.
-                damaged_[d] = damagedKey;
-                break;
+            if (verify && !damaged_.count(d)) {
+                verify = false;
+                auto l = store_->list(journalPrefix(d), seq == 0 ? std::string() : journalKey(d, seq), 1);
+                if (!l.ok()) return l.status;
+                if (!l.value.empty() && l.value[0] == journalKey(d, seq + 1)) {
+                    rd = &strict;  // there: read it for real (it may only have arrived a moment ago)
+                    again = true;
+                }
             }
-            damaged_.erase(d);
-            if (n < 256) break;
         }
     }
     return Status::good();
@@ -677,6 +703,27 @@ Result<PublishSummary> Device::publish() {
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
+    r.status = st;
+    return r;
+}
+
+Result<PollSummary> Device::poll(bool findNewDevices) {
+    Result<PollSummary> r;
+    const uint64_t req0 = store_->requests;
+    const uint64_t batches0 = batchesReadOfOthers_, devices0 = devicesFound_;
+    const bool justOpened = !opened_;
+    // A start reads the whole drive, and looks for computers: that is its poll.
+    Status st = opened_ ? Status::good() : open();
+    if (st.ok() && !justOpened) st = refresh(findNewDevices, false);
+    if (!st.ok()) opened_ = false;
+    r.value.listed = findNewDevices || justOpened;
+    r.value.newBatches = batchesReadOfOthers_ - batches0;
+    r.value.newDevices = devicesFound_ - devices0;
+    r.value.somethingNew = st.ok() && (r.value.newBatches > 0 || r.value.newDevices > 0);
+    // What was found is in the drive's state; the next pull applies it without asking again.
+    if (st.ok() && r.value.somethingNew) pollFound_ = true;
+    r.value.storeRequests = store_->requests - req0;
+    r.value.damagedJournalKeys = damagedKeys();
     r.status = st;
     return r;
 }
@@ -795,7 +842,10 @@ Result<PullSummary> Device::pull() {
     const uint64_t req0 = store_->requests, got0 = store_->bytesGot;
     const bool justOpened = !opened_;
     Status st = opened_ ? Status::good() : open();
-    if (st.ok() && !justOpened) st = refresh();
+    // After a poll that found something, the journals were just read: pull applies that, without asking again.
+    const bool polled = pollFound_;
+    pollFound_ = false;
+    if (st.ok() && !justOpened && !polled) st = refresh(true, false);
     if (st.ok()) st = pullInner(r.value);
     if (!st.ok()) opened_ = false;
     saveBadList();
@@ -986,7 +1036,7 @@ Status Device::publishInner(PublishSummary &sum) {
         if (!snap_.folders.count(f)) newLeaves.push_back(f);
     // Only now is the drive read again: a round with nothing to say makes no request.
     if (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty())
-        if (Status s = refresh(); !s.ok()) return s;
+        if (Status s = refresh(true, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it
     const State &drive = currentState();
 
     std::vector<Change> fileDeletes, folderDeletes, folders;
@@ -1146,6 +1196,7 @@ Status Device::publishInner(PublishSummary &sum) {
         }
         dirty_ = true;
         drive_->addBatch(w.value);
+        readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
         stateStale_ = true;
         ++sum.batchesWritten;
         for (const Change &c : w.value.changes) {
@@ -1582,8 +1633,8 @@ Status Device::pullInner(PullSummary &sum) {
         bool inIndex = true;
         for (const RecipePiece &p : fe.recipe().pieces) inIndex = inIndex && index_.contains(p.fp);
         if (!inIndex && !indexRefreshed) {
-            // Packs another device uploaded since this one looked.
-            if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) return finish(st, false);
+            // Packs another device uploaded since this one looked: only those are read.
+            if (Status st = index_.addNewPacks(*store_, nullptr, crypto()); !st.ok()) return finish(st, false);
             indexRefreshed = true;
         }
         if (!makeFolders(path, false)) {

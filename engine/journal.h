@@ -132,13 +132,25 @@ private:
     const DriveCrypto *crypto_;
 };
 
+// What a reader has learned about how this bucket answers for a key that is
+// not there. Amazon answers 403, not 404, when the access key may not list
+// the bucket, so a reader that gets a 403 for the next batch asks once with
+// a list whether the batch is there; if it is not, a 403 means "not there"
+// from then on. Keep one for as long as the bucket and the keys stay the same.
+struct ProbeMemory {
+    bool forbiddenMeansMissing = false;
+};
+
 class JournalReader {
 public:
-    explicit JournalReader(ObjectStore &store, const DriveCrypto *crypto = nullptr) : store_(store), crypto_(crypto) {}
-    // Every device that has at least one journal object.
+    explicit JournalReader(ObjectStore &store, const DriveCrypto *crypto = nullptr, ProbeMemory *memory = nullptr)
+        : store_(store), crypto_(crypto), memory_(memory) {}
+    // Every device that has at least one journal object: one delimiter list
+    // of the journal folders, however long the journals are.
     Result<std::vector<DeviceId>> devices();
     // The batches of `device` after sequence `after`, in order, up to
-    // `maxBatches`. It stops at the first missing sequence: that batch has
+    // `maxBatches`, each asked for by its own key with one request (no list):
+    // a missing key is the end. It stops at the first missing sequence: that batch has
     // not arrived yet, and the ones after it wait. If a batch is damaged the
     // status says so (Corrupt), `value` holds the good batches before it, and
     // `damagedKey`, if given, gets the key of the damaged object; the batches
@@ -152,6 +164,7 @@ public:
 private:
     ObjectStore &store_;
     const DriveCrypto *crypto_;
+    ProbeMemory *memory_;
 };
 
 }  // namespace jd

@@ -406,22 +406,12 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs)
 
 Result<std::vector<DeviceId>> JournalReader::devices() {
     Result<std::vector<DeviceId>> r;
-    std::string after;
+    auto f = store_.listFolders(kJournalPrefix, 100000);
+    if (!f.ok()) { r.status = f.status; return r; }
     const size_t pre = std::strlen(kJournalPrefix);
-    for (;;) {
-        auto l = store_.list(kJournalPrefix, after, 1);
-        if (!l.ok()) { r.status = l.status; return r; }
-        if (l.value.empty()) break;
-        const std::string &k = l.value[0];
+    for (const std::string &name : f.value) {
         DeviceId d;
-        if (k.size() >= pre + 33 && k[pre + 32] == '/' && deviceFromHex(k.substr(pre, 32), d)) {
-            r.value.push_back(d);
-            // '~' sorts after every digit, so this skips the rest of that
-            // device's journal in one step
-            after = k.substr(0, pre + 33) + "~";
-        } else {
-            after = k;
-        }
+        if (name.size() == pre + 33 && name[pre + 32] == '/' && deviceFromHex(name.substr(pre, 32), d)) r.value.push_back(d);
     }
     return r;
 }
@@ -446,37 +436,35 @@ Result<uint64_t> JournalReader::highestSequence(const DeviceId &device) {
 Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint64_t after, size_t maxBatches,
                                                     std::string *damagedKey) {
     Result<std::vector<Batch>> r;
-    uint64_t expect = after + 1;
-    std::string cursor = after == 0 ? "" : journalKey(device, after);
     const std::string prefix = journalPrefix(device);
-    while (r.value.size() < maxBatches) {
-        size_t want = std::min<size_t>(maxBatches - r.value.size(), 500);
-        auto l = store_.list(prefix, cursor, want);
-        if (!l.ok()) { r.status = l.status; return r; }
-        if (l.value.empty()) return r;
-        for (const std::string &k : l.value) {
-            DeviceId d;
-            uint64_t seq;
-            if (!parseJournalKey(k, d, seq) || seq != expect) return r;  // a gap: the rest has not arrived
-            // One byte more than a batch may have shows that an object is too long, without fetching it.
-            auto got = store_.getRange(k, 0, kMaxBatchObjectBytes + 1);
-            if (got.status.code == Status::NotFound) return r;
-            if (!got.ok()) { r.status = got.status; return r; }
-            if (got.value.size() > kMaxBatchObjectBytes) {
-                r.status = corrupt("object is larger than any batch a writer makes");
-                if (damagedKey) *damagedKey = k;
-                return r;
+    for (uint64_t seq = after + 1; r.value.size() < maxBatches && seq <= kMaxSequence; ++seq) {
+        const std::string k = journalKey(device, seq);
+        // One byte more than a batch may have shows that an object is too long, without fetching it.
+        auto got = store_.getRange(k, 0, kMaxBatchObjectBytes + 1);
+        if (got.status.code == Status::AccessRefused) {
+            // Amazon's answer for a key that is not there, when the access key may not list. Is it that?
+            if (!(memory_ && memory_->forbiddenMeansMissing)) {
+                auto l = store_.list(prefix, seq <= 1 ? std::string() : journalKey(device, seq - 1), 1);
+                if (!l.ok()) { r.status = l.status; return r; }
+                if (!l.value.empty() && l.value[0] == k) { r.status = got.status; return r; }  // there, and refused
+                if (memory_) memory_->forbiddenMeansMissing = true;
             }
-            auto b = decodeBatch(got.value, k, crypto_);
-            if (!b.ok()) {
-                r.status = b.status;
-                if (damagedKey) *damagedKey = k;
-                return r;
-            }
-            r.value.push_back(std::move(b.value));
-            ++expect;
-            cursor = k;
+            return r;
         }
+        if (got.status.code == Status::NotFound) return r;  // the next batch has not arrived (or a gap)
+        if (!got.ok()) { r.status = got.status; return r; }
+        if (got.value.size() > kMaxBatchObjectBytes) {
+            r.status = corrupt("object is larger than any batch a writer makes");
+            if (damagedKey) *damagedKey = k;
+            return r;
+        }
+        auto b = decodeBatch(got.value, k, crypto_);
+        if (!b.ok()) {
+            r.status = b.status;
+            if (damagedKey) *damagedKey = k;
+            return r;
+        }
+        r.value.push_back(std::move(b.value));
     }
     return r;
 }
