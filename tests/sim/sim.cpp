@@ -277,6 +277,25 @@ std::string leafOf(const std::string &rel) {
 }
 std::string join(const std::string &dir, const std::string &leaf) { return dir.empty() ? leaf : dir + "/" + leaf; }
 
+// Timers per kind of work, printed to stderr when JD_SIM_PROF is set.
+struct Prof {
+    std::map<std::string, double> t;
+    std::map<std::string, uint64_t> n;
+    ~Prof() {
+        if (!std::getenv("JD_SIM_PROF")) return;
+        for (const auto &kv : t) std::fprintf(stderr, "PROF %-14s %9.3f s %8llu calls\n", kv.first.c_str(), kv.second, (unsigned long long)n[kv.first]);
+    }
+} gProf;
+struct Scope {
+    const char *name;
+    std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+    explicit Scope(const char *nm) : name(nm) {}
+    ~Scope() {
+        gProf.t[name] += std::chrono::duration<double>(std::chrono::steady_clock::now() - at).count();
+        ++gProf.n[name];
+    }
+};
+
 // A failed check. `devices` is a bit for every computer worth showing.
 struct Fail {
     std::string check, path, detail;
@@ -348,6 +367,7 @@ struct Sim {
     bool inDevice = false;  // true only while a Device call runs: the sim's own looks at the disk are never refused
     Dev *current = nullptr;
     std::set<std::pair<std::string, Fingerprint>> rotted;  // (pack, piece) whose bytes were changed in the bucket
+    std::set<std::pair<std::string, Fingerprint>> everRotted;  // every (pack, piece) ever damaged, even after it was repaired
     bool rotEver = false;
     std::set<Fingerprint> lost;  // rotted pieces no computer holds and no pack has good: allowed to stay lost
     std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
@@ -506,6 +526,7 @@ struct Sim {
     }
 
     void makeDevice(Dev &d) {
+        Scope prof("makeDevice");
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
         Dev *dp = &d;
         auto hit = [dp](const char *name) {
@@ -562,6 +583,7 @@ struct Sim {
     }
     // Is this version in some journal batch in the bucket?
     bool inJournals(const std::string &path, const std::string &key) {
+        Scope prof("inJournals");
         DriveState ds;
         readAll(ds);
         for (const HistoryEntry &h : ds.history(path))
@@ -580,6 +602,7 @@ struct Sim {
         return false;
     }
     void readAll(DriveState &ds) {
+        Scope prof("readAll");
         JournalReader reader(truth, cr());
         auto ds0 = reader.devices();
         if (!ds0.ok()) fail("journal", "", "cannot list journals: " + ds0.status.message);
@@ -598,6 +621,7 @@ struct Sim {
         if (d.dev && d.dev->id() != DeviceId{}) d.id = d.dev->id();
     }
     void checkLedger(Dev &d, const char *when) {
+        Scope prof("checkLedger");
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
             ++nLedgerChecked;
             FileFacts f = fileFacts(d.root / it->first);
@@ -660,6 +684,7 @@ struct Sim {
     }
 
     void userStep(Dev &d) {
+        Scope prof("userStep");
         std::map<std::string, Facts> now = scan(d.root);
         std::vector<std::string> files, dirs, copies;
         for (const auto &kv : now) {
@@ -827,6 +852,7 @@ struct Sim {
     // One network step of one computer: 's' sync, 'p' publish, 'g' pull.
     // `fault` plans one fault into it.
     void net(Dev &d, char kind, Fault::Kind fault) {
+        Scope prof("net");
         if (d.down || d.offline) { logDev(d, "is not running or offline: no network step"); return; }
         if (!d.dev) makeDevice(d);
         d.hookFired = false;
@@ -974,6 +1000,7 @@ struct Sim {
     }
     // A byte of the data area of a stored pack changes, as a failing disk or a careless tool would do.
     void rotStep() {
+        Scope prof("rotStep");
         // Mostly a piece a computer holds in a file now (so the repair has someone to come from);
         // sometimes any pack at all (old pieces nobody needs, or the only copy of a deleted file's).
         std::string key;
@@ -1013,7 +1040,7 @@ struct Sim {
         if (!found) at = rnd(tr.indexOffset);
         obj[size_t(at)] ^= uint8_t(1 + rnd(255));
         for (const PackEntry &e : idx.value)
-            if (at >= e.offset && at < e.offset + e.length) rotted.insert({key, e.fp});
+            if (at >= e.offset && at < e.offset + e.length) { rotted.insert({key, e.fp}); everRotted.insert({key, e.fp}); }
         rotEver = true;
         ++nRot;
         log(~0u, "a stored pack rots at byte " + std::to_string(at) + ": " + key.substr(6, 12));
@@ -1071,6 +1098,23 @@ struct Sim {
         }
         return convergence;
     }
+    // The cheap form of converge, for the planted-batch faults: everybody back and settled, with no
+    // verify() and no rot accounting (the next check does those). False if a file of the drive needs a
+    // piece that a rot or flip made unreadable and that no verify() has stored again yet: then the
+    // folders may differ for a reason that has nothing to do with the planted batch.
+    bool lightConverge() {
+        settle();
+        if (!rotEver) verifyAll();  // nothing is damaged: it must find nothing
+        if (rotted.empty()) return true;
+        DriveState ds;
+        readAll(ds);
+        std::set<Fingerprint> bad;
+        for (const auto &r : rotted) bad.insert(r.second);
+        for (const auto &kv : ds.state().files)
+            for (const RecipePiece &p : kv.second.recipe().pieces)
+                if (bad.count(p.fp)) return false;
+        return true;
+    }
     // An object was planted in a journal folder: no reader may take it for a batch, and after every
     // computer has had its turn the drive must be what the sim knows it to be, with nothing deleted.
     void probe(const std::string &key, const Bytes &bytes, const std::string &deleted, bool before) {
@@ -1083,7 +1127,7 @@ struct Sim {
             auto got = reader.readAfter(id, 0);
             if (!got.value.empty()) fail("planted", key, "a journal reader returned a planted or moved batch");
         }
-        const bool after = converge();
+        const bool after = lightConverge();
         if (!before || !after) return;
         if (!deleted.empty())
             for (auto &dp : devs)
@@ -1094,8 +1138,9 @@ struct Sim {
     }
     // A sealed batch of a real computer, copied into the journal folder of another computer.
     void movedStep() {
+        Scope prof("movedStep");
         healFlips();
-        const bool before = converge();
+        const bool before = lightConverge();
         std::vector<std::string> keys = realJournalKeys();
         if (keys.empty()) return;
         const std::string from = pick(keys);
@@ -1109,8 +1154,9 @@ struct Sim {
     }
     // An unsealed batch that deletes a real current file.
     void plainPlantStep() {
+        Scope prof("plainPlant");
         healFlips();
-        const bool before = converge();
+        const bool before = lightConverge();
         DriveState ds;
         readAll(ds);
         State st = ds.state();
@@ -1141,6 +1187,7 @@ struct Sim {
     }
     // One bit changes in a sealed journal batch (put back at the next check) or in a sealed pack's index.
     void flipStep() {
+        Scope prof("flipStep");
         if (chance(70)) {
             std::vector<std::string> keys = realJournalKeys();
             if (keys.empty()) return;
@@ -1167,7 +1214,7 @@ struct Sim {
         const uint64_t at = tr.indexOffset + rnd(tr.indexBytes);
         obj[size_t(at)] ^= uint8_t(1u << rnd(8));
         if (readPackIndex(mem, key, cr()).ok()) fail("flip", key, "a pack index with a changed bit was accepted");
-        for (const PackEntry &e : idx.value) rotted.insert({key, e.fp});
+        for (const PackEntry &e : idx.value) { rotted.insert({key, e.fp}); everRotted.insert({key, e.fp}); }
         flippedPacks.insert(key);
         rotEver = true;
         ++nFlipPack;
@@ -1175,6 +1222,7 @@ struct Sim {
     }
     // No object of the bucket, in its name or its bytes, holds a name the seed has used.
     void checkSecrecy() {
+        Scope prof("secrecy");
         if (!encrypted) return;
         ++nSecrecy;
         std::set<std::string> names = usedNames;
@@ -1201,6 +1249,7 @@ struct Sim {
 
     // Every computer reads the pieces its files need and stores again any that has no good copy.
     void verifyAll() {
+        Scope prof("verifyAll");
         for (auto &dp : devs) {
             Dev &d = *dp;
             if (!d.dev) makeDevice(d);
@@ -1210,6 +1259,9 @@ struct Sim {
             // With no rot or flip ever made, every piece is good: nothing may be condemned.
             else if (!rotEver && v.value.piecesBad != 0)
                 fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " good piece(s)", 1u << d.idx);
+            // Never more bad pieces than the damage the sim made (each damaged piece in each pack, once per computer).
+            else if (rotEver && v.value.piecesBad > everRotted.size())
+                fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " pieces, only " + std::to_string(everRotted.size()) + " were damaged", 1u << d.idx);
         }
     }
     // After every computer has checked: a rotted piece must be readable from some pack again if any
@@ -1218,6 +1270,7 @@ struct Sim {
     // the files that need it. Returns false if a file of the drive's current state needs a lost piece,
     // so the checks that compare whole folders are left out for this round.
     bool checkRot() {
+        Scope prof("checkRot");
         std::set<Fingerprint> wanted;
         for (const auto &r : rotted) wanted.insert(r.second);
         std::set<Fingerprint> held;
@@ -1253,6 +1306,7 @@ struct Sim {
 
     // ---- a whole step
     void doStep() {
+        Scope prof("doStep");
         ++step;
         // time passes for computers that are off
         for (auto &dp : devs) {
@@ -1332,6 +1386,7 @@ struct Sim {
         }
     }
     void settle() {
+        Scope prof("settle");
         wake();
         log(~0u, "-- settle");
         int quiet = 0, rounds = 0;
@@ -1346,6 +1401,7 @@ struct Sim {
         }
     }
     uint64_t syncClean(Dev &d) {
+        Scope prof("syncClean");
         if (!d.dev) makeDevice(*&d);
         d.store->arm(0, false, 0);
         auto p = d.dev->publish();
@@ -1363,6 +1419,7 @@ struct Sim {
     }
 
     void checkSame() {
+        Scope prof("checkSame");
         if (skipped("same")) return;
         std::map<std::string, Facts> first = scan(devs[0]->root);
         for (size_t i = 1; i < devs.size(); ++i) {
@@ -1383,6 +1440,7 @@ struct Sim {
         }
     }
     void checkState() {
+        Scope prof("checkState");
         if (skipped("state")) return;
         DriveState ds;
         readAll(ds);
@@ -1412,6 +1470,7 @@ struct Sim {
     }
     // Every version that finished saving is in the folders or in history.
     void checkHistory() {
+        Scope prof("checkHistory");
         if (skipped("history")) return;
         DriveState ds;
         readAll(ds);
@@ -1461,6 +1520,7 @@ struct Sim {
     }
     // Every piece named by every batch can be read and matches its fingerprint.
     void checkPieces() {
+        Scope prof("checkPieces");
         if (skipped("pieces")) return;
         PieceIndex index;
         std::vector<std::string> damaged;
@@ -1531,6 +1591,7 @@ struct Sim {
     }
     // A brand-new computer that joins gets the same folder and has nothing to publish.
     void checkJoin() {
+        Scope prof("checkJoin");
         if (skipped("join")) return;
         fs::path base = opt.dir / "join";
         std::error_code ec;
@@ -1567,6 +1628,7 @@ struct Sim {
         fs::remove_all(base, ec);
     }
     void check() {
+        Scope prof("check");
         ++nChecks;
         healFlips();
         const bool convergence = converge();  // false: a current file needs a piece that is lost for good
@@ -1585,6 +1647,7 @@ struct Sim {
 
     // A hash of every object of the bucket: the same seed must leave the same bytes.
     uint64_t bucketHash() const {
+        Scope prof("bucketHash");
         uint64_t h = 1469598103934665603ULL;
         auto eat = [&](uint8_t c) { h = (h ^ c) * 1099511628211ULL; };
         for (const auto &kv : mem.objects) {
