@@ -1,0 +1,815 @@
+// Two or more devices on one shared bucket: what the second one's folder
+// becomes, and what it must never do on the way.
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include "check.h"
+#include "device.h"
+#include "drivestate.h"
+#include "memstore.h"
+#include "platform.h"
+
+using namespace jd;
+using jdtest::FailingStore;
+using jdtest::MemStore;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path freshDir(const std::string &name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+
+Bytes randomBytes(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    for (size_t i = 0; i < n; ++i) b[i] = uint8_t(g() >> 24);
+    return b;
+}
+
+// Every call gives the file a time no other call gave, so an edit never hides
+// behind an unchanged size and time.
+void stamp(const fs::path &p) {
+    static int counter = 0;
+    setModifiedTime(p, 1700000000000LL + int64_t(++counter) * 1000 + 123);
+}
+
+void writeFile(const fs::path &p, const Bytes &b, bool exec = false) {
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    setExecutable(p, exec);
+    stamp(p);
+}
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+struct FileImage {
+    Bytes bytes;
+    int64_t mtimeMs = 0;
+    bool exec = false;
+};
+struct Image {
+    std::map<std::string, FileImage> files;
+    std::set<std::string> dirs;
+};
+Image imageOf(const fs::path &root) {
+    Image im;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+        std::string rel = fs::relative(it->path(), root).generic_string();
+        FileFacts f = fileFacts(it->path());
+        if (f.kind == FileFacts::Folder) im.dirs.insert(rel);
+        else if (f.kind == FileFacts::File) im.files[rel] = {readFile(it->path()), f.mtimeMs, f.executable};
+    }
+    return im;
+}
+
+// True if the two images are the same; says the first difference if not.
+bool same(const Image &a, const Image &b, bool times, const char *what) {
+    auto fail = [&](const std::string &why) {
+        std::printf("  %s: %s\n", what, why.c_str());
+        return false;
+    };
+    if (a.dirs != b.dirs) {
+        for (const auto &d : a.dirs) if (!b.dirs.count(d)) return fail("folder only in the first: " + d);
+        for (const auto &d : b.dirs) if (!a.dirs.count(d)) return fail("folder only in the second: " + d);
+    }
+    for (const auto &kv : a.files) {
+        auto o = b.files.find(kv.first);
+        if (o == b.files.end()) return fail("file only in the first: " + kv.first);
+        if (o->second.bytes != kv.second.bytes) return fail("bytes differ: " + kv.first);
+        if (o->second.exec != kv.second.exec) return fail("executable flag differs: " + kv.first);
+        if (times && o->second.mtimeMs != kv.second.mtimeMs) return fail("time differs: " + kv.first);
+    }
+    for (const auto &kv : b.files)
+        if (!a.files.count(kv.first)) return fail("file only in the second: " + kv.first);
+    return true;
+}
+
+bool leftoverTemp(const fs::path &root) {
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->path().filename().string().compare(0, 4, ".jd-") == 0) return true;
+    return false;
+}
+
+size_t journalObjects(MemStore &mem) {
+    size_t n = 0;
+    for (const auto &kv : mem.objects) n += kv.first.compare(0, 8, "journal/") == 0;
+    return n;
+}
+
+State stateOf(ObjectStore &store, DriveState *keep = nullptr) {
+    DriveState local;
+    DriveState &ds = keep ? *keep : local;
+    JournalReader reader(store);
+    auto devs = reader.devices();
+    CHECK(devs.ok());
+    for (const DeviceId &d : devs.value) {
+        auto got = reader.readAfter(d, 0);
+        CHECK(got.ok());
+        for (Batch &b : got.value) ds.addBatch(std::move(b));
+    }
+    return ds.state();
+}
+
+// How many changes one device ever journaled.
+size_t changesOf(ObjectStore &store, const DeviceId &d) {
+    JournalReader reader(store);
+    auto got = reader.readAfter(d, 0);
+    size_t n = 0;
+    for (const Batch &b : got.value) n += b.changes.size();
+    return n;
+}
+
+struct Node {
+    fs::path root, state;
+    ObjectStore *store;
+    Device::Options options;
+    std::unique_ptr<Device> dev;
+    Node(const fs::path &base, const std::string &name, ObjectStore &s, Device::Options o = Device::Options())
+        : root(base / name / "folder"), state(base / name / "state"), store(&s), options(std::move(o)) {
+        options.displayName = name;
+        fs::create_directories(root);
+        restart();
+    }
+    void restart() { dev.reset(new Device(*store, root, state, options)); }  // as if the program were started again
+    Result<SyncSummary> sync() {
+        auto r = dev->sync();
+        CHECK(r.ok());
+        if (!r.ok()) std::printf("  sync: %s\n", r.status.message.c_str());
+        return r;
+    }
+    Image image() const { return imageOf(root); }
+};
+
+struct World {
+    fs::path base;
+    MemStore mem;
+    explicit World(const std::string &name) : base(freshDir(name)) {}
+    ~World() {
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+};
+
+void makeTree(const fs::path &root, uint64_t seed, int files) {
+    std::mt19937_64 g(seed);
+    for (int i = 0; i < files; ++i) {
+        std::string dir;
+        for (uint64_t d = g() % 3; d > 0; --d) dir += "d" + std::to_string(g() % 4) + "/";
+        size_t size = i % 11 == 0 ? 0 : size_t(1 + g() % 5000);
+        if (i == 5) size = 300000;  // several pieces
+        writeFile(root / (dir + "f" + std::to_string(i) + ".dat"), randomBytes(seed * 100 + uint64_t(i), size), i % 7 == 3);
+    }
+    fs::create_directories(root / "empty/inner");
+}
+
+// One round of changes: edits, a delete, a rename, new and removed folders, a file turned into a folder.
+void changeTree(const fs::path &root, uint64_t salt = 0) {
+    Image im = imageOf(root);
+    std::vector<std::string> names;
+    for (const auto &kv : im.files) names.push_back(kv.first);
+    writeFile(root / "new/a.txt", randomBytes(1 + salt, 3000));
+    writeFile(root / "new/e.txt", salt ? randomBytes(5, 10) : Bytes());
+    writeFile(root / names[1], randomBytes(3 + salt, 4000), true);
+    writeFile(root / names[2], randomBytes(4 + salt, 100));
+    fs::remove(root / names[4]);
+    fs::create_directories(root / "moved");
+    fs::rename(root / names[6], root / "moved/r.bin");
+    fs::create_directories(root / "fresh/empty");
+    fs::remove_all(root / "empty");
+    fs::remove(root / names[8]);
+    fs::create_directories(root / names[8]);  // a file that became a folder
+    writeFile(root / names[8] / "inside.txt", randomBytes(9, 700));
+}
+
+Device::Options smallOptions() {
+    Device::Options o;
+    o.changesPerBatch = 5;
+    o.packTarget = 40 * 1024;
+    o.saveEvery = 2;
+    return o;
+}
+
+std::vector<std::string> copiesIn(const fs::path &root) {
+    std::vector<std::string> out;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->path().filename().string().find(" (changed on ") != std::string::npos)
+            out.push_back(fs::relative(it->path(), root).generic_string());
+    return out;
+}
+
+// The drive's state is exactly the folder: same paths, same bytes, same folders.
+void checkStateIsFolder(MemStore &mem, const fs::path &root, const char *what) {
+    State s = stateOf(mem);
+    Image im = imageOf(root);
+    CHECK(s.folders == im.dirs);
+    CHECK_EQ(s.files.size(), im.files.size());
+    for (const auto &kv : s.files) {
+        auto f = im.files.find(kv.first);
+        if (f == im.files.end()) { std::printf("  %s: state has %s, folder has not\n", what, kv.first.c_str()); CHECK(false); continue; }
+        CHECK_EQ(kv.second.size, uint64_t(f->second.bytes.size()));
+        Fingerprint fp = fingerprint(f->second.bytes.data(), f->second.bytes.size());
+        if (!f->second.bytes.empty()) CHECK(kv.second.recipe().pieces.size() == 1 && kv.second.recipe().pieces[0].fp == fp);
+    }
+}
+
+}  // namespace
+
+TEST(sync_second_device_gets_the_tree_byte_for_byte_with_times_and_flags) {
+    World w("sync_tree");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    makeTree(a.root, 11, 60);
+    auto ra = a.sync();
+    CHECK(ra.value.published.putsJournaled == 60);
+    auto rb = b.sync();
+    CHECK_EQ(rb.value.pulled.fetched, uint64_t(60));
+    CHECK_EQ(rb.value.pulled.waiting, uint64_t(0));
+    CHECK(rb.value.pulled.bytesDownloaded > 300000);
+    CHECK(same(a.image(), b.image(), true, "tree"));
+    CHECK(imageOf(b.root).files.size() == 60);
+    bool anyExec = false;
+    for (const auto &kv : b.image().files) anyExec = anyExec || kv.second.exec;
+    CHECK(anyExec);
+    // nothing more to do for anyone
+    const size_t batches = journalObjects(w.mem);
+    auto again = b.sync();
+    CHECK_EQ(again.value.pulled.fetched + again.value.pulled.deleted + again.value.pulled.adopted, uint64_t(0));
+    a.sync();
+    CHECK_EQ(journalObjects(w.mem), batches);
+    CHECK(!leftoverTemp(b.root));
+}
+
+TEST(sync_follows_edits_deletes_renames_and_folders_in_both_directions) {
+    World w("sync_changes");
+    Node a(w.base, "A", w.mem, smallOptions()), b(w.base, "B", w.mem, smallOptions());
+    makeTree(a.root, 12, 50);
+    a.sync();
+    b.sync();
+    changeTree(a.root);
+    a.sync();
+    auto rb = b.sync();
+    CHECK(rb.value.pulled.deleted >= 3);
+    CHECK(rb.value.pulled.foldersRemoved >= 1);
+    CHECK(rb.value.pulled.foldersMade >= 1);
+    CHECK_EQ(rb.value.pulled.waiting, uint64_t(0));
+    CHECK(same(a.image(), b.image(), true, "A to B"));
+    CHECK(b.image().dirs.count("fresh/empty") == 1);
+    CHECK(b.image().dirs.count("empty") == 0);
+    checkStateIsFolder(w.mem, b.root, "A to B");
+    // and back: B changes, A follows
+    changeTree(b.root, 1000);
+    writeFile(b.root / "second/x.txt", randomBytes(5, 99));
+    b.sync();
+    auto ra = a.sync();
+    CHECK_EQ(ra.value.pulled.waiting, uint64_t(0));
+    CHECK(same(a.image(), b.image(), true, "B to A"));
+    checkStateIsFolder(w.mem, a.root, "B to A");
+    CHECK(copiesIn(a.root).empty());
+}
+
+TEST(sync_a_file_becomes_a_folder_and_back_in_both_directions) {
+    World w("sync_filefolder");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "x", randomBytes(1, 500));
+    writeFile(a.root / "y/z.txt", randomBytes(2, 500));
+    writeFile(a.root / "keep.txt", randomBytes(3, 10));
+    a.sync();
+    b.sync();
+    // A: file to folder, folder to file
+    fs::remove(a.root / "x");
+    writeFile(a.root / "x/inner.txt", randomBytes(4, 800));
+    fs::remove_all(a.root / "y");
+    writeFile(a.root / "y", randomBytes(5, 600));
+    a.sync();
+    b.sync();
+    CHECK(same(a.image(), b.image(), true, "A turned them"));
+    CHECK(fs::is_directory(b.root / "x") && fs::is_regular_file(b.root / "y"));
+    // B turns them back
+    fs::remove_all(b.root / "x");
+    writeFile(b.root / "x", randomBytes(6, 100));
+    fs::remove(b.root / "y");
+    writeFile(b.root / "y/z.txt", randomBytes(7, 100));
+    b.sync();
+    a.sync();
+    CHECK(same(a.image(), b.image(), true, "B turned them back"));
+    CHECK(fs::is_regular_file(a.root / "x") && fs::is_directory(a.root / "y"));
+    checkStateIsFolder(w.mem, a.root, "file and folder");
+    CHECK(copiesIn(a.root).empty());
+}
+
+TEST(sync_never_destroys_a_local_edit_when_a_newer_version_arrives) {
+    World w("sync_nd_edit");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    writeFile(a.root / "other.txt", randomBytes(2, 1000));
+    a.sync();
+    b.sync();
+    const Bytes aBytes = randomBytes(10, 1200), bBytes = randomBytes(11, 1300);
+    writeFile(a.root / "f.txt", aBytes);
+    a.sync();
+    writeFile(b.root / "f.txt", bBytes);  // not published
+    auto pr = b.dev->pull();
+    CHECK(pr.ok());
+    CHECK_EQ(pr.value.waiting, uint64_t(1));
+    CHECK_EQ(pr.value.fetched, uint64_t(0));
+    CHECK(readFile(b.root / "f.txt") == bBytes);
+    b.sync();
+    a.sync();
+    b.sync();
+    CHECK(same(a.image(), b.image(), false, "after the conflict"));
+    CHECK(readFile(a.root / "f.txt") == aBytes);  // the earlier change has the path
+    auto copies = copiesIn(a.root);
+    CHECK_EQ(copies.size(), size_t(1));
+    if (copies.size() == 1) {
+        CHECK(copies[0].compare(0, 5, "f (ch") == 0);
+        CHECK(readFile(a.root / copies[0]) == bBytes);
+        CHECK(readFile(b.root / copies[0]) == bBytes);
+    }
+    CHECK(copiesIn(b.root) == copies);
+}
+
+TEST(sync_never_destroys_a_local_edit_when_the_file_is_deleted_elsewhere) {
+    World w("sync_nd_delete");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    writeFile(a.root / "g.txt", randomBytes(2, 1000));
+    a.sync();
+    b.sync();
+    fs::remove(a.root / "f.txt");
+    a.sync();
+    const Bytes bBytes = randomBytes(11, 1300);
+    writeFile(b.root / "f.txt", bBytes);
+    auto pr = b.dev->pull();
+    CHECK(pr.ok());
+    CHECK_EQ(pr.value.waiting, uint64_t(1));
+    CHECK_EQ(pr.value.deleted, uint64_t(0));
+    CHECK(readFile(b.root / "f.txt") == bBytes);
+    b.sync();
+    a.sync();
+    b.sync();
+    CHECK(same(a.image(), b.image(), false, "after delete against edit"));
+    CHECK(fs::exists(a.root / "f.txt") && readFile(a.root / "f.txt") == bBytes);  // the file stays, everywhere
+    CHECK(copiesIn(a.root).empty());
+}
+
+TEST(sync_never_destroys_a_new_local_file_where_a_remote_create_wants_the_path) {
+    World w("sync_nd_new");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "keep.txt", randomBytes(1, 100));
+    a.sync();
+    b.sync();
+    const Bytes aBytes = randomBytes(10, 400), bBytes = randomBytes(11, 500);
+    writeFile(a.root / "n.txt", aBytes);
+    a.sync();
+    writeFile(b.root / "n.txt", bBytes);
+    auto pr = b.dev->pull();
+    CHECK(pr.ok());
+    CHECK_EQ(pr.value.waiting, uint64_t(1));
+    CHECK(readFile(b.root / "n.txt") == bBytes);
+    b.sync();
+    a.sync();
+    b.sync();
+    CHECK(same(a.image(), b.image(), false, "after two creates"));
+    CHECK(readFile(a.root / "n.txt") == aBytes);
+    auto copies = copiesIn(a.root);
+    CHECK_EQ(copies.size(), size_t(1));
+    if (copies.size() == 1) CHECK(readFile(b.root / copies[0]) == bBytes);
+}
+
+TEST(sync_never_overwrites_a_file_changed_between_the_check_and_the_rename) {
+    World w("sync_nd_race");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f.txt", randomBytes(2, 1100));
+    writeFile(a.root / "fresh.txt", randomBytes(3, 900));
+    a.sync();
+    const Bytes late = randomBytes(77, 1500), lateNew = randomBytes(78, 1600);
+    b.dev->hooks.beforeRename = [&](const std::string &path) {
+        if (path == "f.txt") writeFile(b.root / "f.txt", late);        // an existing file edited
+        if (path == "fresh.txt") writeFile(b.root / "fresh.txt", lateNew);  // a file made where there was none
+    };
+    auto pr = b.dev->pull();
+    CHECK(pr.ok());
+    CHECK_EQ(pr.value.waiting, uint64_t(2));
+    CHECK_EQ(pr.value.fetched, uint64_t(0));
+    CHECK(readFile(b.root / "f.txt") == late);
+    CHECK(readFile(b.root / "fresh.txt") == lateNew);
+    CHECK(!leftoverTemp(b.root));
+    b.dev->hooks.beforeRename = nullptr;
+    // and nothing is lost when they settle
+    b.sync();
+    a.sync();
+    b.sync();
+    CHECK(same(a.image(), b.image(), false, "after the race"));
+    size_t seen = 0;
+    for (const auto &kv : a.image().files) seen += kv.second.bytes == late || kv.second.bytes == lateNew;
+    CHECK_EQ(seen, size_t(2));
+}
+
+namespace {
+
+// A and B both changed f.txt; after they have synced, a copy of B's version exists on both.
+struct Conflict {
+    World w;
+    Node a, b;
+    Bytes aBytes = randomBytes(10, 1200), bBytes = randomBytes(11, 1300);
+    explicit Conflict(const std::string &name) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
+        writeFile(a.root / "f.txt", randomBytes(1, 1000));
+        writeFile(a.root / "g.txt", randomBytes(2, 100));
+        a.sync();
+        b.sync();
+        writeFile(a.root / "f.txt", aBytes);
+        writeFile(b.root / "f.txt", bBytes);
+        a.sync();
+        b.sync();
+        a.sync();
+    }
+    std::string copy() {
+        auto c = copiesIn(a.root);
+        CHECK_EQ(c.size(), size_t(1));
+        return c.empty() ? std::string() : c[0];
+    }
+};
+
+}  // namespace
+
+TEST(sync_conflict_copies_appear_on_both_with_the_same_name_and_bytes_and_are_never_journaled) {
+    Conflict c("sync_copy_basic");
+    std::string name = c.copy();
+    CHECK(!name.empty());
+    CHECK(copiesIn(c.b.root) == copiesIn(c.a.root));
+    CHECK(readFile(c.a.root / name) == c.bBytes && readFile(c.b.root / name) == c.bBytes);
+    CHECK(readFile(c.a.root / "f.txt") == c.aBytes && readFile(c.b.root / "f.txt") == c.aBytes);
+    CHECK(same(c.a.image(), c.b.image(), true, "copies"));
+    const size_t batches = journalObjects(c.w.mem);
+    for (int i = 0; i < 2; ++i) {
+        c.a.sync();
+        c.b.sync();
+    }
+    c.a.restart();
+    c.b.restart();
+    c.a.sync();
+    c.b.sync();
+    CHECK_EQ(journalObjects(c.w.mem), batches);  // an untouched copy is never journaled
+    State s = stateOf(c.w.mem);
+    CHECK_EQ(s.files.size(), size_t(3));
+}
+
+TEST(sync_editing_or_deleting_a_conflict_copy_settles_it) {
+    {
+        Conflict c("sync_copy_edit");
+        std::string name = c.copy();
+        const Bytes edited = randomBytes(55, 777);
+        writeFile(c.b.root / name, edited);
+        c.b.sync();
+        c.a.sync();
+        c.b.sync();
+        c.a.sync();
+        CHECK(same(c.a.image(), c.b.image(), false, "edited copy"));
+        CHECK(readFile(c.a.root / name) == edited);
+        CHECK(readFile(c.a.root / "f.txt") == c.aBytes);
+        CHECK_EQ(copiesIn(c.a.root).size(), size_t(1));  // the same one, no copy of a copy
+        State s = stateOf(c.w.mem);
+        CHECK_EQ(s.files.size(), size_t(3));
+        for (const auto &kv : s.files) CHECK(!kv.second.conflictCopy);
+    }
+    {
+        Conflict c("sync_copy_delete");
+        std::string name = c.copy();
+        fs::remove(c.a.root / name);  // deleted on the device that did not make it, too
+        c.a.sync();
+        c.b.sync();
+        c.a.sync();
+        CHECK(same(c.a.image(), c.b.image(), false, "deleted copy"));
+        CHECK(!fs::exists(c.b.root / name));
+        CHECK(readFile(c.b.root / "f.txt") == c.aBytes);
+        State s = stateOf(c.w.mem);
+        CHECK_EQ(s.files.size(), size_t(2));
+        for (const auto &kv : s.files) CHECK(!kv.second.conflictCopy);
+    }
+}
+
+TEST(sync_editing_the_main_file_while_a_copy_exists_keeps_the_newest_there) {
+    for (int unheld = 0; unheld < 2; ++unheld) {
+        World w(unheld ? "sync_keep_unheld" : "sync_keep");
+        Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+        writeFile(a.root / "f.txt", randomBytes(1, 1000));
+        a.sync();
+        b.sync();
+        const Bytes a1 = randomBytes(10, 1200), b1 = randomBytes(11, 1300), a2 = randomBytes(12, 1400);
+        writeFile(a.root / "f.txt", a1);
+        writeFile(b.root / "f.txt", b1);
+        a.sync();
+        b.sync();  // B's version is the copy
+        if (!unheld) a.sync();  // A holds the copy on its disk, or has not even fetched it
+        writeFile(a.root / "f.txt", a2);
+        a.sync();
+        b.sync();
+        a.sync();
+        CHECK(same(a.image(), b.image(), false, "keep"));
+        CHECK(readFile(a.root / "f.txt") == a2 && readFile(b.root / "f.txt") == a2);
+        auto copies = copiesIn(a.root);
+        CHECK_EQ(copies.size(), size_t(1));
+        if (copies.size() == 1) CHECK(readFile(b.root / copies[0]) == b1);  // an ordinary file now
+        State s = stateOf(w.mem);
+        CHECK_EQ(s.files.size(), size_t(2));
+        for (const auto &kv : s.files) CHECK(!kv.second.conflictCopy);
+        // and it stays that way
+        const size_t batches = journalObjects(w.mem);
+        b.sync();
+        a.sync();
+        CHECK_EQ(journalObjects(w.mem), batches);
+    }
+}
+
+namespace {
+
+// B has pulled nothing of A's second round yet; B also has a local edit that is not published.
+struct StopWorld {
+    World w;
+    FailingStore failing;
+    Node a, b;
+    Bytes userEdit = randomBytes(99, 640);
+    explicit StopWorld(const std::string &name)
+        : w(name), failing(w.mem), a(w.base, "A", w.mem, smallOptions()), b(w.base, "B", failing, smallOptions()) {
+        makeTree(a.root, 21, 40);
+        writeFile(a.root / "mine/keep.txt", randomBytes(5, 300));
+        a.sync();
+        b.sync();
+        changeTree(a.root);
+        a.sync();
+        writeFile(b.root / "mine/keep.txt", userEdit);
+    }
+    // After a stop: a new program starts, everyone syncs, and everything is as it must be.
+    void recover() {
+        b.restart();
+        CHECK(b.dev->sync().ok());
+        CHECK(a.dev->sync().ok());
+        CHECK(b.dev->sync().ok());
+        CHECK(same(a.image(), b.image(), false, "after recovery"));
+        CHECK(readFile(a.root / "mine/keep.txt") == userEdit);  // no user bytes lost
+        CHECK(!leftoverTemp(b.root));
+        CHECK(copiesIn(a.root).empty());
+        // nothing was journaled that the dead run did not intend: B wrote its one edit
+        CHECK_EQ(changesOf(w.mem, b.dev->id()), size_t(1));
+        if (changesOf(w.mem, b.dev->id()) != 1) {
+            JournalReader reader(w.mem);
+            for (const Batch &bt : reader.readAfter(b.dev->id(), 0).value)
+                for (const Change &c : bt.changes) std::printf("   B journaled kind %d %s\n", int(c.kind), c.path.c_str());
+        }
+        checkStateIsFolder(w.mem, b.root, "after recovery");
+    }
+};
+
+}  // namespace
+
+TEST(sync_stopped_at_any_request_of_a_pull_loses_and_repeats_nothing) {
+    int covered = 0;
+    for (int n = 1; n < 2000; ++n) {
+        StopWorld s("sync_stop_request");
+        s.failing.arm(n);
+        auto r = s.b.dev->pull();
+        if (!s.failing.failed) {
+            CHECK(r.ok());
+            CHECK(n > 10);
+            break;
+        }
+        CHECK(!r.ok());
+        ++covered;
+        s.failing.arm(0);
+        s.recover();
+    }
+    std::printf("  a pull stopped at each of %d requests\n", covered);
+    CHECK(covered >= 20);
+}
+
+TEST(sync_stopped_between_a_change_on_disk_and_the_snapshot_loses_and_repeats_nothing) {
+    int covered = 0;
+    for (int k = 1; k < 500; ++k) {
+        StopWorld s("sync_stop_disk");
+        int count = 0;
+        s.b.dev->hooks.afterDiskChange = [&](const std::string &) { return ++count == k; };
+        auto r = s.b.dev->pull();
+        if (count < k) {
+            CHECK(r.ok());
+            break;
+        }
+        CHECK(!r.ok());
+        ++covered;
+        s.recover();
+    }
+    // and just before the last snapshot is saved
+    {
+        StopWorld s("sync_stop_snapshot");
+        s.b.dev->hooks.stopBeforeSnapshot = [] { return true; };
+        CHECK(!s.b.dev->pull().ok());
+        ++covered;
+        s.recover();
+    }
+    std::printf("  a pull stopped after each of %d changes on disk, and before its last snapshot\n", covered);
+    CHECK(covered >= 10);
+}
+
+TEST(sync_stopped_pull_adopts_what_it_did_and_journals_nothing_for_it) {
+    StopWorld s("sync_stop_adopt");
+    int count = 0;
+    // stop after the third file has been renamed into place
+    s.b.dev->hooks.afterDiskChange = [&](const std::string &path) {
+        return fs::is_regular_file(s.b.root / path) && ++count == 3;
+    };
+    CHECK(!s.b.dev->pull().ok());
+    s.b.restart();
+    auto p = s.b.dev->publish();
+    CHECK(p.ok());
+    CHECK(p.value.adopted >= 1);
+    CHECK_EQ(p.value.putsJournaled, uint64_t(1));  // only the user's edit
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(p.value.foldersJournaled, uint64_t(0));
+}
+
+namespace {
+
+struct Chaos {
+    std::mt19937_64 g;
+    uint64_t serial = 0;
+    std::vector<std::string> pool;
+    explicit Chaos(uint64_t seed) : g(seed) {
+        for (int i = 0; i < 10; ++i) pool.push_back("t" + std::to_string(i));
+        for (int d = 0; d < 3; ++d)
+            for (int i = 0; i < 10; ++i) pool.push_back("d" + std::to_string(d) + "/f" + std::to_string(i));
+        for (int d = 2; d < 4; ++d)
+            for (int i = 0; i < 10; ++i) pool.push_back("d" + std::to_string(d) + "/s0/f" + std::to_string(i));
+        for (const char *p : {"d0", "d1", "d2/s0", "d3/s0", "d3"}) pool.push_back(p);  // names that are folders elsewhere
+    }
+    // Makes the folders above `rel`, turning a file in the way into a folder; false if impossible.
+    static bool prepare(const fs::path &root, const std::string &rel) {
+        std::error_code ec;
+        fs::path p = root;
+        std::string cur;
+        size_t at = 0;
+        for (;;) {
+            size_t slash = rel.find('/', at);
+            if (slash == std::string::npos) break;
+            p = root / rel.substr(0, slash);
+            if (fs::is_regular_file(p, ec)) fs::remove(p, ec);
+            if (!fs::exists(p, ec)) fs::create_directory(p, ec);
+            at = slash + 1;
+        }
+        fs::path target = root / rel;
+        if (fs::is_directory(target, ec)) {
+            if (!fs::is_empty(target, ec)) return false;
+            fs::remove(target, ec);
+        }
+        return true;
+    }
+    void step(const fs::path &root) {
+        std::error_code ec;
+        Image im = imageOf(root);
+        std::vector<std::string> files, dirs;
+        for (const auto &kv : im.files) files.push_back(kv.first);
+        for (const auto &d : im.dirs) dirs.push_back(d);
+        auto pick = [&](const std::vector<std::string> &v) { return v[size_t(g() % v.size())]; };
+        switch (g() % 10) {
+        case 0: case 1: case 2: case 3: {  // create or edit
+            std::string p = pick(pool);
+            if (prepare(root, p)) writeFile(root / p, randomBytes(++serial * 7919, size_t(g() % 5 == 0 ? 0 : 1 + g() % 2500)));
+            break;
+        }
+        case 4: case 5:
+            if (!files.empty()) fs::remove(root / pick(files), ec);
+            break;
+        case 6: case 7:
+            if (!files.empty()) {  // rename
+                std::string from = pick(files), to = pick(pool);
+                if (to != from && prepare(root, to)) fs::rename(root / from, root / to, ec);
+            }
+            break;
+        case 8: {  // an empty folder
+            std::string p = "e" + std::to_string(g() % 4) + (g() % 2 ? "/n" + std::to_string(g() % 2) : "");
+            if (prepare(root, p) && !fs::exists(root / p, ec)) fs::create_directory(root / p, ec);
+            break;
+        }
+        default:
+            if (!dirs.empty() && g() % 3 == 0) fs::remove_all(root / pick(dirs), ec);
+            else if (!dirs.empty()) fs::remove(root / pick(dirs), ec);  // only if empty
+        }
+    }
+};
+
+std::string fpHex(const Bytes &b) { return toHex(fingerprint(b.data(), b.size())); }
+
+}  // namespace
+
+TEST(sync_three_devices_converge_over_150_random_rounds) {
+    World w("sync_random");
+    Device::Options o;
+    o.changesPerBatch = 7;
+    o.packTarget = 64 * 1024;
+    std::vector<std::unique_ptr<Node>> nodes;
+    for (const char *name : {"A", "B", "C"}) nodes.emplace_back(new Node(w.base, name, w.mem, o));
+    Chaos chaos(20261127);
+    uint64_t keeps = 0, waitingSeen = 0;
+    std::set<std::pair<std::string, std::string>> published;  // (path, fingerprint of the bytes)
+    auto record = [&](Node &n) {
+        for (const auto &kv : n.image().files)
+            if (kv.first.find(" (changed on ") == std::string::npos) published.insert({kv.first, fpHex(kv.second.bytes)});
+    };
+    auto syncOne = [&](Node &n) {
+        auto p = n.dev->publish();
+        CHECK(p.ok());
+        if (!p.ok()) std::printf("  publish: %s\n", p.status.message.c_str());
+        record(n);  // everything on the disk is in the journal now
+        keeps += p.value.keepsJournaled;
+        auto g = n.dev->pull();
+        CHECK(g.ok());
+        if (!g.ok()) std::printf("  pull: %s\n", g.status.message.c_str());
+        waitingSeen += g.value.waiting;
+        return p.value.batchesWritten + g.value.fetched + g.value.deleted + g.value.adopted + g.value.foldersMade +
+               g.value.foldersRemoved + p.value.adopted;
+    };
+    for (int round = 0; round < 150; ++round) {
+        for (auto &n : nodes)
+            for (uint64_t k = 1 + chaos.g() % 4; k > 0; --k) chaos.step(n->root);
+        for (auto &n : nodes)
+            if (chaos.g() % 3 != 0) syncOne(*n);
+    }
+    int rounds = 0, quiet = 0;
+    while (quiet < 2 && rounds < 6) {
+        uint64_t changed = 0;
+        for (auto &n : nodes) changed += syncOne(*n);
+        ++rounds;
+        quiet = changed ? 0 : quiet + 1;
+    }
+    std::printf("  settled after %d final rounds\n", rounds);
+    CHECK(quiet >= 2);
+    Image first = nodes[0]->image();
+    for (size_t i = 1; i < nodes.size(); ++i) CHECK(same(first, nodes[i]->image(), false, "converged"));
+    DriveState ds;
+    State s = stateOf(w.mem, &ds);
+    CHECK(s.folders == first.dirs);
+    CHECK_EQ(s.files.size(), first.files.size());
+    for (const auto &kv : s.files) {
+        auto f = first.files.find(kv.first);
+        CHECK(f != first.files.end());
+        if (f == first.files.end()) continue;
+        CHECK_EQ(kv.second.size, uint64_t(f->second.bytes.size()));
+        if (!f->second.bytes.empty())
+            CHECK(kv.second.recipe().pieces.size() == 1 && toHex(kv.second.recipe().pieces[0].fp) == fpHex(f->second.bytes));
+    }
+    // every version any device finished publishing is in the folders or in the history of its path
+    size_t missing = 0;
+    for (const auto &pv : published) {
+        auto f = first.files.find(pv.first);
+        if (f != first.files.end() && fpHex(f->second.bytes) == pv.second) continue;
+        bool found = false;
+        for (const HistoryEntry &h : ds.history(pv.first))
+            if (h.kind == Change::Put) {
+                std::string fp = h.recipe.pieces.empty() ? fpHex(Bytes()) : toHex(h.recipe.pieces[0].fp);
+                found = found || fp == pv.second;
+            }
+        if (!found) ++missing;
+    }
+    CHECK_EQ(missing, size_t(0));
+    // The run must have met the cases it is for: a put at a path that has a copy, and a pull that had to wait.
+    CHECK(keeps >= 1);
+    CHECK(waitingSeen >= 1);
+    size_t copies = copiesIn(nodes[0]->root).size();
+    std::printf("  %zu published versions checked, %zu conflict copies at the end, %llu copies kept, %llu waits, %zu batches\n",
+                published.size(), copies, (unsigned long long)keeps, (unsigned long long)waitingSeen, journalObjects(w.mem));
+}
+
+TEST(sync_speed_pull_5000_small_files_from_nothing) {
+    World w("sync_speed");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    for (int i = 0; i < 5000; ++i) {
+        fs::path p = a.root / ("d" + std::to_string(i % 50)) / ("f" + std::to_string(i));
+        fs::create_directories(p.parent_path());
+        std::ofstream o(p, std::ios::binary);
+        o << "file number " << i << " " << (i * 7919 % 1000);
+    }
+    CHECK(a.dev->publish().ok());
+    auto t0 = std::chrono::steady_clock::now();
+    auto r = b.dev->pull();
+    auto t1 = std::chrono::steady_clock::now();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(5000));
+    std::printf("  speed: a device pulled 5000 small files from nothing in %.2f s (%llu requests; Release build only means anything)\n",
+                std::chrono::duration<double>(t1 - t0).count(), (unsigned long long)r.value.storeRequests);
+}

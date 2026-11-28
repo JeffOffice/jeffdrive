@@ -46,7 +46,8 @@ add_executable(drivetests
   tests/filestore_test.cpp
   tests/journal_test.cpp
   tests/drivestate_test.cpp
-  tests/device_test.cpp)
+  tests/device_test.cpp
+  tests/sync_test.cpp)
 target_link_libraries(drivetests PRIVATE driveengine)
 target_compile_definitions(drivetests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")

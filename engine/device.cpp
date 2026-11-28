@@ -577,6 +577,15 @@ Status Device::publishInner(PublishSummary &sum) {
                 if (!deleted.count(f)) afterParents.insert(a);
             }
     }
+    std::unordered_set<std::string> knownDirs(snap_.dirs.begin(), snap_.dirs.end());
+    if (!newLeaves.empty()) {
+        for (const auto &kv : snap_.files)
+            for (const std::string &a : ancestorsOf(kv.first)) knownDirs.insert(a);
+        for (const std::string &f : snap_.folders) {
+            knownDirs.insert(f);
+            for (const std::string &a : ancestorsOf(f)) knownDirs.insert(a);
+        }
+    }
     for (const std::string &f : newLeaves) {
         if (drive.folders.count(f)) {
             // The drive has it. With nothing under it, its record is in the
@@ -589,6 +598,11 @@ Status Device::publishInner(PublishSummary &sum) {
                 continue;
             }
             if (afterParents.count(f)) continue;
+        } else {
+            // The drive does not have it. If this device knew it as part of
+            // the drive, it is what a stopped pull left after removing what
+            // was in it (a pull removes it next time): not a new folder.
+            if (knownDirs.count(f)) continue;
         }
         Change c;
         c.kind = Change::Folder;
