@@ -147,6 +147,7 @@ struct Node {
         fs::create_directories(root);
         restart();
     }
+    void hooksOff() { dev->hooks = Device::TestHooks(); }
     void restart() { dev.reset(new Device(*store, root, state, options)); }  // as if the program were started again
     Result<SyncSummary> sync() {
         auto r = dev->sync();
@@ -1223,4 +1224,184 @@ TEST(sync_a_retired_id_in_the_state_folder_is_never_used_again) {
     CHECK(a.dev->publish().ok());
     CHECK(a.dev->id() != oldId);
     CHECK(a.dev->name() == "A");
+}
+
+// ---- the gap between the last look and the rename
+
+namespace {
+bool someFileHolds(const fs::path &root, const Bytes &bytes) {
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file() && readFile(it->path()) == bytes) return true;
+    return false;
+}
+size_t jdNames(const fs::path &root) {
+    size_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        n += it->path().filename().string().compare(0, 4, ".jd-") == 0;
+    return n;
+}
+// B has "f" at the first version, A has made a second and published it.
+struct GapWorld {
+    World w;
+    Node a, b;
+    Bytes v1 = randomBytes(1, 2000), v2 = randomBytes(2, 3000);
+    explicit GapWorld(const std::string &name, bool bHasIt = true) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
+        writeFile(a.root / "f", v1);
+        a.sync();
+        if (bHasIt) b.sync();
+    }
+};
+}  // namespace
+
+TEST(sync_an_edit_between_the_last_check_and_the_replace_is_not_lost) {
+    GapWorld g("sync_gap_replace");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    int fired = 0;
+    g.b.dev->hooks.afterLastCheck = [&](const std::string &p) {
+        if (p == "f" && fired++ == 0) writeFile(g.b.root / "f", user);
+    };
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(fired, 1);
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    g.b.hooksOff();
+    CHECK(g.b.sync().ok());  // the edit is published, the drive settles it, and nothing is lost
+    CHECK(someFileHolds(g.b.root, user));
+}
+
+TEST(sync_a_file_made_between_the_last_check_and_the_swap_keeps_its_name) {
+    GapWorld g("sync_gap_new", false);  // B has no "f" yet
+    const Bytes user = randomBytes(9, 2500);
+    g.b.dev->hooks.afterLastCheck = [&](const std::string &p) {
+        if (p == "f") writeFile(g.b.root / "f", user);
+    };
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_an_edit_between_the_last_check_and_the_delete_is_not_lost) {
+    GapWorld g("sync_gap_delete");
+    fs::remove(g.a.root / "f");
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    g.b.dev->hooks.afterLastCheck = [&](const std::string &p) {
+        if (p == "f") writeFile(g.b.root / "f", user);
+    };
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK(fs::exists(g.b.root / "f") && readFile(g.b.root / "f") == user);
+    CHECK_EQ(r.value.deleted, uint64_t(0));
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_a_stop_after_moving_a_file_aside_puts_it_back_at_open) {
+    GapWorld g("sync_gap_stop_replace");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    g.b.dev->hooks.afterQuarantine = [](const std::string &) { return true; };
+    CHECK(!g.b.dev->pull().ok());
+    CHECK(!fs::exists(g.b.root / "f"));  // moved aside, as if killed right there
+    CHECK_EQ(jdNames(g.b.root) >= 1, true);
+    g.b.restart();
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(g.b.dev->openReport().quarantineMovedBack, uint64_t(1));
+    CHECK(readFile(g.b.root / "f") == g.v1);
+    CHECK_EQ(p.value.putsJournaled + p.value.deletesJournaled, uint64_t(0));  // not a user change
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK(g.b.sync().ok());
+    CHECK(readFile(g.b.root / "f") == g.v2);
+}
+
+TEST(sync_a_stop_after_the_swap_removes_the_old_file_at_open) {
+    GapWorld g("sync_gap_stop_swap");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    g.b.dev->hooks.afterDiskChange = [](const std::string &p) { return p == "f"; };
+    CHECK(!g.b.dev->pull().ok());
+    CHECK(readFile(g.b.root / "f") == g.v2);
+    g.b.restart();
+    CHECK(g.b.sync().ok());
+    CHECK_EQ(g.b.dev->openReport().quarantineRemoved, uint64_t(1));
+    CHECK_EQ(g.b.dev->openReport().quarantineKeptAside, uint64_t(0));
+    CHECK(readFile(g.b.root / "f") == g.v2);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK(same(g.a.image(), g.b.image(), false, "after the stop"));
+}
+
+TEST(sync_a_stop_after_moving_a_file_aside_for_a_delete_puts_it_back) {
+    GapWorld g("sync_gap_stop_delete");
+    fs::remove(g.a.root / "f");
+    CHECK(g.a.dev->publish().ok());
+    g.b.dev->hooks.afterQuarantine = [](const std::string &) { return true; };
+    CHECK(!g.b.dev->pull().ok());
+    g.b.restart();
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(g.b.dev->openReport().quarantineMovedBack, uint64_t(1));
+    CHECK(readFile(g.b.root / "f") == g.v1);
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    CHECK(g.b.sync().ok());
+    CHECK(!fs::exists(g.b.root / "f"));
+}
+
+TEST(sync_a_moved_aside_file_that_is_not_what_was_synced_is_kept_beside_the_new_one) {
+    World w("sync_gap_keep_aside");
+    Node a(w.base, "A", w.mem);
+    writeFile(a.root / "f", randomBytes(1, 800));
+    CHECK(a.dev->publish().ok());
+    const std::string prefix = toHex(a.dev->id()).substr(0, 8);
+    const Bytes other = randomBytes(5, 900), lonely = randomBytes(6, 700);
+    writeFile(a.root / (".jd-" + prefix + "-7.jdq.f"), other);       // the name f is taken, by something else
+    writeFile(a.root / (".jd-" + prefix + "-9.jdq.g"), lonely);      // g is not there at all
+    a.restart();
+    auto p = a.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(a.dev->openReport().quarantineKeptAside, uint64_t(1));
+    CHECK_EQ(a.dev->openReport().quarantineMovedBack, uint64_t(1));
+    CHECK(readFile(a.root / "f") == randomBytes(1, 800));
+    CHECK(readFile(a.root / "g") == lonely);
+    CHECK(someFileHolds(a.root, other));
+    CHECK_EQ(jdNames(a.root), size_t(0));
+    CHECK_EQ(p.value.putsJournaled, uint64_t(2));  // g and the kept copy are the user's files now
+}
+
+TEST(platform_a_move_that_refuses_to_replace_does_not_replace) {
+    fs::path d = freshDir("platform_noreplace");
+    writeFile(d / "a", Bytes{1});
+    writeFile(d / "b", Bytes{2});
+    MoveResult r = renameNoReplace(d / "a", d / "b");
+    if (r == MoveResult::NotSupported) return;
+    CHECK(r == MoveResult::Exists);
+    CHECK(readFile(d / "b") == Bytes{2} && readFile(d / "a") == Bytes{1});
+    CHECK(renameNoReplace(d / "a", d / "c") == MoveResult::Moved);
+    CHECK(!fs::exists(d / "a") && readFile(d / "c") == Bytes{1});
+    CHECK(renameNoReplace(d / "missing", d / "e") == MoveResult::Failed);
+}
+
+// A keep is a put whose base is a version at another path. A user's file whose NAME looks like a copy is not one.
+TEST(sync_a_file_named_like_a_conflict_copy_is_not_taken_for_a_kept_one) {
+    World w("sync_copy_looking_name");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const std::string name = "report (changed on Monday).txt";
+    writeFile(a.root / name, randomBytes(1, 600));
+    CHECK(a.sync().ok());
+    CHECK(b.sync().ok());
+    writeFile(b.root / name, randomBytes(2, 650));
+    b.dev->hooks.stopBeforeSnapshot = []() { return true; };
+    CHECK(!b.dev->publish().ok());  // the edit is journaled, the snapshot not saved
+    fs::remove(b.root / name);
+    b.restart();
+    CHECK(b.sync().ok());
+    CHECK(a.sync().ok());
+    CHECK(!fs::exists(b.root / name));
+    CHECK(!fs::exists(a.root / name));
 }

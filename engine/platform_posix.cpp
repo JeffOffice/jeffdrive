@@ -1,5 +1,11 @@
 #include "platform.h"
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#ifdef __APPLE__
+#include <stdio.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <atomic>
@@ -82,6 +88,30 @@ FileFacts fileFacts(const std::filesystem::path &path) {
     f.changeNs = int64_t(st.st_ctim.tv_sec) * 1000000000LL + int64_t(st.st_ctim.tv_nsec);
     f.inode = uint64_t(st.st_ino);
     return f;
+}
+
+MoveResult renameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to) {
+#if defined(__linux__)
+    // The kernel call that refuses to replace. A file system that lacks it (or an old
+    // kernel) answers ENOSYS or EINVAL, and the link below does the same job in two steps.
+    if (::syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), 1u /* RENAME_NOREPLACE */) == 0)
+        return MoveResult::Moved;
+    if (errno == EEXIST) return MoveResult::Exists;
+    if (errno != ENOSYS && errno != EINVAL) return MoveResult::Failed;
+#elif defined(__APPLE__)
+    // Written for the macOS port; not built or run on the machines that build this.
+    if (::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0) return MoveResult::Moved;
+    if (errno == EEXIST) return MoveResult::Exists;
+    if (errno != ENOTSUP && errno != EINVAL) return MoveResult::Failed;
+#endif
+    // link() fails if the name is taken; only then is the old name removed. A stop between
+    // the two leaves the file under both names, never under neither.
+    if (::link(from.c_str(), to.c_str()) != 0) return errno == EEXIST ? MoveResult::Exists : MoveResult::Failed;
+    if (::unlink(from.c_str()) != 0) {
+        ::unlink(to.c_str());
+        return MoveResult::Failed;
+    }
+    return MoveResult::Moved;
 }
 
 bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs) {

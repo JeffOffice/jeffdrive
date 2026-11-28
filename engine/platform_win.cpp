@@ -82,6 +82,11 @@ bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs) {
 // Windows has no executable flag.
 bool setExecutable(const std::filesystem::path &, bool) { return true; }
 
+// NOT DONE FOR THIS SYSTEM YET: a move that refuses to replace is MoveFileExW without
+// MOVEFILE_REPLACE_EXISTING, to be written and tried at the Windows port. Until then the
+// engine keeps its older behavior here (one last look, then a plain rename).
+MoveResult renameNoReplace(const std::filesystem::path &, const std::filesystem::path &) { return MoveResult::NotSupported; }
+
 FreeSpace freeSpace(const std::filesystem::path &path) {
     FreeSpace out;
     std::error_code ec;

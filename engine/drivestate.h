@@ -69,6 +69,8 @@ public:
     // sequence, index). Empty if the path was never mentioned.
     std::vector<HistoryEntry> history(const std::string &path) const;
 
+    // The path a version was put at or deleted at, if its batch has been added.
+    bool pathOf(const VersionId &v, std::string &path) const;
     size_t batchCount() const { return batches_.size(); }
     size_t versionCount() const { return vers_.size(); }
     uint64_t maxLamport() const { return maxLamport_; }

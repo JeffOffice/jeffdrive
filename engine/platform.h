@@ -64,6 +64,15 @@ struct FreeSpace {
     uint64_t total = 0;
 };
 FreeSpace freeSpace(const std::filesystem::path &path);
+// Moves `from` to `to` only if nothing is at `to`: the check and the move are
+// one step of the system, so a file made at `to` a moment ago is never replaced.
+//   Moved:        done.
+//   Exists:       something is at `to`; nothing was changed.
+//   Failed:       any other failure; nothing was changed.
+//   NotSupported: this system cannot do it (the Windows build, until its port
+//                 has the call): the caller keeps its old, wider-gap behavior.
+enum class MoveResult { Moved, Exists, Failed, NotSupported };
+MoveResult renameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to);
 // Sets a file's modification time (ms since 1970 UTC) and, where the system
 // has such a flag, its executable flag. Both return false if they could not.
 bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs);

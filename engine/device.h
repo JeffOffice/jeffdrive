@@ -58,6 +58,7 @@ struct PullSummary {
     };
     std::vector<Failure> failures;  // each failed file with why (the first 100 only)
     uint64_t rechecked = 0;  // files read again only to compare with the record, before replacing or deleting them
+    uint64_t keptAside = 0;  // a file changed in the instant before it would have been replaced, found under another name than its own: kept, under a visible name
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
@@ -72,6 +73,13 @@ struct VerifySummary {
     uint64_t unrepaired = 0;      // files with a piece that has no good copy and that this computer cannot supply (edited, or gone)
     uint64_t packsRead = 0;
     uint64_t storeRequests = 0;
+};
+
+// What open() found of a pull that was stopped while a file was moved aside.
+struct OpenReport {
+    uint64_t quarantineMovedBack = 0;   // the name was free: the file is back where it was
+    uint64_t quarantineRemoved = 0;     // the name was taken and the file is what was last synced
+    uint64_t quarantineKeptAside = 0;   // the name was taken and the file is not: kept under a visible name
 };
 
 struct SyncSummary {
@@ -100,6 +108,11 @@ public:
         // pull(): the disk has just changed (renamed into place, deleted, a folder made or
         // removed) and the snapshot does not know yet. true: stop here, as if killed.
         std::function<bool(const std::string &path)> afterDiskChange;
+        // pull(): a file has just been looked at for the last time before it is moved aside to
+        // be replaced or deleted (or, for a path with no file, before the new one takes the name).
+        std::function<void(const std::string &path)> afterLastCheck;
+        // pull(): the file is moved aside and not looked at again yet. true: stop here, as if killed.
+        std::function<bool(const std::string &path)> afterQuarantine;
         // pull(): a group of files is restored to temporary names, not yet made durable.
         // true: stop here, as if killed.
         std::function<bool()> stopAfterGroupRestored;
@@ -147,6 +160,7 @@ public:
     // lot, so it is for a "check the drive" command and the simulation.
     Result<VerifySummary> verify();
 
+    const OpenReport &openReport() const { return openReport_; }
     const DeviceId &id() const { return id_; }
     const std::string &name() const { return name_; }
     TestHooks hooks;
@@ -227,6 +241,7 @@ private:
     State state_cache_;
     bool stateStale_ = true;
     uint64_t tmpCounter_ = 0;
+    OpenReport openReport_;
 };
 
 }  // namespace jd

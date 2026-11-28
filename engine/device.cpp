@@ -64,6 +64,40 @@ bool pullTempName(const std::string &name, const std::string &idPrefix) {
     return i == name.size() || name.compare(i, 7, ".jdpart") == 0;
 }
 
+// A file a pull moves aside before replacing or deleting it: ".jd-", this
+// device's id prefix, "-", a number, ".jdq.", and the file's own name, so that
+// open() can find where it belongs after a stop. Never deleted without a check:
+// it may be the only copy of what the user changed.
+std::string quarantineName(const std::string &idPrefix, uint64_t n, const std::string &leaf) {
+    return ".jd-" + idPrefix + "-" + std::to_string(n) + ".jdq." + leaf;
+}
+bool quarantineLeaf(const std::string &name, const std::string &idPrefix, std::string &leaf) {
+    if (name.size() < 14 || name.compare(0, 4, ".jd-") != 0 || name[12] != '-' || name.compare(4, 8, idPrefix) != 0) return false;
+    size_t i = 13;
+    while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+    if (i == 13 || name.compare(i, 5, ".jdq.") != 0 || name.size() == i + 5) return false;
+    leaf = name.substr(i + 5);
+    return true;
+}
+
+// Moves a file to a visible name beside `dest` ("name (kept copy 1).ext"); the
+// user's next publish takes it as a new file. False if that was not possible.
+bool keepBeside(const fs::path &file, const fs::path &dest) {
+    const std::string stem = dest.stem().u8string(), ext = dest.extension().u8string();
+    for (int n = 1; n < 1000; ++n) {
+        const fs::path target = dest.parent_path() / fs::u8path(stem + " (kept copy " + std::to_string(n) + ")" + ext);
+        MoveResult m = renameNoReplace(file, target);
+        if (m == MoveResult::NotSupported && fileFacts(target).kind == FileFacts::Missing) {
+            std::error_code ec;
+            fs::rename(file, target, ec);
+            m = ec ? MoveResult::Failed : MoveResult::Moved;
+        }
+        if (m == MoveResult::Moved) return true;
+        if (m != MoveResult::Exists && m != MoveResult::NotSupported) return false;
+    }
+    return false;
+}
+
 bool sameRecipe(const Recipe &a, const Recipe &b) {
     if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
     for (size_t i = 0; i < a.pieces.size(); ++i)
@@ -419,7 +453,7 @@ Status Device::open() {
     damaged_.clear();
     JournalReader reader(*store_);
     uint64_t nextSequence = 0;  // 0: right after the snapshot
-    std::set<std::string> keeps;  // copies kept by batches folded here: the disk may not hold them
+    std::vector<std::pair<std::string, VersionId>> keepCandidates;  // puts folded here that name a base
     for (;;) {
         std::string damagedKey;
         auto got = reader.readAfter(id_, snap_.lastSequence, 256, &damagedKey);
@@ -427,9 +461,7 @@ Status Device::open() {
             fold(snap_, b);
             dirty_ = true;
             for (const Change &c : b.changes)
-                if (c.kind == Change::Put && !c.base.none() && c.base.device != id_ &&
-                    c.path.find(" (changed on ") != std::string::npos)
-                    keeps.insert(c.path);
+                if (c.kind == Change::Put && !c.base.none()) keepCandidates.push_back({c.path, c.base});
         }
         if (!got.ok()) {
             if (damagedKey.empty()) return got.status;
@@ -443,32 +475,65 @@ Status Device::open() {
         if (got.value.empty()) break;
     }
     if (nextSequence == 0) nextSequence = snap_.lastSequence + 1;
-    // A keep of a copy this device had not fetched is journaled before the snapshot
-    // is saved, and the normal path drops it from the snapshot again. After a stop
-    // between the two, the snapshot would claim a copy that is not on the disk, pull
-    // would skip it, and the next publish would journal its delete. Drop such entries.
-    for (const std::string &path : keeps) {
-        auto it = snap_.files.find(path);
-        if (it != snap_.files.end() && it->second.version.device == id_ &&
-            fileFacts(folder_ / fs::u8path(path)).kind == FileFacts::Missing)
-            snap_.files.erase(it);
-    }
     writer_.reset(new JournalWriter(*store_, id_, name_, nextSequence, snap_.lamport));
-    // Temporary files of a pull that was stopped.
+    // Temporary files of a pull that was stopped, and files it had moved aside.
     {
-        std::vector<fs::path> leftovers;
+        std::vector<fs::path> leftovers, aside;
         std::error_code lec;
         const std::string prefix = toHex(id_).substr(0, 8);
-        for (fs::recursive_directory_iterator it(folder_, lec), end; !lec && it != end; it.increment(lec))
-            if (pullTempName(it->path().filename().u8string(), prefix) && fileFacts(it->path()).kind == FileFacts::File)
-                leftovers.push_back(it->path());
+        std::string leaf;
+        for (fs::recursive_directory_iterator it(folder_, lec), end; !lec && it != end; it.increment(lec)) {
+            const std::string name = it->path().filename().u8string();
+            if (pullTempName(name, prefix) && fileFacts(it->path()).kind == FileFacts::File) leftovers.push_back(it->path());
+            else if (quarantineLeaf(name, prefix, leaf) && fileFacts(it->path()).kind == FileFacts::File) aside.push_back(it->path());
+        }
         for (const fs::path &l : leftovers) fs::remove(l, lec);
+        openReport_ = OpenReport();
+        for (const fs::path &q : aside) {
+            std::string qleaf;
+            quarantineLeaf(q.filename().u8string(), prefix, qleaf);
+            const fs::path dest = q.parent_path() / fs::u8path(qleaf);
+            const FileFacts df = fileFacts(dest);
+            if (df.kind == FileFacts::Unknown) continue;  // cannot tell; leave it for the next open
+            if (df.kind == FileFacts::Missing) {
+                // The pull stopped between moving it aside and putting the new one there: put it back.
+                MoveResult m = renameNoReplace(q, dest);
+                if (m == MoveResult::NotSupported) {
+                    fs::rename(q, dest, lec);
+                    m = lec ? MoveResult::Failed : MoveResult::Moved;
+                }
+                if (m == MoveResult::Moved) { ++openReport_.quarantineMovedBack; continue; }
+                if (m != MoveResult::Exists) continue;
+            }
+            // The name is taken. If this is exactly what was last synced, the bucket has it. If not, it may
+            // be the only copy of the user's change, and it stays, under a name that shows.
+            auto known = snap_.files.find(fs::relative(dest, folder_).generic_u8string());
+            if (known != snap_.files.end() && unchangedOnDisk(q, fileFacts(q), known->second)) {
+                fs::remove(q, lec);
+                ++openReport_.quarantineRemoved;
+            } else if (keepBeside(q, dest)) {
+                ++openReport_.quarantineKeptAside;
+            }
+        }
     }
     // The whole drive is read again here (see refresh()).
     drive_.reset(new DriveState);
     readSeq_.clear();
     stateStale_ = true;
     if (Status st = refresh(); !st.ok()) return st;
+    // A keep of a copy this device had not fetched is journaled before the snapshot
+    // is saved, and the normal path drops it from the snapshot again. After a stop
+    // between the two, the snapshot would claim a copy that is not on the disk, pull
+    // would skip it, and the next publish would journal its delete. Drop such entries.
+    // A keep is a put whose base is a version at another path (its own copy's original).
+    for (const auto &kc : keepCandidates) {
+        std::string basePath;
+        if (!drive_->pathOf(kc.second, basePath) || basePath == kc.first) continue;
+        auto it = snap_.files.find(kc.first);
+        if (it != snap_.files.end() && it->second.version.device == id_ &&
+            fileFacts(folder_ / fs::u8path(kc.first)).kind == FileFacts::Missing)
+            snap_.files.erase(it);
+    }
     if (auto own = damaged_.find(id_); own != damaged_.end()) {
         if (Status st = retireIdentity(own->second); !st.ok()) return st;
         return open();  // as the new id: nothing of its own to be damaged
@@ -1050,6 +1115,31 @@ Status Device::pullInner(PullSummary &sum) {
         return st;
     };
     const Status kStopped = io("stopped during a pull (test)");
+    // Where a file goes while it is moved aside (empty: the name is too long for that).
+    auto asideName = [&](const fs::path &dest) {
+        const std::string leaf = dest.filename().u8string();
+        if (leaf.size() > 200) return fs::path();
+        return dest.parent_path() / fs::u8path(quarantineName(toHex(id_).substr(0, 8), ++tmpCounter_, leaf));
+    };
+    // The moved-aside file `q` goes back to `dest`. If something took the name in the meantime,
+    // it is kept under a visible name beside it: it may be the only copy of the user's change.
+    auto putBack = [&](const fs::path &q, const fs::path &dest) {
+        MoveResult m = renameNoReplace(q, dest);
+        if (m == MoveResult::Exists && keepBeside(q, dest)) ++sum.keptAside;
+    };
+    // Is the file moved to `q` still what the check before the move saw (`before`) and what the
+    // snapshot says? The move changes its change time, so that is not compared; size, time, identity,
+    // and flag are. If the check before could not trust the file (it was read to compare), it is read again.
+    auto stillTheSame = [&](const fs::path &q, const FileFacts &before, const Entry &e) {
+        const FileFacts now = fileFacts(q);
+        if (now.kind != FileFacts::File || now.size != before.size || now.mtimeMs != before.mtimeMs ||
+            now.inode != before.inode || (hasExecutableFlag() && now.executable != before.executable))
+            return false;
+        if (trusted(e, before)) return true;
+        ++sum.rechecked;
+        Result<Recipe> cut = cutRecipe(q);
+        return cut.ok() && sameRecipe(cut.value, e.recipe);
+    };
 
     // Folders of the drive that have nothing under them: their record is explicit.
     std::unordered_set<std::string> parents;
@@ -1083,7 +1173,23 @@ Status Device::pullInner(PullSummary &sum) {
         }
         for (const std::string &a : ancestorsOf(path)) snap_.dirs.insert(a);
         std::error_code ec;
-        if (!fs::remove(diskPath(path), ec) || ec) {
+        if (hooks.afterLastCheck) hooks.afterLastCheck(path);
+        // Moved aside first, then looked at again, so an edit in the instant since the last look is seen.
+        const fs::path dest = diskPath(path), q = asideName(dest);
+        const MoveResult mv = q.empty() ? MoveResult::NotSupported : renameNoReplace(dest, q);
+        if (mv == MoveResult::Moved) {
+            if (hooks.afterQuarantine && hooks.afterQuarantine(path)) return finish(kStopped, true);
+            if (!stillTheSame(q, f, it->second)) {
+                putBack(q, dest);
+                waiting.insert(path);
+                continue;
+            }
+            if (!fs::remove(q, ec) || ec) {
+                putBack(q, dest);
+                waiting.insert(path);
+                continue;
+            }
+        } else if (mv != MoveResult::NotSupported || !fs::remove(dest, ec) || ec) {
             waiting.insert(path);
             continue;
         }
@@ -1244,10 +1350,8 @@ Status Device::pullInner(PullSummary &sum) {
             const std::string &path = w.path;
             const FileEntry &fe = *w.fe;
             if (hooks.beforeRename) hooks.beforeRename(path);
-            // Look again: the user may have changed it while the pieces came in.
-            // (A change in the instant between this look and the rename is not
-            // caught; the rename itself cannot refuse to replace a file that
-            // appeared. It is the one gap, and it is as small as the system allows.)
+            // Look again: the user may have changed it while the pieces came in. A change in the
+            // instant after this look is caught below, when the file is moved aside and looked at once more.
             auto h = snap_.files.find(path);
             const FileFacts f = fileFacts(w.dest);
             const bool safe = h == snap_.files.end() ? f.kind == FileFacts::Missing
@@ -1257,11 +1361,60 @@ Status Device::pullInner(PullSummary &sum) {
                 fs::remove(w.tmp, ec);
                 continue;
             }
-            fs::rename(w.tmp, w.dest, ec);
-            if (ec) {
-                fs::remove(w.tmp, ec);
-                waiting.insert(path);
-                continue;
+            if (hooks.afterLastCheck) hooks.afterLastCheck(path);
+            // The name is never given away by a plain rename: a file there is first moved aside
+            // and looked at again, and the new file takes the name only if it is free.
+            fs::path q;
+            if (h == snap_.files.end()) {
+                MoveResult in = renameNoReplace(w.tmp, w.dest);
+                if (in == MoveResult::NotSupported) {
+                    fs::rename(w.tmp, w.dest, ec);
+                    in = ec ? MoveResult::Failed : MoveResult::Moved;
+                }
+                if (in != MoveResult::Moved) {  // a file appeared in the instant since the look
+                    fs::remove(w.tmp, ec);
+                    waiting.insert(path);
+                    continue;
+                }
+            } else {
+                q = asideName(w.dest);
+                const MoveResult mv = q.empty() ? MoveResult::NotSupported : renameNoReplace(w.dest, q);
+                if (mv == MoveResult::Exists || mv == MoveResult::Failed) {
+                    fs::remove(w.tmp, ec);
+                    waiting.insert(path);
+                    continue;
+                }
+                if (mv == MoveResult::NotSupported) {  // no such call here: one last look was all there was
+                    q.clear();
+                    fs::rename(w.tmp, w.dest, ec);
+                    if (ec) {
+                        fs::remove(w.tmp, ec);
+                        waiting.insert(path);
+                        continue;
+                    }
+                } else {
+                    if (hooks.afterQuarantine && hooks.afterQuarantine(path)) {
+                        groupStatus = kStopped;
+                        groupKilled = true;
+                        return true;
+                    }
+                    if (!stillTheSame(q, f, h->second)) {
+                        fs::remove(w.tmp, ec);
+                        putBack(q, w.dest);
+                        waiting.insert(path);
+                        continue;
+                    }
+                    const MoveResult in = renameNoReplace(w.tmp, w.dest);
+                    if (in != MoveResult::Moved) {
+                        // A file took the name in the instant between: it stays. What was moved aside is
+                        // what was last synced, which the bucket has, so it can go.
+                        fs::remove(w.tmp, ec);
+                        if (in == MoveResult::Exists) fs::remove(q, ec);
+                        else putBack(q, w.dest);
+                        waiting.insert(path);
+                        continue;
+                    }
+                }
             }
             parentsToSync.insert(w.dest.parent_path());
             if (stopped(path)) {
@@ -1269,6 +1422,7 @@ Status Device::pullInner(PullSummary &sum) {
                 groupKilled = true;
                 return true;
             }
+            if (!q.empty()) fs::remove(q, ec);
             const FileFacts now = fileFacts(w.dest);
             Entry e;
             e.mtimeMs = now.mtimeMs;

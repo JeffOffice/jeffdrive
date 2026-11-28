@@ -452,6 +452,13 @@ State DriveState::stateAsOf(int64_t timeMs) const {
     return t.state();
 }
 
+bool DriveState::pathOf(const VersionId &v, std::string &path) const {
+    auto it = byId_.find(v);
+    if (it == byId_.end()) return false;
+    path = paths_[vers_[it->second].path].path;
+    return true;
+}
+
 std::vector<HistoryEntry> DriveState::history(const std::string &path) const {
     std::vector<HistoryEntry> out;
     auto it = pathIndex_.find(path);
