@@ -361,6 +361,8 @@ struct Sim {
     TruthStore truth;
     std::shared_ptr<const OwnedCrypto> crypto;  // null on a plain drive
     bool encrypted = false;
+    bool usePoll = false;  // the seed decides: some steps ask poll() first, and pull only if it says there is news
+    uint64_t nPoll = 0, nPollNew = 0;
     const DriveCrypto *cr() const { return crypto ? crypto->crypto() : nullptr; }
     std::vector<std::unique_ptr<Dev>> devs;
     std::vector<std::string> poolDirs, leaves, folderNames;
@@ -484,6 +486,7 @@ struct Sim {
             z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
             z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
             z ^= z >> 31;
+            usePoll = opt.seed % 2 == 0;
             encrypted = opt.crypt == Options::Crypt::Encrypted || (opt.crypt == Options::Crypt::Auto && (z & 1));
             if (encrypted) {
                 DriveKey k;
@@ -928,9 +931,31 @@ struct Sim {
         };
         auto doPull = [&]() {
             Result<PullSummary> g;
+            bool pollFailed = false, pull = true;
             {
                 InDevice scope(*this, d);
-                g = d.dev->pull();
+                if (usePoll && rnd(2) == 0) {
+                    const bool find = rnd(3) == 0;
+                    auto p = d.dev->poll(find);
+                    ++nPoll;
+                    if (!p.ok()) { pollFailed = true; g.status = p.status; }
+                    else if (!p.value.somethingNew) {
+                        pull = false;
+                        // A poll that says "nothing new" must be right: no computer it knows has a batch it has not read.
+                        // (A damaged batch, or a computer the poll did not look for, is not a miss.)
+                        if (p.value.damagedJournalKeys.empty()) {
+                            JournalReader reader(truth, cr());
+                            auto all = reader.devices();
+                            for (const DeviceId &other : all.value) {
+                                uint64_t seq;
+                                if (other == d.dev->id() || !d.dev->knownSequence(other, seq)) continue;
+                                if (!reader.readAfter(other, seq, 1).value.empty())
+                                    fail("poll-missed", "", d.name + " was told there was nothing new, but " + toHex(other).substr(0, 8) + " has a batch after " + std::to_string(seq), 1u << d.idx);
+                            }
+                        }
+                    } else ++nPollNew;
+                }
+                if (!pollFailed && pull) g = d.dev->pull();
             }
             syncId(d);
             if (g.ok()) {
@@ -1753,7 +1778,7 @@ RunResult run(const Options &options) {
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nSecrecy
-        << " secrecy checks, hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
+        << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
     gDet.active = false;

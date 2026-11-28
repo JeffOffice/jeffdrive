@@ -186,6 +186,13 @@ public:
     // lot, so it is for a "check the drive" command and the simulation.
     Result<VerifySummary> verify();
 
+    // The last batch of `device` this computer has read; false if it does not know the computer.
+    bool knownSequence(const DeviceId &device, uint64_t &sequence) const {
+        auto it = readSeq_.find(device);
+        if (it == readSeq_.end()) return false;
+        sequence = it->second;
+        return true;
+    }
     const OpenReport &openReport() const { return openReport_; }
     const DeviceId &id() const { return id_; }
     const std::string &name() const { return name_; }
