@@ -158,7 +158,7 @@ Status openPiece(const DriveCrypto *crypto, const uint8_t *data, size_t stored, 
         return Status::good();
     }
     if (stored <= kSealOverhead || stored > kMaxPiece + kSealOverhead) return corrupt("piece length out of range");
-    Opened o = open(*crypto->ring, Purpose::Pieces, Bytes(data, data + stored), fpAssociated(fp));
+    Opened o = open(*crypto->ring, Purpose::Pieces, data, stored, fpAssociated(fp));
     if (!o.ok()) return openFailure(o.error, "piece does not open");
     if (o.data.empty() || o.data.size() > kMaxPiece) return corrupt("piece length out of range");
     if (keyedFingerprint(*crypto->key, o.data.data(), o.data.size()) != fp)

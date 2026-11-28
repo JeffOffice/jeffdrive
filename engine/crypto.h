@@ -82,6 +82,8 @@ struct Opened {
     bool ok() const { return error == OpenError::None; }
 };
 Opened open(const Keyring &ring, Purpose purpose, const Bytes &sealed, const Bytes &associated);
+// The same for bytes that lie elsewhere (a piece inside a pack): nothing is copied first.
+Opened open(const Keyring &ring, Purpose purpose, const uint8_t *sealed, size_t size, const Bytes &associated);
 
 namespace testing {
 // For known-answer tests only: seal with a chosen nonce.

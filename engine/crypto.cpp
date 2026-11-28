@@ -130,9 +130,13 @@ Bytes sealWithNonce(const DriveKey &k, Purpose purpose, const Bytes &plain, cons
 }  // namespace testing
 
 Opened open(const Keyring &ring, Purpose purpose, const Bytes &sealed, const Bytes &associated) {
+    return open(ring, purpose, sealed.data(), sealed.size(), associated);
+}
+
+Opened open(const Keyring &ring, Purpose purpose, const uint8_t *sealed, size_t size, const Bytes &associated) {
     ensureSodium();
     Opened r;
-    if (sealed.size() < kSealOverhead || std::memcmp(sealed.data(), kMagic, 4) != 0) {
+    if (size < kSealOverhead || std::memcmp(sealed, kMagic, 4) != 0) {
         r.error = OpenError::NotSealed;
         return r;
     }
@@ -145,9 +149,9 @@ Opened open(const Keyring &ring, Purpose purpose, const Bytes &sealed, const Byt
     }
     SecretKey sk = subkey(*k, purpose);
     Bytes ad = associatedData(ring.driveId(), number, purpose, associated);
-    const uint8_t *nonce = sealed.data() + 8;
-    const uint8_t *c = sealed.data() + 8 + kNonceBytes;
-    size_t clen = sealed.size() - 8 - kNonceBytes;
+    const uint8_t *nonce = sealed + 8;
+    const uint8_t *c = sealed + 8 + kNonceBytes;
+    size_t clen = size - 8 - kNonceBytes;
     r.data.resize(clen - crypto_aead_xchacha20poly1305_ietf_ABYTES);
     unsigned long long mlen = 0;
     if (crypto_aead_xchacha20poly1305_ietf_decrypt(r.data.data(), &mlen, nullptr, c, clen, ad.data(), ad.size(),
