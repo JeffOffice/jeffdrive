@@ -4,12 +4,19 @@
 # the container and its data at the end, even when something fails.
 #
 # Usage: tools/bucket-test.sh <garage|minio> [drivebucket options]
+#        tools/bucket-test.sh hosted <env file>
 #   Options go to drivebucket (--speed, --limit-check: see tests/drivebucket.cpp); with --speed the
 #   server's in-memory disk is 12 GB instead of 3, and the data and the server stay in memory.
 #   garage  dxflrs/garage (the Garage project's own image), container jd-test-garage
 #   minio   container jd-test-minio from the image named in JD_MINIO_IMAGE. MinIO's
 #           community edition no longer publishes images (docs/services.md says why), so there
 #           is no default, and this branch has not been run yet.
+#   hosted  no docker: a bucket on a hosted service. The env file (never printed, read only inside a
+#           subshell) has JD_ACCESS_KEY_ID, JD_SECRET_ACCESS_KEY, JD_ENDPOINT, JD_BUCKET, and optionally
+#           JD_REGION (default auto) and JD_PATH_STYLE=0. The conformance run and then --test go under one
+#           fresh prefix, jeffdrive-test-<UTC time>-<16 hex>/, which is removed at the end even when
+#           something failed (--clean also aborts unfinished part uploads). Output has any 32-hex
+#           account id masked. Moves under 300 MB; never --speed against a hosted service without leave.
 # The server listens on 127.0.0.1 only, on an unusual port. The access key and
 # secret are made fresh for each run, passed to the container through the
 # environment, and never written into the repository or printed. Exit code 0:
@@ -22,12 +29,13 @@ for a in "$@"; do [ "$a" = --speed ] && disk=12g; done
 case "$svc" in
     garage) name=jd-test-garage; port=29190 ;;
     minio)  name=jd-test-minio;  port=29191 ;;
-    *) echo "usage: tools/bucket-test.sh <garage|minio>"; exit 2 ;;
+    hosted) name=""; port="" ;;
+    *) echo "usage: tools/bucket-test.sh <garage|minio|hosted <env file>>"; exit 2 ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/jd-bucket-XXXXXX") || exit 2
 chmod 700 "$work"
 cleanup() {
-    docker rm -f -v "$name" >/dev/null 2>&1
+    [ -n "$name" ] && docker rm -f -v "$name" >/dev/null 2>&1
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -45,6 +53,40 @@ if ! cmake -S "$root" -B "$bin" -G Ninja -DCMAKE_BUILD_TYPE=Release $launcher >"
     tail -n 20 "$work/build.log"
     echo "bucket-test: BUILD FAILED"
     exit 1
+fi
+
+# 1b. a hosted service: the same program, a fresh prefix, no docker
+if [ "$svc" = hosted ]; then
+    envfile=$1
+    if [ $# -ne 1 ] || [ ! -r "$envfile" ]; then echo "usage: tools/bucket-test.sh hosted <env file>"; exit 2; fi
+    prefix="jeffdrive-test-$(date -u +%Y%m%dT%H%M%SZ)-$(hex 8)"
+    mkdir -p "$work/tmp"
+    start=$(date +%s)
+    mask() { sed -u -E 's/[0-9a-f]{32}/<account>/g'; }
+    {
+        (
+            set -a; . "$envfile"; set +a
+            export JD_S3_ENDPOINT=$JD_ENDPOINT JD_S3_REGION=${JD_REGION:-auto} JD_S3_BUCKET=$JD_BUCKET \
+                   JD_S3_ACCESS_KEY=$JD_ACCESS_KEY_ID JD_S3_SECRET_KEY=$JD_SECRET_ACCESS_KEY JD_S3_TMP="$work/tmp" \
+                   JD_S3_PREFIX=$prefix JD_S3_PATH_STYLE=${JD_PATH_STYLE:-1}
+            echo "bucket-test: hosted prefix $prefix/"
+            $cap timeout -k 10 5400 "$bin/drivebucket"
+            code=$?
+            if [ $code -eq 0 ]; then
+                if [ "$JD_S3_PATH_STYLE" = 0 ]; then vh=--virtual-host; else vh=; fi
+                $cap timeout -k 10 180 "$bin/drivebucket" --test "$JD_S3_ENDPOINT" "$JD_S3_REGION" "$JD_S3_BUCKET" $vh
+                code=$?
+                echo "bucket-test: drivebucket --test exit $code"
+            fi
+            "$bin/drivebucket" --clean; cl=$?
+            [ $cl -eq 0 ] || code=1
+            echo "bucket-test: hosted exit $code"
+            echo $code >"$work/code"
+        ) 2>&1
+    } | mask
+    code=$(cat "$work/code" 2>/dev/null); [ -n "$code" ] || code=1
+    echo "bucket-test: hosted exit $code in $(( $(date +%s) - start )) s, load $(cut -d' ' -f1-3 /proc/loadavg)"
+    exit $code
 fi
 
 # 2. the server

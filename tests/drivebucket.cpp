@@ -12,10 +12,14 @@
 // is ever printed or kept): JD_S3_ENDPOINT, JD_S3_REGION, JD_S3_BUCKET,
 // JD_S3_ACCESS_KEY, JD_S3_SECRET_KEY, JD_S3_TMP (a scratch folder), and
 // optionally JD_S3_PATH_STYLE=0 for bucket-name addressing and JD_S3_INSECURE=1.
-// Everything is written under one random key prefix and removed at the end.
+// Everything is written under one random key prefix and removed at the end. JD_S3_PREFIX names that
+// prefix (tools/bucket-test.sh hosted does, so a failed run is cleaned by name); drivebucket --clean
+// removes everything under it, unfinished part uploads included, and drivebucket --count only counts a bucket.
 // Exit code 0: every check passed.
 #include <sodium/randombytes.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -155,8 +159,19 @@ void bigList(S3Store &s, size_t n) {
         std::snprintf(k, sizeof k, "many/%02zu/key-%06zu", i % 37, i);
         keys.push_back(k);
     }
-    for (const auto &k : keys)
-        if (!s.put(k, bytesOf("x")).ok()) { check(false, "put of a listed key"); return; }
+    // eight threads, as a device's workers would (a service far away answers each request slowly)
+    auto each = [&s](const std::vector<std::string> &ks, bool put) {
+        std::atomic<size_t> next{0}, bad{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 8; ++t)
+            th.emplace_back([&] {
+                for (size_t i; (i = next++) < ks.size();)
+                    if (!(put ? s.put(ks[i], bytesOf("x")) : s.remove(ks[i])).ok()) ++bad;
+            });
+        for (auto &x : th) x.join();
+        return bad.load();
+    };
+    if (each(keys, true) != 0) { check(false, "put of a listed key"); return; }
     double putSecs = secondsSince(t0);
     std::sort(keys.begin(), keys.end());
     t0 = Clock::now();
@@ -172,10 +187,9 @@ void bigList(S3Store &s, size_t n) {
     for (const auto &k : sub.value) CHECK(k.compare(0, 8, "many/05/") == 0);
     auto exact = s.list("many/", "", 1000);
     CHECK(exact.ok() && exact.value.size() == 1000);  // exactly one full page
-    std::printf("  %zu puts in %.1f s, one list of all of them in %.2f s (%llu requests so far)\n", n, putSecs, listSecs,
+    std::printf("  %zu puts (8 threads) in %.1f s, one list of all of them in %.2f s (%llu requests so far)\n", n, putSecs, listSecs,
                 (unsigned long long)s.requestsSent());
-    t0 = Clock::now();
-    for (const auto &k : keys) s.remove(k);
+    each(keys, false);
     CHECK(s.list("many/", "", 10).value.empty());
 }
 
@@ -246,7 +260,7 @@ void errors(const Config &c) {
     CHECK(wrong->list("", "", 5).status.code == Status::AccessRefused);
     CHECK(st.message.find(c.secret) == std::string::npos && st.message.find(c.access) == std::string::npos);
     Config missing = c;
-    missing.bucket = "jd-no-such-bucket-" + c.runPrefix.substr(0, 8);
+    missing.bucket = "jd-no-such-bucket-" + c.runPrefix.substr(c.runPrefix.size() - 8);
     auto nb = openStore(missing, "");
     Status ns = nb->put("x", bytesOf("x"));
     CHECK(!ns.ok());
@@ -563,6 +577,108 @@ void testBucketAndParts(const Config &c, S3Store &s) {
     CHECK(s.presignGet("link-obj", 0).status.code == Status::BadArgument);
 }
 
+// drivebucket --mistakes: six wrong set-ups made from the right one (nothing printed but the service's status
+// and error code, and the sentence the person would read), to see which sentence a real service gets.
+int runMistakes(const Config &good) {
+    struct M { const char *name; Config c; bool skip; };
+    std::vector<M> list;
+    auto flip = [](std::string v) { if (!v.empty()) v[0] = v[0] == 'a' ? 'b' : 'a'; return v; };
+    {
+        Config c = good; c.secret = flip(good.secret); list.push_back({"wrong secret key", c, false});
+    }
+    {
+        Config c = good; c.access = flip(good.access); list.push_back({"wrong access key id", c, false});
+    }
+    {
+        Config c = good; c.bucket = "jd-no-such-bucket-" + hexOf(reinterpret_cast<const uint8_t *>("jdmistake"), 4); list.push_back({"bucket that does not exist", c, false});
+    }
+    {
+        Config c = good; c.region = good.region == "eu-west-1" ? "ap-south-1" : "eu-west-1"; list.push_back({"wrong region", c, false});
+    }
+    {
+        Config c = good;
+        bool found = false;
+        for (size_t i = 0; i + 32 <= c.endpoint.size() && !found; ++i) {
+            size_t n = 0;
+            while (n < 32 && std::isxdigit(static_cast<unsigned char>(c.endpoint[i + n]))) ++n;
+            if (n == 32) {
+                found = true;
+                for (size_t k = 0; k < 32; ++k) c.endpoint[i + k] = "0123456789abcdef"[(k * 7 + 3) % 16];
+            }
+        }
+        list.push_back({"another account's endpoint", c, !found});
+    }
+    {
+        Config c = good;
+        const bool https = c.endpoint.compare(0, 8, "https://") == 0;
+        if (https) c.endpoint = "http://" + c.endpoint.substr(8);
+        list.push_back({"http:// instead of https://", c, !https});
+        Config d = c;
+        d.insecure = true;  // the person turned plain connections on
+        list.push_back({"http:// instead of https://, plain connections allowed", d, !https});
+    }
+    for (M &m : list) {
+        if (m.skip) { std::printf("mistake: %s: not made (the endpoint has no account id, or is not https)\n", m.name); continue; }
+        S3Settings st;
+        st.endpoint = m.c.endpoint; st.region = m.c.region; st.bucket = m.c.bucket; st.pathStyle = m.c.pathStyle; st.allowInsecure = m.c.insecure;
+        st.keyPrefix = "";
+        st.accessKeyId = SecretText(m.c.access); st.secretKey = SecretText(m.c.secret);
+        std::string facts = "not sent (the address is refused before any request)";
+        auto opened = S3Store::open(std::move(st), makeCurlClient());
+        if (opened.ok()) {
+            Diagnosis d = opened.value->diagnose();
+            facts = "HTTP " + std::to_string(d.httpStatus) + ", code \"" + d.code + "\", problem " + std::to_string(int(d.problem)) +
+                    (d.regionHint.empty() ? "" : ", region hint \"" + d.regionHint + "\"");
+        }
+        BucketReport rep = testBucket(testOptions(m.c, ""));
+        const CheckResult *conn = rep.find("connect");
+        std::printf("mistake: %s\n  service said: %s\n  sentence: %s\n", m.name, facts.c_str(), conn ? conn->sentence.c_str() : "?");
+    }
+    return 0;
+}
+
+// drivebucket --list-lag: after each put, how long until a list shows it (and after each delete, until it is gone).
+int runListLag(const Config &c) {
+    auto s = openStore(c, c.runPrefix + "/");
+    int worst = 0;
+    for (int i = 0; i < 15; ++i) {
+        const std::string key = "lag/k" + std::to_string(i);
+        s->put(key, bytesOf("v"));
+        auto t0 = Clock::now();
+        size_t seen = s->list("lag/", "", 100).value.size();
+        int polls = 0;
+        while (seen != size_t(i + 1) && polls < 100) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); seen = s->list("lag/", "", 100).value.size(); ++polls; }
+        std::printf("  put %2d: list showed %zu of %d after %.2f s (%d polls)\n", i, seen, i + 1, secondsSince(t0), polls);
+        worst = std::max(worst, polls);
+    }
+    removeAll(*s);
+    std::printf("list-lag: worst %d polls of 100 ms\n", worst);
+    return 0;
+}
+
+// drivebucket --clean (JD_S3_PREFIX required) and --count: take the run's area away, and count what a bucket holds.
+int runCleanOrCount(const Config &c, bool clean) {
+    auto s = openStore(c, c.runPrefix.empty() ? "" : c.runPrefix + "/");
+    size_t removed = 0, aborted = 0;
+    if (clean) {
+        for (;;) {
+            auto l = s->list("", "", 1000);
+            if (!l.ok()) { std::printf("clean: cannot list: %s\n", l.status.message.c_str()); return 1; }
+            if (l.value.empty()) break;
+            for (const auto &k : l.value) { if (s->remove(k).ok()) ++removed; }
+        }
+        auto u = s->listUnfinished("", 1000);
+        if (u.ok())
+            for (const auto &x : u.value) { if (s->abortUpload(x.key, x.uploadId).ok()) ++aborted; }
+    }
+    auto left = s->list("", "", 100000);
+    auto open = s->listUnfinished("", 100000);
+    if (!left.ok() || !open.ok()) { std::printf("%s: cannot list the bucket\n", clean ? "clean" : "count"); return 1; }
+    std::printf("%s: removed %zu objects and %zu unfinished uploads; now %zu objects and %zu unfinished uploads\n",
+                clean ? "clean" : "count", removed, aborted, left.value.size(), open.value.size());
+    return left.value.empty() && open.value.empty() ? 0 : 1;
+}
+
 // drivebucket --test <endpoint> <region> <bucket> [--virtual-host] [--insecure]: the same report the app will show.
 int runTest(int argc, char **argv) {
     std::vector<std::string> pos;
@@ -587,7 +703,8 @@ int runTest(int argc, char **argv) {
     c.secret = secret;
     c.pathStyle = !virtualHost;
     c.insecure = insecure;
-    BucketReport rep = testBucket(testOptions(c, ""));
+    const std::string area = env("JD_S3_PREFIX");  // a hosted run keeps its tests under one prefix
+    BucketReport rep = testBucket(testOptions(c, area.empty() ? "" : area + "/"));
     for (const auto &l : reportLines(rep)) std::printf("%s\n", l.c_str());
     std::printf("total %.1f s\n", double(rep.totalMs) / 1000.0);
     return rep.usable ? 0 : 1;
@@ -596,10 +713,11 @@ int runTest(int argc, char **argv) {
 }  // namespace
 
 int main(int argc, char **argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a run that is stopped still shows how far it got
     if (argc >= 2 && std::string(argv[1]) == "--test") return runTest(argc, argv);
     // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 1024]   what the engine moves, against the line
     // drivebucket --limit-check [--rate 2097152] [--seconds 20]       a speed limit, held both ways
-    bool speed = false, limit = false;
+    bool speed = false, limit = false, clean = false, count = false, mistakes = false, lag = false;
     int workers = 0, mb = 2048, rawMb = 1024, seconds = 20;
     unsigned long long rate = 2097152;
     for (int i = 1; i < argc; ++i) {
@@ -607,6 +725,10 @@ int main(int argc, char **argv) {
         auto next = [&](long long dflt) { return i + 1 < argc ? std::atoll(argv[++i]) : dflt; };
         if (a == "--speed") speed = true;
         else if (a == "--limit-check") limit = true;
+        else if (a == "--clean") clean = true;
+        else if (a == "--count") count = true;
+        else if (a == "--mistakes") mistakes = true;
+        else if (a == "--list-lag") lag = true;
         else if (a == "--workers") workers = int(next(0));
         else if (a == "--mb") mb = int(next(2048));
         else if (a == "--raw-mb") rawMb = int(next(1024));
@@ -627,6 +749,13 @@ int main(int argc, char **argv) {
         std::printf("drivebucket: set JD_S3_ENDPOINT, JD_S3_BUCKET, JD_S3_ACCESS_KEY, and JD_S3_SECRET_KEY\n");
         return 2;
     }
+    if (mistakes) return runMistakes(c);
+    if (lag) { c.runPrefix = env("JD_S3_PREFIX", "lag-probe"); return runListLag(c); }
+    if (clean || count) {
+        c.runPrefix = env("JD_S3_PREFIX");
+        if (clean && c.runPrefix.empty()) { std::printf("drivebucket: --clean needs JD_S3_PREFIX\n"); return 2; }
+        return runCleanOrCount(c, clean);
+    }
     if (speed || limit) {
         jdspeed::Target t;
         t.endpoint = c.endpoint; t.region = c.region; t.bucket = c.bucket; t.access = c.access; t.secret = c.secret;
@@ -636,7 +765,8 @@ int main(int argc, char **argv) {
     }
     uint8_t rnd[6];
     randombytes_buf(rnd, sizeof rnd);
-    c.runPrefix = "conformance-" + hexOf(rnd, sizeof rnd);
+    c.runPrefix = env("JD_S3_PREFIX");
+    if (c.runPrefix.empty()) c.runPrefix = "conformance-" + hexOf(rnd, sizeof rnd);
     fs::create_directories(c.tmp);
     auto t0 = Clock::now();
 
