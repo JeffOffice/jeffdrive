@@ -309,6 +309,35 @@ TEST(s3_probe_tells_a_service_that_ignores_the_condition) {
     CHECK(careless.objects.empty());
 }
 
+TEST(s3_hands_an_explicit_proxy_and_its_login_to_every_request) {
+    // The loopback test in http_test.cpp shows the client really goes through a proxy; here, that the store asks for it.
+    Slept sl;
+    FakeHttp http;
+    http.fallback = [](const HttpRequest &) { return okReply(200, "hello"); };
+    S3Options o = fastOptions(sl);
+    o.proxyUrl = "http://proxy.example:3128";
+    o.proxyUser = std::make_shared<SecretText>("pu-user");
+    o.proxyPassword = std::make_shared<SecretText>("pu-pass");
+    {
+        auto s = open(settings(), http.ref(), o);
+        CHECK(s->get("k").ok());
+        CHECK(s->put("k2", Bytes{1, 2, 3}).ok());
+    }
+    CHECK_EQ(http.seen.size(), size_t(2));
+    for (const HttpRequest &q : http.seen) {
+        CHECK_EQ(q.proxyUrl, std::string("http://proxy.example:3128"));
+        CHECK(q.proxyUser && q.proxyUser->view() == "pu-user");
+        CHECK(q.proxyPassword && q.proxyPassword->view() == "pu-pass");
+        CHECK(q.url.find("pu-") == std::string::npos);  // the login is never in the URL
+        for (const auto &h : q.headers) CHECK(h.second.find("pu-pass") == std::string::npos);
+    }
+    // No proxy asked for: none handed over.
+    http.seen.clear();
+    auto plain = open(settings(), http.ref(), fastOptions(sl));
+    CHECK(plain->get("k").ok());
+    CHECK(http.seen.size() == 1 && http.seen[0].proxyUrl.empty() && !http.seen[0].proxyUser);
+}
+
 TEST(s3_retries_with_backoff_then_gives_up) {
     Slept sl;
     FakeHttp http;

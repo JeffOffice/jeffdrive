@@ -543,6 +543,7 @@ struct Sim {
             d->opts.packTarget = pack[rnd(3)];
             d->opts.saveEvery = save[rnd(4)];
             d->opts.reserveBytes = 1 << 20;  // not this machine's free space
+            d->opts.transfers = 1 + int(rnd(4));  // the workers of its deferred pool (see makeDevice)
             d->store.reset(new SimStore(mem));
             devs.push_back(std::move(d));
         }
@@ -550,6 +551,10 @@ struct Sim {
 
     void makeDevice(Dev &d) {
         Scope prof("makeDevice");
+        // The pretend pool: no threads. A pack goes to it when it is full and is put when somebody waits
+        // for it (in order), on the thread that waits, so a replay is exact and a power cut thrown from a
+        // request comes out where the program stands. A started program has an empty pool.
+        d.opts.pool = makeDeferredPool(d.opts.transfers);
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
         Dev *dp = &d;
         auto hit = [dp](const char *name) {
@@ -1720,6 +1725,7 @@ struct Sim {
         o.packTarget = 64 * 1024;
         o.reserveBytes = 1 << 20;
         o.crypto = crypto;
+        o.pool = makeDeferredPool(2);
         {
             Device nd(store, base / "folder", base / "state", o);
             nd.hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };

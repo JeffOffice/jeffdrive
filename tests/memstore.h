@@ -2,26 +2,33 @@
 // the requests made through it.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include "store.h"
 
 namespace jdtest {
 
+// Every request holds one lock, so a device's workers may call it at the same time.
+// Tests read `objects` directly only while no request is running.
 class MemStore : public jd::ObjectStore {
 public:
     jd::Status put(const std::string &key, const jd::Bytes &data) override {
+        std::lock_guard<std::mutex> lock(m_);
         objects[key] = data;
         return jd::Status::good();
     }
     jd::Status putIfAbsent(const std::string &key, const jd::Bytes &data) override {
+        std::lock_guard<std::mutex> lock(m_);
         if (objects.count(key)) return jd::Status::error(jd::Status::Exists, "object exists");
         objects[key] = data;
         return jd::Status::good();
     }
     jd::Result<jd::Bytes> get(const std::string &key) override { return getRange(key, 0, UINT64_MAX); }
     jd::Result<jd::Bytes> getRange(const std::string &key, uint64_t offset, uint64_t length) override {
+        std::lock_guard<std::mutex> lock(m_);
         jd::Result<jd::Bytes> r;
         auto it = objects.find(key);
         if (it == objects.end()) { r.status = jd::Status::error(jd::Status::NotFound, "no such object"); return r; }
@@ -32,6 +39,7 @@ public:
         return r;
     }
     jd::Result<jd::Tail> getTail(const std::string &key, uint64_t length) override {
+        std::lock_guard<std::mutex> lock(m_);
         jd::Result<jd::Tail> r;
         auto it = objects.find(key);
         if (it == objects.end()) { r.status = jd::Status::error(jd::Status::NotFound, "no such object"); return r; }
@@ -42,12 +50,14 @@ public:
         return r;
     }
     jd::Result<bool> exists(const std::string &key) override {
+        std::lock_guard<std::mutex> lock(m_);
         jd::Result<bool> r;
         r.value = objects.count(key) != 0;
         return r;
     }
     jd::Result<std::vector<std::string>> list(const std::string &prefix, const std::string &startAfter,
                                               size_t limit) override {
+        std::lock_guard<std::mutex> lock(m_);
         jd::Result<std::vector<std::string>> r;
         for (auto &kv : objects) {
             if (r.value.size() >= limit) break;
@@ -58,6 +68,7 @@ public:
         return r;
     }
     jd::Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override {
+        std::lock_guard<std::mutex> lock(m_);
         jd::Result<std::vector<std::string>> r;
         std::vector<std::string> keys;
         for (auto &kv : objects) keys.push_back(kv.first);
@@ -65,10 +76,14 @@ public:
         return r;
     }
     jd::Status remove(const std::string &key) override {
+        std::lock_guard<std::mutex> lock(m_);
         objects.erase(key);
         return jd::Status::good();
     }
     std::map<std::string, jd::Bytes> objects;
+
+private:
+    std::mutex m_;
 };
 
 // Requests by the class a service prices them in: a list costs about ten
@@ -103,18 +118,19 @@ struct RequestCounts {
 class CountingStore : public jd::ObjectStore {
 public:
     explicit CountingStore(jd::ObjectStore &inner) : inner_(inner) {}
-    int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0, existsCalls = 0, removes = 0;
+    // Counters are atomic and `asked` is locked, because a device's workers call it together.
+    std::atomic<int> puts{0}, gets{0}, ranges{0}, tails{0}, lists{0}, existsCalls{0}, removes{0};
     int total() const { return puts + gets + ranges + tails + lists + existsCalls + removes; }
-    uint64_t bytesPut = 0;  // bytes sent by put and putIfAbsent
-    std::map<std::string, int> asked;  // how many get, range, tail, and exists requests each key got
+    std::atomic<uint64_t> bytesPut{0};  // bytes sent by put and putIfAbsent
+    std::map<std::string, int> asked;  // (read when no request runs) how many get, range, tail, and exists requests each key got
     RequestCounts counts() const {
         RequestCounts c;
         c.list = lists; c.get = gets; c.range = ranges + tails; c.head = existsCalls; c.put = puts; c.del = removes;
         c.bytesIn = bytesGot; c.bytesOut = bytesPut;
         return c;
     }
-    uint64_t biggestRangeAsked = 0;  // the largest length any range request asked for
-    uint64_t bytesGot = 0;           // bytes that came back from get, getRange, and getTail
+    std::atomic<uint64_t> biggestRangeAsked{0};  // the largest length any range request asked for
+    std::atomic<uint64_t> bytesGot{0};           // bytes that came back from get, getRange, and getTail
     jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; bytesPut += d.size(); return inner_.put(k, d); }
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override {
         ++puts;
@@ -123,32 +139,32 @@ public:
     }
     jd::Result<jd::Bytes> get(const std::string &k) override {
         ++gets;
-        ++asked[k];
+        note(k);
         auto r = inner_.get(k);
         bytesGot += r.value.size();
         return r;
     }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         ++ranges;
-        ++asked[k];
-        biggestRangeAsked = std::max(biggestRangeAsked, l);
+        note(k);
+        { uint64_t seen = biggestRangeAsked; while (seen < l && !biggestRangeAsked.compare_exchange_weak(seen, l)) {} }
         auto r = inner_.getRange(k, o, l);
         bytesGot += r.value.size();
         return r;
     }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override {
         ++tails;
-        ++asked[k];
+        note(k);
         auto r = inner_.getTail(k, l);
         bytesGot += r.value.bytes.size();
         return r;
     }
-    jd::Result<bool> exists(const std::string &k) override { ++existsCalls; ++asked[k]; return inner_.exists(k); }
+    jd::Result<bool> exists(const std::string &k) override { ++existsCalls; note(k); return inner_.exists(k); }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         ++lists;
         return inner_.list(p, a, n);
     }
-    int folderLists = 0;  // of the lists: those made with a delimiter
+    std::atomic<int> folderLists{0};  // of the lists: those made with a delimiter
     jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
         ++lists;
         ++folderLists;
@@ -157,6 +173,11 @@ public:
     jd::Status remove(const std::string &k) override { ++removes; return inner_.remove(k); }
 
 private:
+    void note(const std::string &k) {
+        std::lock_guard<std::mutex> lock(m_);
+        ++asked[k];
+    }
+    std::mutex m_;
     jd::ObjectStore &inner_;
 };
 
@@ -202,8 +223,8 @@ class FailingStore : public jd::ObjectStore {
 public:
     explicit FailingStore(jd::ObjectStore &inner) : inner_(inner) {}
     void arm(int failAt) { seen = 0; failAt_ = failAt; }
-    int seen = 0;       // requests since arm()
-    bool failed = false;  // the failure happened
+    std::atomic<int> seen{0};       // requests since arm()
+    std::atomic<bool> failed{false};  // the failure happened
     jd::Status put(const std::string &k, const jd::Bytes &d) override { return hit() ? bad<jd::Status>() : inner_.put(k, d); }
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override {
         return hit() ? bad<jd::Status>() : inner_.putIfAbsent(k, d);
@@ -226,8 +247,8 @@ public:
 
 private:
     bool hit() {
-        ++seen;
-        if (failAt_ != 0 && seen == failAt_) { failed = true; return true; }
+        const int n = ++seen;
+        if (failAt_ != 0 && n == failAt_) { failed = true; return true; }
         return false;
     }
     static void set(jd::Status &s) { s = jd::Status::error(jd::Status::IoError, "injected failure"); }

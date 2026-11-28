@@ -109,7 +109,7 @@ void treeRoundTripDedupAndRebuild(int smallFiles) {
     std::map<std::string, Recipe> recipes;
     CHECK(storeAll(fsr, src, names, recipes).ok());
     CHECK(counted.puts >= 1);
-    std::printf("filestore: %zu files stored in %d packs, %zu distinct pieces\n", names.size(), counted.puts, index.size());
+    std::printf("filestore: %zu files stored in %d packs, %zu distinct pieces\n", names.size(), counted.puts.load(), index.size());
 
     // every file comes back byte for byte
     int bad = 0;
@@ -186,7 +186,7 @@ TEST(filestore_few_requests_for_many_small_files) {
     FileStore fsr(s, index);
     std::map<std::string, Recipe> recipes;
     CHECK(storeAll(fsr, src, names, recipes).ok());
-    std::printf("requests: 5000 files, %llu KB, stored with %d puts\n", (unsigned long long)(total / 1024), s.puts);
+    std::printf("requests: 5000 files, %llu KB, stored with %d puts\n", (unsigned long long)(total / 1024), s.puts.load());
     CHECK(s.puts < 20);
     CHECK(s.puts >= 1);
     CHECK_EQ(s.gets, 0);

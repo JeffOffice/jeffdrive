@@ -204,6 +204,7 @@ Device::Options smallOptions() {
     o.changesPerBatch = 5;
     o.packTarget = 40 * 1024;
     o.saveEvery = 2;
+    o.transfers = 4;  // four workers, as in a real run: the stop tests below stop requests made side by side
     return o;
 }
 
@@ -765,6 +766,38 @@ void stopAtAnyRequestOfAPull(int files) {
 
 TEST(sync_stopped_at_any_request_of_a_pull_loses_and_repeats_nothing) { stopAtAnyRequestOfAPull(12); }
 SLOW_TEST(sync_slow_stopped_at_any_request_of_a_pull_with_a_bigger_tree) { stopAtAnyRequestOfAPull(40); }
+
+// B publishes 24 new files (about 12 packs) with four workers, and the n-th request of the round fails.
+// Whichever worker made it, nothing is lost, nothing is journaled twice, and a later round settles.
+TEST(sync_stopped_at_any_request_of_a_parallel_publish_loses_and_repeats_nothing) {
+    int covered = 0;
+    for (int n = 1; n < 400; ++n) {
+        StopWorld s("sync_stop_parallel");
+        for (int i = 0; i < 24; ++i) writeFile(s.b.root / "bulk" / ("f" + std::to_string(i)), randomBytes(700 + uint64_t(i), 20000));
+        s.failing.arm(n);
+        auto r = s.b.dev->publish();
+        if (!s.failing.failed) {
+            CHECK(r.ok());
+            CHECK(n > 10);
+            break;
+        }
+        CHECK(!r.ok());
+        ++covered;
+        s.failing.arm(0);
+        s.b.restart();
+        CHECK(s.b.dev->sync().ok());
+        CHECK(s.a.dev->sync().ok());
+        CHECK(s.b.dev->sync().ok());
+        CHECK(same(s.a.image(), s.b.image(), false, "after a stopped parallel publish"));
+        CHECK(readFile(s.a.root / "mine/keep.txt") == s.userEdit);
+        CHECK(!leftoverTemp(s.b.root));
+        checkStateIsFolder(s.w.mem, s.b.root, "after a stopped parallel publish");
+        // 24 files and the user's edit, each journaled once
+        CHECK_EQ(changesOf(s.w.mem, s.b.dev->id()), size_t(25));
+    }
+    std::printf("  a publish with four workers stopped at each of %d requests\n", covered);
+    CHECK(covered >= 10);
+}
 
 namespace {
 void stopAfterEachChangeOnDisk(int files) {

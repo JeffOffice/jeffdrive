@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <thread>
+#include <vector>
 #include "check.h"
 #include "http.h"
 
@@ -197,6 +199,77 @@ TEST(http_client_ignores_proxy_settings_in_the_environment) {
     unsetenv("HTTP_PROXY");
     unsetenv("all_proxy");
     CHECK(res.error == HttpError::None && res.response.status == 200);
+}
+
+TEST(http_client_goes_through_an_explicit_proxy_with_its_login) {
+    std::string seen;
+    LoopServer proxy([&](int fd, const std::string &req) {
+        seen = req;
+        sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    auto c = makeCurlClient();
+    SecretText user("proxy-user"), pass("proxy-pass");
+    HttpRequest r = get("http://objects.invalid:9000/bucket/key");  // a name nobody can reach except through the proxy
+    r.proxyUrl = proxy.url();
+    r.proxyUser = &user;
+    r.proxyPassword = &pass;
+    HttpResult res = c->perform(r);
+    CHECK(res.error == HttpError::None && res.response.status == 200);
+    CHECK(seen.compare(0, 46, "GET http://objects.invalid:9000/bucket/key HTT") == 0);
+    CHECK(seen.find("Proxy-Authorization: Basic cHJveHktdXNlcjpwcm94eS1wYXNz") != std::string::npos);  // proxy-user:proxy-pass
+    // And with none given, nothing goes to a proxy: this one is not asked.
+    seen.clear();
+    LoopServer direct([](int fd, const std::string &) { sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); });
+    HttpResult res2 = c->perform(get(direct.url("/x")));
+    CHECK(res2.error == HttpError::None && seen.empty());
+}
+
+TEST(http_client_may_be_used_by_several_threads_at_once) {
+    LoopServer srv([](int fd, const std::string &) { sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); });
+    auto c = makeCurlClient();
+    std::atomic<int> good{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&] {
+            for (int i = 0; i < 5; ++i) {
+                HttpResult res = c->perform(get(srv.url("/t")));
+                if (res.error == HttpError::None && res.response.status == 200 && res.response.body.size() == 2) ++good;
+            }
+        });
+    for (auto &t : threads) t.join();
+    CHECK_EQ(good.load(), 20);
+}
+
+SLOW_TEST(http_client_holds_both_directions_to_the_limit_across_threads) {
+    LoopServer srv([](int fd, const std::string &req) {
+        if (req.compare(0, 3, "PUT") == 0) sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        else sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n" + std::string(300000, 'x'));
+    });
+    auto limits = std::make_shared<TransferLimits>();
+    limits->upload.setRate(200000);
+    limits->download.setRate(200000);
+    auto c = makeCurlClient(limits);
+    auto run = [&](bool up) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 2; ++t)  // two at once: the limit is for both together
+            threads.emplace_back([&] {
+                HttpRequest r = get(srv.url("/f"));
+                r.maxBody = 1 << 20;
+                if (up) { r.method = "PUT"; r.body = Bytes(300000, 'y'); }
+                HttpResult res = c->perform(r);
+                CHECK(res.error == HttpError::None && res.response.status == 200);
+            });
+        for (auto &t : threads) t.join();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    // 600 KB at 200 KB/s: three seconds, less the first bucket (20 KB) and the sockets' own buffering.
+    const double down = run(false), up = run(true);
+    CHECK(down >= 2.4 && down <= 6);
+    CHECK(up >= 2.4 && up <= 6);
+    // A new rate takes hold at once.
+    limits->download.setRate(0);
+    CHECK(run(false) < 1.5);
 }
 
 SLOW_TEST(http_client_gives_up_on_a_stalled_transfer) {

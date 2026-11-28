@@ -1,0 +1,367 @@
+// Packs carried by several workers at once, speed limits, and pause and resume.
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <thread>
+#include "check.h"
+#include "device.h"
+#include "memstore.h"
+#include "filestore.h"
+#include "folderstore.h"
+#include "ratelimit.h"
+
+using namespace jd;
+using jdtest::MemStore;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path freshDir(const std::string &name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+
+Bytes randomBytes(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    for (size_t i = 0; i < n; ++i) b[i] = uint8_t(g() >> 24);
+    return b;
+}
+
+void writeFile(const fs::path &p, const Bytes &b) {
+    static int counter = 0;
+    static const fs::file_time_type base = fs::file_time_type::clock::now() - std::chrono::hours(24);
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    fs::last_write_time(p, base + std::chrono::seconds(++counter));
+}
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A bucket that takes its time and notes how many requests are in it at once, and
+// which packs were put (and which put was last before any journal object).
+class SlowStore : public ObjectStore {
+public:
+    explicit SlowStore(ObjectStore &inner, int millis = 4) : inner_(inner), millis_(millis) {}
+    std::atomic<int> active{0}, maxActive{0}, packPutsDone{0}, packPutsStarted{0}, failPutAt{0}, putsSeen{0};
+    std::atomic<int> journalPutsWithPackInFlight{0};
+    std::mutex m;
+    std::vector<std::string> packKeysPut;  // in order of success
+
+    Status put(const std::string &k, const Bytes &d) override {
+        const bool pack = k.compare(0, 6, "packs/") == 0;
+        if (!pack && k.compare(0, 8, "journal/") == 0 && packPutsDone != packPutsStarted) ++journalPutsWithPackInFlight;
+        if (pack) ++packPutsStarted;
+        const int n = ++putsSeen;
+        Enter in(*this);
+        if (failPutAt != 0 && n == failPutAt) return Status::error(Status::IoError, "injected failure");
+        Status s = inner_.put(k, d);
+        if (pack) {
+            ++packPutsDone;
+            if (s.ok()) { std::lock_guard<std::mutex> lock(m); packKeysPut.push_back(k); }
+        }
+        return s;
+    }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override {
+        Enter in(*this);
+        return inner_.putIfAbsent(k, d);
+    }
+    Result<Bytes> get(const std::string &k) override { Enter in(*this); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { Enter in(*this); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { Enter in(*this); return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    struct Enter {
+        explicit Enter(SlowStore &s) : s_(s) {
+            const int now = ++s_.active;
+            int seen = s_.maxActive;
+            while (seen < now && !s_.maxActive.compare_exchange_weak(seen, now)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(s_.millis_));
+        }
+        ~Enter() { --s_.active; }
+        SlowStore &s_;
+    };
+    ObjectStore &inner_;
+    int millis_;
+};
+
+// `count` files of `size` bytes each, small packs: many packs.
+void makeFiles(const fs::path &root, int count, size_t size, uint64_t seed = 1) {
+    for (int i = 0; i < count; ++i) writeFile(root / ("d" + std::to_string(i % 5)) / ("f" + std::to_string(i)), randomBytes(seed * 1000 + uint64_t(i), size));
+}
+
+Device::Options smallPacks(int transfers) {
+    Device::Options o;
+    o.packTarget = 64 * 1024;
+    o.transfers = transfers;
+    o.saveEvery = 4;
+    o.reserveBytes = 1 << 20;
+    return o;
+}
+
+bool sameTree(const fs::path &a, const fs::path &b) {
+    std::map<std::string, Bytes> x, y;
+    for (auto it = fs::recursive_directory_iterator(a); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file()) x[fs::relative(it->path(), a).generic_string()] = readFile(it->path());
+    for (auto it = fs::recursive_directory_iterator(b); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file()) y[fs::relative(it->path(), b).generic_string()] = readFile(it->path());
+    return x == y && !x.empty();
+}
+
+size_t journalObjects(MemStore &mem) {
+    size_t n = 0;
+    for (const auto &kv : mem.objects) n += kv.first.compare(0, 8, "journal/") == 0;
+    return n;
+}
+
+}  // namespace
+
+// ---- the limiter, against a pretend clock
+
+TEST(limiter_holds_the_rate_over_time_with_a_pretend_clock) {
+    int64_t now = 0;
+    int64_t slept = 0;
+    RateLimiter lim([&] { return now; }, [&](int64_t ns) { slept += ns; now += ns; });
+    lim.setRate(100000);  // 100 KB/s
+    for (int i = 0; i < 1000; ++i) lim.take(1000);  // 1 MB in 1 KB pieces
+    // 1 MB at 100 KB/s is 10 s, less what the first tenth of a second's bucket let through at once.
+    CHECK(now >= 9800000000LL && now <= 10000000000LL);
+    CHECK_EQ(slept, now);
+}
+
+TEST(limiter_is_shared_and_follows_a_new_rate) {
+    int64_t now = 0;
+    RateLimiter lim([&] { return now; }, [&](int64_t ns) { now += ns; });
+    lim.setRate(1000000);
+    for (int i = 0; i < 400; ++i) lim.take(5000);  // 2 MB
+    CHECK(now >= 1900000000LL && now <= 2000000000LL);
+    const int64_t t1 = now;
+    lim.setRate(250000);  // slower now
+    for (int i = 0; i < 100; ++i) lim.take(5000);  // 500 KB
+    const double secs = double(now - t1) / 1e9;
+    CHECK(secs >= 1.9 && secs <= 2.0);
+    lim.setRate(0);  // no limit: no waiting
+    const int64_t t2 = now;
+    for (int i = 0; i < 100; ++i) lim.take(1 << 20);
+    CHECK_EQ(now, t2);
+}
+
+TEST(limiter_does_not_save_up_a_long_idle_time) {
+    int64_t now = 0;
+    RateLimiter lim([&] { return now; }, [&](int64_t ns) { now += ns; });
+    lim.setRate(100000);
+    lim.take(1);
+    now += 60000000000LL;  // a minute of nothing
+    const int64_t t0 = now;
+    for (int i = 0; i < 100; ++i) lim.take(1000);  
+    CHECK(now - t0 >= 830000000LL);  // a second, less the bucket (16 KB at least)
+}
+
+// ---- parallel publish and pull
+
+TEST(publish_sends_packs_in_parallel_and_pull_reads_them_in_parallel) {
+    const fs::path root = freshDir("par_pub");
+    MemStore mem;
+    SlowStore store(mem);
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    auto r = a.publish();
+    CHECK(r.ok());
+    CHECK(!r.value.paused);
+    CHECK(store.maxActive >= 2);
+    CHECK(store.maxActive <= 4);
+    CHECK(r.value.peakPacksHeld <= 5);  // the workers plus the one being built
+    CHECK(r.value.peakPacksHeld >= 2);
+    fs::create_directories(root / "b");
+    store.maxActive = 0;
+    Device b(store, root / "b", root / "sb", smallPacks(4));
+    auto p = b.pull();
+    CHECK(p.ok());
+    CHECK(store.maxActive >= 2);
+    CHECK(store.maxActive <= 4);
+    CHECK(sameTree(root / "a", root / "b"));
+}
+
+TEST(one_worker_never_has_two_requests_at_once) {
+    const fs::path root = freshDir("par_one");
+    MemStore mem;
+    SlowStore store(mem, 2);
+    makeFiles(root / "a", 30, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(1));
+    CHECK(a.publish().ok());
+    CHECK_EQ(store.maxActive.load(), 1);
+    fs::create_directories(root / "b");
+    Device b(store, root / "b", root / "sb", smallPacks(1));
+    CHECK(b.pull().ok());
+    CHECK_EQ(store.maxActive.load(), 1);
+    CHECK(sameTree(root / "a", root / "b"));
+}
+
+TEST(memory_in_flight_is_the_workers_plus_one_pack_however_many_packs) {
+    const fs::path root = freshDir("par_mem");
+    MemStore mem;
+    SlowStore store(mem, 8);  // slow puts, fast cutting: the cutter must wait for the workers
+    makeFiles(root / "a", 150, 40000);
+    for (int w : {1, 2, 4}) {
+        std::error_code ec;
+        fs::remove_all(root / ("s" + std::to_string(w)), ec);
+        Device a(store, root / "a", root / ("s" + std::to_string(w)), smallPacks(w));
+        mem.objects.clear();
+        auto r = a.publish();
+        CHECK(r.ok());
+        CHECK(r.value.peakPacksHeld <= uint64_t(w) + 1);
+        CHECK(r.value.peakPacksHeld >= uint64_t(w));  // and it really did fill every worker
+    }
+}
+
+TEST(a_failed_upload_fails_the_publish_and_the_next_one_reuses_the_finished_packs) {
+    const fs::path root = freshDir("par_fail");
+    MemStore mem;
+    SlowStore store(mem);
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    CHECK(a.publish().ok());  // learn how many packs and what the drive holds
+    const size_t allPacks = store.packKeysPut.size();
+    CHECK(allPacks >= 10);
+    // Start again from nothing, and let the 6th put of the run fail.
+    mem.objects.clear();
+    fs::remove_all(root / "sa");
+    store.packKeysPut.clear();
+    Device b(store, root / "a", root / "sa", smallPacks(4));
+    store.putsSeen = 0;
+    store.failPutAt = 6;
+    auto bad = b.publish();
+    CHECK(!bad.ok());
+    CHECK_EQ(bad.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(journalObjects(mem), size_t(0));  // no batch names packs that are not all there
+    const std::set<std::string> done(store.packKeysPut.begin(), store.packKeysPut.end());
+    CHECK(!done.empty());
+    CHECK(done.size() < allPacks);
+    store.failPutAt = 0;
+    store.packKeysPut.clear();
+    auto good = b.publish();
+    CHECK(good.ok());
+    for (const std::string &k : store.packKeysPut) CHECK(done.count(k) == 0);  // none sent again
+    CHECK_EQ(store.packKeysPut.size() + done.size(), allPacks);
+    fs::create_directories(root / "c");
+    Device c(store, root / "c", root / "sc", smallPacks(4));
+    CHECK(c.pull().ok());
+    CHECK(sameTree(root / "a", root / "c"));
+}
+
+TEST(no_batch_is_written_while_a_pack_is_still_on_its_way) {
+    const fs::path root = freshDir("par_order");
+    MemStore mem;
+    SlowStore store(mem, 6);
+    makeFiles(root / "a", 50, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    CHECK(a.publish().ok());
+    CHECK(store.packPutsStarted > 5);
+    CHECK_EQ(store.packPutsDone.load(), store.packPutsStarted.load());
+    CHECK_EQ(store.journalPutsWithPackInFlight.load(), 0);
+}
+
+// ---- pause and resume
+
+TEST(a_paused_publish_keeps_its_finished_packs_and_resumes_with_the_rest) {
+    const fs::path root = freshDir("pause_pub");
+    MemStore mem;
+    SlowStore store(mem, 1);
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    int stored = 0;
+    a.hooks.afterStore = [&](const std::string &) {
+        if (++stored == 25) a.requestPause();
+    };
+    auto first = a.publish();
+    CHECK(first.ok());
+    CHECK(first.value.paused);
+    CHECK_EQ(first.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(journalObjects(mem), size_t(0));
+    CHECK(first.value.filesStored >= 25 && first.value.filesStored < 60);
+    const std::set<std::string> before(store.packKeysPut.begin(), store.packKeysPut.end());
+    CHECK(!before.empty());
+    a.hooks.afterStore = nullptr;
+    store.packKeysPut.clear();
+    auto second = a.publish();
+    CHECK(second.ok());
+    CHECK(!second.value.paused);
+    CHECK(second.value.batchesWritten > 0);
+    for (const std::string &k : store.packKeysPut) CHECK(before.count(k) == 0);  // only the unfinished packs
+    CHECK(!store.packKeysPut.empty());
+    fs::create_directories(root / "b");
+    Device b(store, root / "b", root / "sb", smallPacks(4));
+    CHECK(b.pull().ok());
+    CHECK(sameTree(root / "a", root / "b"));
+}
+
+TEST(a_paused_pull_installs_what_it_finished_and_resumes) {
+    const fs::path root = freshDir("pause_pull");
+    MemStore mem;
+    SlowStore store(mem, 1);
+    makeFiles(root / "a", 40, 20000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    CHECK(a.publish().ok());
+    fs::create_directories(root / "b");
+    Device b(store, root / "b", root / "sb", smallPacks(4));
+    int renamed = 0;
+    b.hooks.beforeRename = [&](const std::string &) {
+        if (++renamed == 3) b.requestPause();
+    };
+    auto first = b.pull();
+    CHECK(first.ok());
+    CHECK(first.value.paused);
+    CHECK(first.value.fetched >= 3 && first.value.fetched < 40);
+    b.hooks.beforeRename = nullptr;
+    auto second = b.pull();
+    CHECK(second.ok());
+    CHECK(!second.value.paused);
+    CHECK_EQ(first.value.fetched + second.value.fetched, uint64_t(40));  // nothing fetched twice
+    CHECK(sameTree(root / "a", root / "b"));
+}
+
+// ---- the stores the workers share
+
+TEST(a_folder_store_takes_requests_from_four_threads_at_once) {
+    const fs::path root = freshDir("par_folder");
+    FolderStore store(root);
+    std::vector<std::thread> threads;
+    std::atomic<int> bad{0};
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 25; ++i) {
+                const std::string own = "packs/own" + std::to_string(t) + "_" + std::to_string(i);
+                const Bytes data = randomBytes(uint64_t(t * 100 + i), 5000);
+                if (!store.put(own, data).ok()) ++bad;
+                auto got = store.get(own);
+                if (!got.ok() || got.value != data) ++bad;
+                // everyone writes the same key: whichever lands, the object is whole
+                if (!store.put("packs/shared", randomBytes(uint64_t(t), 7000)).ok()) ++bad;
+            }
+        });
+    for (auto &th : threads) th.join();
+    CHECK_EQ(bad.load(), 0);
+    auto shared = store.get("packs/shared");
+    CHECK(shared.ok());
+    bool whole = false;
+    for (int t = 0; t < 4; ++t) whole = whole || shared.value == randomBytes(uint64_t(t), 7000);
+    CHECK(whole);
+}
