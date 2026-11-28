@@ -794,5 +794,5 @@ SLOW_TEST(a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_ninet
     CHECK(r.pcs[2].dev->pull().ok());
     const auto all = c.counts() - before;
     std::printf("  JOIN with a checkpoint, poll and then pull: %s\n", all.text().c_str());
-    CHECK(all.get + all.range < uint64_t(journals - total) + 60);
+    CHECK(all.get + all.range < 600);  // the tail and the 100 later files' packs, not 2,000 batches
 }
