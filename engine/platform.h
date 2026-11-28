@@ -24,5 +24,9 @@ struct FileFacts {
     bool executable = false;
 };
 FileFacts fileFacts(const std::filesystem::path &path);
+// Sets a file's modification time (ms since 1970 UTC) and, where the system
+// has such a flag, its executable flag. Both return false if they could not.
+bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs);
+bool setExecutable(const std::filesystem::path &file, bool executable);
 
 }  // namespace jd

@@ -1,5 +1,6 @@
 #include "device.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -13,11 +14,19 @@ namespace fs = std::filesystem;
 class Device::Counted : public ObjectStore {
 public:
     explicit Counted(ObjectStore &inner) : inner_(inner) {}
-    uint64_t requests = 0, bytesPut = 0;
+    uint64_t requests = 0, bytesPut = 0, bytesGot = 0;
     Status put(const std::string &k, const Bytes &d) override { ++requests; bytesPut += d.size(); return inner_.put(k, d); }
-    Result<Bytes> get(const std::string &k) override { ++requests; return inner_.get(k); }
-    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { ++requests; return inner_.getRange(k, o, l); }
-    Result<Tail> getTail(const std::string &k, uint64_t l) override { ++requests; return inner_.getTail(k, l); }
+    Result<Bytes> get(const std::string &k) override { ++requests; return got(inner_.get(k)); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        ++requests;
+        return got(inner_.getRange(k, o, l));
+    }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override {
+        ++requests;
+        Result<Tail> r = inner_.getTail(k, l);
+        bytesGot += r.value.bytes.size();
+        return r;
+    }
     Result<bool> exists(const std::string &k) override { ++requests; return inner_.exists(k); }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         ++requests;
@@ -26,6 +35,10 @@ public:
     Status remove(const std::string &k) override { ++requests; return inner_.remove(k); }
 
 private:
+    Result<Bytes> got(Result<Bytes> r) {
+        bytesGot += r.value.size();
+        return r;
+    }
     ObjectStore &inner_;
 };
 
@@ -37,11 +50,32 @@ Status io(const std::string &what) { return Status::error(Status::IoError, what)
 // skips only the names JeffDrive keeps for itself.
 bool ignoredName(const std::string &name) { return name.compare(0, 4, ".jd-") == 0; }
 
+// The names a pull gives its temporary files: ".jd-", 8 hex digits, "-", a
+// number, and for the part file under it ".jdpart" and a number. A file the
+// user named ".jd-something" is not touched.
+bool pullTempName(const std::string &name) {
+    if (name.size() < 14 || name.compare(0, 4, ".jd-") != 0 || name[12] != '-') return false;
+    for (size_t i = 4; i < 12; ++i)
+        if (!std::isxdigit(static_cast<unsigned char>(name[i]))) return false;
+    size_t i = 13;
+    const size_t digits = i;
+    while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
+    if (i == digits) return false;
+    return i == name.size() || name.compare(i, 7, ".jdpart") == 0;
+}
+
 bool sameRecipe(const Recipe &a, const Recipe &b) {
     if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
     for (size_t i = 0; i < a.pieces.size(); ++i)
         if (a.pieces[i].length != b.pieces[i].length || a.pieces[i].fp != b.pieces[i].fp) return false;
     return true;
+}
+
+// Every folder above `path`, nearest last: "a/b/c" gives "a", "a/b".
+std::vector<std::string> ancestorsOf(const std::string &path) {
+    std::vector<std::string> out;
+    for (size_t at = path.find('/'); at != std::string::npos; at = path.find('/', at + 1)) out.push_back(path.substr(0, at));
+    return out;
 }
 
 int64_t nowMs() {
@@ -90,7 +124,7 @@ struct In {
     }
 };
 
-const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x1A, '\n'};
+const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x02, '\n'};  // 2: copy flag and known folders
 
 bool readWhole(const fs::path &p, Bytes &out) {
     std::ifstream in(p, std::ios::binary);
@@ -172,7 +206,9 @@ void Device::loadSnapshot() {
         std::string path = in.str();
         Entry e;
         e.mtimeMs = int64_t(in.u64());
-        e.executable = in.u32() != 0;
+        uint32_t flags = in.u32();
+        e.executable = (flags & 1) != 0;
+        e.conflictCopy = (flags & 2) != 0;
         if (in.left() < 28) { in.bad = true; break; }
         std::memcpy(e.version.device.data(), &raw[in.at], 16);
         in.at += 16;
@@ -193,6 +229,8 @@ void Device::loadSnapshot() {
     }
     uint64_t folders = in.bad ? 0 : in.u64();
     for (uint64_t i = 0; i < folders && !in.bad; ++i) s.folders.insert(in.str());
+    uint64_t dirs = in.bad ? 0 : in.u64();
+    for (uint64_t i = 0; i < dirs && !in.bad; ++i) s.dirs.insert(in.str());
     if (in.bad || in.left() != 0) return;  // damaged: start from the journal
     snap_ = std::move(s);
 }
@@ -206,7 +244,7 @@ Status Device::saveSnapshot() const {
         const Entry &e = kv.second;
         putStr(o, kv.first);
         put64(o, uint64_t(e.mtimeMs));
-        put32(o, e.executable ? 1 : 0);
+        put32(o, (e.executable ? 1u : 0u) | (e.conflictCopy ? 2u : 0u));
         o.insert(o.end(), e.version.device.begin(), e.version.device.end());
         put64(o, e.version.sequence);
         put32(o, e.version.index);
@@ -219,6 +257,8 @@ Status Device::saveSnapshot() const {
     }
     put64(o, snap_.folders.size());
     for (const std::string &f : snap_.folders) putStr(o, f);
+    put64(o, snap_.dirs.size());
+    for (const std::string &f : snap_.dirs) putStr(o, f);
     return writeAtomic(state_ / "snapshot", o);
 }
 
@@ -276,8 +316,50 @@ Status Device::open() {
         if (got.value.empty()) break;
     }
     writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport));
+    // Temporary files of a pull that was stopped.
+    {
+        std::vector<fs::path> leftovers;
+        std::error_code lec;
+        for (fs::recursive_directory_iterator it(folder_, lec), end; !lec && it != end; it.increment(lec))
+            if (pullTempName(it->path().filename().u8string())) leftovers.push_back(it->path());
+        for (const fs::path &l : leftovers) fs::remove_all(l, lec);
+    }
+    // The whole drive is read again here (see refresh()).
+    drive_.reset(new DriveState);
+    readSeq_.clear();
+    stateStale_ = true;
+    if (Status st = refresh(); !st.ok()) return st;
     opened_ = true;
     return Status::good();
+}
+
+Status Device::refresh() {
+    JournalReader reader(*store_);
+    auto devs = reader.devices();
+    if (!devs.ok()) return devs.status;
+    for (const DeviceId &d : devs.value) {
+        uint64_t &seq = readSeq_[d];
+        for (;;) {
+            auto got = reader.readAfter(d, seq, 256);
+            const size_t n = got.value.size();
+            for (Batch &b : got.value) {
+                seq = std::max(seq, b.sequence);
+                writer_->observe(b.lamport);
+                if (drive_->addBatch(std::move(b))) stateStale_ = true;
+            }
+            if (!got.ok()) return got.status;
+            if (n < 256) break;
+        }
+    }
+    return Status::good();
+}
+
+const State &Device::currentState() {
+    if (stateStale_) {
+        state_cache_ = drive_->state();
+        stateStale_ = false;
+    }
+    return state_cache_;
 }
 
 Result<PublishSummary> Device::publish() {
@@ -294,6 +376,31 @@ Result<PublishSummary> Device::publish() {
     return r;
 }
 
+Result<SyncSummary> Device::sync() {
+    Result<SyncSummary> r;
+    auto p = publish();
+    r.value.published = p.value;
+    if (!p.ok()) { r.status = p.status; return r; }
+    auto g = pull();
+    r.value.pulled = g.value;
+    r.status = g.status;
+    return r;
+}
+
+Result<PullSummary> Device::pull() {
+    Result<PullSummary> r;
+    const uint64_t req0 = store_->requests, got0 = store_->bytesGot;
+    const bool justOpened = !opened_;
+    Status st = opened_ ? Status::good() : open();
+    if (st.ok() && !justOpened) st = refresh();
+    if (st.ok()) st = pullInner(r.value);
+    if (!st.ok()) opened_ = false;
+    r.value.storeRequests = store_->requests - req0;
+    r.value.bytesDownloaded = store_->bytesGot - got0;
+    r.status = st;
+    return r;
+}
+
 Status Device::publishInner(PublishSummary &sum) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
@@ -301,8 +408,13 @@ Status Device::publishInner(PublishSummary &sum) {
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;
-    bool touched = false;
 
+    // What the drive held when this device last read it. A file that differs
+    // from the snapshot but is exactly the drive's current version of its
+    // path was put there by a pull that was stopped before it saved: it is
+    // adopted, and nothing is journaled for it.
+    {
+    const State &known0 = currentState();
     std::vector<std::string> pending{std::string()};  // folders still to read, as relative paths
     while (!pending.empty()) {
         const std::string rel = std::move(pending.back());
@@ -367,10 +479,25 @@ Status Device::publishInner(PublishSummary &sum) {
                 ++sum.skippedChangedWhileReading;
                 continue;
             }
+            auto drive = known0.files.find(childRel);
+            if (drive != known0.files.end() && sameRecipe(drive->second.recipe(), stored.value) &&
+                drive->second.executable == facts.executable &&
+                !(known != snap_.files.end() && known->second.version == drive->second.version)) {
+                Entry e;
+                e.mtimeMs = facts.mtimeMs;
+                e.executable = facts.executable;
+                e.version = drive->second.version;
+                e.recipe = std::move(stored.value);
+                e.conflictCopy = drive->second.conflictCopy;
+                snap_.files[childRel] = std::move(e);
+                dirty_ = true;
+                ++sum.adopted;
+                continue;
+            }
             if (known != snap_.files.end() && sameRecipe(known->second.recipe, stored.value) &&
                 known->second.executable == facts.executable) {
                 known->second.mtimeMs = facts.mtimeMs;  // touched, not changed
-                touched = true;
+                dirty_ = true;
                 continue;
             }
             Change c;
@@ -385,56 +512,151 @@ Status Device::publishInner(PublishSummary &sum) {
         if (ec) { ++sum.skipped; continue; }  // the listing broke off; what was seen counts as seen
         if (children == 0 && !rel.empty()) leaves.insert(rel);
     }
+    }
 
     auto isBlocked = [&](const std::string &path) {
         for (const std::string &b : blocked)
             if (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/')) return true;
         return false;
     };
-    // What the snapshot has and the disk no longer shows is gone.
-    std::vector<Change> fileDeletes, folderDeletes, folders;
+    // What the snapshot has and the disk no longer shows may be gone.
+    std::vector<std::string> goneFiles, goneFolders, newLeaves;
     for (const auto &kv : snap_.files)
-        if (!seenFiles.count(kv.first) && !seenOther.count(kv.first) && !isBlocked(kv.first)) {
-            Change c;
-            c.kind = Change::Delete;
-            c.path = kv.first;
-            c.base = kv.second.version;
-            fileDeletes.push_back(std::move(c));
-        }
+        if (!seenFiles.count(kv.first) && !seenOther.count(kv.first) && !isBlocked(kv.first)) goneFiles.push_back(kv.first);
     for (const std::string &f : snap_.folders)
-        if (!dirs.count(f) && !isBlocked(f)) {
-            Change c;
-            c.kind = Change::Delete;
-            c.path = f;
-            folderDeletes.push_back(std::move(c));
-        }
+        if (!dirs.count(f) && !isBlocked(f)) goneFolders.push_back(f);
     for (const std::string &f : leaves)
-        if (!snap_.folders.count(f)) {
-            Change c;
-            c.kind = Change::Folder;
-            c.path = f;
-            folders.push_back(std::move(c));
+        if (!snap_.folders.count(f)) newLeaves.push_back(f);
+    // Only now is the drive read again: a round with nothing to say makes no request.
+    if (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty())
+        if (Status s = refresh(); !s.ok()) return s;
+    const State &drive = currentState();
+
+    std::vector<Change> fileDeletes, folderDeletes, folders;
+    for (const std::string &path : goneFiles) {
+        auto it = snap_.files.find(path);
+        // The drive no longer has it either: the disk and the drive agree
+        // (this is what a pull that was stopped after a delete leaves).
+        if (!drive.files.count(path)) {
+            snap_.files.erase(it);
+            dirty_ = true;
+            continue;
         }
+        Change c;
+        c.kind = Change::Delete;
+        c.path = path;
+        c.base = it->second.version;
+        fileDeletes.push_back(std::move(c));
+    }
+    for (const std::string &f : goneFolders) {
+        if (!drive.folders.count(f)) {
+            snap_.folders.erase(f);
+            dirty_ = true;
+            continue;
+        }
+        Change c;
+        c.kind = Change::Delete;
+        c.path = f;
+        folderDeletes.push_back(std::move(c));
+    }
+    // Folders the drive has something under, as it is now and as it will be
+    // once this round's deletes are in.
+    std::unordered_set<std::string> driveParents, afterParents;
+    if (!newLeaves.empty()) {
+        std::unordered_set<std::string> deleted;
+        for (const Change &c : fileDeletes) deleted.insert(c.path);
+        for (const Change &c : folderDeletes) deleted.insert(c.path);
+        for (const auto &kv : drive.files)
+            for (const std::string &a : ancestorsOf(kv.first)) {
+                driveParents.insert(a);
+                if (!deleted.count(kv.first)) afterParents.insert(a);
+            }
+        for (const std::string &f : drive.folders)
+            for (const std::string &a : ancestorsOf(f)) {
+                driveParents.insert(a);
+                if (!deleted.count(f)) afterParents.insert(a);
+            }
+    }
+    for (const std::string &f : newLeaves) {
+        if (drive.folders.count(f)) {
+            // The drive has it. With nothing under it, its record is in the
+            // journal already (a pull made this folder). With files under it
+            // that stay, a pull made the folder to put them in. If what is
+            // under it is going by this round's deletes, the record is needed.
+            if (!driveParents.count(f)) {
+                snap_.folders.insert(f);
+                dirty_ = true;
+                continue;
+            }
+            if (afterParents.count(f)) continue;
+        }
+        Change c;
+        c.kind = Change::Folder;
+        c.path = f;
+        folders.push_back(std::move(c));
+    }
     auto byPath = [](const Change &a, const Change &b) { return a.path < b.path; };
     for (auto *v : {&fileDeletes, &folderDeletes, &folders, &puts}) std::sort(v->begin(), v->end(), byPath);
+
+    // A put at a path that has conflict copies first keeps each copy (a put
+    // at the copy's path with the copy's own bytes, based on the copy's
+    // version). Without that, the losing version would still be a head, and
+    // being older it would take this path back from the edit that is newer.
+    // The keeps and the put go in one batch.
+    std::unordered_set<std::string> changedPaths;
+    for (const Change &c : fileDeletes) changedPaths.insert(c.path);
+    for (const Change &c : puts) changedPaths.insert(c.path);
+    std::map<std::string, std::vector<const FileEntry *>> copiesOf;
+    if (!puts.empty())
+        for (const auto &kv : drive.files)
+            if (kv.second.conflictCopy) copiesOf[kv.second.conflictOf].push_back(&kv.second);
+    std::set<std::string> keptNotHeld;  // copies this device has not fetched yet
     // Deletes come before the folder records and puts at the same path (a
     // file replaced by a folder), so the latest word on a path is the right one.
-    std::vector<Change> all;
-    for (auto *v : {&fileDeletes, &folderDeletes, &folders, &puts})
-        for (Change &c : *v) all.push_back(std::move(c));
+    std::vector<std::vector<Change>> units;
+    for (auto *v : {&fileDeletes, &folderDeletes, &folders})
+        for (Change &c : *v) units.push_back({std::move(c)});
+    for (Change &c : puts) {
+        std::vector<Change> unit;
+        auto copies = copiesOf.find(c.path);
+        if (copies != copiesOf.end())
+            for (const FileEntry *fe : copies->second) {
+                if (changedPaths.count(fe->path)) continue;  // the user's own change settles it
+                auto held = snap_.files.find(fe->path);
+                const bool have = held != snap_.files.end() && held->second.conflictCopy && held->second.version == fe->version;
+                Change k;
+                k.kind = Change::Put;
+                k.path = fe->path;
+                k.base = fe->version;
+                k.recipe = fe->recipe();
+                k.mtimeMs = have ? held->second.mtimeMs : fe->mtimeMs;
+                k.executable = have ? held->second.executable : fe->executable;
+                if (!have) keptNotHeld.insert(fe->path);
+                unit.push_back(std::move(k));
+                ++sum.keepsJournaled;
+            }
+        unit.push_back(std::move(c));
+        units.push_back(std::move(unit));
+    }
 
     // The order matters, and there is no other: (1) the pieces, (2) the
     // journal, (3) the snapshot. A batch must never name a piece that is not
     // stored, and the snapshot must never be ahead of the journal.
     if (Status s = fstore.flush(); !s.ok()) return s;
-    for (size_t from = 0; from < all.size(); from += options_.changesPerBatch) {
-        size_t to = std::min(all.size(), from + options_.changesPerBatch);
-        std::vector<Change> chunk(std::make_move_iterator(all.begin() + long(from)),
-                                  std::make_move_iterator(all.begin() + long(to)));
+    for (size_t at = 0; at < units.size();) {
+        std::vector<Change> chunk;
+        while (at < units.size() && (chunk.empty() || chunk.size() + units[at].size() <= options_.changesPerBatch)) {
+            for (Change &c : units[at]) chunk.push_back(std::move(c));
+            ++at;
+        }
         auto w = writer_->append(std::move(chunk), nowMs());
         if (!w.ok()) return w.status;
         fold(snap_, w.value);
+        for (const Change &c : w.value.changes)
+            if (c.kind == Change::Put && keptNotHeld.count(c.path)) snap_.files.erase(c.path);  // not on the disk
         dirty_ = true;
+        drive_->addBatch(w.value);
+        stateStale_ = true;
         ++sum.batchesWritten;
         for (const Change &c : w.value.changes) {
             if (c.kind == Change::Put) ++sum.putsJournaled;
@@ -445,11 +667,238 @@ Status Device::publishInner(PublishSummary &sum) {
             return io("stopped after a batch (test)");
     }
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return io("stopped before the snapshot (test)");
-    if (dirty_ || touched) {
+    if (dirty_) {
         if (Status s = saveSnapshot(); !s.ok()) return s;
         dirty_ = false;
     }
     return Status::good();
+}
+
+
+namespace {
+
+// True if the file on disk is exactly what the snapshot says was last synced.
+bool sameAsRecorded(const FileFacts &f, uint64_t size, int64_t mtimeMs, bool executable) {
+    return f.kind == FileFacts::File && f.size == size && f.mtimeMs == mtimeMs && f.executable == executable;
+}
+
+bool emptyFolder(const fs::path &p) {
+    std::error_code ec;
+    fs::directory_iterator it(p, ec);
+    return !ec && it == fs::directory_iterator();
+}
+
+}  // namespace
+
+Status Device::pullInner(PullSummary &sum) {
+    const State &drive = currentState();
+    std::set<std::string> waiting;  // paths left alone, counted once each
+    size_t sinceSave = 0;
+    auto diskPath = [&](const std::string &rel) { return folder_ / fs::u8path(rel); };
+    auto stopped = [&](const std::string &path) { return hooks.afterDiskChange && hooks.afterDiskChange(path); };
+    auto applied = [&]() -> Status {
+        dirty_ = true;
+        if (++sinceSave >= options_.saveEvery) {
+            sinceSave = 0;
+            if (Status st = saveSnapshot(); !st.ok()) return st;
+            dirty_ = false;
+        }
+        return Status::good();
+    };
+    // On any failure the progress so far is saved (the disk has moved on),
+    // except when a test stops the program as if it had been killed.
+    auto finish = [&](Status st, bool killed) {
+        sum.waiting = waiting.size();
+        if (!st.ok() && !killed && dirty_ && saveSnapshot().ok()) dirty_ = false;
+        return st;
+    };
+    const Status kStopped = io("stopped during a pull (test)");
+
+    // Folders of the drive that have nothing under them: their record is explicit.
+    std::unordered_set<std::string> parents;
+    for (const auto &kv : drive.files)
+        for (const std::string &a : ancestorsOf(kv.first)) parents.insert(a);
+    for (const std::string &f : drive.folders)
+        for (const std::string &a : ancestorsOf(f)) parents.insert(a);
+
+    // Folders this device knows of that may have to go. Worked out before
+    // anything is deleted, so a stopped pull's leftovers are still found.
+    std::set<std::string> candidates(snap_.dirs);
+    candidates.insert(snap_.folders.begin(), snap_.folders.end());
+    for (const auto &kv : snap_.files)
+        for (const std::string &a : ancestorsOf(kv.first)) candidates.insert(a);
+
+    // 1. Files the drive no longer has.
+    std::vector<std::string> gone;
+    for (const auto &kv : snap_.files)
+        if (!drive.files.count(kv.first)) gone.push_back(kv.first);
+    for (const std::string &path : gone) {
+        auto it = snap_.files.find(path);
+        const FileFacts f = fileFacts(diskPath(path));
+        if (f.kind == FileFacts::Missing) {  // gone on both sides
+            snap_.files.erase(it);
+            dirty_ = true;
+            continue;
+        }
+        if (!sameAsRecorded(f, it->second.recipe.size, it->second.mtimeMs, it->second.executable)) {
+            waiting.insert(path);
+            continue;
+        }
+        for (const std::string &a : ancestorsOf(path)) snap_.dirs.insert(a);
+        std::error_code ec;
+        if (!fs::remove(diskPath(path), ec) || ec) {
+            waiting.insert(path);
+            continue;
+        }
+        if (stopped(path)) return finish(kStopped, true);
+        snap_.files.erase(it);
+        ++sum.deleted;
+        if (Status st = applied(); !st.ok()) return finish(st, false);
+    }
+
+    // 2. Folders the drive no longer has, deepest first, only if empty.
+    for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+        const std::string &f = *it;
+        if (drive.folders.count(f) && !drive.files.count(f)) continue;
+        const FileFacts facts = fileFacts(diskPath(f));
+        if (facts.kind == FileFacts::Missing) {
+            if (snap_.folders.erase(f) + snap_.dirs.erase(f) != 0) dirty_ = true;
+            continue;
+        }
+        if (facts.kind != FileFacts::Folder) continue;
+        if (!emptyFolder(diskPath(f))) {
+            waiting.insert(f);
+            continue;
+        }
+        std::error_code ec;
+        if (!fs::remove(diskPath(f), ec) || ec) continue;
+        if (stopped(f)) return finish(kStopped, true);
+        snap_.folders.erase(f);
+        snap_.dirs.erase(f);
+        ++sum.foldersRemoved;
+        if (Status st = applied(); !st.ok()) return finish(st, false);
+    }
+
+    // Makes the folders above a path and the folder itself. False if a file
+    // (or anything else) is in the way.
+    auto makeFolders = [&](const std::string &rel, bool includeSelf) {
+        std::vector<std::string> chain = ancestorsOf(rel);
+        if (includeSelf) chain.push_back(rel);
+        for (const std::string &f : chain) {
+            const FileFacts facts = fileFacts(diskPath(f));
+            if (facts.kind == FileFacts::Folder) continue;
+            if (facts.kind != FileFacts::Missing) return false;
+            std::error_code ec;
+            if (!fs::create_directory(diskPath(f), ec) || ec) return false;
+            snap_.dirs.insert(f);
+            dirty_ = true;
+            ++sum.foldersMade;
+        }
+        return true;
+    };
+
+    // 3. Folders of the drive that have nothing under them, parents first.
+    for (const std::string &f : drive.folders) {
+        if (parents.count(f) || drive.files.count(f)) continue;
+        if (!makeFolders(f, true)) {
+            waiting.insert(f);
+            continue;
+        }
+        snap_.folders.insert(f);
+        dirty_ = true;
+        if (stopped(f)) return finish(kStopped, true);
+        if (Status st = applied(); !st.ok()) return finish(st, false);
+    }
+
+    // 4. Files, parents before children.
+    FileStore fstore(*store_, index_, options_.packTarget);
+    bool indexRefreshed = false;
+    for (const auto &kv : drive.files) {
+        const std::string &path = kv.first;
+        const FileEntry &fe = kv.second;
+        auto have = snap_.files.find(path);
+        if (have != snap_.files.end() && have->second.version == fe.version) {
+            if (have->second.conflictCopy != fe.conflictCopy) { have->second.conflictCopy = fe.conflictCopy; dirty_ = true; }
+            continue;
+        }
+        const fs::path dest = diskPath(path);
+        // Safe to replace: the very file this device synced, or nothing at all
+        // when this device has no record of the path.
+        auto safe = [&](const FileFacts &f) {
+            auto h = snap_.files.find(path);
+            if (h == snap_.files.end()) return f.kind == FileFacts::Missing;
+            return sameAsRecorded(f, h->second.recipe.size, h->second.mtimeMs, h->second.executable);
+        };
+        FileFacts f = fileFacts(dest);
+        if (!safe(f)) {
+            waiting.insert(path);
+            continue;
+        }
+        // The same bytes under a new version (a copy that was kept): only the record changes.
+        if (have != snap_.files.end() && sameRecipe(have->second.recipe, fe.recipe()) &&
+            have->second.executable == fe.executable) {
+            have->second.version = fe.version;
+            have->second.conflictCopy = fe.conflictCopy;
+            ++sum.adopted;
+            if (Status st = applied(); !st.ok()) return finish(st, false);
+            continue;
+        }
+        bool inIndex = true;
+        for (const RecipePiece &p : fe.recipe().pieces) inIndex = inIndex && index_.contains(p.fp);
+        if (!inIndex && !indexRefreshed) {
+            // Packs another device uploaded since this one looked.
+            if (Status st = index_.rebuild(*store_); !st.ok()) return finish(st, false);
+            indexRefreshed = true;
+        }
+        if (!makeFolders(path, false)) {
+            waiting.insert(path);
+            continue;
+        }
+        const fs::path tmp = dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_));
+        Status st = fstore.restoreFile(fe.recipe(), tmp);
+        if (!st.ok()) {
+            if (st.code == Status::IoError) return finish(st, false);
+            ++sum.failed;  // damaged or missing pieces: this file cannot be built; the others go on
+            continue;
+        }
+        if (hooks.beforeRename) hooks.beforeRename(path);
+        // Look again: the user may have changed it while the pieces came in.
+        // (A change in the instant between this look and the rename is not
+        // caught; the rename itself cannot refuse to replace a file that
+        // appeared. It is the one gap, and it is as small as the system allows.)
+        f = fileFacts(dest);
+        std::error_code ec;
+        if (!safe(f) || !setModifiedTime(tmp, fe.mtimeMs) || !setExecutable(tmp, fe.executable)) {
+            if (safe(f)) ++sum.failed; else waiting.insert(path);
+            fs::remove(tmp, ec);
+            continue;
+        }
+        fs::rename(tmp, dest, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            waiting.insert(path);
+            continue;
+        }
+        syncFolder(dest.parent_path());
+        if (stopped(path)) return finish(kStopped, true);
+        const FileFacts now = fileFacts(dest);
+        Entry e;
+        e.mtimeMs = now.mtimeMs;
+        e.executable = now.executable;
+        e.version = fe.version;
+        e.recipe = fe.recipe();
+        e.conflictCopy = fe.conflictCopy;
+        snap_.files[path] = std::move(e);
+        ++sum.fetched;
+        if (Status s2 = applied(); !s2.ok()) return finish(s2, false);
+    }
+
+    if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return finish(kStopped, true);
+    if (dirty_) {
+        if (Status s2 = saveSnapshot(); !s2.ok()) return finish(s2, false);
+        dirty_ = false;
+    }
+    return finish(Status::good(), false);
 }
 
 }  // namespace jd

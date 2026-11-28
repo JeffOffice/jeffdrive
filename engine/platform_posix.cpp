@@ -30,4 +30,27 @@ FileFacts fileFacts(const std::filesystem::path &path) {
     return f;
 }
 
+bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs) {
+    struct timespec t[2];
+    t[0].tv_sec = 0;
+    t[0].tv_nsec = UTIME_OMIT;  // leave the access time alone
+    int64_t sec = mtimeMs / 1000, rest = mtimeMs % 1000;
+    if (rest < 0) { rest += 1000; --sec; }
+    t[1].tv_sec = time_t(sec);
+    t[1].tv_nsec = long(rest) * 1000000L;
+    return ::utimensat(AT_FDCWD, file.c_str(), t, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+// The execute bit goes where the read bit already is, as a shell's chmod +x does.
+bool setExecutable(const std::filesystem::path &file, bool executable) {
+    struct stat st;
+    if (::lstat(file.c_str(), &st) != 0) return false;
+    mode_t mode = st.st_mode & 07777, x = 0;
+    if (mode & S_IRUSR) x |= S_IXUSR;
+    if (mode & S_IRGRP) x |= S_IXGRP;
+    if (mode & S_IROTH) x |= S_IXOTH;
+    mode_t want = executable ? (mode | x) : (mode & ~mode_t(S_IXUSR | S_IXGRP | S_IXOTH));
+    return want == mode || ::chmod(file.c_str(), want) == 0;
+}
+
 }  // namespace jd

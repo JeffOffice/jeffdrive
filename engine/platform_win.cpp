@@ -32,4 +32,20 @@ FileFacts fileFacts(const std::filesystem::path &path) {
     return f;  // Windows has no executable flag
 }
 
+bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs) {
+    HANDLE h = CreateFileW(file.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    uint64_t ticks = uint64_t(mtimeMs + 11644473600000LL) * 10000;
+    FILETIME ft;
+    ft.dwLowDateTime = DWORD(ticks & 0xFFFFFFFFu);
+    ft.dwHighDateTime = DWORD(ticks >> 32);
+    bool ok = SetFileTime(h, nullptr, nullptr, &ft) != 0;
+    CloseHandle(h);
+    return ok;
+}
+
+// Windows has no executable flag.
+bool setExecutable(const std::filesystem::path &, bool) { return true; }
+
 }  // namespace jd

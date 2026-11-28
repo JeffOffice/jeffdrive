@@ -1,6 +1,9 @@
 // A device: one computer's side of a drive. It ties a real folder to the
-// journals. This slice is the upload side only: publish() looks at the folder
-// and writes what changed to the bucket; it never changes the folder.
+// journals. publish() looks at the folder and writes what changed to the
+// bucket. pull() reads what the other devices wrote and makes the folder
+// match, but never destroys bytes that are not already safe in the bucket:
+// a file is replaced or deleted only if it is exactly what this device last
+// synced (see the rule in pull()).
 #pragma once
 #include <filesystem>
 #include <functional>
@@ -9,6 +12,7 @@
 #include <set>
 #include <string>
 #include "filestore.h"
+#include "drivestate.h"
 #include "journal.h"
 #include "pieceindex.h"
 #include "store.h"
@@ -26,8 +30,28 @@ struct PublishSummary {
     uint64_t skipped = 0;  // every name left out, whatever the reason
     uint64_t skippedInvalidName = 0;
     uint64_t skippedChangedWhileReading = 0;
+    uint64_t adopted = 0;        // already the drive's version (a stopped pull did it): nothing journaled
+    uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back
     uint64_t bytesUploaded = 0;
     uint64_t storeRequests = 0;  // every request made to the store
+};
+
+// What pull() did.
+struct PullSummary {
+    uint64_t fetched = 0;
+    uint64_t deleted = 0;
+    uint64_t adopted = 0;  // disk already had the right bytes: only the record changed
+    uint64_t waiting = 0;  // paths left alone because of a local change not published yet
+    uint64_t foldersMade = 0;
+    uint64_t foldersRemoved = 0;
+    uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces
+    uint64_t bytesDownloaded = 0;
+    uint64_t storeRequests = 0;
+};
+
+struct SyncSummary {
+    PublishSummary published;
+    PullSummary pulled;
 };
 
 class Device {
@@ -36,12 +60,18 @@ public:
         std::string displayName = "This computer";  // used only when the device is created
         size_t changesPerBatch = kChangesPerWrittenBatch;
         size_t packTarget = kPackTarget;  // small in tests, to make many packs
+        size_t saveEvery = 200;           // pull() saves its snapshot after this many applied files
     };
     // Only for tests: ways to stop or disturb publish() at exact moments.
     struct TestHooks {
         std::function<void(const std::string &path)> afterStore;  // file stored, not yet re-checked
         std::function<bool(size_t batchesWritten)> stopAfterBatch;  // true: stop here, as if killed
-        std::function<bool()> stopBeforeSnapshot;                   // true: stop here, as if killed
+        std::function<bool()> stopBeforeSnapshot;                   // true: stop here, as if killed (publish and pull)
+        // pull(): a file is restored to its temporary file, not yet checked a last time.
+        std::function<void(const std::string &path)> beforeRename;
+        // pull(): the disk has just changed (renamed into place, deleted, a folder made or
+        // removed) and the snapshot does not know yet. true: stop here, as if killed.
+        std::function<bool(const std::string &path)> afterDiskChange;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
@@ -56,6 +86,16 @@ public:
     // failure.
     Status open();
     Result<PublishSummary> publish();
+    // Reads every device's new batches and makes the folder match the drive.
+    // One rule above the rest: a file is replaced or deleted only if, by size,
+    // modification time, and executable flag, it is exactly what the snapshot
+    // says this device last synced. Otherwise it has a change not published
+    // yet: the path is left alone ("waiting"); the next publish() journals the
+    // change with its old base, the drive's rules settle the conflict, and a
+    // later pull applies the result.
+    Result<PullSummary> pull();
+    // publish(), then pull().
+    Result<SyncSummary> sync();
 
     const DeviceId &id() const { return id_; }
     const std::string &name() const { return name_; }
@@ -67,12 +107,17 @@ private:
         bool executable = false;
         VersionId version;
         Recipe recipe;
+        bool conflictCopy = false;  // a copy of `version`; unchanged, it is never journaled
     };
     struct Snapshot {
         uint64_t lastSequence = 0;  // the last journal batch of this device that it includes
         uint64_t lamport = 0;
         std::map<std::string, Entry> files;
         std::set<std::string> folders;  // empty folders that have a record in the journal
+        // Folders this device knows are part of the drive, so that a pull may
+        // remove one that has gone from the drive and is empty. A folder this
+        // device never heard of (the user's own new one) is never removed.
+        std::set<std::string> dirs;
     };
     class Counted;
 
@@ -81,6 +126,14 @@ private:
     Status saveSnapshot() const;
     static void fold(Snapshot &s, const Batch &b);
     Status publishInner(PublishSummary &sum);
+    Status pullInner(PullSummary &sum);
+    // Reads the batches of every device not read yet into the DriveState.
+    // The DriveState lives in memory and is rebuilt from the whole journals
+    // at open(), so the sequences read so far need no file of their own: one
+    // saved without the state it belongs to could only make a restart skip
+    // batches. (A saved state is a later step, for very large drives.)
+    Status refresh();
+    const State &currentState();
 
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;
@@ -93,6 +146,11 @@ private:
     bool opened_ = false;
     bool dirty_ = false;  // the snapshot differs from the one on disk
     std::unique_ptr<JournalWriter> writer_;
+    std::unique_ptr<DriveState> drive_;
+    std::map<DeviceId, uint64_t> readSeq_;  // the last batch read of each device
+    State state_cache_;
+    bool stateStale_ = true;
+    uint64_t tmpCounter_ = 0;
 };
 
 }  // namespace jd
