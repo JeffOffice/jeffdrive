@@ -1150,3 +1150,77 @@ TEST(sync_verify_leaves_a_changed_file_to_publish) {
     CHECK_EQ(journalObjects(w.mem), journals);
     CHECK(readFile(a.root / "f.bin") == randomBytes(6, 50000));
 }
+
+// ---- a device whose own journal is damaged
+
+namespace {
+size_t objectsOf(MemStore &mem, const DeviceId &id) {
+    const std::string prefix = std::string(kJournalPrefix) + toHex(id) + "/";
+    size_t n = 0;
+    for (const auto &kv : mem.objects) n += kv.first.compare(0, prefix.size(), prefix) == 0;
+    return n;
+}
+bool anyConflictCopy(const fs::path &root) {
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->path().filename().string().find(" (changed on ") != std::string::npos) return true;
+    return false;
+}
+}  // namespace
+
+TEST(sync_a_damaged_batch_in_its_own_journal_moves_the_device_to_a_new_id) {
+    World w("sync_own_damage");
+    Device::Options o;
+    o.changesPerBatch = 1;  // a batch for every change
+    Node a(w.base, "A", w.mem, o), b(w.base, "B", w.mem);
+    writeFile(a.root / "f1", randomBytes(1, 400));
+    CHECK(a.dev->publish().ok());
+    writeFile(a.root / "f2", randomBytes(2, 400));
+    CHECK(a.dev->publish().ok());
+    writeFile(a.root / "f3", randomBytes(3, 400));
+    CHECK(a.dev->publish().ok());
+    const DeviceId oldId = a.dev->id();
+    w.mem.objects[journalKey(oldId, 2)] = Bytes{1, 2, 3, 4};  // the middle of the journal rots
+    writeFile(a.root / "f1", randomBytes(11, 400));           // edits after the damage
+    writeFile(a.root / "f4", randomBytes(4, 400));
+    CHECK(a.dev->publish().ok());  // still under the old id: this run has not looked back
+    const size_t oldObjects = objectsOf(w.mem, oldId);
+    a.restart();
+    writeFile(a.root / "f5", randomBytes(5, 400));
+    CHECK(a.sync().ok());
+    CHECK(a.dev->id() != oldId);
+    CHECK(a.dev->name() == "A");
+    CHECK_EQ(objectsOf(w.mem, oldId), oldObjects);  // nothing more under the old id
+    CHECK(b.sync().ok());
+    CHECK(same(a.image(), b.image(), false, "after the move"));
+    CHECK(readFile(b.root / "f1") == randomBytes(11, 400));
+    for (const char *f : {"f2", "f3", "f4", "f5"}) CHECK(fs::exists(b.root / f));
+    CHECK(!anyConflictCopy(b.root));
+    CHECK(!anyConflictCopy(a.root));
+    // The new id stays through restarts, and the old one is never taken back.
+    const DeviceId fresh = a.dev->id();
+    a.restart();
+    writeFile(a.root / "f6", randomBytes(6, 400));
+    CHECK(a.sync().ok());
+    CHECK(a.dev->id() == fresh);
+    CHECK_EQ(objectsOf(w.mem, oldId), oldObjects);
+    CHECK(b.sync().ok());
+    CHECK(fs::exists(b.root / "f6"));
+    CHECK(!anyConflictCopy(b.root));
+}
+
+// A stop between writing the retired id and the new device file must not bring the old id back.
+TEST(sync_a_retired_id_in_the_state_folder_is_never_used_again) {
+    World w("sync_retired_id");
+    Node a(w.base, "A", w.mem);
+    writeFile(a.root / "f1", randomBytes(1, 400));
+    CHECK(a.dev->publish().ok());
+    const DeviceId oldId = a.dev->id();
+    {
+        std::ofstream r(a.state / "retired", std::ios::binary);
+        r << toHex(oldId) << "\n";
+    }
+    a.restart();
+    CHECK(a.dev->publish().ok());
+    CHECK(a.dev->id() != oldId);
+    CHECK(a.dev->name() == "A");
+}

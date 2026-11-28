@@ -185,13 +185,85 @@ Status Device::loadIdentity() {
             return Status::error(Status::Corrupt, "damaged device file: " + file.string());
         id_ = id;
         name_ = text.substr(b + 1, c - b - 1);
+        // An id given up earlier is never written under again, even after a stop
+        // between recording that and saving the new one.
+        if (retiredIds().count(toHex(id_)) != 0) return saveIdentity(randomDeviceId());
         return Status::good();
     }
     if (!validDeviceName(options_.displayName)) return Status::error(Status::BadArgument, "bad device name");
-    id_ = randomDeviceId();
     name_ = options_.displayName;
+    return saveIdentity(randomDeviceId());
+}
+
+Status Device::saveIdentity(const DeviceId &id) {
+    id_ = id;
     std::string text = "JDDEVICE 1\n" + toHex(id_) + "\n" + name_ + "\n";
-    return writeAtomic(file, Bytes(text.begin(), text.end()));
+    return writeAtomic(state_ / "device", Bytes(text.begin(), text.end()));
+}
+
+std::set<std::string> Device::retiredIds() const {
+    std::set<std::string> out;
+    Bytes raw;
+    if (!readWhole(state_ / "retired", raw)) return out;
+    std::string text(raw.begin(), raw.end());
+    for (size_t at = 0; at < text.size();) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        out.insert(text.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
+}
+
+// Nobody reads a device's journal past a damaged batch, so what this device
+// journals under its old id after that point reaches no one. It takes a new
+// id (keeping its name and its snapshot), and every file whose recorded
+// version is in the lost part goes back to the last version of that path the
+// drive can still read, so the next publish journals the file again under the
+// new id and on top of the right base: no conflict copy, for a device that
+// works alone. A delete that only the lost part recorded cannot be found
+// again: the file comes back at the next pull, and nothing of the user's is lost.
+Status Device::retireIdentity(const std::string &damagedKey) {
+    const DeviceId old = id_;
+    uint64_t from = 0;  // first lost sequence; 0 if the key cannot be read: everything of the old id is suspect
+    {
+        const size_t slash = damagedKey.rfind('/');
+        const std::string tail = slash == std::string::npos ? std::string() : damagedKey.substr(slash + 1);
+        for (char ch : tail) {
+            if (ch < '0' || ch > '9') { from = 0; break; }
+            from = from * 10 + uint64_t(ch - '0');
+        }
+    }
+    std::set<std::string> retired = retiredIds();
+    retired.insert(toHex(old));
+    std::string list;
+    for (const std::string &r : retired) list += r + "\n";
+    if (Status st = writeAtomic(state_ / "retired", Bytes(list.begin(), list.end())); !st.ok()) return st;
+    for (auto it = snap_.files.begin(); it != snap_.files.end();) {
+        Entry &e = it->second;
+        if (e.version.device != old || e.version.sequence < from) { ++it; continue; }
+        const HistoryEntry *keep = nullptr;
+        std::vector<HistoryEntry> history = drive_->history(it->first);
+        for (const HistoryEntry &h : history)
+            if (h.version.device == old && h.version.sequence < from) keep = &h;
+        if (!keep || keep->kind != Change::Put) {
+            it = snap_.files.erase(it);
+            continue;
+        }
+        e.version = keep->version;
+        e.recipe = keep->recipe;
+        e.mtimeMs = keep->mtimeMs;
+        e.executable = keep->executable;
+        e.conflictCopy = false;
+        e.recordedAtMs = 0;  // never trusted: the file is read again and compared
+        ++it;
+    }
+    const State &known = currentState();
+    for (auto it = snap_.folders.begin(); it != snap_.folders.end();)
+        it = known.folders.count(*it) ? std::next(it) : snap_.folders.erase(it);
+    snap_.lastSequence = 0;  // sequences are per id
+    if (Status st = saveSnapshot(); !st.ok()) return st;
+    return saveIdentity(randomDeviceId());
 }
 
 // The snapshot is a cache of what this device knows it has journaled. If it
@@ -397,6 +469,10 @@ Status Device::open() {
     readSeq_.clear();
     stateStale_ = true;
     if (Status st = refresh(); !st.ok()) return st;
+    if (auto own = damaged_.find(id_); own != damaged_.end()) {
+        if (Status st = retireIdentity(own->second); !st.ok()) return st;
+        return open();  // as the new id: nothing of its own to be damaged
+    }
     opened_ = true;
     return Status::good();
 }

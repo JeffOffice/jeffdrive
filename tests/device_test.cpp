@@ -656,9 +656,11 @@ TEST(device_its_own_damaged_batch_is_not_written_over) {
     auto p = again.publish();
     CHECK(p.ok());
     if (!p.ok()) std::printf("  publish: %s\n", p.status.message.c_str());
-    CHECK_EQ(p.value.damagedJournalKeys.size(), size_t(1));
     CHECK_EQ(p.value.batchesWritten, uint64_t(1));
-    CHECK(mem.objects.count(journalKey(id, 3)) == 1);  // written at 3: 2 is not reused
+    // The device took a new id (nobody reads past the damage), so the old journal is untouched.
+    CHECK(again.id() != id);
+    CHECK(mem.objects.count(journalKey(id, 3)) == 0);
+    CHECK(mem.objects.count(journalKey(again.id(), 1)) == 1);
     CHECK(mem.objects[journalKey(id, 2)] == (Bytes{9, 9}));
 }
 

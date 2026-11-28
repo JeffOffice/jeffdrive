@@ -180,6 +180,9 @@ private:
     class Counted;
 
     Status loadIdentity();
+    Status saveIdentity(const DeviceId &id);
+    std::set<std::string> retiredIds() const;
+    Status retireIdentity(const std::string &damagedKey);
     void loadSnapshot();
     Status saveSnapshot() const;
     static void fold(Snapshot &s, const Batch &b);
