@@ -455,11 +455,32 @@ TEST(encdev_verify_repairs_a_bad_location_on_an_encrypted_drive) {
     CHECK(g.value.failed >= 1);
     auto v = a.dev->verify();
     CHECK(v.ok());
-    CHECK(v.value.piecesBad >= 1);
+    CHECK_EQ(v.value.piecesBad, uint64_t(1));  // byte 100 lies in the big piece; in the small pack it hits the index, which no longer lists it
     CHECK(v.value.filesRestored >= 1);
     CHECK(b.dev->pull().ok());
     CHECK(readFile(b.root / "big.bin") == data);
     CHECK(readFile(b.root / "small.txt") == (Bytes{'h', 'i'}));
+}
+
+TEST(encdev_verify_finds_nothing_wrong_on_an_untouched_encrypted_drive) {
+    fs::path base = freshDir("encdev_verify_clean");
+    MemStore mem;
+    auto c = newCrypto();
+    Node a(base, "A", mem, c);
+    writeFile(a.root / "big.bin", randomBytes(78, 300000));
+    writeFile(a.root / "small.txt", Bytes{'h', 'i'});
+    CHECK(a.sync());
+    const auto bucket = mem.objects;
+    CountingStore counted(mem);
+    a.store = &counted;
+    a.restart();
+    auto v = a.dev->verify();
+    CHECK(v.ok());
+    CHECK(v.value.piecesChecked >= 1);
+    CHECK_EQ(v.value.piecesBad, uint64_t(0));
+    CHECK_EQ(v.value.filesRestored, uint64_t(0));
+    CHECK_EQ(counted.puts, 0);
+    CHECK(mem.objects == bucket);
 }
 
 TEST(encdev_a_publish_stopped_before_its_snapshot_recovers_on_an_encrypted_drive) {

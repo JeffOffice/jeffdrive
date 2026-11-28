@@ -1066,6 +1066,8 @@ struct Sim {
             verifyAll();  // a computer that only just got the file can now give its pieces back
             settle();
             convergence = checkRot();
+        } else {
+            verifyAll();  // nothing is damaged: it must find nothing
         }
         return convergence;
     }
@@ -1205,6 +1207,9 @@ struct Sim {
             d.store->arm(0, false, 0);
             auto v = d.dev->verify();
             if (!v.ok()) fail("verify", "", d.name + " verify failed with nothing to blame: " + v.status.message, 1u << d.idx);
+            // With no rot or flip ever made, every piece is good: nothing may be condemned.
+            else if (!rotEver && v.value.piecesBad != 0)
+                fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " good piece(s)", 1u << d.idx);
         }
     }
     // After every computer has checked: a rotted piece must be readable from some pack again if any

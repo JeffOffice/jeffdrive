@@ -673,10 +673,13 @@ Status Device::verifyInner(VerifySummary &sum) {
         auto got = store_->get(pk.first);
         ++sum.packsRead;
         if (!got.ok() && got.status.code != Status::NotFound) return got.status;
+        Bytes scratch;
         for (const Want &w : pk.second) {
             ++sum.piecesChecked;
+            const uint8_t *plain = nullptr;
+            size_t plainSize = 0;
             const bool good = got.ok() && w.offset <= got.value.size() && w.length <= got.value.size() - w.offset &&
-                              fingerprint(got.value.data() + w.offset, w.length) == w.fp;
+                              openPiece(crypto(), got.value.data() + w.offset, w.length, w.fp, scratch, &plain, &plainSize).ok();
             if (!good && index_.markBad(w.fp, pk.first)) ++sum.piecesBad;
         }
     }
