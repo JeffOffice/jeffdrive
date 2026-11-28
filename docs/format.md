@@ -136,6 +136,80 @@ The **base** names the version of a path that the writing device had in its stat
 
 **Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A damaged batch is not used; the batches before it still are. A reader stops reading that one device's journal at the damaged batch, exactly as at a gap: the device's later batches wait, the damaged key is reported to the user, and every other device's journal is read as usual. A device whose own batch is damaged never writes that sequence number again; its next batch goes after the highest key it finds.
 
+## Encryption
+
+This section is enough to read an encrypted drive. All numbers are little-endian. All scrambling is done by libsodium; nothing here is a cipher of our own. A **drive key** is 32 random bytes made once, when the drive is set up. A **drive id** is 16 random bytes that name the drive. A **key number** is a counter that starts at 1; version 1 only ever has number 1, but a reader always picks the key by the number written in the object it is reading. A **lock** is a copy of the drive key scrambled under something a person knows: a passphrase or a recovery key.
+
+### Subkeys
+
+The drive key is never used directly. Four subkeys come from it with `crypto_kdf_derive_from_key`, using the 8-byte context `JeffDriv` (the letters, with no end mark) and these subkey ids:
+
+| Id | Used for |
+|---|---|
+| 1 | sealing pieces |
+| 2 | sealing journals |
+| 3 | keyed fingerprints |
+| 4 | the key object's lock list tag, and nothing else |
+
+### Sealed objects
+
+`seal` scrambles one byte string with `crypto_aead_xchacha20poly1305_ietf`, which also detects any change. A fresh random 24-byte nonce is made for every call and is stored in the result.
+
+| Bytes | Content |
+|---|---|
+| 4 | magic `JDS1` |
+| 4 | key number |
+| 24 | nonce |
+| rest | ciphertext followed by its 16-byte tag (so a sealed empty string is 48 bytes) |
+
+The key is the subkey whose id is the **purpose** (1 pieces, 2 journals, 4 key object). The **associated data** is authenticated but not stored; the reader rebuilds it: the 16-byte drive id, the 4-byte key number, the one-byte purpose, then the caller's own bytes (for example the object's name in the bucket). So an object copied from another drive, opened for another purpose, or renamed in the bucket fails the check. A reader tells three failures apart: not sealed (shorter than 48 bytes, or no magic), unknown key number, and failed check.
+
+### Keyed fingerprint
+
+On an encrypted drive a piece's fingerprint is HMAC-SHA-256 (`crypto_auth_hmacsha256`) of the piece's bytes, with subkey 3 as the key. It is 32 bytes, the same size as the plain SHA-256 fingerprint a drive without encryption uses, so names and recipes keep their shape.
+
+### Passphrase and recovery key locks
+
+A passphrase becomes a 32-byte **lock key** with Argon2id (`crypto_pwhash`, algorithm `ARGON2ID13`) over the passphrase's UTF-8 bytes, a 16-byte random salt, a number of passes, and an amount of memory in bytes. The defaults are 3 passes and 256 MiB. The parameters are stored in the lock, so they are input from the bucket and are not trusted: a reader refuses fewer passes than 1 or more than 16, memory under 8,192 bytes or over 1 GiB, before it calls Argon2id at all.
+
+A **recovery key** is 32 random bytes. Its lock key is `crypto_kdf_derive_from_key` of it with context `JeffRcvr`, subkey id 1. It already has full strength, so it needs no slow step.
+
+A lock's sealed drive key is `crypto_aead_xchacha20poly1305_ietf` of the 32 drive key bytes under the lock key and a random 24-byte nonce, giving 48 bytes (32 plus the 16-byte tag). Its associated data is the drive id (16), the key number (4), and the lock's type byte (1).
+
+**Recovery key text.** The 32 bytes are written in base32 using the alphabet `123456789ABCDEFGHJKMNPQRSTUVWXYZ`: the digit 0 and the letters O, I, and L are left out because they are mistaken for each other or for 1 (the 1 stays, since I and L are gone). 256 bits take 52 characters, the last carrying 4 zero padding bits. Two more characters follow, a 10-bit check: add up each character's value (its position in the alphabet, starting at 0) times its place number (1 for the first character, 2 for the second, and so on up to 52), then take the remainder after dividing by 1021. This check catches every single wrong character and every swap of two neighbors. The 54 characters are written in groups of 4 separated by hyphens, 14 groups with the last holding 2. When reading, case, spaces, hyphens, tabs, and line ends are ignored. A key of the wrong length, with a character outside the alphabet, with nonzero padding, or with a wrong check is refused as mistyped before any lock is tried.
+
+### The key object
+
+One object per version of the drive's lock list, named `keys/` + a 12-digit zero-padded sequence number + `-` + 16 lowercase hex digits (8 random bytes). It is at most 64 KB and holds at most 64 locks; a reader treats anything bigger as damaged.
+
+| Bytes | Content |
+|---|---|
+| 4 | magic `JDKO` |
+| 2 | format version, 1 |
+| 1 | encryption: 0 none, 1 encrypted |
+| 4 | reserved, zero (a reader refuses nonzero as made by a newer version) |
+| 16 | drive id |
+| 4 | key number (0 when encryption is none) |
+| 2 | number of locks |
+| | the locks, each: 1 byte type, 4 bytes body length, the body |
+| 32 | tag (encrypted only) |
+
+A drive with encryption none has no locks and no tag: the object ends after the lock count. Lock types:
+
+- Type 1, passphrase, body 100 bytes: salt (16), passes (4), memory in bytes (8), nonce (24), sealed drive key (48).
+- Type 2, recovery key, body 72 bytes: nonce (24), sealed drive key (48).
+- Any other type: a reader skips it by its length and keeps it unchanged when it rewrites the object. Later versions add a lock for each person.
+
+The **tag** is HMAC-SHA-256 with subkey 4 over every byte before it. The key to check it is the drive key, which a reader has only after one lock opens. So the order is: read the object, open one lock, check the tag. A tag that fails means the lock list was altered (a lock added, cut out, or swapped) and the object is damaged. A lock whose sealed drive key does not open means the passphrase or recovery key is wrong; the two are different errors. (A flipped bit inside the very lock being opened looks like a wrong passphrase.)
+
+**Which object counts.** The current object is the one with the highest sequence number that parses and whose tag checks after a lock opens. A higher object that is damaged is skipped and reported, not fatal. A higher object that is intact but whose lock will not open is not skipped: the passphrase is wrong for the drive as it now stands, even if an older object would have accepted it.
+
+**Changing the passphrase** writes a new object with the next sequence number (above every number in the bucket, damaged ones included), with a new passphrase lock and every other lock copied byte for byte, then deletes the older key objects. Nothing else in the bucket changes, and the drive key stays the same. If the program stops between the write and the delete, the new passphrase already works. The old passphrase stops being a danger only once the old object is gone: a reader always uses the newest object, but until the delete happens the old object still opens with the old passphrase for anyone who can read it directly. A new recovery key is made the same way, replacing the recovery lock.
+
+### Packs and journals
+
+In the next format step, packs and journals will be sealed with these primitives. This section does not yet describe how.
+
 ## Putting journals together
 
 The state of the drive is a pure function of the **set** of batches read: two computers that have read the same batches get the same state, whatever order they read them in. Nothing is written to settle a conflict. A batch read twice counts once.

@@ -1,0 +1,435 @@
+#include "drivekey.h"
+#include <sodium/core.h>
+#include <sodium/crypto_aead_xchacha20poly1305.h>
+#include <sodium/crypto_auth_hmacsha256.h>
+#include <sodium/crypto_kdf.h>
+#include <sodium/crypto_pwhash.h>
+#include <sodium/randombytes.h>
+#include <sodium/utils.h>
+#include <algorithm>
+#include <cstring>
+
+namespace jd {
+
+namespace {
+
+constexpr uint8_t kMagic[4] = {'J', 'D', 'K', 'O'};
+constexpr uint16_t kVersion = 1;
+constexpr size_t kHeaderBytes = 33;
+constexpr size_t kTagBytes = 32;
+constexpr size_t kNonceBytes = 24;
+constexpr size_t kSealedKeyBytes = 32 + 16;
+constexpr size_t kPassphraseBody = kSaltBytes + 4 + 8 + kNonceBytes + kSealedKeyBytes;
+constexpr size_t kRecoveryBody = kNonceBytes + kSealedKeyBytes;
+constexpr char kPrefix[] = "keys/";
+
+void putU16(Bytes &b, uint32_t v) { for (int i = 0; i < 2; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+void putU32(Bytes &b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+void putU64(Bytes &b, uint64_t v) { for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+uint64_t getLE(const uint8_t *p, int n) {
+    uint64_t v = 0;
+    for (int i = 0; i < n; ++i) v |= uint64_t(p[i]) << (8 * i);
+    return v;
+}
+
+KeyResult fail(KeyError e, std::string m) {
+    KeyResult r;
+    r.error = e;
+    r.message = std::move(m);
+    return r;
+}
+
+struct Lock {
+    uint8_t type;
+    size_t bodyAt;
+    size_t bodyLen;
+    size_t start;  // offset of the type byte
+};
+
+struct Parsed {
+    bool encrypted = false;
+    DriveId driveId{};
+    uint32_t number = 0;
+    std::vector<Lock> locks;
+};
+
+// Returns None, Damaged, or Unsupported.
+KeyError parse(const Bytes &o, Parsed &p) {
+    if (o.size() > kMaxKeyObjectBytes || o.size() < kHeaderBytes) return KeyError::Damaged;
+    if (std::memcmp(o.data(), kMagic, 4) != 0) return KeyError::Damaged;
+    if (getLE(&o[4], 2) != kVersion) return KeyError::Unsupported;
+    uint8_t mode = o[6];
+    if (mode > 1) return KeyError::Unsupported;
+    if (getLE(&o[7], 4) != 0) return KeyError::Unsupported;
+    std::memcpy(p.driveId.data(), &o[11], 16);
+    p.number = uint32_t(getLE(&o[27], 4));
+    size_t count = size_t(getLE(&o[31], 2));
+    p.encrypted = mode == 1;
+    if (count > kMaxLocks) return KeyError::Damaged;
+    if (!p.encrypted && (count != 0 || o.size() != kHeaderBytes)) return KeyError::Damaged;
+    size_t at = kHeaderBytes;
+    for (size_t i = 0; i < count; ++i) {
+        if (o.size() - at < 5) return KeyError::Damaged;
+        Lock l;
+        l.start = at;
+        l.type = o[at];
+        l.bodyLen = size_t(getLE(&o[at + 1], 4));
+        l.bodyAt = at + 5;
+        if (l.bodyLen > o.size() - l.bodyAt) return KeyError::Damaged;
+        if (l.type == LockPassphrase && l.bodyLen != kPassphraseBody) return KeyError::Damaged;
+        if (l.type == LockRecovery && l.bodyLen != kRecoveryBody) return KeyError::Damaged;
+        p.locks.push_back(l);
+        at = l.bodyAt + l.bodyLen;
+    }
+    if (p.encrypted && o.size() - at != kTagBytes) return KeyError::Damaged;
+    if (p.encrypted && p.number == 0) return KeyError::Damaged;
+    return KeyError::None;
+}
+
+Bytes lockAssociated(const DriveId &id, uint32_t number, uint8_t type) {
+    Bytes ad(id.begin(), id.end());
+    putU32(ad, number);
+    ad.push_back(type);
+    return ad;
+}
+
+void sealDriveKey(Bytes &out, const SecretKey &lockKey, const DriveKey &dk, uint8_t type) {
+    uint8_t nonce[kNonceBytes];
+    randomBytes(nonce, sizeof nonce);
+    Bytes ad = lockAssociated(dk.driveId, dk.number, type);
+    out.insert(out.end(), nonce, nonce + kNonceBytes);
+    size_t at = out.size();
+    out.resize(at + kSealedKeyBytes);
+    unsigned long long n = 0;
+    crypto_aead_xchacha20poly1305_ietf_encrypt(out.data() + at, &n, dk.key.data(), 32, ad.data(), ad.size(), nullptr,
+                                               nonce, lockKey.data());
+}
+
+bool openDriveKey(const uint8_t *nonceAndSealed, const SecretKey &lockKey, const DriveId &id, uint32_t number,
+                  uint8_t type, SecretKey &out) {
+    Bytes ad = lockAssociated(id, number, type);
+    unsigned long long n = 0;
+    return crypto_aead_xchacha20poly1305_ietf_decrypt(out.data(), &n, nullptr, nonceAndSealed + kNonceBytes,
+                                                      kSealedKeyBytes, ad.data(), ad.size(), nonceAndSealed,
+                                                      lockKey.data()) == 0;
+}
+
+// A whole lock (type, length, body) for a passphrase.
+Bytes passphraseLock(const DriveKey &dk, const std::string &passphrase, const PassphraseParams &params, bool &ok) {
+    std::array<uint8_t, kSaltBytes> salt;
+    randomBytes(salt.data(), salt.size());
+    DerivedKey d = keyFromPassphrase(passphrase, salt, params);
+    ok = d.ok;
+    Bytes body(salt.begin(), salt.end());
+    putU32(body, params.passes);
+    putU64(body, params.memoryBytes);
+    if (d.ok) sealDriveKey(body, d.key, dk, LockPassphrase);
+    Bytes lock{LockPassphrase};
+    putU32(lock, uint32_t(body.size()));
+    lock.insert(lock.end(), body.begin(), body.end());
+    return lock;
+}
+
+Bytes recoveryLock(const DriveKey &dk, const RecoverySecret &secret) {
+    Bytes body;
+    sealDriveKey(body, lockKeyFromRecovery(secret), dk, LockRecovery);
+    Bytes lock{LockRecovery};
+    putU32(lock, uint32_t(body.size()));
+    lock.insert(lock.end(), body.begin(), body.end());
+    return lock;
+}
+
+Bytes header(bool encrypted, const DriveId &id, uint32_t number, size_t locks) {
+    Bytes o(kMagic, kMagic + 4);
+    putU16(o, kVersion);
+    o.push_back(encrypted ? 1 : 0);
+    putU32(o, 0);
+    o.insert(o.end(), id.begin(), id.end());
+    putU32(o, number);
+    putU16(o, uint32_t(locks));
+    return o;
+}
+
+Bytes tagOf(const DriveKey &dk, const uint8_t *data, size_t n) {
+    SecretKey k = subkey(dk, Purpose::KeyObject);
+    Bytes t(kTagBytes);
+    crypto_auth_hmacsha256(t.data(), data, n, k.data());
+    return t;
+}
+
+bool tagChecks(const DriveKey &dk, const Bytes &o) {
+    SecretKey k = subkey(dk, Purpose::KeyObject);
+    return crypto_auth_hmacsha256_verify(o.data() + o.size() - kTagBytes, o.data(), o.size() - kTagBytes,
+                                         k.data()) == 0;
+}
+
+struct Name {
+    uint64_t sequence;
+    std::string key;
+};
+
+bool parseName(const std::string &key, uint64_t &seq) {
+    if (key.size() != 5 + 12 + 1 + 16 || key.compare(0, 5, kPrefix) != 0 || key[17] != '-') return false;
+    seq = 0;
+    for (size_t i = 5; i < 17; ++i) {
+        if (key[i] < '0' || key[i] > '9') return false;
+        seq = seq * 10 + uint64_t(key[i] - '0');
+    }
+    for (size_t i = 18; i < key.size(); ++i)
+        if (!((key[i] >= '0' && key[i] <= '9') || (key[i] >= 'a' && key[i] <= 'f'))) return false;
+    return true;
+}
+
+// All key object names, newest first (highest sequence, then name).
+bool listNames(ObjectStore &s, std::vector<Name> &out, KeyResult &err) {
+    std::string after;
+    for (;;) {
+        auto page = s.list(kPrefix, after, 1000);
+        if (!page.ok()) { err = fail(KeyError::Store, page.status.message); return false; }
+        if (page.value.empty()) break;
+        for (const std::string &k : page.value) {
+            uint64_t seq;
+            if (parseName(k, seq)) out.push_back({seq, k});
+        }
+        after = page.value.back();
+    }
+    std::sort(out.begin(), out.end(), [](const Name &a, const Name &b) {
+        return a.sequence != b.sequence ? a.sequence > b.sequence : a.key > b.key;
+    });
+    return true;
+}
+
+struct Secretish {
+    bool recovery = false;
+    std::string passphrase;
+    RecoverySecret recoverySecret;
+};
+
+// Opens one object with the given secret. On success fills drive.
+KeyError openObject(const Bytes &o, const Secretish &how, OpenedDrive &drive) {
+    Parsed p;
+    KeyError e = parse(o, p);
+    if (e != KeyError::None) return e;
+    drive.driveId = p.driveId;
+    if (!p.encrypted) {
+        drive.encrypted = false;
+        return KeyError::None;
+    }
+    bool sawLock = false;
+    for (const Lock &l : p.locks) {
+        if (l.type != (how.recovery ? LockRecovery : LockPassphrase)) continue;
+        sawLock = true;
+        SecretKey lockKey;
+        const uint8_t *nonceAt;
+        if (how.recovery) {
+            lockKey = lockKeyFromRecovery(how.recoverySecret);
+            nonceAt = &o[l.bodyAt];
+        } else {
+            std::array<uint8_t, kSaltBytes> salt;
+            std::memcpy(salt.data(), &o[l.bodyAt], kSaltBytes);
+            PassphraseParams params;
+            params.passes = uint32_t(getLE(&o[l.bodyAt + kSaltBytes], 4));
+            params.memoryBytes = getLE(&o[l.bodyAt + kSaltBytes + 4], 8);
+            if (!params.acceptable()) return KeyError::BadParams;
+            DerivedKey d = keyFromPassphrase(how.passphrase, salt, params);
+            if (!d.ok) return KeyError::BadParams;
+            lockKey = std::move(d.key);
+            nonceAt = &o[l.bodyAt + kSaltBytes + 12];
+        }
+        DriveKey dk;
+        dk.driveId = p.driveId;
+        dk.number = p.number;
+        if (!openDriveKey(nonceAt, lockKey, p.driveId, p.number, l.type, dk.key)) continue;
+        if (!tagChecks(dk, o)) return KeyError::Damaged;
+        drive.encrypted = true;
+        drive.key = std::move(dk);
+        return KeyError::None;
+    }
+    return sawLock ? KeyError::WrongSecret : KeyError::NoSuchLock;
+}
+
+KeyResult openAny(ObjectStore &s, const Secretish &how) {
+    KeyResult err;
+    std::vector<Name> names;
+    if (!listNames(s, names, err)) return err;
+    std::vector<std::string> skipped;
+    for (const Name &n : names) {
+        auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
+        if (!got.ok()) return fail(KeyError::Store, got.status.message);
+        OpenedDrive d;
+        KeyError e = openObject(got.value, how, d);
+        if (e == KeyError::Damaged) {
+            skipped.push_back(n.key);
+            continue;
+        }
+        if (e != KeyError::None) return fail(e, n.key);
+        d.sequence = n.sequence;
+        d.name = n.key;
+        d.object = std::move(got.value);
+        d.skipped = std::move(skipped);
+        KeyResult r;
+        r.drive = std::move(d);
+        return r;
+    }
+    KeyResult r = fail(KeyError::NoKeyObject, "no usable key object");
+    r.drive.skipped = std::move(skipped);
+    return r;
+}
+
+std::array<uint8_t, 8> randomName() {
+    std::array<uint8_t, 8> r;
+    randomBytes(r.data(), r.size());
+    return r;
+}
+
+KeyResult writeNew(ObjectStore &s, uint64_t sequence, const Bytes &object, OpenedDrive &d) {
+    std::string name = keyObjectName(sequence, randomName());
+    Status st = s.put(name, object);
+    if (!st.ok()) return fail(KeyError::Store, st.message);
+    d.sequence = sequence;
+    d.name = name;
+    d.object = object;
+    return {};
+}
+
+// Removes every key object below `sequence`. A failed delete is not an error:
+// the new object already counts, and the next change tries again.
+void removeOlder(ObjectStore &s, uint64_t sequence) {
+    KeyResult ignore;
+    std::vector<Name> names;
+    if (!listNames(s, names, ignore)) return;
+    for (const Name &n : names)
+        if (n.sequence < sequence) s.remove(n.key);
+}
+
+// Rebuilds the current object with the lock(s) of `type` replaced by `newLock`.
+KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &newLock) {
+    Parsed p;
+    if (!d.encrypted || parse(d.object, p) != KeyError::None || !p.encrypted)
+        return fail(KeyError::NoSuchLock, "this drive is not encrypted");
+    Bytes body;
+    size_t count = 0;
+    bool placed = false;
+    for (const Lock &l : p.locks) {
+        if (l.type == type) {
+            if (placed) continue;
+            body.insert(body.end(), newLock.begin(), newLock.end());
+            placed = true;
+        } else {
+            body.insert(body.end(), d.object.begin() + l.start, d.object.begin() + l.bodyAt + l.bodyLen);
+        }
+        ++count;
+    }
+    if (!placed) {
+        body.insert(body.end(), newLock.begin(), newLock.end());
+        ++count;
+    }
+    if (count > kMaxLocks) return fail(KeyError::Damaged, "too many locks");
+    Bytes o = header(true, p.driveId, p.number, count);
+    o.insert(o.end(), body.begin(), body.end());
+    Bytes t = tagOf(d.key, o.data(), o.size());
+    o.insert(o.end(), t.begin(), t.end());
+    if (o.size() > kMaxKeyObjectBytes) return fail(KeyError::Damaged, "key object too big");
+
+    KeyResult err;
+    std::vector<Name> names;
+    if (!listNames(s, names, err)) return err;
+    uint64_t next = (names.empty() ? d.sequence : std::max(names.front().sequence, d.sequence)) + 1;
+    KeyResult w = writeNew(s, next, o, d);
+    if (!w.ok()) return w;
+    removeOlder(s, next);
+    return {};
+}
+
+}  // namespace
+
+std::string keyObjectName(uint64_t sequence, const std::array<uint8_t, 8> &random) {
+    static const char hex[] = "0123456789abcdef";
+    std::string n = kPrefix;
+    char digits[13];
+    for (int i = 11; i >= 0; --i) {
+        digits[i] = char('0' + sequence % 10);
+        sequence /= 10;
+    }
+    digits[12] = 0;
+    n += digits;
+    n += '-';
+    for (uint8_t b : random) { n += hex[b >> 4]; n += hex[b & 15]; }
+    return n;
+}
+
+KeyResult createEncryptedDrive(ObjectStore &s, const std::string &passphrase, const PassphraseParams &params) {
+    if (!params.acceptable()) return fail(KeyError::BadParams, "key-stretching parameters out of bounds");
+    DriveKey dk = DriveKey::generate();
+    RecoverySecret rs = newRecoverySecret();
+    bool ok = false;
+    Bytes locks = passphraseLock(dk, passphrase, params, ok);
+    if (!ok) return fail(KeyError::BadParams, "could not stretch the passphrase");
+    Bytes rl = recoveryLock(dk, rs);
+    Bytes o = header(true, dk.driveId, dk.number, 2);
+    o.insert(o.end(), locks.begin(), locks.end());
+    o.insert(o.end(), rl.begin(), rl.end());
+    Bytes t = tagOf(dk, o.data(), o.size());
+    o.insert(o.end(), t.begin(), t.end());
+    KeyResult r;
+    r.drive.encrypted = true;
+    r.drive.driveId = dk.driveId;
+    r.drive.key = std::move(dk);
+    KeyResult w = writeNew(s, 1, o, r.drive);
+    if (!w.ok()) return w;
+    r.recoveryText = recoveryText(rs);
+    return r;
+}
+
+KeyResult createUnencryptedDrive(ObjectStore &s) {
+    DriveId id;
+    randomBytes(id.data(), id.size());
+    KeyResult r;
+    r.drive.driveId = id;
+    KeyResult w = writeNew(s, 1, header(false, id, 0, 0), r.drive);
+    if (!w.ok()) return w;
+    return r;
+}
+
+KeyResult openWithPassphrase(ObjectStore &s, const std::string &passphrase) {
+    Secretish how;
+    how.passphrase = passphrase;
+    return openAny(s, how);
+}
+
+KeyResult openWithRecoveryKey(ObjectStore &s, const std::string &text) {
+    Secretish how;
+    how.recovery = true;
+    if (parseRecoveryText(text, how.recoverySecret) != RecoveryParse::Ok)
+        return fail(KeyError::BadRecoveryText, "the recovery key does not pass its check; check each character");
+    return openAny(s, how);
+}
+
+KeyResult changePassphrase(ObjectStore &s, OpenedDrive &d, const std::string &newPassphrase,
+                           const PassphraseParams &params) {
+    if (!params.acceptable()) return fail(KeyError::BadParams, "key-stretching parameters out of bounds");
+    if (!d.encrypted) return fail(KeyError::NoSuchLock, "this drive is not encrypted");
+    bool ok = false;
+    Bytes lock = passphraseLock(d.key, newPassphrase, params, ok);
+    if (!ok) return fail(KeyError::BadParams, "could not stretch the passphrase");
+    return rewrite(s, d, LockPassphrase, lock);
+}
+
+KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d) {
+    if (!d.encrypted) return fail(KeyError::NoSuchLock, "this drive is not encrypted");
+    RecoverySecret rs = newRecoverySecret();
+    KeyResult r = rewrite(s, d, LockRecovery, recoveryLock(d.key, rs));
+    if (r.ok()) r.recoveryText = recoveryText(rs);
+    return r;
+}
+
+namespace testing {
+Bytes signKeyObject(const DriveKey &k, const Bytes &body) {
+    Bytes o = body;
+    Bytes t = tagOf(k, body.data(), body.size());
+    o.insert(o.end(), t.begin(), t.end());
+    return o;
+}
+}  // namespace testing
+
+}  // namespace jd

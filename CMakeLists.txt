@@ -15,7 +15,9 @@ include(cmake/libsodium.cmake)
 
 add_library(driveengine STATIC
   engine/cutter.cpp
+  engine/crypto.cpp
   engine/device.cpp
+  engine/drivekey.cpp
   engine/fingerprint.cpp
   engine/filestore.cpp
   engine/folderstore.cpp
@@ -40,6 +42,8 @@ enable_testing()
 add_executable(drivetests
   tests/main.cpp
   tests/fingerprint_test.cpp
+  tests/crypto_test.cpp
+  tests/drivekey_test.cpp
   tests/store_test.cpp
   tests/cutter_test.cpp
   tests/pack_test.cpp

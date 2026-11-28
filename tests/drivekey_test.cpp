@@ -1,0 +1,262 @@
+#include <algorithm>
+#include "check.h"
+#include "drivekey.h"
+#include "memstore.h"
+
+using namespace jd;
+
+namespace {
+
+const PassphraseParams kFast{1, 8192};
+
+// A bucket that ignores deletes: the program stopped after the write.
+class NoRemoveStore : public jdtest::MemStore {
+public:
+    Status remove(const std::string &) override { return Status::good(); }
+};
+
+// Header: magic 4, version 2, mode 1, reserved 4, drive id 16, key number 4, count 2 = 33.
+constexpr size_t kHeader = 33;
+
+}  // namespace
+
+TEST(drivekey_create_and_open_both_ways) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "open sesame", kFast);
+    CHECK(c.ok());
+    CHECK(!c.recoveryText.empty());
+    CHECK_EQ(s.objects.size(), size_t(1));
+    CHECK_EQ(s.objects.begin()->first.substr(0, 17), std::string("keys/000000000001"));
+    CHECK_EQ(s.objects.begin()->first.size(), size_t(5 + 12 + 1 + 16));
+
+    KeyResult p = openWithPassphrase(s, "open sesame");
+    CHECK(p.ok());
+    CHECK(p.drive.encrypted);
+    CHECK(p.drive.key.key == c.drive.key.key);
+    CHECK(p.drive.driveId == c.drive.driveId);
+    CHECK_EQ(p.drive.key.number, uint32_t(1));
+
+    KeyResult r = openWithRecoveryKey(s, c.recoveryText);
+    CHECK(r.ok());
+    CHECK(r.drive.key.key == c.drive.key.key);
+    // Sloppy typing still opens.
+    std::string lower = c.recoveryText;
+    for (char &ch : lower) ch = char(std::tolower(ch));
+    CHECK(openWithRecoveryKey(s, lower).ok());
+}
+
+TEST(drivekey_wrong_passphrase_and_damage_are_different_errors) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "right", kFast);
+    CHECK(openWithPassphrase(s, "wrong").error == KeyError::WrongSecret);
+    CHECK(openWithRecoveryKey(s, "AAAA-BBBB").error == KeyError::BadRecoveryText);
+    RecoverySecret other = newRecoverySecret();
+    CHECK(openWithRecoveryKey(s, recoveryText(other)).error == KeyError::WrongSecret);
+
+    jdtest::MemStore empty;
+    CHECK(openWithPassphrase(empty, "x").error == KeyError::NoKeyObject);
+
+    std::string name = s.objects.begin()->first;
+    Bytes good = s.objects[name];
+    s.objects[name] = Bytes{1, 2, 3};
+    KeyResult d = openWithPassphrase(s, "right");
+    CHECK(d.error == KeyError::NoKeyObject);  // the only object is damaged
+    CHECK_EQ(d.drive.skipped.size(), size_t(1));
+    s.objects[name] = good;
+    s.objects[name].resize(good.size() - 1);  // a lost tail
+    CHECK(openWithPassphrase(s, "right").error == KeyError::NoKeyObject);
+    s.objects[name] = good;
+    s.objects[name].back() ^= 1;  // a changed tag
+    CHECK(openWithPassphrase(s, "right").error == KeyError::NoKeyObject);
+    s.objects[name] = good;
+    CHECK(openWithPassphrase(s, "right").ok());
+}
+
+TEST(drivekey_change_passphrase) {
+    jdtest::MemStore mem;
+    jdtest::CountingStore s(mem);
+    KeyResult c = createEncryptedDrive(s, "old", kFast);
+    KeyResult o = openWithPassphrase(s, "old");
+    CHECK(o.ok());
+    // Another object in the bucket must stay exactly as it is.
+    mem.objects["packs/zzz"] = Bytes{1, 2, 3};
+    s.puts = s.removes = 0;
+    KeyResult ch = changePassphrase(s, o.drive, "new", kFast);
+    CHECK(ch.ok());
+    CHECK_EQ(s.puts, 1);
+    CHECK_EQ(s.removes, 1);
+    CHECK_EQ(mem.objects.size(), size_t(2));
+    CHECK(mem.objects.count("packs/zzz") == 1);
+    CHECK(mem.objects["packs/zzz"] == (Bytes{1, 2, 3}));
+    CHECK(mem.objects.count(o.drive.name) == 1);  // updated in place by the call
+    CHECK_EQ(o.drive.sequence, uint64_t(2));
+
+    CHECK(openWithPassphrase(s, "old").error == KeyError::WrongSecret);
+    KeyResult n = openWithPassphrase(s, "new");
+    CHECK(n.ok());
+    CHECK(n.drive.key.key == c.drive.key.key);  // the drive key never changed
+    CHECK(openWithRecoveryKey(s, c.recoveryText).ok());
+    CHECK(openWithRecoveryKey(s, c.recoveryText).drive.key.key == c.drive.key.key);
+}
+
+TEST(drivekey_stop_after_the_write_leaves_a_working_drive) {
+    NoRemoveStore s;
+    KeyResult c = createEncryptedDrive(s, "old", kFast);
+    KeyResult o = openWithPassphrase(s, "old");
+    CHECK(changePassphrase(s, o.drive, "new", kFast).ok());
+    CHECK_EQ(s.objects.size(), size_t(2));  // old object still there
+    CHECK(openWithPassphrase(s, "new").ok());
+    // The old passphrase stops working only once the old object is gone, and
+    // even now the newer object is the one that counts.
+    CHECK(openWithPassphrase(s, "old").error == KeyError::WrongSecret);
+    CHECK(openWithRecoveryKey(s, c.recoveryText).ok());
+}
+
+TEST(drivekey_new_recovery_key) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    KeyResult o = openWithPassphrase(s, "pw");
+    KeyResult r = newRecoveryKey(s, o.drive);
+    CHECK(r.ok());
+    CHECK(r.recoveryText != c.recoveryText);
+    CHECK_EQ(s.objects.size(), size_t(1));
+    CHECK(openWithRecoveryKey(s, c.recoveryText).error == KeyError::WrongSecret);
+    KeyResult via = openWithRecoveryKey(s, r.recoveryText);
+    CHECK(via.ok());
+    CHECK(via.drive.key.key == c.drive.key.key);
+    CHECK(openWithPassphrase(s, "pw").ok());
+}
+
+namespace {
+
+// Appends one lock (type, body of bodyLen filler bytes) to a key object and
+// re-signs it as a later version would. count is raised by `times`.
+Bytes withExtraLocks(const Bytes &obj, const DriveKey &k, uint8_t type, size_t bodyLen, int times, bool resign) {
+    Bytes o(obj.begin(), obj.end() - 32);
+    uint16_t count = uint16_t(o[kHeader - 2] | (o[kHeader - 1] << 8)) + uint16_t(times);
+    o[kHeader - 2] = uint8_t(count);
+    o[kHeader - 1] = uint8_t(count >> 8);
+    for (int t = 0; t < times; ++t) {
+        o.push_back(type);
+        for (int i = 0; i < 4; ++i) o.push_back(uint8_t(bodyLen >> (8 * i)));
+        o.insert(o.end(), bodyLen, 0x77);
+    }
+    if (resign) return testing::signKeyObject(k, o);
+    o.insert(o.end(), obj.end() - 32, obj.end());
+    return o;
+}
+
+}  // namespace
+
+TEST(drivekey_unknown_lock_type_is_skipped) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    s.objects[name] = withExtraLocks(s.objects[name], c.drive.key, 9, 40, 1, true);
+    CHECK(openWithPassphrase(s, "pw").ok());
+    CHECK(openWithRecoveryKey(s, c.recoveryText).ok());
+    // Changing the passphrase keeps the lock it does not understand.
+    KeyResult o = openWithPassphrase(s, "pw");
+    CHECK(changePassphrase(s, o.drive, "pw2", kFast).ok());
+    CHECK(openWithPassphrase(s, "pw2").ok());
+    const Bytes &now = s.objects[o.drive.name];
+    const Bytes filler(40, 0x77);
+    CHECK(std::search(now.begin(), now.end(), filler.begin(), filler.end()) != now.end());
+}
+
+TEST(drivekey_too_many_locks_refused) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    Bytes good = s.objects[name];
+    // 2 real locks + 62 = 64 is fine; 65 is damaged, even correctly signed.
+    s.objects[name] = withExtraLocks(good, c.drive.key, 9, 1, 62, true);
+    CHECK(openWithPassphrase(s, "pw").ok());
+    s.objects[name] = withExtraLocks(good, c.drive.key, 9, 1, 63, true);
+    CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
+    CHECK(!openWithPassphrase(s, "pw").drive.skipped.empty());
+}
+
+TEST(drivekey_object_over_64k_refused) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    s.objects[name] = withExtraLocks(s.objects[name], c.drive.key, 9, 66000, 1, true);
+    CHECK(s.objects[name].size() > 64 * 1024);
+    CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
+}
+
+TEST(drivekey_altered_lock_list_detected) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    Bytes good = s.objects[name];
+    // A lock added by someone who cannot sign.
+    s.objects[name] = withExtraLocks(good, c.drive.key, 9, 8, 1, false);
+    CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
+    // The recovery lock cut out (the passphrase lock is first), count lowered.
+    size_t lockLen = 1 + 4 + (16 + 4 + 8 + 24 + 48);
+    Bytes cut(good.begin(), good.begin() + long(kHeader + lockLen));
+    cut.insert(cut.end(), good.end() - 32, good.end());
+    cut[kHeader - 2] = 1;
+    s.objects[name] = cut;
+    CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
+    // The drive id changed.
+    Bytes id = good;
+    id[11] ^= 1;
+    s.objects[name] = id;
+    CHECK(openWithPassphrase(s, "pw").error != KeyError::None);
+    s.objects[name] = good;
+    CHECK(openWithPassphrase(s, "pw").ok());
+}
+
+TEST(drivekey_higher_damaged_object_skipped_and_reported) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    s.objects["keys/000000000002-0123456789abcdef"] = Bytes(50, 1);
+    Bytes forged = s.objects.begin()->second;
+    forged.back() ^= 1;
+    s.objects["keys/000000000003-0123456789abcdef"] = forged;
+    s.objects["keys/notakey"] = Bytes(5, 1);  // does not parse as a name
+    KeyResult o = openWithPassphrase(s, "pw");
+    CHECK(o.ok());
+    CHECK_EQ(o.drive.sequence, uint64_t(1));
+    CHECK_EQ(o.drive.skipped.size(), size_t(2));
+    CHECK(o.drive.key.key == c.drive.key.key);
+    // A change on top goes above the damaged ones.
+    CHECK(changePassphrase(s, o.drive, "pw2", kFast).ok());
+    CHECK_EQ(o.drive.sequence, uint64_t(4));
+    CHECK(openWithPassphrase(s, "pw2").ok());
+}
+
+TEST(drivekey_unencrypted_drive) {
+    jdtest::MemStore s;
+    KeyResult c = createUnencryptedDrive(s);
+    CHECK(c.ok());
+    CHECK(!c.drive.encrypted);
+    CHECK_EQ(s.objects.size(), size_t(1));
+    KeyResult a = openWithPassphrase(s, "anything");
+    CHECK(a.ok());
+    CHECK(!a.drive.encrypted);
+    CHECK(a.drive.driveId == c.drive.driveId);
+    CHECK(openWithRecoveryKey(s, "AAAA").error == KeyError::BadRecoveryText);
+    CHECK(changePassphrase(s, a.drive, "x", kFast).error == KeyError::NoSuchLock);
+}
+
+TEST(drivekey_hostile_params_in_a_lock_refused) {
+    jdtest::MemStore s;
+    createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    Bytes o = s.objects[name];
+    // Passes field of the passphrase lock: header 33 + type 1 + length 4 + salt 16.
+    size_t at = kHeader + 1 + 4 + 16;
+    o[at] = 200;
+    s.objects[name] = o;
+    KeyResult r = openWithPassphrase(s, "pw");
+    CHECK(r.error == KeyError::BadParams);
+}
+
+TEST(drivekey_name_format) {
+    std::array<uint8_t, 8> rnd{0, 1, 2, 3, 4, 5, 0xab, 0xff};
+    CHECK_EQ(keyObjectName(12, rnd), std::string("keys/000000000012-000102030405abff"));
+}

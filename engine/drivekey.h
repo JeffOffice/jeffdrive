@@ -1,0 +1,65 @@
+// The key object: one small object in the bucket that describes the drive and
+// holds the drive key under a list of locks. See docs/format.md.
+#pragma once
+#include <optional>
+#include <string>
+#include <vector>
+#include "crypto.h"
+#include "store.h"
+
+namespace jd {
+
+constexpr size_t kMaxLocks = 64;
+constexpr size_t kMaxKeyObjectBytes = 64 * 1024;
+enum LockType : uint8_t { LockPassphrase = 1, LockRecovery = 2 };
+
+enum class KeyError {
+    None,
+    NoKeyObject,       // the bucket has no usable key object
+    WrongSecret,       // the passphrase or recovery key does not open its lock
+    NoSuchLock,        // the object has no lock of that kind
+    Damaged,           // the object (or its lock list) is not as written
+    Unsupported,       // made by a newer version
+    BadRecoveryText,   // typed recovery key fails its check
+    BadParams,         // key-stretching parameters out of bounds
+    Store,             // the bucket failed
+};
+
+struct OpenedDrive {
+    bool encrypted = false;
+    DriveKey key;                    // unused when not encrypted
+    DriveId driveId{};
+    uint64_t sequence = 0;
+    std::string name;
+    Bytes object;                    // the current object, as stored
+    std::vector<std::string> skipped;  // higher objects that were damaged
+};
+
+struct KeyResult {
+    KeyError error = KeyError::None;
+    std::string message;
+    OpenedDrive drive;
+    std::string recoveryText;        // create and newRecoveryKey only
+    bool ok() const { return error == KeyError::None; }
+};
+
+// A new encrypted drive: writes keys/000000000001-<random>.
+KeyResult createEncryptedDrive(ObjectStore &s, const std::string &passphrase,
+                               const PassphraseParams &params = {});
+// A new drive with encryption off: an object with no locks and no key.
+KeyResult createUnencryptedDrive(ObjectStore &s);
+KeyResult openWithPassphrase(ObjectStore &s, const std::string &passphrase);
+KeyResult openWithRecoveryKey(ObjectStore &s, const std::string &text);
+// Writes a new object (next sequence), then deletes the older ones.
+KeyResult changePassphrase(ObjectStore &s, OpenedDrive &d, const std::string &newPassphrase,
+                           const PassphraseParams &params = {});
+KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d);
+
+std::string keyObjectName(uint64_t sequence, const std::array<uint8_t, 8> &random);
+
+namespace testing {
+// For tests: appends the tag (subkey 4) to a key object body.
+Bytes signKeyObject(const DriveKey &k, const Bytes &body);
+}
+
+}  // namespace jd
