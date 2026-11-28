@@ -15,9 +15,14 @@ public:
     Status remove(const std::string &) override { return Status::good(); }
 };
 
-// Header: magic 4, version 2, mode 1, reserved 4, drive id 16, key number 4, count 2 = 33.
-constexpr size_t kHeader = 33;
-constexpr size_t kCountAt = kHeader - 2;
+// Header: magic 4, version 2, mode 1, reserved 4, drive id 16, key number 4, count 2, sequence 8 = 41.
+constexpr size_t kHeader = 41;
+constexpr size_t kCountAt = 31;
+constexpr size_t kSequenceAt = 33;
+
+void setSequence(Bytes &o, uint64_t seq) {
+    for (int i = 0; i < 8; ++i) o[kSequenceAt + size_t(i)] = uint8_t(seq >> (8 * i));
+}
 
 // A passphrase lock that looks real (cheap parameters, random-looking rest) but opens nothing.
 Bytes bogusPassphraseLock(uint8_t salt) {
@@ -329,4 +334,57 @@ TEST(drivekey_passphrase_parameters_stop_at_8_passes_and_1_gib) {
     CHECK(!(PassphraseParams{9, 8192}).acceptable());
     CHECK(!(PassphraseParams{1, (1ull << 30) + 1}).acceptable());
     CHECK(PassphraseParams{}.passes == 3 && PassphraseParams{}.memoryBytes == (256ull << 20));
+}
+
+TEST(drivekey_an_old_object_copied_to_a_higher_name_is_skipped) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    const std::string real = s.objects.begin()->first;
+    s.objects["keys/000000000005-0123456789abcdef"] = s.objects[real];
+    KeyResult r = openWithPassphrase(s, "pw");
+    CHECK(r.ok());
+    CHECK_EQ(r.drive.sequence, uint64_t(1));
+    CHECK_EQ(r.drive.name, real);
+    CHECK_EQ(r.drive.skipped.size(), size_t(1));
+    CHECK(openWithRecoveryKey(s, c.recoveryText).ok());
+    // The same after a change: the replayed copy of the first object stays below the new one.
+    KeyResult o = openWithPassphrase(s, "pw");
+    CHECK(changePassphrase(s, o.drive, "pw2", kFast).ok());
+    CHECK_EQ(o.drive.sequence, uint64_t(6));
+    CHECK(openWithPassphrase(s, "pw2").ok());
+}
+
+TEST(drivekey_a_replay_under_a_higher_name_does_not_hide_a_wrong_passphrase_below) {
+    jdtest::MemStore s;
+    createEncryptedDrive(s, "old", kFast);
+    const std::string first = s.objects.begin()->first;
+    const Bytes oldObject = s.objects[first];
+    KeyResult o = openWithPassphrase(s, "old");
+    CHECK(changePassphrase(s, o.drive, "new", kFast).ok());
+    CHECK(s.objects.count(first) == 0);
+    // Someone puts the old object back under a name above the real one.
+    s.objects["keys/000000000009-0123456789abcdef"] = oldObject;
+    CHECK(openWithPassphrase(s, "old").error == KeyError::WrongSecret);  // the old passphrase must not work
+    CHECK(openWithPassphrase(s, "new").ok());
+}
+
+TEST(drivekey_objects_that_need_key_stretching_share_one_budget_per_open) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    const std::string real = s.objects.begin()->first;
+    const Bytes good = s.objects[real];
+    // Six higher objects, each right in name and body, each with a lock nobody can open (own salt)
+    // in front of the real one, and a broken tag: each is damaged only after its locks were tried.
+    for (int i = 0; i < 6; ++i) {
+        Bytes o = withBogusPassphraseLocks(good, c.drive.key, 1, uint8_t(10 + i));
+        setSequence(o, uint64_t(2 + i));
+        o.back() ^= 1;
+        s.objects[keyObjectName(uint64_t(2 + i), {uint8_t(i), 0, 0, 0, 0, 0, 0, 1})] = o;
+    }
+    const uint64_t before = testing::derivationCount();
+    KeyResult r = openWithPassphrase(s, "pw");
+    CHECK(testing::derivationCount() - before <= 2);
+    CHECK(r.ok());  // the real object reuses the derivation already made for its lock
+    CHECK_EQ(r.drive.sequence, uint64_t(1));
+    CHECK_EQ(r.drive.skipped.size(), size_t(6));
 }

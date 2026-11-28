@@ -16,7 +16,7 @@ namespace {
 
 constexpr uint8_t kMagic[4] = {'J', 'D', 'K', 'O'};
 constexpr uint16_t kVersion = 1;
-constexpr size_t kHeaderBytes = 33;
+constexpr size_t kHeaderBytes = 41;
 constexpr size_t kTagBytes = 32;
 constexpr size_t kNonceBytes = 24;
 constexpr size_t kSealedKeyBytes = 32 + 16;
@@ -51,6 +51,7 @@ struct Parsed {
     bool encrypted = false;
     DriveId driveId{};
     uint32_t number = 0;
+    uint64_t sequence = 0;
     std::vector<Lock> locks;
     size_t passphraseLocks = 0;
 };
@@ -66,6 +67,7 @@ KeyError parse(const Bytes &o, Parsed &p) {
     std::memcpy(p.driveId.data(), &o[11], 16);
     p.number = uint32_t(getLE(&o[27], 4));
     size_t count = size_t(getLE(&o[31], 2));
+    p.sequence = getLE(&o[33], 8);
     p.encrypted = mode == 1;
     if (count > kMaxLocks) return KeyError::Damaged;
     if (!p.encrypted && (count != 0 || o.size() != kHeaderBytes)) return KeyError::Damaged;
@@ -86,6 +88,7 @@ KeyError parse(const Bytes &o, Parsed &p) {
     }
     if (p.encrypted && o.size() - at != kTagBytes) return KeyError::Damaged;
     if (p.encrypted && p.number == 0) return KeyError::Damaged;
+    if (!p.encrypted && p.number != 0) return KeyError::Damaged;  // "none" has no key
     return KeyError::None;
 }
 
@@ -142,7 +145,7 @@ Bytes recoveryLock(const DriveKey &dk, const RecoverySecret &secret) {
     return lock;
 }
 
-Bytes header(bool encrypted, const DriveId &id, uint32_t number, size_t locks) {
+Bytes header(bool encrypted, const DriveId &id, uint32_t number, size_t locks, uint64_t sequence) {
     Bytes o(kMagic, kMagic + 4);
     putU16(o, kVersion);
     o.push_back(encrypted ? 1 : 0);
@@ -150,6 +153,7 @@ Bytes header(bool encrypted, const DriveId &id, uint32_t number, size_t locks) {
     o.insert(o.end(), id.begin(), id.end());
     putU32(o, number);
     putU16(o, uint32_t(locks));
+    putU64(o, sequence);
     return o;
 }
 
@@ -217,10 +221,13 @@ struct Stretching {
 };
 
 // Opens one object with the given secret. On success fills drive.
-KeyError openObject(const Bytes &o, const Secretish &how, Stretching &stretch, OpenedDrive &drive) {
+KeyError openObject(const Bytes &o, uint64_t nameSequence, const Secretish &how, Stretching &stretch,
+                    OpenedDrive &drive) {
     Parsed p;
     KeyError e = parse(o, p);
     if (e != KeyError::None) return e;
+    // The sequence is also inside the object (and under the tag), so a copy under a higher name is damaged.
+    if (p.sequence != nameSequence) return KeyError::Damaged;
     drive.driveId = p.driveId;
     if (!p.encrypted) {
         if (!how.plainOnly) return KeyError::NotEncrypted;
@@ -278,7 +285,7 @@ KeyResult openAny(ObjectStore &s, const Secretish &how) {
         auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
         if (!got.ok()) return fail(KeyError::Store, got.status.message);
         OpenedDrive d;
-        KeyError e = openObject(got.value, how, stretch, d);
+        KeyError e = openObject(got.value, n.sequence, how, stretch, d);
         if (e == KeyError::Damaged) {
             skipped.push_back(n.key);
             continue;
@@ -346,16 +353,15 @@ KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &new
         ++count;
     }
     if (count > kMaxLocks) return fail(KeyError::Damaged, "too many locks");
-    Bytes o = header(true, p.driveId, p.number, count);
-    o.insert(o.end(), body.begin(), body.end());
-    Bytes t = tagOf(d.key, o.data(), o.size());
-    o.insert(o.end(), t.begin(), t.end());
-    if (o.size() > kMaxKeyObjectBytes) return fail(KeyError::Damaged, "key object too big");
-
     KeyResult err;
     std::vector<Name> names;
     if (!listNames(s, names, err)) return err;
     uint64_t next = (names.empty() ? d.sequence : std::max(names.front().sequence, d.sequence)) + 1;
+    Bytes o = header(true, p.driveId, p.number, count, next);
+    o.insert(o.end(), body.begin(), body.end());
+    Bytes t = tagOf(d.key, o.data(), o.size());
+    o.insert(o.end(), t.begin(), t.end());
+    if (o.size() > kMaxKeyObjectBytes) return fail(KeyError::Damaged, "key object too big");
     KeyResult w = writeNew(s, next, o, d);
     if (!w.ok()) return w;
     removeOlder(s, next);
@@ -387,7 +393,7 @@ KeyResult createEncryptedDrive(ObjectStore &s, const std::string &passphrase, co
     Bytes locks = passphraseLock(dk, passphrase, params, ok);
     if (!ok) return fail(KeyError::BadParams, "could not stretch the passphrase");
     Bytes rl = recoveryLock(dk, rs);
-    Bytes o = header(true, dk.driveId, dk.number, 2);
+    Bytes o = header(true, dk.driveId, dk.number, 2, 1);
     o.insert(o.end(), locks.begin(), locks.end());
     o.insert(o.end(), rl.begin(), rl.end());
     Bytes t = tagOf(dk, o.data(), o.size());
@@ -407,7 +413,7 @@ KeyResult createUnencryptedDrive(ObjectStore &s) {
     randomBytes(id.data(), id.size());
     KeyResult r;
     r.drive.driveId = id;
-    KeyResult w = writeNew(s, 1, header(false, id, 0, 0), r.drive);
+    KeyResult w = writeNew(s, 1, header(false, id, 0, 0, 1), r.drive);
     if (!w.ok()) return w;
     return r;
 }

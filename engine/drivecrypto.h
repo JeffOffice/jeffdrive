@@ -16,10 +16,13 @@ struct DriveCrypto {
 // the DriveCrypto pointers valid for as long as it needs them.
 class OwnedCrypto {
 public:
-    static std::shared_ptr<const OwnedCrypto> make(const DriveKey &k) {
+    // `keySequence` is the sequence of the key object the drive was opened with (0: not known).
+    static std::shared_ptr<const OwnedCrypto> make(const DriveKey &k, uint64_t keySequence = 0) {
         std::shared_ptr<OwnedCrypto> o(new OwnedCrypto(k));
+        o->keySequence_ = keySequence;
         return o;
     }
+    uint64_t keySequence() const { return keySequence_; }
     const DriveCrypto *crypto() const { return &dc_; }
     const DriveId &driveId() const { return key_.driveId; }
     OwnedCrypto(const OwnedCrypto &) = delete;
@@ -31,6 +34,7 @@ private:
         dc_.ring = &ring_;
         dc_.key = &key_;
     }
+    uint64_t keySequence_ = 0;
     DriveKey key_;
     Keyring ring_;
     DriveCrypto dc_;

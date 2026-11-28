@@ -171,7 +171,11 @@ constexpr int64_t kRacyChangeMs = 100;
 bool readWhole(const fs::path &p, Bytes &out) {
     std::ifstream in(p, std::ios::binary);
     if (!in) return false;
-    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    try {  // reading a folder as a file throws
+        out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    } catch (const std::exception &) {
+        return false;
+    }
     return !in.bad();
 }
 
@@ -211,24 +215,63 @@ Device::~Device() = default;
 
 Status Device::checkPin() {
     const fs::path file = state_ / "pin";
-    std::string want = "JDPIN 1\n";
+    std::string kind;
+    uint64_t sequence = 0;
     if (const OwnedCrypto *c = options_.crypto.get()) {
         const DeviceId id(c->driveId());
-        want += "encrypted " + toHex(id) + "\n";
+        kind = "encrypted " + toHex(id);
+        sequence = c->keySequence();
     } else {
-        want += "plain\n";
+        kind = "plain";
     }
+    const auto text = [&](uint64_t seen) {
+        std::string t = "JDPIN 1\n" + kind + "\n";
+        if (options_.crypto) t += "sequence " + std::to_string(seen) + "\n";
+        return Bytes(t.begin(), t.end());
+    };
     Bytes raw;
     if (!readWhole(file, raw)) {
-        // A state folder from before pins exists only for a plain drive.
+        // A pin that is there but cannot be read is a refusal, never a reason to make a new one.
         std::error_code ec;
+        if (fs::status(file, ec).type() != fs::file_type::not_found)
+            return Status::error(Status::DriveMismatch, "this computer's record of the drive cannot be read; not opening it");
+        // A state folder from before pins exists only for a plain drive.
         if (options_.crypto && fs::exists(state_ / "device", ec))
             return Status::error(Status::DriveMismatch, "this computer was set up for a plain drive; not opening an encrypted one");
-        return writeAtomic(file, Bytes(want.begin(), want.end()));
+        return writeAtomic(file, text(sequence));
     }
-    if (std::string(raw.begin(), raw.end()) == want) return Status::good();
-    return Status::error(Status::DriveMismatch,
-                         "this computer was set up for a different drive or kind of drive (encrypted or not); not opening it");
+    // "JDPIN 1", the kind, and for an encrypted drive the highest key object sequence seen ("sequence N",
+    // absent in a pin from before sequences: 0).
+    const std::string all(raw.begin(), raw.end());
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < all.size();) {
+        size_t end = all.find('\n', at);
+        if (end == std::string::npos) { lines.clear(); lines.push_back(""); break; }  // no final newline: damaged
+        lines.push_back(all.substr(at, end - at));
+        at = end + 1;
+    }
+    uint64_t pinned = 0;
+    bool fine = (lines.size() == 2 || lines.size() == 3) && lines[0] == "JDPIN 1";
+    if (fine && lines.size() == 3) {
+        const std::string &l = lines[2];
+        fine = l.compare(0, 9, "sequence ") == 0 && l.size() > 9 && l.size() <= 9 + 12;
+        for (size_t i = 9; fine && i < l.size(); ++i) {
+            fine = l[i] >= '0' && l[i] <= '9';
+            if (fine) pinned = pinned * 10 + uint64_t(l[i] - '0');
+        }
+    }
+    if (!fine)
+        return Status::error(Status::DriveMismatch, "this computer's record of the drive is damaged; not opening it");
+    if (lines[1] != kind)
+        return Status::error(Status::DriveMismatch,
+                             "this computer was set up for a different drive or kind of drive (encrypted or not); not opening it");
+    if (!options_.crypto) return lines.size() == 2 ? Status::good()
+        : Status::error(Status::DriveMismatch, "this computer's record of the drive is damaged; not opening it");
+    if (sequence < pinned)
+        return Status::error(Status::DriveMismatch,
+                             "the key object in the bucket is older than one this computer has already seen; not opening it");
+    if (sequence > pinned) return writeAtomic(file, text(sequence));
+    return Status::good();
 }
 
 Status Device::loadIdentity() {

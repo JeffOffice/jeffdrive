@@ -412,6 +412,7 @@ TEST(encdev_a_none_key_object_planted_over_an_encrypted_drive_is_not_a_success) 
     MemStore scratch;
     CHECK(createUnencryptedDrive(scratch).ok());
     Bytes none = scratch.objects.begin()->second;
+    none[33] = 9;  // its own sequence, as the name says
     s.objects["keys/000000000009-0000000000000000"] = none;
     KeyResult r = openWithPassphrase(s, "pw");
     CHECK(!r.ok());
@@ -419,6 +420,90 @@ TEST(encdev_a_none_key_object_planted_over_an_encrypted_drive_is_not_a_success) 
     CHECK(openWithRecoveryKey(s, c.recoveryText).error == KeyError::NotEncrypted);
     // Only the explicit call takes it as a plain drive.
     CHECK(openUnencryptedDrive(s).ok());
+}
+
+namespace {
+std::string pinText(const fs::path &state) {
+    Bytes b = readFile(state / "pin");
+    return std::string(b.begin(), b.end());
+}
+std::shared_ptr<const OwnedCrypto> cryptoOf(const KeyResult &r) { return OwnedCrypto::make(r.drive.key, r.drive.sequence); }
+}  // namespace
+
+TEST(encdev_the_pin_refuses_an_older_key_object_than_it_has_seen) {
+    fs::path base = freshDir("encdev_pinseq");
+    MemStore mem;
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    CHECK(made.ok());
+    const Bytes firstObject = mem.objects.begin()->second;
+    const std::string firstName = mem.objects.begin()->first;
+    KeyResult opened = openWithPassphrase(mem, "pw");
+    CHECK(changePassphrase(mem, opened.drive, "pw2", kFast).ok());
+    CHECK_EQ(opened.drive.sequence, uint64_t(2));
+    // A device opened at sequence 1, then 2 (a normal change): accepted, and the pin moves up.
+    Node a(base, "A", mem, cryptoOf(made));
+    writeFile(a.root / "a.txt", text("a", 3000));
+    CHECK(a.sync());
+    CHECK(pinText(a.state).find("sequence 1\n") != std::string::npos);
+    a.options.crypto = cryptoOf(openWithPassphrase(mem, "pw2"));
+    a.restart();
+    CHECK(a.sync());
+    CHECK(pinText(a.state).find("sequence 2\n") != std::string::npos);
+    CHECK(pinText(a.state).find("sequence 1\n") == std::string::npos);
+    // The newest object is deleted and the first put back: that is the old passphrase working again.
+    mem.objects.clear();
+    mem.objects[firstName] = firstObject;
+    KeyResult back = openWithPassphrase(mem, "pw");
+    CHECK(back.ok());
+    CHECK_EQ(back.drive.sequence, uint64_t(1));
+    CountingStore cs(mem);
+    const auto bucket = mem.objects;
+    Device::Options o = a.options;
+    o.crypto = cryptoOf(back);
+    Device d(cs, a.root, a.state, o);
+    CHECK_EQ(d.open().code, Status::DriveMismatch);
+    CHECK_EQ(cs.total(), 0);
+    CHECK(mem.objects == bucket);
+    CHECK(pinText(a.state).find("sequence 2\n") != std::string::npos);
+}
+
+TEST(encdev_a_pin_from_before_sequences_loads_as_zero_and_is_brought_up) {
+    fs::path base = freshDir("encdev_pinold");
+    MemStore mem;
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    Node a(base, "A", mem, cryptoOf(made));
+    CHECK(a.sync());
+    const std::string old = "JDPIN 1\nencrypted " + toHex(DeviceId(made.drive.driveId)) + "\n";
+    Bytes raw(old.begin(), old.end());
+    {
+        std::ofstream f(a.state / "pin", std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(raw.data()), std::streamsize(raw.size()));
+    }
+    a.restart();
+    CHECK(a.sync());
+    CHECK(pinText(a.state).find("sequence 1\n") != std::string::npos);
+}
+
+TEST(encdev_a_pin_that_cannot_be_read_or_parsed_is_a_refusal_not_a_new_pin) {
+    fs::path base = freshDir("encdev_pinbad");
+    MemStore mem;
+    Node a(base, "A", mem, newCrypto());
+    CHECK(a.sync());
+    // Garbage: refused, and left as it was.
+    const std::string junk = "not a pin at all\n";
+    {
+        std::ofstream f(a.state / "pin", std::ios::binary | std::ios::trunc);
+        f.write(junk.data(), std::streamsize(junk.size()));
+    }
+    a.restart();
+    CHECK_EQ(a.dev->open().code, Status::DriveMismatch);
+    CHECK_EQ(pinText(a.state), junk);
+    // A pin that exists but cannot be read (a folder where the file should be): refused too.
+    fs::remove(a.state / "pin");
+    fs::create_directories(a.state / "pin");
+    a.restart();
+    CHECK_EQ(a.dev->open().code, Status::DriveMismatch);
+    CHECK(fs::is_directory(a.state / "pin"));
 }
 
 TEST(encdev_a_device_with_another_drives_key_applies_and_deletes_nothing) {
