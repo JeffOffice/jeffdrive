@@ -70,6 +70,8 @@ bool parseCheckpointKey(const std::string &key, uint64_t &total, DeviceId &write
     return true;
 }
 
+Bytes checkpointAssociated(const std::string &key) { return Bytes(key.begin(), key.end()); }
+
 Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, const std::string &key,
                                const DriveCrypto *crypto, bool *tooLarge, uint64_t limitBytes) {
     Result<Bytes> r;
@@ -110,7 +112,7 @@ Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, con
     uint64_t keyTotal;
     DeviceId keyWriter;
     if (!parseCheckpointKey(key, keyTotal, keyWriter) || keyTotal != total) { r.status = Status::error(Status::BadArgument, "checkpoint name does not match its content"); return r; }
-    if (crypto) o = seal(*crypto->key, Purpose::Journals, o, Bytes(key.begin(), key.end()));
+    if (crypto) o = seal(*crypto->key, Purpose::Journals, o, checkpointAssociated(key));
     r.value = std::move(o);
     return r;
 }
@@ -125,7 +127,7 @@ Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string
     Bytes plainStore;
     const Bytes *plain = &bytes;
     if (crypto) {
-        Opened o = open(*crypto->ring, Purpose::Journals, bytes, Bytes(key.begin(), key.end()));
+        Opened o = open(*crypto->ring, Purpose::Journals, bytes, checkpointAssociated(key));
         if (!o.ok()) {
             r.status = corrupt(o.error == OpenError::NotSealed ? "not sealed, on an encrypted drive" : o.error == OpenError::UnknownKey ? "unknown key number" : "does not open");
             return r;

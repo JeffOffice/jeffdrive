@@ -27,6 +27,9 @@ std::string checkpointKey(uint64_t total, const DeviceId &writer);
 // False unless the key is exactly that, with a total of at least 1.
 bool parseCheckpointKey(const std::string &key, uint64_t &total, DeviceId &writer);
 
+// What the body of a sealed checkpoint is bound to: the object's full key, so a copy under another name does not open.
+Bytes checkpointAssociated(const std::string &key);
+
 // What a writer has of one computer's journal: batches 1 to n, in order.
 struct CheckpointSource {
     DeviceId device{};

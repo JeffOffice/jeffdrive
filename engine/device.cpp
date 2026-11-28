@@ -937,6 +937,7 @@ void Device::tryCheckpoint() {
         for (const auto &p : cp.value.positions) total += p.second;
         checkpointKnownTotal_ = std::max(checkpointKnownTotal_, total);
         checkpointUsed_ = true;
+        checkpointUsedKey_ = key;
         checkpointBatchesLoaded_ = total;
         return;
     }
@@ -1104,6 +1105,7 @@ Status Device::open() {
     writer_->observe(drive_->maxLamport());
     // A computer with nothing of its own to go on starts from a drive checkpoint, if there is a good one.
     checkpointUsed_ = false;
+    checkpointUsedKey_.clear();
     checkpointBatchesLoaded_ = checkpointsRejected_ = 0;
     if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
@@ -1160,6 +1162,7 @@ Status Device::open() {
     openReport_.cacheFilesDamaged = cacheDamaged_;
     openReport_.cacheIgnored = ignoredCache;
     openReport_.checkpointUsed = checkpointUsed_;
+    openReport_.checkpointKey = checkpointUsedKey_;
     openReport_.checkpointBatches = checkpointBatchesLoaded_;
     openReport_.checkpointsRejected = checkpointsRejected_;
     // A keep of a copy this device had not fetched is journaled before the snapshot

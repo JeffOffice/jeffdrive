@@ -2,6 +2,7 @@
 // The main test is equality: a joiner that starts from a checkpoint and reads the batches after it ends
 // with exactly the state of one that read everything. The rest is what a bucket may do to a checkpoint
 // (every damage is skipped and the full read happens), and when a computer writes and deletes them.
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -226,12 +227,12 @@ void joinersAgree(Rig &r, const char *tag, int expectCheckpoint, uint64_t expect
 Bytes plainBodyOf(Rig &r, const std::string &key) {
     const Bytes &obj = r.mem.objects[key];
     if (!r.crypto) return obj;
-    Opened o = open(*r.crypto->crypto()->ring, Purpose::Journals, obj, Bytes(key.begin(), key.end()));
+    Opened o = open(*r.crypto->crypto()->ring, Purpose::Journals, obj, checkpointAssociated(key));
     CHECK(o.ok());
     return o.data;
 }
 Bytes sealedFor(const std::shared_ptr<const OwnedCrypto> &c, const Bytes &body, const std::string &key) {
-    return c ? seal(*c->crypto()->key, Purpose::Journals, body, Bytes(key.begin(), key.end())) : body;
+    return c ? seal(*c->crypto()->key, Purpose::Journals, body, checkpointAssociated(key)) : body;
 }
 CheckpointContent contentOf(Rig &r, const std::string &key) {
     auto c = decodeCheckpoint(r.mem.objects[key], key, r.crypto ? r.crypto->crypto() : nullptr);
@@ -399,6 +400,18 @@ TEST(a_checkpoint_that_does_not_open_or_parse_is_skipped_and_the_whole_drive_is_
         tamperAll(r, [](const std::string &, const Bytes &o) { Bytes b = o; b[b.size() / 2] ^= 0x10; return b; });
         joinersAgree(r, ("flip" + std::to_string(n++)).c_str(), 0, 1);
         reset();
+        // on a plain drive a flip inside a path still reads as a batch: only the digest sees it
+        if (!enc) {
+            tamperAll(r, [](const std::string &, const Bytes &o) {
+                Bytes b = o;
+                const std::string needle = "a0.txt";
+                auto at = std::search(b.begin(), b.end(), needle.begin(), needle.end());
+                if (at != b.end()) *(at + 5) = 'u';
+                return b;
+            });
+            joinersAgree(r, "digest", 0, 1);
+            reset();
+        }
         // empty, and a long tail of junk
         tamperAll(r, [](const std::string &, const Bytes &) { return Bytes(); });
         joinersAgree(r, ("empty" + std::to_string(n++)).c_str(), 0, 1);
@@ -547,7 +560,7 @@ TEST(a_checkpoint_with_huge_counts_is_refused_without_work) {
             auto content = contentOf(r, key0);
             auto o = encodeCheckpoint(sourcesOf(content), key0, r.crypto ? r.crypto->crypto() : nullptr);
             CHECK(o.ok());
-            Bytes plain = r.crypto ? [&] { Opened op = open(*r.crypto->crypto()->ring, Purpose::Journals, o.value, Bytes(key0.begin(), key0.end())); return op.data; }() : o.value;
+            Bytes plain = r.crypto ? [&] { Opened op = open(*r.crypto->crypto()->ring, Purpose::Journals, o.value, checkpointAssociated(key0)); return op.data; }() : o.value;
             for (int i = 0; i < 4; ++i) plain[plain.size() - 4 + size_t(i)] = 0xFF;
             craft("signature", total, plain);
         }
@@ -578,12 +591,19 @@ TEST(a_checkpoint_of_an_unknown_version_is_skipped_and_a_signature_field_is_skip
     auto content = contentOf(r, key);
     auto o = encodeCheckpoint(sourcesOf(content), key, r.crypto->crypto());
     CHECK(o.ok());
-    Opened op = open(*r.crypto->crypto()->ring, Purpose::Journals, o.value, Bytes(key.begin(), key.end()));
+    Opened op = open(*r.crypto->crypto()->ring, Purpose::Journals, o.value, checkpointAssociated(key));
     Bytes withSig = op.data;
     for (int i = 0; i < 4; ++i) withSig[withSig.size() - 4 + size_t(i)] = 0;
     withSig[withSig.size() - 4] = 5;
     withSig.insert(withSig.end(), {1, 2, 3, 4, 5});
     CHECK(decodeCheckpoint(sealedFor(r.crypto, withSig, key), key, r.crypto->crypto()).ok());
+    {  // a signature longer than a reader skips, though the bytes are there
+        Bytes longSig = withSig;
+        longSig.resize(longSig.size() - 9);
+        for (int i = 0; i < 4; ++i) longSig.push_back(uint8_t((70000u >> (8 * i)) & 0xFF));
+        longSig.insert(longSig.end(), 70000, 0);
+        CHECK(!decodeCheckpoint(sealedFor(r.crypto, longSig, key), key, r.crypto->crypto()).ok());
+    }
     Bytes trailing = withSig;
     trailing.push_back(9);
     CHECK(!decodeCheckpoint(sealedFor(r.crypto, trailing, key), key, r.crypto->crypto()).ok());

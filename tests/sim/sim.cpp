@@ -382,6 +382,7 @@ struct Sim {
     size_t maxCopies = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
     uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
+    std::set<std::string> forgedCkpt;  // checkpoints the sim made that no computer may start from
     uint64_t nCkptRot = 0, nJoinFromCkpt = 0, nJoinCkptRejected = 0, nRejoin = 0, nCkptSeen = 0;
     bool ckptRotEver = false;
     std::set<std::string> flippedPacks;  // packs whose index has a changed bit (never put back)
@@ -1094,16 +1095,19 @@ struct Sim {
         if (!parseCheckpointKey(key, total, writer)) return;
         DeviceId fake{};
         for (auto &b : fake) b = uint8_t(g() >> 20);
-        const std::string fakeKey = checkpointKey(total + 1 + rnd(3), fake);
+        const bool sameTotal = chance(40);  // another writer's name, or a total that does not add up
+        const std::string fakeKey = checkpointKey(sameTotal ? total : total + 1 + rnd(3), fake);
         Bytes &o = mem.objects[key];
         const unsigned how = unsigned(rnd(7));
         ckptRotEver = true;
         ++nCkptRot;
         if (how == 0) {
             o[size_t(rnd(o.size()))] ^= uint8_t(1u << rnd(8));
+            forgedCkpt.insert(key);
             log(~0u, "a bit flips in the checkpoint " + key.substr(11, 12));
         } else if (how == 1) {
             o.resize(o.size() / 2);
+            forgedCkpt.insert(key);
             log(~0u, "the checkpoint " + key.substr(11, 12) + " is cut in half");
         } else if (how == 2) {
             mem.objects.erase(key);
@@ -1112,6 +1116,7 @@ struct Sim {
             const Bytes copy = o;
             mem.objects[fakeKey] = copy;
             if (plantKeys.count(key)) plantKeys.insert(fakeKey);  // a copy of the sim's own unsealed checkpoint
+            if (forgedCkpt.count(key) || encrypted || !sameTotal) forgedCkpt.insert(fakeKey);  // a plain drive's copy of a good one under another writer is the same bytes
             log(~0u, "the checkpoint " + key.substr(11, 12) + " is copied to the name " + fakeKey.substr(11, 12));
         } else if (how == 4 || how == 5 || how == 6) {
             auto content = decodeCheckpoint(o, key, cr());
@@ -1142,6 +1147,7 @@ struct Sim {
                 auto obj = encodeCheckpoint(src, k2, cr());
                 if (!obj.ok()) return;
                 mem.objects[k2] = obj.value;
+                forgedCkpt.insert(k2);
                 log(~0u, "a checkpoint with a batch the journal of " + toHex(victim.device).substr(0, 8) + " does not have is forged");
             } else if (how == 5) {  // the wrong kind for the drive
                 auto other = OwnedCrypto::make(DriveKey::generate());
@@ -1149,6 +1155,7 @@ struct Sim {
                 auto obj = encodeCheckpoint(src, k2, encrypted ? nullptr : other->crypto());
                 if (!obj.ok()) return;
                 mem.objects[k2] = obj.value;
+                forgedCkpt.insert(k2);
                 if (encrypted) plantKeys.insert(k2);  // unsealed, with names in it: the secrecy check leaves the sim's own plants alone
                 log(~0u, std::string("a checkpoint of the wrong kind (") + (encrypted ? "plain" : "sealed") + ") is forged");
             } else {  // counts in the millions
@@ -1156,7 +1163,8 @@ struct Sim {
                 const uint32_t n = 0xFFFFFFF0u - uint32_t(rnd(1000));
                 for (int i = 0; i < 4; ++i) b.push_back(uint8_t(n >> (8 * i)));
                 const std::string k2 = checkpointKey(total + 1, fake);
-                mem.objects[k2] = encrypted ? seal(*crypto->crypto()->key, Purpose::Journals, b, Bytes(k2.begin(), k2.end())) : b;
+                mem.objects[k2] = encrypted ? seal(*crypto->crypto()->key, Purpose::Journals, b, checkpointAssociated(k2)) : b;
+                forgedCkpt.insert(k2);
                 log(~0u, "a checkpoint with a billion computers is forged");
             }
         }
@@ -1853,6 +1861,8 @@ struct Sim {
             if (!g.ok()) fail("join", "", "a new computer cannot pull: " + g.status.message);
             if (g.value.failed && !rotEver) fail("join", "", "a new computer could not rebuild files");
             if (nd.openReport().checkpointUsed) ++nJoinFromCkpt;
+            if (forgedCkpt.count(nd.openReport().checkpointKey))
+                fail("join", nd.openReport().checkpointKey, "a new computer started from a checkpoint that was damaged or forged");
             nJoinCkptRejected += nd.openReport().checkpointsRejected;
             uint64_t puts = store.puts;
             auto p = nd.publish();
@@ -1882,6 +1892,8 @@ struct Sim {
                 auto g3 = nj.pull();
                 if (!g3.ok()) fail("join", "", "a computer with a new state folder cannot pull: " + g3.status.message);
                 if (nj.openReport().checkpointUsed) ++nJoinFromCkpt;
+                if (forgedCkpt.count(nj.openReport().checkpointKey))
+                    fail("join", nj.openReport().checkpointKey, "a computer with a new state folder started from a checkpoint that was damaged or forged");
                 ++nRejoin;
                 if (!(nj.knownDriveState() == full.knownDriveState()))
                     fail("join", "", "a computer with a new state folder has another view of the drive than one that read every journal");

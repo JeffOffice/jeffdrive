@@ -110,6 +110,7 @@ struct OpenReport {
     uint64_t cacheFilesDamaged = 0;     // local journal-cache files that failed their check (and were read from the bucket again)
     bool cacheIgnored = false;          // the whole local cache was left unused: this computer's journal differed from it
     bool checkpointUsed = false;        // this computer had no journals of its own and started from a drive checkpoint
+    std::string checkpointKey;          // which one
     uint64_t checkpointBatches = 0;     // batches that checkpoint held (read in one request instead of one each)
     uint64_t checkpointsRejected = 0;   // newest checkpoints tried and skipped (damaged, wrong kind, or not the journal)
 };
@@ -412,6 +413,7 @@ private:
     bool checkpointEverWrote_ = false;
     bool checkpointTimeLoaded_ = false;
     bool checkpointUsed_ = false;
+    std::string checkpointUsedKey_;
     uint64_t checkpointBatchesLoaded_ = 0, checkpointsRejected_ = 0;
 };
 
