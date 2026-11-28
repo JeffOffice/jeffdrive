@@ -253,8 +253,17 @@ State DriveState::assemble() const {
             if (!s.folders.insert(dir).second) break;  // it and its parents are in already
         }
     }
-    for (const PathRec &p : paths_)
-        if (p.folderRecord) s.folders.insert(p.path);
+    // An explicit folder record makes its parents exist too.
+    for (const PathRec &p : paths_) {
+        if (!p.folderRecord) continue;
+        std::string dir = p.path;
+        for (;;) {
+            if (!s.folders.insert(dir).second) break;
+            size_t slash = dir.rfind('/');
+            if (slash == std::string::npos) break;
+            dir.resize(slash);
+        }
+    }
     return s;
 }
 

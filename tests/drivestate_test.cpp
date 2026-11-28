@@ -257,7 +257,8 @@ TEST(state_folders_empty_and_implied) {
     CHECK(s.folders.count("empty/inner") == 1);
     CHECK(s.folders.count("a") == 1);
     CHECK(s.folders.count("a/b") == 1);
-    CHECK_EQ(s.folders.size(), size_t(3));
+    CHECK(s.folders.count("empty") == 1);  // a folder record implies its parents
+    CHECK_EQ(s.folders.size(), size_t(4));
     // deleting the folder path removes only the explicit record; the file keeps its folders
     s = build({batch(1, 1, 1, kT0, {folder("empty/inner"), folder("a/b"), put("a/b/c.txt", 1)}),
                batch(1, 2, 2, kT0, {del("empty/inner"), del("a/b")})});
@@ -272,6 +273,17 @@ TEST(state_folders_empty_and_implied) {
     CHECK(s.folders.count("x") == 0);
     // a file's folders disappear with the file
     s = build({batch(1, 1, 1, kT0, {put("p/q.txt", 1)}), batch(1, 2, 2, kT0, {del("p/q.txt", vid(1, 1))})});
+    CHECK(s.folders.empty());
+}
+
+TEST(state_a_folder_record_implies_its_parents) {
+    State s = build({batch(1, 1, 1, kT0, {folder("a/b/c")})});
+    CHECK(s.folders.count("a") == 1);
+    CHECK(s.folders.count("a/b") == 1);
+    CHECK(s.folders.count("a/b/c") == 1);
+    CHECK_EQ(s.folders.size(), size_t(3));
+    // the parents stay only as long as some record or file needs them
+    s = build({batch(1, 1, 1, kT0, {folder("a/b/c")}), batch(1, 2, 2, kT0, {del("a/b/c")})});
     CHECK(s.folders.empty());
 }
 

@@ -145,7 +145,7 @@ where the device name is the display name in the copy's batch with each of `/ \ 
 
 A computer that keeps a conflict copy writes a put at the copy's path with the base set to the copy's version; one that deletes it writes a delete at the copy's path with that base. Either makes the version at the original path superseded, and the conflict is over. Until someone does one of these, the other head stays a head, so an edit of the winner alone makes a new conflict, and the older head, which has the earlier clock, takes the path back.
 
-**Folders.** A path has an explicit folder record if, among its folder changes and its delete changes (all of them, superseded or not), the latest is a folder change. The folders of the state are the explicit records and every folder that contains a file of the state (copies included, at every level up to the top). A delete of a folder path therefore removes only the explicit record; the files inside go away by their own deletes.
+**Folders.** A path has an explicit folder record if, among its folder changes and its delete changes (all of them, superseded or not), the latest is a folder change. The folders of the state are the explicit records, every folder that contains a file of the state (copies included), and the parents of all of these, at every level up to the top (a record for `a/b/c` makes `a` and `a/b` exist too). A delete of a folder path therefore removes only the explicit record; the files inside go away by their own deletes.
 
 **State as of a time.** The same computation using only the batches whose wall-clock time is at or before the moment. (A batch with a skewed clock is simply in or out; versions that name a base outside the set count as having no base.)
 
