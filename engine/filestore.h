@@ -1,5 +1,6 @@
 // Storing a file as pieces in packs, and putting it back together.
 #pragma once
+#include <atomic>
 #include <filesystem>
 #include <set>
 #include <vector>
@@ -30,7 +31,8 @@ class FileStore {
 public:
     // `crypto`: null for a plain drive. Otherwise pieces are fingerprinted with
     // the drive's key and packs are sealed; the pointee must outlive the store.
-    FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget = kPackTarget, const DriveCrypto *crypto = nullptr);
+    FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget = kPackTarget, const DriveCrypto *crypto = nullptr,
+              TransferPool *pool = nullptr);
 
     // Streams the file through the cutter into the pack writer; the file is
     // never held whole in memory. The pieces reach the bucket as packs fill,
@@ -40,6 +42,9 @@ public:
     // Puts the pack being built. Call after the last storeFile of a batch.
     Status flush() { return writer_.flush(); }
     size_t packsPut() const { return writer_.packsPut(); }
+    // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
+    void setPause(const std::atomic<bool> *pause) { pause_ = pause; }
+    size_t peakPacksHeld() const { return writer_.peakPacksHeld(); }
 
     // Fetches each piece by byte range, checks it against its fingerprint,
     // and writes a temporary file beside `outPath`. Only when the whole file
@@ -74,7 +79,9 @@ private:
     ObjectStore &store_;
     PieceIndex &index_;
     const DriveCrypto *crypto_;
+    TransferPool *pool_;
     PackWriter writer_;
+    const std::atomic<bool> *pause_ = nullptr;
     Cutter cutter_;
     Bytes buffer_;
     Recipe *current_ = nullptr;

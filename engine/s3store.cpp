@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <set>
+#include <atomic>
 #include <thread>
 #include "sigv4.h"
 
@@ -316,7 +317,7 @@ struct S3Store::Impl {
     Endpoint ep;
     std::unique_ptr<HttpClient> http;
     S3Options opt;
-    uint64_t sent = 0;
+    std::atomic<uint64_t> sent{0};
 
     struct Req {
         std::string method;
@@ -410,6 +411,11 @@ struct S3Store::Impl {
         h.maxBody = std::max<uint64_t>(q.maxBody, kSmallBody);
         h.connectTimeoutSec = opt.connectTimeoutSec;
         h.stallTimeoutSec = opt.stallTimeoutSec;
+        h.proxyUrl = opt.proxyUrl;
+        if (!opt.proxyUrl.empty()) {
+            if (opt.proxyUser && !opt.proxyUser->empty()) h.proxyUser = opt.proxyUser.get();
+            if (opt.proxyPassword && !opt.proxyPassword->empty()) h.proxyPassword = opt.proxyPassword.get();
+        }
         return h;
     }
 

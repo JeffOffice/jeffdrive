@@ -221,8 +221,21 @@ Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fi
     return r;
 }
 
-PackWriter::PackWriter(ObjectStore &store, PieceIndex &index, size_t target, const DriveCrypto *crypto)
-    : store_(store), index_(index), target_(target), crypto_(crypto) {}
+PackWriter::PackWriter(ObjectStore &store, PieceIndex &index, size_t target, const DriveCrypto *crypto, TransferPool *pool)
+    : store_(store), index_(index), target_(target), crypto_(crypto), pool_(pool) {}
+
+PackWriter::~PackWriter() {
+    // A pack not started is dropped; one on the wire is waited for (it points at the store), and if it
+    // arrived it is written down like any other, so the next publish does not send it again.
+    for (InFlight &f : flying_) {
+        pool_->discard(f.ticket);
+        if (f.job->key.empty() || !f.job->status.ok()) continue;
+        for (const PackEntry &e : f.job->entries) index_.add(e.fp, f.job->key, e.offset, e.length, true);
+        index_.packWritten(f.job->key);
+    }
+}
+
+void PackWriter::noteHeld() { peak_ = std::max(peak_, flying_.size() + (data_.empty() ? 0 : 1)); }
 
 Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
     Result<Fingerprint> r;
@@ -230,8 +243,12 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
         r.status = Status::error(Status::BadArgument, "a piece must be 1 byte to 4 MB");
         return r;
     }
+    if (!error_.ok()) {
+        r.status = error_;
+        return r;
+    }
     r.value = pieceFingerprint(crypto_, data, size);
-    if (index_.contains(r.value) || pending_.count(r.value)) return r;
+    if (index_.contains(r.value) || pending_.count(r.value) || flyingPieces_.count(r.value)) return r;
     if (data_.empty()) data_.reserve(target_ + kMaxPiece + kSealOverhead);
     PackEntry e;
     e.fp = r.value;
@@ -246,13 +263,20 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
     }
     entries_.push_back(e);
     pending_.insert(e.fp);
+    noteHeld();
     if (data_.size() >= target_ || entries_.size() >= kPackMaxEntries) r.status = seal();
     return r;
 }
 
-Status PackWriter::flush() { return entries_.empty() ? Status::good() : seal(); }
+Status PackWriter::flush() {
+    if (!pool_) return entries_.empty() ? Status::good() : seal();
+    if (!entries_.empty() && error_.ok()) sealAsync();
+    while (!flying_.empty()) takeOne();
+    return error_;
+}
 
 Status PackWriter::seal() {
+    if (pool_) return sealAsync();
     const size_t dataSize = data_.size();
     sealPack(data_, entries_, crypto_);
     const std::string key = packKeyFor(data_);
@@ -268,6 +292,49 @@ Status PackWriter::seal() {
     entries_.clear();
     pending_.clear();
     return Status::good();
+}
+
+// The pack goes to a worker, which seals it, names it by its hash, and puts it. The caller waits first
+// if every worker already has one.
+Status PackWriter::sealAsync() {
+    while (flying_.size() >= pool_->workers()) takeOne();
+    if (!error_.ok()) return error_;
+    auto job = std::make_shared<Job>();
+    job->data = std::move(data_);
+    job->entries = std::move(entries_);
+    data_ = Bytes();
+    entries_.clear();
+    for (const PackEntry &e : job->entries) flyingPieces_.insert(e.fp);
+    pending_.clear();
+    peak_ = std::max(peak_, flying_.size() + 1);
+    ObjectStore *store = &store_;
+    const DriveCrypto *crypto = crypto_;
+    TransferPool::Ticket t = pool_->submit([job, store, crypto] {
+        try {
+            sealPack(job->data, job->entries, crypto);
+            job->key = packKeyFor(job->data);
+            job->status = store->put(job->key, job->data);
+        } catch (...) {
+            job->status = Status::error(Status::IoError, "a pack could not be sent");
+        }
+    });
+    flying_.push_back({t, std::move(job)});
+    return Status::good();
+}
+
+void PackWriter::takeOne() {
+    InFlight f = std::move(flying_.front());
+    flying_.pop_front();
+    pool_->wait(f.ticket);
+    Job &j = *f.job;
+    for (const PackEntry &e : j.entries) flyingPieces_.erase(e.fp);
+    if (!j.status.ok()) {
+        if (error_.ok()) error_ = j.status;
+        return;
+    }
+    for (const PackEntry &e : j.entries) index_.add(e.fp, j.key, e.offset, e.length, true);
+    index_.packWritten(j.key);
+    ++packsPut_;
 }
 
 }  // namespace jd

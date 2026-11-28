@@ -7,6 +7,8 @@
 // A reader fetches the trailer with one byte-range request, then the index
 // with a second, and never needs the whole pack.
 #pragma once
+#include <deque>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "fingerprint.h"
 #include "pieceindex.h"
 #include "store.h"
+#include "transferpool.h"
 
 namespace jd {
 
@@ -88,22 +91,45 @@ Result<Bytes> readWholePack(ObjectStore &store, const std::string &packKey);
 Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fingerprint &fp,
                         const DriveCrypto *crypto = nullptr);
 
-// Gathers pieces into packs and puts each pack when it is full. Holds about
-// one pack in memory.
+// Gathers pieces into packs and puts each pack when it is full. Without a pool it holds about one
+// pack in memory and puts each pack where it stands. With a pool the full pack goes to a worker and
+// the caller goes on cutting: at most pool->workers() packs are on their way, and the caller waits
+// when they all are, so memory is bounded by the workers plus the pack being built. The index, the
+// "written" notice, and every other change of state are made on the caller's thread, when it takes
+// a finished pack in (at the next full pack, and in flush()).
 class PackWriter {
 public:
-    PackWriter(ObjectStore &store, PieceIndex &index, size_t target = kPackTarget, const DriveCrypto *crypto = nullptr);
+    PackWriter(ObjectStore &store, PieceIndex &index, size_t target = kPackTarget, const DriveCrypto *crypto = nullptr,
+               TransferPool *pool = nullptr);
+    ~PackWriter();
     // Returns the piece's fingerprint. A piece already in the index or in the
     // pack being built is not stored again. The piece is findable through the
     // index only after its pack has been put (when the pack fills, or flush()).
     Result<Fingerprint> add(const uint8_t *data, size_t size);
-    // Puts the pack being built, if it has any pieces. Safe to call again
-    // after a failure: the same pack is retried.
+    // Puts the pack being built, if it has any pieces, and waits until every pack on its way is in
+    // the bucket and in the index (or says why not). Without a pool it is safe to call again after a
+    // failure: the same pack is retried. With a pool a pack that failed is dropped and the writer
+    // keeps the first failure: the packs that did arrive stay in the index; the caller starts over.
     Status flush();
     size_t packsPut() const { return packsPut_; }
+    // The most packs held at once (on their way, plus the one being built).
+    size_t peakPacksHeld() const { return peak_; }
 
 private:
+    struct Job {
+        Bytes data;
+        std::vector<PackEntry> entries;
+        std::string key;
+        Status status;
+    };
+    struct InFlight {
+        TransferPool::Ticket ticket;
+        std::shared_ptr<Job> job;
+    };
     Status seal();
+    Status sealAsync();
+    void takeOne();  // waits for the oldest pack on its way and takes it in
+    void noteHeld();
     ObjectStore &store_;
     PieceIndex &index_;
     size_t target_;
@@ -112,6 +138,11 @@ private:
     std::vector<PackEntry> entries_;
     std::unordered_set<Fingerprint, FingerprintHash> pending_;
     size_t packsPut_ = 0;
+    TransferPool *pool_;
+    std::deque<InFlight> flying_;
+    std::unordered_set<Fingerprint, FingerprintHash> flyingPieces_;  // pieces of packs on their way
+    Status error_;                                                   // the first failure of a pack on its way
+    size_t peak_ = 0;
 };
 
 }  // namespace jd

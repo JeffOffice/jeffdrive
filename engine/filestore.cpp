@@ -1,4 +1,5 @@
 #include "filestore.h"
+#include <deque>
 #include <algorithm>
 #include <atomic>
 #include <fstream>
@@ -16,8 +17,8 @@ Status io(const std::string &what) { return Status::error(Status::IoError, what)
 Status localIo(const std::string &what) { return Status::error(Status::LocalIo, what); }
 }  // namespace
 
-FileStore::FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget, const DriveCrypto *crypto)
-    : store_(store), index_(index), crypto_(crypto), writer_(store, index, packTarget, crypto),
+FileStore::FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget, const DriveCrypto *crypto, TransferPool *pool)
+    : store_(store), index_(index), crypto_(crypto), pool_(pool), writer_(store, index, packTarget, crypto, pool),
       cutter_([this](const uint8_t *d, size_t n) { onPiece(d, n); }), buffer_(kReadChunk) {}
 
 void FileStore::onPiece(const uint8_t *data, size_t size) {
@@ -312,6 +313,17 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         for (const Dest &d : w.dests) fail(d.job, st);
     };
 
+    // The fetches, in the order the packs come: a whole pack, or one stretch of ranges that lie close.
+    // Workers make the requests (at most a worker's worth in memory at once); this thread checks every
+    // piece and writes it, in the same order as ever, so what lands on disk does not depend on who was quick.
+    struct Fetch {
+        const std::string *key;
+        std::map<std::pair<uint64_t, uint32_t>, Want> *pieces;
+        bool whole;
+        std::map<std::pair<uint64_t, uint32_t>, Want>::iterator first, last;  // the pieces a range stretch covers
+        uint64_t start, end;
+    };
+    std::vector<Fetch> fetches;
     for (auto &pk : wanted) {
         const std::string &key = pk.first;
         auto &pieces = pk.second;
@@ -319,13 +331,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         for (auto &pw : pieces) total += pw.first.second;
         const uint64_t size = index_.packSizeEstimate(key);
         if (size != 0 && total * kWholePackShare > size) {
-            auto got = readWholePack(store_, key);
-            for (auto &pw : pieces) {
-                if (!got.ok()) { failAll(key, pw.second, got.status); continue; }
-                const uint64_t off = pw.first.first;
-                if (off > got.value.size()) { condemn(key, pw.second, Status::error(Status::Corrupt, "piece is cut short")); continue; }
-                deliver(key, pw.first, pw.second, got.value.data() + off, got.value.size() - size_t(off));
-            }
+            fetches.push_back({&key, &pieces, true, pieces.begin(), pieces.end(), 0, 0});
             continue;
         }
         // Ranges, merged when they touch or lie within kRangeGap.
@@ -337,19 +343,78 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 end = std::max<uint64_t>(end, nx->first.first + nx->first.second);
                 last = nx;
             }
-            auto got = store_.getRange(key, start, end - start);
-            for (auto at = it;; ++at) {
-                if (!got.ok()) failAll(key, at->second, got.status);
-                else {
-                    const uint64_t rel = at->first.first - start;
-                    if (rel > got.value.size()) condemn(key, at->second, Status::error(Status::Corrupt, "piece is cut short"));
-                    else deliver(key, at->first, at->second, got.value.data() + rel, got.value.size() - size_t(rel));
-                }
-                if (at == last) break;
-            }
+            fetches.push_back({&key, &pieces, false, it, last, start, end});
             it = std::next(last);
         }
     }
+    auto request = [this](const Fetch &f) {
+        return f.whole ? readWholePack(store_, *f.key) : store_.getRange(*f.key, f.start, f.end - f.start);
+    };
+    struct Box {
+        Result<Bytes> got;
+    };
+    // Pieces not fetched because of a pause: their files wait for the next call.
+    auto markPaused = [&](const Fetch &f) {
+        for (auto at = f.first; at != f.pieces->end(); ++at) {
+            for (const Dest &d : at->second.dests) fail(d.job, Status::error(Status::Paused, "paused"));
+            if (!f.whole && at == f.last) break;
+        }
+    };
+    std::deque<std::pair<TransferPool::Ticket, std::shared_ptr<Box>>> flying;
+    size_t next = 0;
+    const size_t window = pool_ ? pool_->workers() : 0;
+    bool stopped = false;
+    auto launch = [&] {
+        while (pool_ && !stopped && flying.size() < window && next < fetches.size()) {
+            if (pause_ && pause_->load()) { stopped = true; break; }
+            auto box = std::make_shared<Box>();
+            const Fetch f = fetches[next++];
+            auto ticket = pool_->submit([box, f, request] {
+                try { box->got = request(f); }
+                catch (...) { box->got.status = Status::error(Status::IoError, "a pack could not be fetched"); }
+            });
+            flying.push_back({ticket, std::move(box)});
+        }
+    };
+    for (size_t done = 0; done < fetches.size(); ++done) {
+        Result<Bytes> got;
+        const Fetch &f = fetches[done];
+        if (pool_) {
+            launch();
+            if (flying.empty()) {  // paused: the rest is not fetched
+                for (size_t k = done; k < fetches.size(); ++k) markPaused(fetches[k]);
+                break;
+            }
+            pool_->wait(flying.front().first);
+            got = std::move(flying.front().second->got);
+            flying.pop_front();
+        } else {
+            if (pause_ && pause_->load()) {
+                for (size_t k = done; k < fetches.size(); ++k) markPaused(fetches[k]);
+                break;
+            }
+            got = request(f);
+        }
+        if (f.whole) {
+            for (auto &pw : *f.pieces) {
+                if (!got.ok()) { failAll(*f.key, pw.second, got.status); continue; }
+                const uint64_t off = pw.first.first;
+                if (off > got.value.size()) { condemn(*f.key, pw.second, Status::error(Status::Corrupt, "piece is cut short")); continue; }
+                deliver(*f.key, pw.first, pw.second, got.value.data() + off, got.value.size() - size_t(off));
+            }
+            continue;
+        }
+        for (auto at = f.first;; ++at) {
+            if (!got.ok()) failAll(*f.key, at->second, got.status);
+            else {
+                const uint64_t rel = at->first.first - f.start;
+                if (rel > got.value.size()) condemn(*f.key, at->second, Status::error(Status::Corrupt, "piece is cut short"));
+                else deliver(*f.key, at->first, at->second, got.value.data() + rel, got.value.size() - size_t(rel));
+            }
+            if (at == f.last) break;
+        }
+    }
+    for (auto &f : flying) pool_->discard(f.first);
 
     for (size_t j = 0; j < jobs.size(); ++j) {
         if (files[j].is_open()) {

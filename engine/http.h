@@ -15,6 +15,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "ratelimit.h"
+#include "secret.h"
 #include "store.h"
 
 namespace jd {
@@ -29,6 +31,10 @@ struct HttpRequest {
     uint64_t maxBody = 1 << 20;  // the most response body bytes to keep
     int connectTimeoutSec = 15;
     int stallTimeoutSec = 30;  // no progress for this long ends the transfer
+    // An explicit proxy ("http://host:port"), never one from the environment; empty for none. The user
+    // and password (when given) belong to the caller and outlive the call.
+    std::string proxyUrl;
+    const SecretText *proxyUser = nullptr, *proxyPassword = nullptr;
 };
 
 struct HttpResponse {
@@ -64,7 +70,11 @@ void capBody(HttpResponse &r, uint64_t cap);
 // only this computer (127.0.0.1, ::1, localhost).
 bool isLoopbackHost(const std::string &host);
 
-// The real client (libcurl). Always safe to create; the library starts up once.
-std::unique_ptr<HttpClient> makeCurlClient();
+// The real client (libcurl). Always safe to create; the library starts up once. Safe to call from
+// several threads at once: each call uses its own libcurl handle, taken from a small store of idle
+// ones, so a worker that asks again finds its connection still open. `limits`, when given, holds the
+// speed of every transfer made through the client together (bytes of bodies, both ways), and may be
+// changed while transfers run.
+std::unique_ptr<HttpClient> makeCurlClient(std::shared_ptr<TransferLimits> limits = nullptr);
 
 }  // namespace jd

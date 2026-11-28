@@ -9,39 +9,18 @@
 // 412 and 409 on putIfAbsent Exists; 5xx, timeouts, and lost connections are
 // retried with capped, jittered back-off and then Unavailable.
 //
-// What is not here yet: multipart upload, resuming, a request budget, speed
-// limits (see docs/services.md).
+// Safe to call from several threads at once (a device's workers do). What is not here yet: multipart
+// upload, resuming, a request budget (see docs/services.md).
 #pragma once
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include "http.h"
+#include "secret.h"
 #include "store.h"
 
 namespace jd {
-
-// Text that wipes itself when it goes away and is never copied. Used for the
-// access key and its secret; nothing in this file prints either.
-class SecretText {
-public:
-    SecretText() = default;
-    explicit SecretText(std::string s) : s_(std::move(s)) {}
-    SecretText(const SecretText &) = delete;
-    SecretText &operator=(const SecretText &) = delete;
-    SecretText(SecretText &&o) noexcept : s_(o.s_) { o.wipe(); }
-    SecretText &operator=(SecretText &&o) noexcept {
-        if (this != &o) { wipe(); s_ = o.s_; o.wipe(); }
-        return *this;
-    }
-    ~SecretText() { wipe(); }
-    const std::string &view() const { return s_; }
-    bool empty() const { return s_.empty(); }
-    void wipe();
-
-private:
-    std::string s_;
-};
 
 struct S3Settings {
     std::string endpoint;         // https://s3.eu-central-1.amazonaws.com, http://127.0.0.1:9000, ...
@@ -69,6 +48,11 @@ struct S3Options {
     bool trustConditionalPut = true;
     int connectTimeoutSec = 15;
     int stallTimeoutSec = 30;
+    // An explicit proxy for every request ("http://host:port"); empty for none. The environment's own
+    // proxy variables are never read. The user and password, if the proxy asks, are wiped when the last
+    // owner (the store, or the caller's own copy) lets go; shared so that the options stay copyable.
+    std::string proxyUrl;
+    std::shared_ptr<const SecretText> proxyUser, proxyPassword;
 };
 
 class S3Store : public ObjectStore {

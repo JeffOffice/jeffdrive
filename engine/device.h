@@ -7,6 +7,7 @@
 #pragma once
 #include <filesystem>
 #include <functional>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -20,6 +21,7 @@
 #include "platform.h"
 #include "pollschedule.h"
 #include "store.h"
+#include "transferpool.h"
 
 namespace jd {
 
@@ -41,6 +43,12 @@ struct PublishSummary {
     uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back
     uint64_t bytesUploaded = 0;
     uint64_t storeRequests = 0;  // every request made to the store
+    // Stopped at a safe point by requestPause(): packs already uploaded stay uploaded (the next call
+    // does not send them again), and nothing was journaled.
+    bool paused = false;
+    // The most packs held in memory at once (being built, or on their way): never more than the
+    // workers plus one.
+    uint64_t peakPacksHeld = 0;
     // This computer's own journal in the bucket was shorter than, or different from, its local cache (or a
     // batch of its own already stood where the next one goes): the cache and the snapshot were set aside and
     // the journal was read again in full, and then the publish was done.
@@ -68,6 +76,9 @@ struct PullSummary {
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
+    // Stopped at a safe point by requestPause(): every file finished so far is in place and saved;
+    // the next call goes on with the rest.
+    bool paused = false;
     std::vector<std::string> damagedJournalKeys;  // as for publish()
 };
 
@@ -122,6 +133,11 @@ public:
         // device keeps it alive); null is a plain drive. open() refuses to go
         // on if this disagrees with the pin made at the first open.
         std::shared_ptr<const OwnedCrypto> crypto;
+        // How many packs are sent or fetched at once (1 to 16); each worker makes one request at a time.
+        int transfers = kDefaultTransfers;
+        // The workers themselves, when the caller supplies them (tests and the simulation give a
+        // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
+        std::shared_ptr<TransferPool> pool;
     };
     // Only for tests: ways to stop or disturb publish() at exact moments.
     struct TestHooks {
@@ -200,6 +216,11 @@ public:
     // Journals nothing: the recipe is the same. Not part of sync(): it reads a
     // lot, so it is for a "check the drive" command and the simulation.
     Result<VerifySummary> verify();
+
+    // Asks the publish or pull that is running (or, if none is, the next one) to stop at the next safe
+    // point: between files, between packs, never in the middle of a rename. It returns with `paused`
+    // set and its work so far kept. Callable from any thread. The next call goes on from there.
+    void requestPause() { pause_ = true; }
 
     // The last batch of `device` this computer has read; false if it does not know the computer.
     bool knownSequence(const DeviceId &device, uint64_t &sequence) const {
@@ -303,6 +324,9 @@ private:
     // False in `same` if this computer's newest cached batch is not what the bucket holds under its key.
     Status verifyOwnJournal(bool &same);
 
+    TransferPool *transferPool();
+    std::shared_ptr<TransferPool> pool_;
+    std::atomic<bool> pause_{false};
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;
     Options options_;

@@ -1,5 +1,6 @@
 #include "device.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -14,7 +15,8 @@ namespace fs = std::filesystem;
 class Device::Counted : public ObjectStore {
 public:
     explicit Counted(ObjectStore &inner) : inner_(inner) {}
-    uint64_t requests = 0, bytesPut = 0, bytesGot = 0;
+    // Atomic: the device's workers call it together.
+    std::atomic<uint64_t> requests{0}, bytesPut{0}, bytesGot{0};
     Status put(const std::string &k, const Bytes &d) override { ++requests; bytesPut += d.size(); return inner_.put(k, d); }
     Status putIfAbsent(const std::string &k, const Bytes &d) override {
         ++requests;
@@ -288,6 +290,11 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
 }
 
 Device::~Device() = default;
+
+TransferPool *Device::transferPool() {
+    if (!pool_) pool_ = options_.pool ? options_.pool : makeThreadPool(options_.transfers);
+    return pool_.get();
+}
 
 Status Device::checkPin() {
     const fs::path file = state_ / "pin";
@@ -1101,6 +1108,7 @@ Result<PublishSummary> Device::publish() {
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
+    pause_ = false;
     if (st.ok() && r.value.batchesWritten > 0) schedule_.localChange(clockMs());
     r.status = st;
     return r;
@@ -1196,7 +1204,7 @@ Status Device::verifyInner(VerifySummary &sum) {
         }
     }
     // A file with a piece that has no good copy left is read again and stored again.
-    FileStore fstore(*store_, index_, options_.packTarget, crypto());
+    FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
     for (const auto &kv : snap_.files) {
         bool missing = false;
         for (const RecipePiece &p : kv.second.recipe.pieces) missing = missing || !index_.contains(p.fp);
@@ -1266,6 +1274,7 @@ Result<PullSummary> Device::pull() {
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;
+    pause_ = false;
     r.status = st;
     return r;
 }
@@ -1273,11 +1282,12 @@ Result<PullSummary> Device::pull() {
 Status Device::publishInner(PublishSummary &sum) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
-    FileStore fstore(*store_, index_, options_.packTarget, crypto());
+    FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;
     std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
+    bool pausedScan = false;
 
     // What the drive held when this device last read it. A file that differs
     // from the snapshot but is exactly the drive's current version of its
@@ -1300,6 +1310,7 @@ Status Device::publishInner(PublishSummary &sum) {
         }
         size_t children = 0, listed = 0;
         for (; it != end; it.increment(ec)) {
+            if (pause_.load()) { pausedScan = true; break; }  // between files: nothing is half done
             if (hooks.breakListing && hooks.breakListing(rel, listed++)) {
                 ec = std::make_error_code(std::errc::io_error);
                 break;
@@ -1424,6 +1435,7 @@ Status Device::publishInner(PublishSummary &sum) {
             putFacts[childRel] = {again, looked};
             puts.push_back(std::move(c));
         }
+        if (pausedScan) break;
         if (ec) {
             // The listing broke off: names after the break were never seen, so
             // nothing under this folder counts as gone.
@@ -1435,6 +1447,15 @@ Status Device::publishInner(PublishSummary &sum) {
     }
     }
 
+    sum.peakPacksHeld = fstore.peakPacksHeld();
+    if (pausedScan) {
+        // Nothing is journaled: the next call looks at the folder again. What was cut so far is
+        // sent first, so a pack that is full or half full is never sent twice.
+        sum.paused = true;
+        const Status flushed = fstore.flush();
+        sum.peakPacksHeld = fstore.peakPacksHeld();
+        return flushed;
+    }
     auto isBlocked = [&](const std::string &path) {
         for (const std::string &b : blocked)
             if (b.empty() || (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/'))) return true;  // "" is the top folder: all of it
@@ -1593,6 +1614,7 @@ Status Device::publishInner(PublishSummary &sum) {
     // journal, (3) the snapshot. A batch must never name a piece that is not
     // stored, and the snapshot must never be ahead of the journal.
     if (Status s = fstore.flush(); !s.ok()) return s;
+    sum.peakPacksHeld = fstore.peakPacksHeld();
     if (hooks.stopAfterPacks && hooks.stopAfterPacks()) {
         killed_ = true;
         return io("stopped after the packs (test)");
@@ -1835,7 +1857,8 @@ Status Device::pullInner(PullSummary &sum) {
     // keeps a power cut from leaving an empty file that publish would journal
     // as the user's edit; doing it once per group instead of once per file is
     // what makes thousands of small files fast.
-    FileStore fstore(*store_, index_, options_.packTarget, crypto());
+    FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
+    fstore.setPause(&pause_);
     bool indexRefreshed = false;
     bool retriedAfterFailure = false;
     struct Pending {
@@ -1903,6 +1926,11 @@ Status Device::pullInner(PullSummary &sum) {
         std::vector<Pending> ready;
         for (size_t i = 0; i < work.size(); ++i) {
             if (got[i].ok()) { ready.push_back(work[i]); continue; }
+            if (got[i].code == Status::Paused) {  // not fetched: the next call does it
+                fs::remove(work[i].tmp, ec);
+                sum.paused = true;
+                continue;
+            }
             if (got[i].code == Status::IoError || got[i].code == Status::Unavailable ||
                 got[i].code == Status::AccessRefused) {
                 dropAll();
@@ -2043,6 +2071,10 @@ Status Device::pullInner(PullSummary &sum) {
         return false;
     };
     for (const auto &kv : drive.files) {
+        if (pause_.load()) {  // between files: what is finished is in place, and the group below is run
+            sum.paused = true;
+            break;
+        }
         const std::string &path = kv.first;
         const FileEntry &fe = kv.second;
         auto have = snap_.files.find(path);

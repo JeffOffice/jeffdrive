@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <mutex>
+#include <vector>
 
 namespace jd {
 
@@ -32,11 +33,16 @@ struct Transfer {
     uint64_t cap;
     const Bytes *upload;
     size_t uploaded = 0;
+    RateLimiter *up = nullptr, *down = nullptr;  // null: no limit
 };
+
+// Bytes are let through a few KB at a time, so a limit is kept to within a fraction of a second.
+constexpr size_t kLimitedChunk = 16 * 1024;
 
 size_t onBody(char *data, size_t size, size_t n, void *user) {
     auto *t = static_cast<Transfer *>(user);
     size_t got = size * n;
+    if (t->down && got) t->down->take(got);  // waiting here lets the connection back up: the server slows down
     uint64_t room = t->cap - std::min<uint64_t>(t->cap, t->response->body.size());
     if (got > room) {
         // One byte past the cap is enough to know; returning less than we were
@@ -74,23 +80,39 @@ size_t onRead(char *dest, size_t size, size_t n, void *user) {
     size_t room = size * n;
     size_t left = t->upload->size() - t->uploaded;
     size_t take = std::min(room, left);
+    if (t->up && take) t->up->take(take);
     if (take) std::copy(t->upload->begin() + std::ptrdiff_t(t->uploaded), t->upload->begin() + std::ptrdiff_t(t->uploaded + take), dest);
     t->uploaded += take;
     return take;
 }
 
+// Lets libcurl start the body again (a connection it reused turned out to be closed).
+int onSeek(void *user, curl_off_t offset, int origin) {
+    auto *t = static_cast<Transfer *>(user);
+    if (origin != SEEK_SET || offset < 0 || uint64_t(offset) > t->upload->size()) return CURL_SEEKFUNC_CANTSEEK;
+    t->uploaded = size_t(offset);
+    return CURL_SEEKFUNC_OK;
+}
+
 class CurlClient : public HttpClient {
 public:
-    CurlClient() {
+    explicit CurlClient(std::shared_ptr<TransferLimits> limits) : limits_(std::move(limits)) {
         static std::once_flag once;
         std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    }
+    ~CurlClient() override {
+        for (CURL *c : idle_) curl_easy_cleanup(c);
     }
 
     HttpResult perform(const HttpRequest &req) override {
         HttpResult out;
-        CURL *c = curl_easy_init();
+        CURL *c = take();
         if (!c) { out.error = HttpError::Other; out.message = "cannot start the network library"; return out; }
         Transfer t{&out.response, req.maxBody, &req.body};
+        if (limits_) {
+            t.up = &limits_->upload;
+            t.down = &limits_->download;
+        }
         curl_slist *hs = nullptr;
         for (const auto &h : req.headers) hs = curl_slist_append(hs, (h.first + ": " + h.second).c_str());
         hs = curl_slist_append(hs, "Expect:");  // no 100-continue round trip
@@ -101,7 +123,15 @@ public:
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(c, CURLOPT_HTTP_VERSION, long(CURL_HTTP_VERSION_1_1));
         curl_easy_setopt(c, CURLOPT_PATH_AS_IS, 1L);        // keep the path exactly as signed
-        curl_easy_setopt(c, CURLOPT_PROXY, "");             // never from the environment
+        curl_easy_setopt(c, CURLOPT_PROXY, req.proxyUrl.c_str());  // "" unless asked for: never from the environment
+        if (!req.proxyUrl.empty()) {
+            curl_easy_setopt(c, CURLOPT_PROXYUSERNAME, req.proxyUser ? req.proxyUser->view().c_str() : "");
+            curl_easy_setopt(c, CURLOPT_PROXYPASSWORD, req.proxyPassword ? req.proxyPassword->view().c_str() : "");
+        }
+        if (limits_) {
+            curl_easy_setopt(c, CURLOPT_BUFFERSIZE, long(kLimitedChunk));
+            curl_easy_setopt(c, CURLOPT_UPLOAD_BUFFERSIZE, long(kLimitedChunk));
+        }
         curl_easy_setopt(c, CURLOPT_NETRC, long(CURL_NETRC_IGNORED));
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
@@ -124,15 +154,31 @@ public:
             curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, curl_off_t(req.body.size()));
             curl_easy_setopt(c, CURLOPT_READFUNCTION, onRead);
             curl_easy_setopt(c, CURLOPT_READDATA, &t);
+            curl_easy_setopt(c, CURLOPT_SEEKFUNCTION, onSeek);
+            curl_easy_setopt(c, CURLOPT_SEEKDATA, &t);
         } else if (req.method != "GET") {
             curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, req.method.c_str());
             curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
         }
         CURLcode rc = curl_easy_perform(c);
+        // A kept connection the server has since closed fails at once, before any answer: that is not
+        // the request's fault, so it is made again, once, on a new connection (a body from memory
+        // can be sent again from its start).
+        long fresh = 1;
+        curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &fresh);
+        if (fresh == 0 && (rc == CURLE_SEND_ERROR || rc == CURLE_RECV_ERROR || rc == CURLE_GOT_NOTHING)) {
+            out = HttpResult();
+            t.uploaded = 0;
+            curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
+            rc = curl_easy_perform(c);
+        }
         long status = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
         curl_slist_free_all(hs);
-        curl_easy_cleanup(c);
+        // A handle that failed is not kept (its connection may be half dead); one that got an answer is,
+        // with its open connection, for the next request of whoever asks next.
+        if (rc == CURLE_OK) give(c);
+        else curl_easy_cleanup(c);
         out.response.status = int(status);
         if (rc == CURLE_WRITE_ERROR && out.response.truncated) rc = CURLE_OK;  // our own cap stopped it
         if (rc != CURLE_OK) {
@@ -161,10 +207,36 @@ public:
         }
         return out;
     }
+
+private:
+    // At most this many idle handles are kept: more workers than that open a connection each time.
+    static constexpr size_t kKeep = 16;
+    CURL *take() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (!idle_.empty()) {
+                CURL *c = idle_.back();
+                idle_.pop_back();
+                curl_easy_reset(c);  // options are cleared; the connections are kept
+                return c;
+            }
+        }
+        return curl_easy_init();
+    }
+    void give(CURL *c) {
+        std::lock_guard<std::mutex> lock(m_);
+        if (idle_.size() < kKeep) idle_.push_back(c);
+        else curl_easy_cleanup(c);
+    }
+    std::shared_ptr<TransferLimits> limits_;
+    std::mutex m_;
+    std::vector<CURL *> idle_;
 };
 
 }  // namespace
 
-std::unique_ptr<HttpClient> makeCurlClient() { return std::make_unique<CurlClient>(); }
+std::unique_ptr<HttpClient> makeCurlClient(std::shared_ptr<TransferLimits> limits) {
+    return std::make_unique<CurlClient>(std::move(limits));
+}
 
 }  // namespace jd

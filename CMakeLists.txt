@@ -37,8 +37,10 @@ add_library(driveengine STATIC
   engine/pack.cpp
   engine/pieceindex.cpp
   engine/pollschedule.cpp
+  engine/ratelimit.cpp
   engine/s3store.cpp
-  engine/sigv4.cpp)
+  engine/sigv4.cpp
+  engine/transferpool.cpp)
 if(WIN32)
   target_sources(driveengine PRIVATE engine/platform_win.cpp)
 else()
@@ -75,6 +77,7 @@ add_executable(drivetests
   tests/idle_test.cpp
   tests/startup_test.cpp
   tests/pollschedule_test.cpp
+  tests/transfer_test.cpp
   tests/sim/sim.cpp)
 target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(drivetests PRIVATE driveengine)
@@ -99,7 +102,7 @@ else()
 endif()
 
 # The conformance program for a real bucket: tools/bucket-test.sh runs it.
-add_executable(drivebucket tests/drivebucket.cpp)
+add_executable(drivebucket tests/drivebucket.cpp tests/bucket_speed.cpp)
 target_include_directories(drivebucket PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(drivebucket PRIVATE driveengine)
 if(MSVC)

@@ -19,7 +19,8 @@ struct Status {
     // Exists: putIfAbsent found an object under the key and left it alone.
     // AccessRefused: the service understood the request and said no (wrong keys, no permission).
     // Unavailable: the service or the network did not answer usefully after the allowed retries.
-    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo, DriveMismatch, Exists, AccessRefused, Unavailable };
+    // Paused: the caller asked to stop and the work was left undone (not a failure of anything).
+    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo, DriveMismatch, Exists, AccessRefused, Unavailable, Paused };
     Code code = Ok;
     std::string message;
     bool ok() const { return code == Ok; }
