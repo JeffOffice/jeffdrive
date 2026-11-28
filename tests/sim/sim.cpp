@@ -246,7 +246,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0;
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0;
     size_t maxCopies = 0;
 
     explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345) {}
@@ -424,6 +424,7 @@ struct Sim {
     // its bytes are safe in the bucket.
     void checkLedger(Dev &d, const char *when) {
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
+            ++nLedgerChecked;
             FileFacts f = fileFacts(d.root / it->first);
             bool same = f.kind == FileFacts::File && f.size == it->second.size && f.mtimeMs == it->second.mtime &&
                         f.executable == it->second.exec;
@@ -431,6 +432,7 @@ struct Sim {
             if (!inJournals(it->first, it->second.key))
                 fail("pull-keeps", it->first, std::string(when) + ": " + d.name + " lost a version that was never published",
                      1u << d.idx);
+            ++nLedgerGone;
             it = d.ledger.erase(it);  // safe in the bucket; the path holds something newer now
         }
     }
@@ -650,7 +652,7 @@ struct Sim {
         if (!d.dev) makeDevice(d);
         d.hookFired = false;
         d.store->arm(0, false, 0);
-        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : "pulls";
+        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : "pulls";
         if (fault == Fault::Connection) {
             ++nConn;
             int k = 1 + int(rnd(1 + rnd(40)));
@@ -675,22 +677,27 @@ struct Sim {
         logDev(d, what);
         bool lost = false;
         std::string failure;
+        auto doPublish = [&]() {
+            auto p = d.dev->publish();
+            if (p.ok()) {
+                if (p.value.skipped == 0) commitLedger(d);
+                else ++nSkipped;
+                nKeeps += p.value.keepsJournaled;
+            } else failure = "publish: " + p.status.message;
+        };
+        auto doPull = [&]() {
+            auto g = d.dev->pull();
+            if (g.ok()) {
+                nWaits += g.value.waiting;
+                if (g.value.failed) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
+            } else failure = "pull: " + g.status.message;
+            checkLedger(d, "right after a pull");
+        };
         try {
-            if (kind == 's' || kind == 'p') {
-                auto p = d.dev->publish();
-                if (p.ok()) {
-                    if (p.value.skipped == 0) commitLedger(d);
-                    else ++nSkipped;
-                    nKeeps += p.value.keepsJournaled;
-                } else failure = "publish: " + p.status.message;
-            }
-            if (failure.empty() && (kind == 's' || kind == 'g')) {
-                auto g = d.dev->pull();
-                if (g.ok()) {
-                    nWaits += g.value.waiting;
-                    if (g.value.failed) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
-                } else failure = "pull: " + g.status.message;
-            }
+            if (kind == 's') { doPublish(); if (failure.empty()) doPull(); }
+            else if (kind == 'r') { doPull(); if (failure.empty()) doPublish(); }
+            else if (kind == 'p') doPublish();
+            else doPull();
         } catch (const PowerCut &) {
             lost = true;
         }
@@ -726,28 +733,29 @@ struct Sim {
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
         uint64_t r = rnd(100);
-        if (r < 66) { ++nUser; userStep(d); return; }
-        r -= 66;
+        if (r < 63) { ++nUser; userStep(d); return; }
+        r -= 63;
         ++nSync;
-        if (r < 14) net(d, 's', Fault::None);
-        else if (r < 19) net(d, 'p', Fault::None);
+        if (r < 12) net(d, 's', Fault::None);
+        else if (r < 16) net(d, 'p', Fault::None);
         else if (r < 24) net(d, 'g', Fault::None);
-        else if (r < 26) {
+        else if (r < 27) net(d, 'r', Fault::None);
+        else if (r < 29) {
             ++nOffline;
             d.offline = true;
             d.offlineLeft = 3 + int(rnd(80));
             logDev(d, "goes offline for " + std::to_string(d.offlineLeft) + " steps");
-        } else if (r < 28) {
+        } else if (r < 31) {
             std::vector<Dev *> off;
             for (Dev *x : up) if (x->offline) off.push_back(x);
             if (off.empty()) return;
             Dev &o = *off[size_t(rnd(off.size()))];
             o.offline = false;
             logDev(o, "comes back");
-            net(o, 's', Fault::None);
-        } else if (r < 31) net(d, "spg"[rnd(3)], Fault::Connection);
-        else if (r < 33) net(d, "spg"[rnd(3)], Fault::Power);
-        else if (r < 34) net(d, "spg"[rnd(3)], Fault::Disk);
+            net(o, rnd(2) ? 's' : 'r', Fault::None);
+        } else if (r < 34) net(d, "sprg"[rnd(4)], Fault::Connection);
+        else if (r < 36) net(d, "sprg"[rnd(4)], Fault::Power);
+        else if (r < 37) net(d, "sprg"[rnd(4)], Fault::Disk);
     }
 
     // ---- checks
@@ -1036,7 +1044,7 @@ RunResult run(const Options &options) {
     std::ostringstream sum;
     sum << "seed " << o.seed << (res.ok ? " ok" : " FAILED") << ": " << res.steps << " steps, " << o.devices << " devices, "
         << sim.nChecks << " checks, " << sim.published.size() << " versions published, " << sim.nWaits << " waits, " << sim.nKeeps
-        << " keeps, max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
+        << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, hash "
         << std::hex << (sim.traceHash & 0xffffffffULL);
     res.summary = sum.str();
