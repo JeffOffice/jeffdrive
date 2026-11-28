@@ -841,7 +841,8 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
             if (encoding == "url") { if (!urlDecode(raw, key)) key.clear(); } else key = std::move(raw);
             if (key.empty() || key.size() > kMaxKeyBytes || key.find('\0') != std::string::npos ||
                 key.compare(0, wanted.size(), wanted) != 0 || key.size() == area.size() ||
-                (!last.empty() && key <= last) || (folders && key.back() != '/')) {
+                (!last.empty() && key <= last && !(key.size() < last.size() && last.compare(0, key.size(), key) == 0)) ||
+                (folders && key.back() != '/')) {
                 // outside what was asked for, or out of order: not our bucket's honest answer
                 out.value.clear();
                 out.status = fail(Status::IoError, "the list reply holds a key that was not asked for");
@@ -862,6 +863,12 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
             return out;
         }
         token = nextToken;
+    }
+    // Cloudflare R2 lists a key after the keys that begin with it ("k1" after "k14"): the caller gets byte order.
+    if (!std::is_sorted(out.value.begin(), out.value.end())) std::sort(out.value.begin(), out.value.end());
+    if (std::adjacent_find(out.value.begin(), out.value.end()) != out.value.end()) {
+        out.value.clear();
+        out.status = fail(Status::IoError, "the list reply holds a key twice");
     }
     return out;
 }
@@ -1213,7 +1220,8 @@ Diagnosis S3Store::diagnose() {
     ++d_->sent;
     HttpResult res = d_->http->perform(h);
     if (res.error != HttpError::None) {
-        d.problem = res.error == HttpError::TlsFailed ? Problem::Certificate : res.error == HttpError::Timeout ? Problem::TooSlow : Problem::CannotReach;
+        d.problem = res.error == HttpError::TlsFailed ? (res.tlsHandshake ? Problem::SecureFailed : Problem::Certificate)
+                    : res.error == HttpError::Timeout ? Problem::TooSlow : Problem::CannotReach;
         return d;
     }
     const HttpResponse &r = res.response;
@@ -1222,6 +1230,11 @@ Diagnosis S3Store::diagnose() {
     if (parseHttpDate(r.header("date"), service)) {
         d.haveServiceTime = true;
         d.serviceMinusLocal = service - (d_->opt.now ? d_->opt.now() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+    }
+    // Plain http to a service that only takes https answers with a redirect to the same place (R2 does: 301).
+    if (!d_->ep.https && (r.status == 301 || r.status == 302 || r.status == 307 || r.status == 308) && r.header("location").compare(0, 8, "https://") == 0) {
+        d.problem = Problem::UseHttps;
+        return d;
     }
     if (looksLikeWebPage(r) || bodyLooksHtml(r)) { d.problem = Problem::NotS3; return d; }
     std::string code, region;
@@ -1246,11 +1259,11 @@ Diagnosis S3Store::diagnose() {
         d.problem = (why.empty() && root && sawTruncated) ? Problem::None : Problem::NotS3;
         return d;
     }
-    if (code == "InvalidAccessKeyId") d.problem = Problem::BadAccessKey;
+    if (code == "InvalidAccessKeyId" || (code == "Unauthorized" && r.status == 401)) d.problem = Problem::BadAccessKey;  // R2 says Unauthorized
     else if (code == "SignatureDoesNotMatch") d.problem = Problem::BadSecret;
     else if (code == "NoSuchBucket") d.problem = Problem::NoBucket;
     else if (code == "RequestTimeTooSkewed") d.problem = Problem::ClockOff;
-    else if (code == "AuthorizationHeaderMalformed" || code == "PermanentRedirect" || code == "IllegalLocationConstraintException" ||
+    else if (code == "AuthorizationHeaderMalformed" || code == "PermanentRedirect" || code == "IllegalLocationConstraintException" || code == "InvalidRegionName" ||
              (r.status >= 300 && r.status < 400 && !d.regionHint.empty()))
         d.problem = Problem::WrongRegion;
     else if (code == "AccessDenied" && r.status == 403) d.problem = Problem::NoListPermission;

@@ -512,6 +512,26 @@ TEST(s3_hostile_web_pages_and_redirects) {
     for (auto &q : redir.seen) CHECK(q.url.compare(0, 24, "https://s3.example.com/b") == 0);
 }
 
+TEST(s3_list_in_the_order_cloudflare_r2_sends_it) {
+    // R2 (Nov 28 2026) lists a key after the keys that begin with it: k0, k10, k11, k1, k2 (not k0, k1, k10, k11, k2).
+    // The list comes back in the usual byte order, and a real out-of-order or repeating answer is still refused.
+    Slept sl;
+    auto run = [&](const std::vector<std::string> &keys) {
+        FakeHttp http;
+        const std::string xml = listXml(keys, false);
+        http.fallback = [xml](const HttpRequest &) { return okReply(200, xml, {{"content-type", "application/xml"}}); };
+        auto s = open(settings(), http.ref(), fastOptions(sl));
+        return s->list("", "", 100);
+    };
+    auto got = run({"k0", "k10", "k11", "k12", "k1", "k2", "k9"});
+    CHECK(got.ok());
+    CHECK((got.value == std::vector<std::string>{"k0", "k1", "k10", "k11", "k12", "k2", "k9"}));
+    CHECK(!run({"k0", "k10", "k1", "k10"}).ok());
+    CHECK(!run({"k1", "k1"}).ok());
+    CHECK(!run({"b", "a"}).ok());
+    CHECK(!run({"k10", "k0"}).ok());
+}
+
 TEST(s3_hostile_list_answers) {
     Slept sl;
     auto run = [&](const std::string &xml, const std::string &prefix = "", size_t limit = 100) {
