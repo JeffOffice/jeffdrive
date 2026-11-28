@@ -52,6 +52,7 @@ add_executable(drivetests
   tests/journal_test.cpp
   tests/drivestate_test.cpp
   tests/device_test.cpp
+  tests/enc_device_test.cpp
   tests/sync_test.cpp
   tests/sim_test.cpp
   tests/sim/sim.cpp)

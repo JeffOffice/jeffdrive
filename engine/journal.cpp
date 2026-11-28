@@ -15,6 +15,7 @@ constexpr size_t kSmallestChange = 6;
 constexpr size_t kEncodedPiece = 36;
 
 Status corrupt(const std::string &what) { return Status::error(Status::Corrupt, "damaged journal batch: " + what); }
+constexpr const char *kUnknownKeyText = "damaged journal batch: unknown key number";
 Status bad(const std::string &what) { return Status::error(Status::BadArgument, what); }
 
 void put32(Bytes &b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); }
@@ -271,7 +272,27 @@ Result<Bytes> encodeBatch(const Batch &b) {
     return r;
 }
 
-Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key) {
+static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key);
+
+bool isUnknownKeyBatch(const Status &st) { return st.code == Status::Corrupt && st.message == kUnknownKeyText; }
+
+Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key, const DriveCrypto *crypto) {
+    if (!crypto) return decodePlainBatch(bytes, key);
+    Opened o = open(*crypto->ring, Purpose::Journals, bytes, Bytes(key.begin(), key.end()));
+    if (o.error == OpenError::UnknownKey) {
+        Result<Batch> r;
+        r.status = Status::error(Status::Corrupt, kUnknownKeyText);
+        return r;
+    }
+    if (!o.ok()) {
+        Result<Batch> r;
+        r.status = corrupt(o.error == OpenError::NotSealed ? "not sealed, on an encrypted drive" : "does not open");
+        return r;
+    }
+    return decodePlainBatch(o.data, key);
+}
+
+static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key) {
     Result<Batch> r;
     auto fail = [&](const std::string &m) { r.status = corrupt(m); r.value = Batch(); return r; };
     DeviceId keyDevice;
@@ -329,11 +350,12 @@ Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key) {
 }
 
 JournalWriter::JournalWriter(ObjectStore &store, DeviceId device, std::string name, uint64_t nextSequence,
-                             uint64_t lamportSeen)
-    : store_(store), device_(device), name_(std::move(name)), next_(nextSequence), lamportSeen_(lamportSeen) {}
+                             uint64_t lamportSeen, const DriveCrypto *crypto)
+    : store_(store), device_(device), name_(std::move(name)), next_(nextSequence), lamportSeen_(lamportSeen),
+      crypto_(crypto) {}
 
 Status JournalWriter::resume() {
-    JournalReader reader(store_);
+    JournalReader reader(store_, crypto_);
     uint64_t after = 0;
     for (;;) {
         std::string damaged;
@@ -370,6 +392,7 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs)
     auto bytes = encodeBatch(b);
     if (!bytes.ok()) { r.status = bytes.status; return r; }
     const std::string key = journalKey(device_, b.sequence);
+    if (crypto_) bytes.value = seal(*crypto_->key, Purpose::Journals, bytes.value, Bytes(key.begin(), key.end()));
     auto there = store_.exists(key);
     if (!there.ok()) { r.status = there.status; return r; }
     if (there.value) { r.status = bad("journal object already exists: " + key); return r; }
@@ -438,7 +461,7 @@ Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint
             auto got = store_.get(k);
             if (got.status.code == Status::NotFound) return r;
             if (!got.ok()) { r.status = got.status; return r; }
-            auto b = decodeBatch(got.value, k);
+            auto b = decodeBatch(got.value, k, crypto_);
             if (!b.ok()) {
                 r.status = b.status;
                 if (damagedKey) *damagedKey = k;

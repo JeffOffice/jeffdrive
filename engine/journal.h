@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "drivecrypto.h"
 #include "filestore.h"
 #include "store.h"
 
@@ -91,14 +92,20 @@ Result<Bytes> encodeBatch(const Batch &b);
 // `key` is where the bytes were read from; a batch whose header does not
 // name that device and sequence is refused. Nothing is allocated from a
 // number in the bytes before it is checked against the bytes that remain.
-Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key);
+// On an encrypted drive (`crypto` given) the bytes must be one sealed blob
+// whose associated data is `key` itself; on a plain drive a sealed blob is
+// damaged. Either way the batch inside is the same plain form.
+Result<Batch> decodeBatch(const Bytes &bytes, const std::string &key, const DriveCrypto *crypto = nullptr);
+// A batch sealed with a key number this drive does not have: the status is
+// Corrupt, and this tells it from other damage.
+bool isUnknownKeyBatch(const Status &st);
 
 class JournalWriter {
 public:
     // `nextSequence` and `lamportSeen` come from resume() or, for a new
     // device, are 1 and 0.
     JournalWriter(ObjectStore &store, DeviceId device, std::string name, uint64_t nextSequence = 1,
-                  uint64_t lamportSeen = 0);
+                  uint64_t lamportSeen = 0, const DriveCrypto *crypto = nullptr);
     // Learns where this device's own journal ends (after a restart).
     Status resume();
     // Call with every batch read from any device, so the next batch's clock
@@ -117,11 +124,12 @@ private:
     std::string name_;
     uint64_t next_;
     uint64_t lamportSeen_;
+    const DriveCrypto *crypto_;
 };
 
 class JournalReader {
 public:
-    explicit JournalReader(ObjectStore &store) : store_(store) {}
+    explicit JournalReader(ObjectStore &store, const DriveCrypto *crypto = nullptr) : store_(store), crypto_(crypto) {}
     // Every device that has at least one journal object.
     Result<std::vector<DeviceId>> devices();
     // The batches of `device` after sequence `after`, in order, up to
@@ -138,6 +146,7 @@ public:
 
 private:
     ObjectStore &store_;
+    const DriveCrypto *crypto_;
 };
 
 }  // namespace jd

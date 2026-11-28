@@ -14,8 +14,9 @@ using Bytes = std::vector<uint8_t>;
 struct Status {
     // Corrupt: bytes read back do not match what they must be (damaged or
     // crafted data). BadArgument: the caller asked for something impossible.
+    // DriveMismatch: this computer's pin says the drive is not the kind (or the one) it is handed now.
     // LocalIo: this computer's own disk refused one file (a folder it may not write, a full disk); the store is fine.
-    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo };
+    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo, DriveMismatch };
     Code code = Ok;
     std::string message;
     bool ok() const { return code == Ok; }

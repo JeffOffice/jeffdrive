@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "drivecrypto.h"
 #include "filestore.h"
 #include "drivestate.h"
 #include "journal.h"
@@ -97,6 +98,10 @@ public:
         // pull() fetches a file only if that leaves at least this much of the
         // disk free. 0 is the rule: the larger of 1 GB or 5% of the disk.
         uint64_t reserveBytes = 0;
+        // The opened drive of an encrypted drive, shared with the caller (the
+        // device keeps it alive); null is a plain drive. open() refuses to go
+        // on if this disagrees with the pin made at the first open.
+        std::shared_ptr<const OwnedCrypto> crypto;
     };
     // Only for tests: ways to stop or disturb publish() at exact moments.
     struct TestHooks {
@@ -134,7 +139,10 @@ public:
     Device(ObjectStore &store, std::filesystem::path folder, std::filesystem::path stateFolder, Options options);
     ~Device();
 
-    // Loads or makes the device identity, learns where the stored pieces are,
+    // First checks the pin (a small file in the state folder made at the first
+    // open: the drive's id and whether it is encrypted) against the crypto this
+    // device was given, and refuses with DriveMismatch before touching the
+    // bucket or the folder if they disagree. Then loads or makes the device identity, learns where the stored pieces are,
     // and folds this device's own batches after the snapshot into it (so a
     // program that died after writing a batch does not write it twice).
     // publish() calls it when it has not been called, and again after any
@@ -193,6 +201,9 @@ private:
     };
     class Counted;
 
+    const DriveCrypto *crypto() const { return options_.crypto ? options_.crypto->crypto() : nullptr; }
+    // The downgrade guard: see open().
+    Status checkPin();
     Status loadIdentity();
     Status saveIdentity(const DeviceId &id);
     std::set<std::string> retiredIds() const;

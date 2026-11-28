@@ -209,6 +209,28 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
 
 Device::~Device() = default;
 
+Status Device::checkPin() {
+    const fs::path file = state_ / "pin";
+    std::string want = "JDPIN 1\n";
+    if (const OwnedCrypto *c = options_.crypto.get()) {
+        const DeviceId id(c->driveId());
+        want += "encrypted " + toHex(id) + "\n";
+    } else {
+        want += "plain\n";
+    }
+    Bytes raw;
+    if (!readWhole(file, raw)) {
+        // A state folder from before pins exists only for a plain drive.
+        std::error_code ec;
+        if (options_.crypto && fs::exists(state_ / "device", ec))
+            return Status::error(Status::DriveMismatch, "this computer was set up for a plain drive; not opening an encrypted one");
+        return writeAtomic(file, Bytes(want.begin(), want.end()));
+    }
+    if (std::string(raw.begin(), raw.end()) == want) return Status::good();
+    return Status::error(Status::DriveMismatch,
+                         "this computer was set up for a different drive or kind of drive (encrypted or not); not opening it");
+}
+
 Status Device::loadIdentity() {
     const fs::path file = state_ / "device";
     Bytes raw;
@@ -407,7 +429,7 @@ bool Device::unchangedOnDisk(const fs::path &file, const FileFacts &f, const Ent
         return false;
     if (trusted(e, f)) return true;
     if (rechecked) ++*rechecked;
-    Result<Recipe> cut = cutRecipe(file);
+    Result<Recipe> cut = cutRecipe(file, crypto());
     return cut.ok() && sameRecipe(cut.value, e.recipe);
 }
 
@@ -445,18 +467,19 @@ Status Device::open() {
     auto fi = f.begin(), si = s.begin();
     while (fi != f.end() && si != s.end() && *fi == *si) { ++fi; ++si; }
     if (fi == f.end()) return Status::error(Status::BadArgument, "the state folder is inside the synced folder");
+    if (Status st = checkPin(); !st.ok()) return st;
     if (Status st = loadIdentity(); !st.ok()) return st;
     if (!pieceIndexLoaded_) {
         loadBadList();
         // Pieces a stopped program stored are found again, not uploaded twice.
-        if (Status st = index_.rebuild(*store_); !st.ok()) return st;
+        if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) return st;
         pieceIndexLoaded_ = true;
     }
     loadSnapshot();
     dirty_ = false;
     // Batches this device wrote after the snapshot was saved.
     damaged_.clear();
-    JournalReader reader(*store_);
+    JournalReader reader(*store_, crypto());
     uint64_t nextSequence = 0;  // 0: right after the snapshot
     std::vector<std::pair<std::string, VersionId>> keepCandidates;  // puts folded here that name a base
     for (;;) {
@@ -480,7 +503,7 @@ Status Device::open() {
         if (got.value.empty()) break;
     }
     if (nextSequence == 0) nextSequence = snap_.lastSequence + 1;
-    writer_.reset(new JournalWriter(*store_, id_, name_, nextSequence, snap_.lamport));
+    writer_.reset(new JournalWriter(*store_, id_, name_, nextSequence, snap_.lamport, crypto()));
     // Temporary files of a pull that was stopped, and files it had moved aside.
     {
         std::vector<fs::path> leftovers, aside;
@@ -548,7 +571,7 @@ Status Device::open() {
 }
 
 Status Device::refresh() {
-    JournalReader reader(*store_);
+    JournalReader reader(*store_, crypto());
     auto devs = reader.devices();
     if (!devs.ok()) return devs.status;
     for (const DeviceId &d : devs.value) {
@@ -631,7 +654,7 @@ Result<VerifySummary> Device::verify() {
 
 Status Device::verifyInner(VerifySummary &sum) {
     // Look at the bucket as it is now, not as it was at open().
-    if (Status st = index_.rebuild(*store_); !st.ok()) return st;
+    if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) return st;
     // The pieces this device's files need, grouped by the pack that should hold them.
     struct Want {
         Fingerprint fp;
@@ -658,7 +681,7 @@ Status Device::verifyInner(VerifySummary &sum) {
         }
     }
     // A file with a piece that has no good copy left is read again and stored again.
-    FileStore fstore(*store_, index_, options_.packTarget);
+    FileStore fstore(*store_, index_, options_.packTarget, crypto());
     for (const auto &kv : snap_.files) {
         bool missing = false;
         for (const RecipePiece &p : kv.second.recipe.pieces) missing = missing || !index_.contains(p.fp);
@@ -731,7 +754,7 @@ Result<PullSummary> Device::pull() {
 Status Device::publishInner(PublishSummary &sum) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
-    FileStore fstore(*store_, index_, options_.packTarget);
+    FileStore fstore(*store_, index_, options_.packTarget, crypto());
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;
@@ -812,7 +835,7 @@ Status Device::publishInner(PublishSummary &sum) {
                 // of seconds of the record; otherwise it is read again, for comparison only.
                 if (trusted(known->second, facts)) continue;
                 ++sum.filesRechecked;
-                Result<Recipe> cut = cutRecipe(it->path());
+                Result<Recipe> cut = cutRecipe(it->path(), crypto());
                 if (!cut.ok()) { ++sum.skipped; continue; }  // not readable now; try again next round
                 if (sameRecipe(cut.value, known->second.recipe)) {
                     const FileFacts after = fileFacts(it->path());
@@ -1142,7 +1165,7 @@ Status Device::pullInner(PullSummary &sum) {
             return false;
         if (trusted(e, before)) return true;
         ++sum.rechecked;
-        Result<Recipe> cut = cutRecipe(q);
+        Result<Recipe> cut = cutRecipe(q, crypto());
         return cut.ok() && sameRecipe(cut.value, e.recipe);
     };
 
@@ -1265,7 +1288,7 @@ Status Device::pullInner(PullSummary &sum) {
     // keeps a power cut from leaving an empty file that publish would journal
     // as the user's edit; doing it once per group instead of once per file is
     // what makes thousands of small files fast.
-    FileStore fstore(*store_, index_, options_.packTarget);
+    FileStore fstore(*store_, index_, options_.packTarget, crypto());
     bool indexRefreshed = false;
     bool retriedAfterFailure = false;
     struct Pending {
@@ -1317,7 +1340,7 @@ Status Device::pullInner(PullSummary &sum) {
                 if (got[i].code == Status::Corrupt || got[i].code == Status::NotFound) again.push_back(i);
             if (!again.empty()) {
                 retriedAfterFailure = true;
-                if (Status st = index_.rebuild(*store_); !st.ok()) {
+                if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) {
                     dropAll();
                     groupStatus = st;
                     return true;
@@ -1504,7 +1527,7 @@ Status Device::pullInner(PullSummary &sum) {
         for (const RecipePiece &p : fe.recipe().pieces) inIndex = inIndex && index_.contains(p.fp);
         if (!inIndex && !indexRefreshed) {
             // Packs another device uploaded since this one looked.
-            if (Status st = index_.rebuild(*store_); !st.ok()) return finish(st, false);
+            if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) return finish(st, false);
             indexRefreshed = true;
         }
         if (!makeFolders(path, false)) {

@@ -1,0 +1,501 @@
+// Devices on an encrypted drive: the same results as on a plain drive,
+// nothing readable in the bucket, sealed journals that refuse a plain or moved
+// batch, and the pin that stops a downgrade.
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <regex>
+#include <set>
+#include "check.h"
+#include "device.h"
+#include "drivekey.h"
+#include "drivestate.h"
+#include "memstore.h"
+#include "platform.h"
+
+using namespace jd;
+using jdtest::CountingStore;
+using jdtest::MemStore;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path freshDir(const std::string &name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+
+Bytes randomBytes(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    for (size_t i = 0; i < n; ++i) b[i] = uint8_t(g() >> 24);
+    return b;
+}
+
+Bytes text(const std::string &tag, size_t n) {
+    std::string s;
+    for (int i = 0; s.size() < n; ++i)
+        s += tag + " line " + std::to_string(i) + ": entry " + std::to_string(uint64_t(i) * 7919 % 100003) + " approved.\n";
+    s.resize(n);
+    return Bytes(s.begin(), s.end());
+}
+
+void stamp(const fs::path &p) {
+    static int counter = 0;
+    setModifiedTime(p, 1700000000000LL + int64_t(++counter) * 1000 + 123);
+}
+
+void writeFile(const fs::path &p, const Bytes &b) {
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    stamp(p);
+}
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+using Image = std::map<std::string, Bytes>;  // path -> bytes; a folder is "path/"
+Image imageOf(const fs::path &root) {
+    Image im;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+        std::string rel = fs::relative(it->path(), root).generic_string();
+        if (it->is_directory()) im[rel + "/"] = Bytes();
+        else if (it->is_regular_file()) im[rel] = readFile(it->path());
+    }
+    return im;
+}
+
+// The date in a conflict copy's name is the day the test ran.
+Image withoutDates(const Image &in) {
+    static const std::regex date(", [0-9]{4}-[0-9]{2}-[0-9]{2}\\)");
+    Image out;
+    for (const auto &kv : in) out[std::regex_replace(kv.first, date, ")")] = kv.second;
+    return out;
+}
+
+std::shared_ptr<const OwnedCrypto> newCrypto() { return OwnedCrypto::make(DriveKey::generate()); }
+
+struct Node {
+    fs::path root, state;
+    ObjectStore *store;
+    Device::Options options;
+    std::unique_ptr<Device> dev;
+    Node(const fs::path &base, const std::string &name, ObjectStore &s, std::shared_ptr<const OwnedCrypto> c)
+        : root(base / name / "folder"), state(base / name / "state"), store(&s) {
+        options.displayName = name;
+        options.reserveBytes = 1 << 20;
+        options.packTarget = 64 * 1024;
+        options.crypto = std::move(c);
+        fs::create_directories(root);
+        restart();
+    }
+    void restart() { dev.reset(new Device(*store, root, state, options)); }
+    bool sync() {
+        auto r = dev->sync();
+        CHECK(r.ok());
+        if (!r.ok()) std::printf("  sync: %s\n", r.status.message.c_str());
+        return r.ok();
+    }
+};
+
+const Bytes kLedger = text("customer ledger", 300000);
+const Bytes kLedgerA = text("ledger edited by Alice", 120000);
+const Bytes kLedgerB = text("ledger edited by Bruno", 120000);
+const Bytes kBeach = randomBytes(5, 100000);
+const Bytes kNote = text("quarterly forecast", 2000);
+
+// A and B on one bucket: create, edit, delete, conflict, pull. Returns A's folder.
+Image scenario(const fs::path &base, MemStore &mem, std::shared_ptr<const OwnedCrypto> c) {
+    Node a(base, "AliceLaptop", mem, c), b(base, "BrunoDesktop", mem, c);
+    writeFile(a.root / "finance" / "ledger.txt", kLedger);
+    writeFile(a.root / "photos" / "vacation" / "beach.dat", kBeach);
+    writeFile(a.root / "notes.txt", kNote);
+    fs::create_directories(a.root / "secretplans");
+    CHECK(a.sync());
+    CHECK(b.sync());
+    CHECK(withoutDates(imageOf(a.root)) == withoutDates(imageOf(b.root)));
+    CHECK(readFile(b.root / "finance" / "ledger.txt") == kLedger);
+    // Both edit the ledger before either sees the other: a conflict copy. A also deletes the photo.
+    writeFile(a.root / "finance" / "ledger.txt", kLedgerA);
+    writeFile(b.root / "finance" / "ledger.txt", kLedgerB);
+    fs::remove(a.root / "photos" / "vacation" / "beach.dat");
+    writeFile(b.root / "added by bruno.txt", text("bruno", 5000));
+    CHECK(a.sync());
+    CHECK(b.sync());
+    CHECK(a.sync());
+    CHECK(b.sync());
+    Image ia = withoutDates(imageOf(a.root)), ib = withoutDates(imageOf(b.root));
+    CHECK(ia == ib);
+    size_t copies = 0;
+    for (const auto &kv : ia) copies += kv.first.find("(changed on") != std::string::npos;
+    CHECK_EQ(copies, size_t(1));
+    CHECK(!ia.count("photos/vacation/beach.dat"));
+    CHECK(ia.count("added by bruno.txt") == 1);
+    return ia;
+}
+
+bool contains(const std::string &hay, const std::string &needle) { return hay.find(needle) != std::string::npos; }
+
+std::string everything(MemStore &m) {
+    std::string all;
+    for (auto &kv : m.objects) {
+        all += kv.first;
+        all.append(kv.second.begin(), kv.second.end());
+    }
+    return all;
+}
+
+// Windows of 64 bytes from the file, at both ends and every few thousand bytes between.
+std::vector<std::string> windows(const Bytes &b) {
+    std::vector<std::string> w;
+    for (size_t at = 0; at + 64 <= b.size(); at += 5003) w.emplace_back(b.begin() + at, b.begin() + at + 64);
+    w.emplace_back(b.end() - 64, b.end());
+    return w;
+}
+
+const PassphraseParams kFast{1, 8192};
+
+}  // namespace
+
+TEST(encdev_two_devices_on_an_encrypted_drive_match_a_plain_drive) {
+    fs::path base = freshDir("encdev_two");
+    MemStore plain, enc;
+    Image p = scenario(base / "plain", plain, nullptr);
+    Image e = scenario(base / "enc", enc, newCrypto());
+    CHECK(p == e);
+    CHECK(!e.empty());
+}
+
+TEST(encdev_nothing_readable_is_left_in_the_bucket) {
+    fs::path base = freshDir("encdev_secret");
+    MemStore plain, enc;
+    scenario(base / "plain", plain, nullptr);
+    scenario(base / "enc", enc, newCrypto());
+    const std::string p = everything(plain), e = everything(enc);
+    const char *names[] = {"ledger", "finance", "photos", "vacation", "beach", "notes.txt", "secretplans",
+                           "AliceLaptop", "BrunoDesktop", "bruno.txt"};
+    std::vector<std::string> runs;
+    for (const Bytes *f : {&kLedger, &kLedgerA, &kLedgerB, &kBeach, &kNote})
+        for (const std::string &w : windows(*f)) runs.push_back(w);
+    CHECK(runs.size() > 100);
+    for (const char *n : names) {
+        CHECK(contains(p, n));    // the plain drive does show it, so this test can fail
+        CHECK(!contains(e, n));
+        if (contains(e, n)) std::printf("  found in the encrypted bucket: %s\n", n);
+    }
+    size_t seenPlain = 0, seenEnc = 0;
+    for (const std::string &w : runs) {
+        seenPlain += contains(p, w);
+        seenEnc += contains(e, w);
+    }
+    CHECK(seenPlain >= runs.size() / 2);
+    CHECK_EQ(seenEnc, size_t(0));
+}
+
+namespace {
+struct Pair {
+    fs::path base;
+    MemStore mem;
+    std::shared_ptr<const OwnedCrypto> crypto;
+    std::unique_ptr<Node> a, b;
+    Pair(const std::string &name, bool encrypted) : base(freshDir(name)) {
+        if (encrypted) crypto = newCrypto();
+        a.reset(new Node(base, "A", mem, crypto));
+        b.reset(new Node(base, "B", mem, crypto));
+        writeFile(a->root / "keep.txt", text("keep me", 3000));
+        CHECK(a->sync());
+        CHECK(b->sync());
+        CHECK(fs::exists(b->root / "keep.txt"));
+    }
+    std::string aKey(uint64_t seq = 1) const { return journalKey(a->dev->id(), seq); }
+    // A batch from a made-up device that deletes keep.txt, in plain form.
+    std::pair<std::string, Bytes> forgedDelete() const {
+        Batch fb;
+        fb.device.fill(0x77);
+        fb.deviceName = "Mallory";
+        fb.sequence = 1;
+        fb.lamport = 1000;
+        fb.timeMs = 1700000000000LL;
+        Change c;
+        c.kind = Change::Delete;
+        c.path = "keep.txt";
+        c.base.device = a->dev->id();
+        c.base.sequence = 1;
+        c.base.index = 0;
+        fb.changes.push_back(c);
+        auto bytes = encodeBatch(fb);
+        CHECK(bytes.ok());
+        return {journalKey(fb.device, 1), bytes.value};
+    }
+};
+}  // namespace
+
+TEST(encdev_a_plain_batch_in_an_encrypted_journal_is_damaged_and_not_applied) {
+    // Control: on a plain drive the same forged batch does delete the file.
+    {
+        Pair p("encdev_forge_ctl", false);
+        auto f = p.forgedDelete();
+        p.mem.objects[f.first] = f.second;
+        CHECK(p.b->dev->pull().ok());
+        CHECK(!fs::exists(p.b->root / "keep.txt"));
+    }
+    Pair p("encdev_forge", true);
+    auto f = p.forgedDelete();
+    p.mem.objects[f.first] = f.second;
+    auto pulled = p.b->dev->pull();
+    CHECK(pulled.ok());
+    CHECK(fs::exists(p.b->root / "keep.txt"));  // the delete was not applied
+    CHECK_EQ(pulled.value.damagedJournalKeys.size(), size_t(1));
+    CHECK(pulled.value.damagedJournalKeys == std::vector<std::string>{f.first});
+    // Reader level: the good batch before it still reads, the plain one is the damaged key.
+    JournalReader rd(p.mem, p.crypto->crypto());
+    std::string damaged;
+    DeviceId mallory;
+    mallory.fill(0x77);
+    auto got = rd.readAfter(mallory, 0, SIZE_MAX, &damaged);
+    CHECK(!got.ok());
+    CHECK_EQ(damaged, f.first);
+    CHECK(got.value.empty());
+    CHECK(!isUnknownKeyBatch(got.status));
+}
+
+TEST(encdev_a_sealed_batch_in_a_plain_journal_is_damaged_and_not_applied) {
+    Pair p("encdev_forge_rev", false);
+    auto enc = newCrypto();
+    auto f = p.forgedDelete();
+    Bytes sealed = seal(*enc->crypto()->key, Purpose::Journals, f.second, Bytes(f.first.begin(), f.first.end()));
+    p.mem.objects[f.first] = sealed;
+    auto pulled = p.b->dev->pull();
+    CHECK(pulled.ok());
+    CHECK(fs::exists(p.b->root / "keep.txt"));
+    CHECK_EQ(pulled.value.damagedJournalKeys.size(), size_t(1));
+}
+
+TEST(encdev_a_batch_moved_to_another_name_is_damaged) {
+    Pair p("encdev_moved", true);
+    writeFile(p.a->root / "second.txt", text("second", 2000));
+    CHECK(p.a->sync());
+    const Bytes b1 = p.mem.objects[p.aKey(1)];
+    const Bytes b2 = p.mem.objects[p.aKey(2)];
+    JournalReader rd(p.mem, p.crypto->crypto());
+    std::string damaged;
+    // To the next sequence of the same device, to a gap-free place that would be read.
+    p.mem.objects[p.aKey(3)] = b1;
+    auto got = rd.readAfter(p.a->dev->id(), 0, SIZE_MAX, &damaged);
+    CHECK_EQ(got.value.size(), size_t(2));
+    CHECK_EQ(damaged, p.aKey(3));
+    // To another device's folder, sequence 1.
+    DeviceId other;
+    other.fill(0x42);
+    p.mem.objects[journalKey(other, 1)] = b1;
+    damaged.clear();
+    got = rd.readAfter(other, 0, SIZE_MAX, &damaged);
+    CHECK(!got.ok());
+    CHECK_EQ(damaged, journalKey(other, 1));
+    // Batch 2 under the name of batch 1 (same device, other sequence).
+    p.mem.objects[journalKey(other, 2)] = b2;
+    p.mem.objects[p.aKey(3)] = b2;
+    damaged.clear();
+    got = rd.readAfter(p.a->dev->id(), 2, SIZE_MAX, &damaged);
+    CHECK_EQ(damaged, p.aKey(3));
+    // And the untouched ones still open.
+    got = rd.readAfter(p.a->dev->id(), 0, 2, &damaged);
+    CHECK(got.ok());
+    CHECK_EQ(got.value.size(), size_t(2));
+}
+
+TEST(encdev_a_batch_with_a_key_number_the_drive_lacks_is_unknown_key_damage) {
+    Pair p("encdev_unknownkey", true);
+    DriveKey k2 = DriveKey::generate();
+    k2.driveId = p.crypto->driveId();
+    k2.number = 2;
+    const std::string key = p.aKey(1);
+    Bytes plain = p.mem.objects[key];
+    // Open the real one to get the plain batch, then seal it again under key number 2.
+    auto dec = decodeBatch(plain, key, p.crypto->crypto());
+    CHECK(dec.ok());
+    auto enc = encodeBatch(dec.value);
+    CHECK(enc.ok());
+    p.mem.objects[key] = seal(k2, Purpose::Journals, enc.value, Bytes(key.begin(), key.end()));
+    auto r = decodeBatch(p.mem.objects[key], key, p.crypto->crypto());
+    CHECK(!r.ok());
+    CHECK(isUnknownKeyBatch(r.status));
+    CHECK_EQ(r.status.code, Status::Corrupt);
+}
+
+TEST(encdev_a_device_reopened_with_the_wrong_kind_of_drive_refuses_and_writes_nothing) {
+    fs::path base = freshDir("encdev_pin");
+    MemStore mem;
+    auto good = newCrypto();
+    Node a(base, "A", mem, good);
+    writeFile(a.root / "f.txt", text("pinned", 4000));
+    CHECK(a.sync());
+    const Image folder = imageOf(a.root);
+    const std::map<std::string, Bytes> bucket = mem.objects;
+    CHECK(fs::exists(a.state / "pin"));
+    const Bytes pin = readFile(a.state / "pin");
+    auto expectRefused = [&](std::shared_ptr<const OwnedCrypto> c, const char *what) {
+        CountingStore cs(mem);
+        Device::Options o = a.options;
+        o.crypto = std::move(c);
+        Device d(cs, a.root, a.state, o);
+        Status st = d.open();
+        CHECK(!st.ok());
+        CHECK_EQ(st.code, Status::DriveMismatch);
+        auto pub = d.publish();
+        CHECK_EQ(pub.status.code, Status::DriveMismatch);
+        auto pul = d.pull();
+        CHECK_EQ(pul.status.code, Status::DriveMismatch);
+        auto syn = d.sync();
+        CHECK_EQ(syn.status.code, Status::DriveMismatch);
+        if (cs.total() != 0 || cs.puts != 0 || cs.removes != 0) std::printf("  %s: store was touched\n", what);
+        CHECK_EQ(cs.total(), 0);
+        CHECK_EQ(cs.puts, 0);
+        CHECK_EQ(cs.removes, 0);
+        CHECK(mem.objects == bucket);
+        CHECK(imageOf(a.root) == folder);
+        CHECK(readFile(a.state / "pin") == pin);
+    };
+    expectRefused(nullptr, "no crypto");
+    expectRefused(newCrypto(), "another drive's key");
+    // The right key still opens it.
+    Node again(base, "A", mem, good);
+    CHECK(again.dev->open().ok());
+    // A plain device handed crypto.
+    MemStore plainMem;
+    Node q(base, "Q", plainMem, nullptr);
+    writeFile(q.root / "q.txt", text("plain", 100));
+    CHECK(q.sync());
+    const auto plainBucket = plainMem.objects;
+    const Image qFolder = imageOf(q.root);
+    CountingStore cs(plainMem);
+    Device::Options o = q.options;
+    o.crypto = good;
+    Device d(cs, q.root, q.state, o);
+    CHECK_EQ(d.sync().status.code, Status::DriveMismatch);
+    CHECK_EQ(cs.total(), 0);
+    CHECK(plainMem.objects == plainBucket);
+    CHECK(imageOf(q.root) == qFolder);
+}
+
+TEST(encdev_a_state_folder_from_before_pins_is_taken_for_a_plain_drive) {
+    fs::path base = freshDir("encdev_oldstate");
+    MemStore mem;
+    Node q(base, "Q", mem, nullptr);
+    writeFile(q.root / "q.txt", text("plain", 100));
+    CHECK(q.sync());
+    fs::remove(q.state / "pin");
+    q.options.crypto = newCrypto();
+    q.restart();
+    CHECK_EQ(q.dev->open().code, Status::DriveMismatch);
+    q.options.crypto = nullptr;
+    q.restart();
+    CHECK(q.dev->open().ok());
+}
+
+TEST(encdev_a_none_key_object_planted_over_an_encrypted_drive_is_not_a_success) {
+    MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    CHECK(c.ok());
+    CHECK(openWithPassphrase(s, "pw").ok());
+    MemStore scratch;
+    CHECK(createUnencryptedDrive(scratch).ok());
+    Bytes none = scratch.objects.begin()->second;
+    s.objects["keys/000000000009-0000000000000000"] = none;
+    KeyResult r = openWithPassphrase(s, "pw");
+    CHECK(!r.ok());
+    CHECK(r.error == KeyError::NotEncrypted);
+    CHECK(openWithRecoveryKey(s, c.recoveryText).error == KeyError::NotEncrypted);
+    // Only the explicit call takes it as a plain drive.
+    CHECK(openUnencryptedDrive(s).ok());
+}
+
+TEST(encdev_a_device_with_another_drives_key_applies_and_deletes_nothing) {
+    Pair p("encdev_wrongkey", true);
+    writeFile(p.a->root / "two.txt", text("two", 5000));
+    CHECK(p.a->sync());
+    Node c(p.base, "C", p.mem, newCrypto());
+    writeFile(c.root / "mine.txt", text("mine", 3000));
+    const Image before = imageOf(c.root);
+    const auto bucket = p.mem.objects;
+    auto pulled = c.dev->pull();
+    CHECK_EQ(pulled.value.fetched, uint64_t(0));
+    CHECK_EQ(pulled.value.deleted, uint64_t(0));
+    CHECK(imageOf(c.root) == before);
+    CHECK_EQ(pulled.value.damagedJournalKeys.size(), size_t(1));  // A's journal, stopped at its first batch
+    CHECK(p.mem.objects.size() >= bucket.size());
+}
+
+TEST(encdev_verify_repairs_a_bad_location_on_an_encrypted_drive) {
+    fs::path base = freshDir("encdev_verify");
+    MemStore mem;
+    auto c = newCrypto();
+    Node a(base, "A", mem, c), b(base, "B", mem, c);
+    const Bytes data = randomBytes(77, 300000);
+    writeFile(a.root / "big.bin", data);
+    writeFile(a.root / "small.txt", Bytes{'h', 'i'});
+    CHECK(a.sync());
+    size_t packs = 0;
+    for (auto &kv : mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) { kv.second[100] ^= 0x55; ++packs; }
+    CHECK(packs >= 1);
+    auto g = b.dev->pull();
+    CHECK(g.ok());
+    CHECK(g.value.failed >= 1);
+    auto v = a.dev->verify();
+    CHECK(v.ok());
+    CHECK(v.value.piecesBad >= 1);
+    CHECK(v.value.filesRestored >= 1);
+    CHECK(b.dev->pull().ok());
+    CHECK(readFile(b.root / "big.bin") == data);
+    CHECK(readFile(b.root / "small.txt") == (Bytes{'h', 'i'}));
+}
+
+TEST(encdev_a_publish_stopped_before_its_snapshot_recovers_on_an_encrypted_drive) {
+    int covered = 0;
+    for (size_t stopAt = 1; stopAt < 20; ++stopAt) {
+        fs::path base = freshDir("encdev_stop");
+        MemStore mem;
+        auto c = newCrypto();
+        Node a(base, "A", mem, c), b(base, "B", mem, c);
+        a.options.changesPerBatch = 1;
+        a.restart();
+        for (int i = 0; i < 4; ++i) writeFile(a.root / ("f" + std::to_string(i) + ".txt"), text("file" + std::to_string(i), 3000));
+        bool stopped = false;
+        a.dev->hooks.stopAfterBatch = [&](size_t n) { return stopped = (n == stopAt); };
+        auto r = a.dev->publish();
+        if (!stopped) { CHECK(r.ok()); break; }
+        CHECK(!r.ok());
+        ++covered;
+        a.restart();  // as if started again
+        CHECK(a.sync());
+        CHECK(b.sync());
+        CHECK(imageOf(a.root) == imageOf(b.root));
+        CHECK_EQ(imageOf(b.root).size(), size_t(4));
+        CHECK(a.dev->publish().value.batchesWritten == 0);
+    }
+    CHECK(covered >= 3);
+    fs::path base = freshDir("encdev_stop_snap");
+    MemStore mem;
+    auto c = newCrypto();
+    Node a(base, "A", mem, c), b(base, "B", mem, c);
+    writeFile(a.root / "x.txt", text("x", 3000));
+    a.dev->hooks.stopBeforeSnapshot = [] { return true; };
+    CHECK(!a.dev->publish().ok());
+    a.restart();
+    CHECK(a.sync());
+    CHECK(b.sync());
+    CHECK(imageOf(a.root) == imageOf(b.root));
+    CHECK(imageOf(b.root).count("x.txt") == 1);
+}
