@@ -699,6 +699,117 @@ TEST(state_deep_paths_stay_inside_a_memory_bound) {
     CHECK(peak < pathBytes * 48);
 }
 
+namespace {
+// Two computers each write `path` with no base: the first keeps the name and
+// the second's version becomes a conflict copy. Returns the copies' paths.
+std::vector<std::string> copyPathsOf(const std::string &path, const std::string &deviceName, int64_t time = kT0 + 2 * kHour,
+                                     uint64_t *notNamed = nullptr, size_t count = 1) {
+    std::vector<Change> b1 = {put(path, 1)};
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, b1)};
+    for (size_t i = 0; i < count; ++i)
+        bs.push_back(batch(2, uint64_t(i + 1), 5 + i, time, {put(path, uint8_t(2 + i))}, deviceName.c_str()));
+    State s = build(bs);
+    if (notNamed) *notNamed = s.copiesNotNamed;
+    std::vector<std::string> out;
+    for (auto &kv : s.files)
+        if (kv.second.conflictCopy) out.push_back(kv.first);
+    return out;
+}
+}  // namespace
+
+TEST(state_conflict_names_always_fit) {
+    // a name of 255 bytes: the stem gives way, from its end
+    const std::string longName = std::string(251, 'n') + ".txt";
+    CHECK_EQ(longName.size(), size_t(255));
+    auto c = copyPathsOf("d/" + longName, "Kitchen PC");
+    CHECK_EQ(c.size(), size_t(1));
+    if (!c.empty()) {
+        CHECK(validPath(c[0]));
+        const std::string last = c[0].substr(c[0].rfind('/') + 1);
+        CHECK(last.size() <= 255);
+        CHECK_EQ(last.size(), size_t(255));  // as much of the stem as fits
+        CHECK_EQ(last.substr(last.size() - 40), " (changed on Kitchen PC, 2023-11-15).txt");
+        CHECK_EQ(last.substr(0, 10), std::string(10, 'n'));
+    }
+    // a stem of two-byte characters is cut between characters, never inside one
+    std::string accents;
+    for (int i = 0; i < 126; ++i) accents += "\xC3\xA9";  // 252 bytes
+    c = copyPathsOf(accents + ".md", "B");
+    CHECK_EQ(c.size(), size_t(1));
+    if (!c.empty()) {
+        CHECK(validPath(c[0]));
+        CHECK(c[0].size() <= 255);
+        const size_t stem = c[0].find(" (changed");
+        CHECK(stem != std::string::npos && stem % 2 == 0);
+    }
+    // a device name is cut to 64 bytes, at a character boundary
+    c = copyPathsOf("f.txt", std::string(200, 'D'));
+    CHECK_EQ(c.size(), size_t(1));
+    if (!c.empty()) CHECK_EQ(c[0], "f (changed on " + std::string(64, 'D') + ", 2023-11-15).txt");
+    std::string wide;
+    for (int i = 0; i < 100; ++i) wide += "\xC3\xA9";
+    c = copyPathsOf("f.txt", wide);
+    if (!c.empty()) {
+        CHECK_EQ(c.size(), size_t(1));
+        CHECK_EQ(c[0], "f (changed on " + wide.substr(0, 64) + ", 2023-11-15).txt");
+    }
+    // the whole path stays within 4,096: fifteen folders of 255 bytes, and a long name
+    std::string dirs;
+    for (int i = 0; i < 15; ++i) dirs += std::string(255, char('a' + i)) + "/";
+    const std::string deepName = dirs + std::string(254, 'z');
+    CHECK(validPath(deepName));
+    c = copyPathsOf(deepName, "Kitchen PC");
+    CHECK_EQ(c.size(), size_t(1));
+    if (!c.empty()) {
+        CHECK(validPath(c[0]));
+        CHECK(c[0].size() <= kMaxPathBytes);
+    }
+    // two copies of a long name from one device and day: " 2" fits too
+    c = copyPathsOf("d/" + longName, "Kitchen PC", kT0 + 2 * kHour, nullptr, 2);
+    CHECK_EQ(c.size(), size_t(2));
+    for (const std::string &p : c) CHECK(validPath(p) && p.substr(p.rfind('/') + 1).size() <= 255);
+    if (c.size() == 2) CHECK(c[0] != c[1]);
+}
+
+TEST(state_a_copy_that_cannot_be_named_is_left_out_and_counted) {
+    // the folders alone leave no room for even an empty stem and the date
+    std::string dirs;
+    for (int i = 0; i < 15; ++i) dirs += std::string(255, 'a') + "/";
+    dirs += std::string(240, 'b') + "/";
+    CHECK_EQ(dirs.size(), size_t(4080 + 1));
+    const std::string path = dirs + "a.t";
+    CHECK(validPath(path));
+    uint64_t notNamed = 0;
+    auto c = copyPathsOf(path, "B", kT0 + 2 * kHour, &notNamed);
+    CHECK_EQ(c.size(), size_t(0));
+    CHECK_EQ(notNamed, uint64_t(1));
+    // an extension so long that the date cannot fit beside it
+    const std::string path2 = "a." + std::string(249, 'x');
+    CHECK(validPath(path2));
+    c = copyPathsOf(path2, "B", kT0 + 2 * kHour, &notNamed);
+    CHECK_EQ(c.size(), size_t(0));
+    CHECK_EQ(notNamed, uint64_t(1));
+    // the same everywhere: order of reading does not change it
+    c = copyPathsOf("a.txt", "B", kT0 + 2 * kHour, &notNamed);
+    CHECK_EQ(c.size(), size_t(1));
+    CHECK_EQ(notNamed, uint64_t(0));
+}
+
+TEST(state_the_date_in_a_conflict_name_is_exact_for_odd_times) {
+    auto dateFor = [](int64_t t) {
+        auto c = copyPathsOf("f.txt", "B", t);
+        return c.size() == 1 ? c[0] : std::string("?");
+    };
+    CHECK_EQ(dateFor(0), "f (changed on B, 1970-01-01).txt");
+    CHECK_EQ(dateFor(-1), "f (changed on B, 1969-12-31).txt");
+    CHECK_EQ(dateFor(-62135596800000LL), "f (changed on B, 0001-01-01).txt");
+    CHECK_EQ(dateFor(-62135596800001LL), "f (changed on B, 0001-01-01).txt");  // year 0: the nearest limit
+    CHECK_EQ(dateFor(INT64_MIN), "f (changed on B, 0001-01-01).txt");
+    CHECK_EQ(dateFor(253402300799999LL), "f (changed on B, 9999-12-31).txt");
+    CHECK_EQ(dateFor(253402300800000LL), "f (changed on B, 9999-12-31).txt");  // year 10000: the nearest limit
+    CHECK_EQ(dateFor(INT64_MAX), "f (changed on B, 9999-12-31).txt");
+}
+
 SLOW_TEST(state_speed_200000_changes) {
     // Printed, not asserted. Three devices, 100 changes a batch, each mostly in its own third of the paths.
     std::mt19937_64 g(5);

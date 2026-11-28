@@ -45,12 +45,16 @@ void civilFromDays(int64_t z, int64_t &y, unsigned &m, unsigned &d) {
     if (m <= 2) ++y;
 }
 
+// The UTC date of a time, "YYYY-MM-DD". A year outside 0001 to 9999 has no
+// four-digit form, so it prints as the nearest limit, 0001-01-01 or 9999-12-31.
 std::string dateOf(int64_t timeMs) {
     int64_t days = timeMs / 86400000;
     if (timeMs % 86400000 < 0) --days;  // floor, for times before 1970
     int64_t y;
     unsigned m, d;
     civilFromDays(days, y, m, d);
+    if (y < 1) return "0001-01-01";
+    if (y > 9999) return "9999-12-31";
     char buf[40];
     std::snprintf(buf, sizeof buf, "%04lld-%02u-%02u", static_cast<long long>(y), m, d);
     return buf;
@@ -62,6 +66,22 @@ std::string safeName(const std::string &name) {
     std::string s = name;
     for (char &c : s)
         if (std::strchr("/\\:*?\"<>|", c)) c = '_';
+    return s;
+}
+
+// A device name in a conflict name is cut to this many bytes.
+constexpr size_t kMaxDeviceNameInCopy = 64;
+
+// A device name goes into a file name, so characters that no file system
+// accepts in one become underscores, and a long one is cut (at a character
+// boundary) so that it leaves room for the file's own name.
+std::string nameForCopy(const std::string &name) {
+    std::string s = safeName(name);
+    if (s.size() > kMaxDeviceNameInCopy) {
+        size_t cut = kMaxDeviceNameInCopy;
+        while (cut > 0 && (uint8_t(s[cut]) & 0xC0) == 0x80) --cut;
+        s.resize(cut);
+    }
     return s;
 }
 
@@ -78,6 +98,32 @@ void splitExtension(const std::string &path, std::string &stem, std::string &ext
         stem = path.substr(0, dot);
         ext = path.substr(dot);
     }
+}
+
+// The conflict name for `path` as written by the batch `b`:
+//   <directories>/<stem> (changed on <device>, <date>)[ <number>]<extension>
+// `number` is 1 for no number. A name that would pass 255 bytes in its last
+// part or 4,096 in all loses the end of the stem (never part of a character)
+// until it fits. False if it cannot fit even with an empty stem.
+bool conflictName(const std::string &path, const Batch &b, int number, std::string &out) {
+    std::string stem, ext;
+    splitExtension(path, stem, ext);
+    const size_t slash = path.rfind('/');
+    const size_t dirBytes = slash == std::string::npos ? 0 : slash + 1;
+    std::string tail = " (changed on " + nameForCopy(b.deviceName) + ", " + dateOf(b.timeMs) + ")";
+    if (number > 1) tail += " " + std::to_string(number);
+    tail += ext;
+    if (tail.size() > kMaxPartBytes || dirBytes + tail.size() > kMaxPathBytes) return false;
+    const size_t room = std::min(kMaxPartBytes, kMaxPathBytes - dirBytes) - tail.size();
+    const size_t stemStart = dirBytes;
+    std::string whole = stem.substr(stemStart);
+    if (whole.size() > room) {
+        size_t cut = room;
+        while (cut > 0 && (uint8_t(whole[cut]) & 0xC0) == 0x80) --cut;
+        whole.resize(cut);
+    }
+    out = path.substr(0, dirBytes) + whole + tail;
+    return true;
 }
 
 }  // namespace
@@ -265,18 +311,15 @@ State DriveState::assemble() const {
     // Copies are named in the order of their keys, so a name that two want
     // goes to the same one everywhere.
     std::sort(copies.begin(), copies.end(), [](const Copy &a, const Copy &b) { return a.key < b.key; });
-    // The conflict name for a file at `path`, before any " 2" is added.
-    auto copyName = [&](const std::string &path, const Batch &b, std::string &ext) {
-        std::string stem;
-        splitExtension(path, stem, ext);
-        return stem + " (changed on " + safeName(b.deviceName) + ", " + dateOf(b.timeMs) + ")";
-    };
     for (const Copy &c : copies) {
         const std::string &orig = paths_[vers_[c.ver].path].path;
-        std::string ext;
-        std::string name = copyName(orig, batchOf(c.ver), ext);
-        std::string candidate = name + ext;
-        for (int n = 2; s.files.count(candidate); ++n) candidate = name + " " + std::to_string(n) + ext;
+        std::string candidate;
+        bool named = conflictName(orig, batchOf(c.ver), 1, candidate);
+        for (int n = 2; named && s.files.count(candidate); ++n) named = conflictName(orig, batchOf(c.ver), n, candidate);
+        if (!named) {
+            ++s.copiesNotNamed;
+            continue;
+        }
         FileEntry e = entry(c.ver, candidate);
         e.conflictCopy = true;
         e.conflictOf = orig;
@@ -315,10 +358,13 @@ State DriveState::assemble() const {
         };
         for (FileEntry &e : moved) {
             const std::string at = e.path;
-            std::string ext;
-            std::string name = copyName(at, *e.batch, ext);
-            std::string candidate = name + ext;
-            for (int n = 2; taken(candidate); ++n) candidate = name + " " + std::to_string(n) + ext;
+            std::string candidate;
+            bool named = conflictName(at, *e.batch, 1, candidate);
+            for (int n = 2; named && taken(candidate); ++n) named = conflictName(at, *e.batch, n, candidate);
+            if (!named) {
+                ++s.copiesNotNamed;
+                continue;
+            }
             if (!e.conflictCopy) e.conflictOf = at;
             e.conflictCopy = true;
             e.path = candidate;

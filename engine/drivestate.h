@@ -34,7 +34,13 @@ struct FileEntry {
 struct State {
     std::map<std::string, FileEntry> files;
     std::set<std::string> folders;  // explicit folder records plus every folder holding a file
-    bool operator==(const State &o) const { return files == o.files && folders == o.folders; }
+    // Copies left out because no conflict name fits the limits on a path (the
+    // folders alone are too long, or the extension leaves no room): see
+    // docs/format.md, "Conflict copies".
+    uint64_t copiesNotNamed = 0;
+    bool operator==(const State &o) const {
+        return files == o.files && folders == o.folders && copiesNotNamed == o.copiesNotNamed;
+    }
 };
 
 struct HistoryEntry {
