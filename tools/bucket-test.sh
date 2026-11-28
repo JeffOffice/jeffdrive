@@ -124,5 +124,11 @@ fi
 start=$(date +%s)
 $cap timeout -k 10 1500 "$bin/drivebucket" "$@"
 code=$?
+if [ $# -eq 0 ] && [ $code -eq 0 ]; then
+    # the command-line front end of Test This Bucket, as it will be run against the hosted services
+    JD_ACCESS_KEY_ID=$access JD_SECRET_ACCESS_KEY=$secret $cap timeout -k 10 120 "$bin/drivebucket" --test "$JD_S3_ENDPOINT" "$region" "$bucket"
+    code=$?
+    echo "bucket-test: drivebucket --test exit $code"
+fi
 echo "bucket-test: $svc exit $code in $(( $(date +%s) - start )) s"
 exit $code

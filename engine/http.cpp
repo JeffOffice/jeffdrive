@@ -149,7 +149,8 @@ public:
         curl_easy_setopt(c, CURLOPT_USERAGENT, "JeffDrive");
         if (req.method == "HEAD") {
             curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
-        } else if (req.method == "PUT") {
+        } else if (req.method == "PUT" || req.method == "POST") {
+            if (req.method == "POST") curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "POST");
             curl_easy_setopt(c, CURLOPT_UPLOAD, 1L);
             curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, curl_off_t(req.body.size()));
             curl_easy_setopt(c, CURLOPT_READFUNCTION, onRead);

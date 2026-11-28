@@ -23,10 +23,13 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <thread>
 #include "bucket_speed.h"
+#include "buckettest.h"
 #include "device.h"
 #include "drivekey.h"
 #include "memstore.h"
+#include "partupload.h"
 #include "platform.h"
 #include "s3store.h"
 #include "sigv4.h"
@@ -462,9 +465,138 @@ void polling(const Config &c) {
     fs::remove_all(fs::path(c.tmp) / "polling-mem", ec);
 }
 
+
+// ---- Test This Bucket, a parts upload with a stop and a resume, and time-limited links --------------
+BucketTestOptions testOptions(const Config &c, const std::string &area) {
+    BucketTestOptions o;
+    o.settings.endpoint = c.endpoint;
+    o.settings.region = c.region;
+    o.settings.bucket = c.bucket;
+    o.settings.keyPrefix = area;
+    o.settings.pathStyle = c.pathStyle;
+    o.settings.allowInsecure = c.insecure;
+    o.settings.accessKeyId = SecretText(c.access);
+    o.settings.secretKey = SecretText(c.secret);
+    return o;
+}
+
+HttpResult plainGet(const std::string &url, uint64_t maxBody) {
+    auto http = makeCurlClient();
+    HttpRequest r;
+    r.method = "GET";
+    r.url = url;  // no signing headers of ours
+    r.maxBody = maxBody;
+    return http->perform(r);
+}
+
+void testBucketAndParts(const Config &c, S3Store &s) {
+    std::printf("Test This Bucket\n");
+    auto t0 = Clock::now();
+    BucketReport rep = testBucket(testOptions(c, c.runPrefix + "/"));
+    const double took = secondsSince(t0);
+    for (const auto &l : reportLines(rep)) std::printf("  %s\n", l.c_str());
+    std::printf("  testBucket took %.1f s\n", took);
+    CHECK(rep.usable);
+    CHECK(took < 60);
+    const CheckResult *clean = rep.find("cleanup");
+    CHECK(clean && clean->state == CheckState::Passed);
+    std::printf("  this service: parts %s, time-limited links %s, conditional put %s, a missing key answers %s\n",
+                rep.canUploadInParts ? "yes" : "NO", rep.canShareLinks ? "yes" : "NO", rep.honorsConditionalPut ? "honored" : "NOT honored",
+                rep.missingKeyAnswer.empty() ? "?" : rep.missingKeyAnswer.c_str());
+
+    std::printf("40 MiB in parts, stopped after three and resumed\n");
+    const size_t total = size_t(40) << 20;
+    const Bytes whole = pattern(77, total);
+    PartSource src;
+    src.size = total;
+    src.read = [&whole](uint64_t offset, size_t length, Bytes &out) {
+        out.assign(whole.begin() + long(offset), whole.begin() + long(offset + length));
+        return Status::good();
+    };
+    ResumeRecord rec;
+    int asked = 0;
+    UploadHooks hooks;
+    hooks.stop = [&] { return ++asked == 4; };
+    t0 = Clock::now();
+    auto first = uploadInParts(s, "parts-40", src, rec, hooks);
+    CHECK(first.ok() && first.value == UploadEnd::Stopped);
+    CHECK_EQ(rec.parts.size(), size_t(3));
+    CHECK_EQ(s.listUnfinished("parts-", 10).value.size(), size_t(1));
+    auto s2 = openStore(c, c.runPrefix + "/");  // a new run of the program
+    ResumeRecord back;
+    CHECK(resumeFromText(resumeToText(rec), back));
+    UploadStats st;
+    auto second = uploadInParts(*s2, "parts-40", src, back, {}, &st);
+    if (!second.ok()) std::printf("  the resume failed: %s\n", second.status.message.c_str());
+    CHECK(second.ok() && second.value == UploadEnd::Finished);
+    CHECK_EQ(st.partsKept, 3u);
+    CHECK_EQ(st.partsSent, 5u);
+    auto got = s.get("parts-40");
+    CHECK(got.ok() && got.value == whole);
+    CHECK(s.listUnfinished("parts-", 10).value.empty());
+    std::printf("  %.1f s, %u parts kept from the record, %u sent after it\n", secondsSince(t0), st.partsKept, st.partsSent);
+
+    std::printf("time-limited links, fetched with plain curl and no signing headers\n");
+    const Bytes obj = pattern(5, 5000);
+    CHECK(s.put("link-obj", obj).ok());
+    auto url = s.presignGet("link-obj", 60);
+    CHECK(url.ok());
+    if (url.ok()) {
+        HttpResult r = plainGet(url.value, 1 << 20);
+        CHECK(r.error == HttpError::None && r.response.status == 200 && r.response.body == obj);
+        auto bad = url.value;
+        bad.replace(bad.find("X-Amz-Signature=") + 16, 4, "0000");
+        HttpResult b = plainGet(bad, 1 << 20);
+        std::printf("  a link with its signature changed answers HTTP %d\n", b.response.status);
+        CHECK(b.response.status >= 400 && b.response.status < 500);
+    }
+    auto quick = s.presignGet("link-obj", 2);
+    CHECK(quick.ok());
+    if (quick.ok()) {
+        HttpResult r = plainGet(quick.value, 1 << 20);
+        CHECK(r.error == HttpError::None && r.response.status == 200 && r.response.body == obj);
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        HttpResult late = plainGet(quick.value, 1 << 20);
+        std::printf("  a 2-second link: HTTP %d at once, HTTP %d after 4 seconds\n", r.response.status, late.response.status);
+        CHECK(late.error == HttpError::None && late.response.status >= 400 && late.response.status < 500);
+    }
+    CHECK(s.presignGet("link-obj", 0).status.code == Status::BadArgument);
+}
+
+// drivebucket --test <endpoint> <region> <bucket> [--virtual-host] [--insecure]: the same report the app will show.
+int runTest(int argc, char **argv) {
+    std::vector<std::string> pos;
+    bool virtualHost = false, insecure = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--virtual-host") virtualHost = true;
+        else if (a == "--insecure") insecure = true;
+        else pos.push_back(a);
+    }
+    const std::string access = env("JD_ACCESS_KEY_ID"), secret = env("JD_SECRET_ACCESS_KEY");
+    if (pos.size() != 3 || access.empty() || secret.empty()) {
+        std::printf("usage: drivebucket --test <endpoint> <region> <bucket> [--virtual-host] [--insecure]\n"
+                    "       the keys come from JD_ACCESS_KEY_ID and JD_SECRET_ACCESS_KEY\n");
+        return 2;
+    }
+    Config c;
+    c.endpoint = pos[0];
+    c.region = pos[1];
+    c.bucket = pos[2];
+    c.access = access;
+    c.secret = secret;
+    c.pathStyle = !virtualHost;
+    c.insecure = insecure;
+    BucketReport rep = testBucket(testOptions(c, ""));
+    for (const auto &l : reportLines(rep)) std::printf("%s\n", l.c_str());
+    std::printf("total %.1f s\n", double(rep.totalMs) / 1000.0);
+    return rep.usable ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--test") return runTest(argc, argv);
     // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 1024]   what the engine moves, against the line
     // drivebucket --limit-check [--rate 2097152] [--seconds 20]       a speed limit, held both ways
     bool speed = false, limit = false;
@@ -521,6 +653,7 @@ int main(int argc, char **argv) {
     errors(c);
     bigList(*s, 5000);
     bigObject(*s);
+    testBucketAndParts(c, *s);
     twoDevices(c, *s);
     polling(c);
     removeAll(*s);

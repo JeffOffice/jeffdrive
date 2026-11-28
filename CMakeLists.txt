@@ -39,6 +39,8 @@ add_library(driveengine STATIC
   engine/pollschedule.cpp
   engine/ratelimit.cpp
   engine/s3store.cpp
+  engine/partupload.cpp
+  engine/buckettest.cpp
   engine/sigv4.cpp
   engine/transferpool.cpp)
 if(WIN32)
@@ -72,6 +74,8 @@ add_executable(drivetests
   tests/sync_test.cpp
   tests/sigv4_test.cpp
   tests/s3store_test.cpp
+  tests/partupload_test.cpp
+  tests/buckettest_test.cpp
   tests/http_test.cpp
   tests/sim_test.cpp
   tests/idle_test.cpp

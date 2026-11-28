@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <set>
 #include <atomic>
@@ -309,6 +310,72 @@ bool looksLikeWebPage(const HttpResponse &r) {
 
 bool retryableStatus(int s) { return s >= 500 || s == 408 || s == 429; }
 
+bool uploadIdOk(const std::string &s) {
+    if (s.empty() || s.size() > 1024) return false;
+    for (unsigned char c : s) if (c <= 0x20 || c >= 0x7f) return false;
+    return true;
+}
+
+bool etagOk(const std::string &s) {
+    if (s.empty() || s.size() > 256) return false;
+    for (unsigned char c : s) if (c <= 0x20 || c >= 0x7f || c == '"') return false;
+    return true;
+}
+
+// The tag without its quotes ("abc" or abc both come out as abc).
+std::string stripEtag(std::string s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+    s = s.substr(b, e - b);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
+    return s;
+}
+
+std::string xmlText(const std::string &s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '&') o += "&amp;";
+        else if (c == '<') o += "&lt;";
+        else if (c == '>') o += "&gt;";
+        else if (c == '"') o += "&quot;";
+        else o += c;
+    }
+    return o;
+}
+
+// "Fri, 24 May 2013 00:20:00 GMT" as seconds since 1970.
+bool parseHttpDate(const std::string &s, int64_t &out) {
+    if (s.size() < 25 || s.size() > 40 || s.find(", ") != 3 || s.find("GMT") == std::string::npos) return false;
+    int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+    char mon[4] = {0, 0, 0, 0};
+    if (std::sscanf(s.c_str() + 5, "%d %3s %d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) != 6) return false;
+    static const char *names[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int m = 0;
+    for (int i = 0; i < 12; ++i) if (std::string(mon) == names[i]) m = i + 1;
+    if (m == 0 || d < 1 || d > 31 || y < 1970 || y > 9999 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60) return false;
+    int64_t yy = y - (m <= 2 ? 1 : 0);
+    int64_t era = yy / 400, yoe = yy - era * 400;
+    int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    out = (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss;
+    return true;
+}
+
+// A region name from a reply: lower-case letters, digits, and "-", short; "" for anything else.
+std::string cleanRegion(const std::string &r) {
+    if (r.empty() || r.size() > 32) return std::string();
+    for (char c : r) if (!(std::islower(static_cast<unsigned char>(c)) || std::isdigit(static_cast<unsigned char>(c)) || c == '-')) return std::string();
+    return r;
+}
+
+// An HTML page sent where an S3 answer should be, even with no content type.
+bool bodyLooksHtml(const HttpResponse &r) {
+    std::string head(r.body.begin(), r.body.begin() + long(std::min<size_t>(r.body.size(), 512)));
+    for (char &c : head) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return head.find("<html") != std::string::npos || head.find("<!doctype html") != std::string::npos;
+}
+
 }  // namespace
 
 // ---- the store --------------------------------------------------------------
@@ -325,6 +392,7 @@ struct S3Store::Impl {
         QueryParams query;
         HttpHeaders extra;  // signed with the rest
         const Bytes *body = nullptr;
+        Bytes *movable = nullptr;  // the same bytes as `body`, lent to the network layer and given back (one copy in memory)
         uint64_t maxBody = 0;
     };
     struct Sent {
@@ -349,9 +417,11 @@ struct S3Store::Impl {
                 if (opt.sleep) opt.sleep(ms);
                 else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             }
-            HttpRequest h = build(q, payloadHash, body);
+            HttpRequest h = build(q, payloadHash, q.movable ? empty : body);
+            if (q.movable) h.body = std::move(*q.movable);
             ++sent;
             HttpResult res = http->perform(h);
+            if (q.movable) *q.movable = std::move(h.body);
             if (res.error == HttpError::TlsFailed) {
                 out.status = fail(Status::IoError, "the secure connection to the service failed its check (certificate or protocol)");
                 return out;
@@ -379,13 +449,19 @@ struct S3Store::Impl {
         return out;
     }
 
-    HttpRequest build(const Req &q, const std::string &payloadHash, const Bytes &body) {
-        std::string host = s.pathStyle ? ep.host : s.bucket + "." + ep.host;
+    // The host (with its port) and the object's path (not encoded) for a key; "" is the bucket itself.
+    void locate(const std::string &key, std::string &host, std::string &path) const {
+        host = s.pathStyle ? ep.host : s.bucket + "." + ep.host;
         if (ep.port) host += ":" + std::to_string(ep.port);
-        std::string path = ep.basePath;
+        path = ep.basePath;
         if (s.pathStyle) path += "/" + s.bucket;
-        if (!q.key.empty()) path += "/" + fullKey(q.key);
+        if (!key.empty()) path += "/" + fullKey(key);
         if (path.empty()) path = "/";
+    }
+
+    HttpRequest build(const Req &q, const std::string &payloadHash, const Bytes &body) {
+        std::string host, path;
+        locate(q.key, host, path);
         SigV4Request sr;
         sr.method = q.method;
         sr.path = path;
@@ -805,6 +881,381 @@ Result<bool> S3Store::probeConditionalPut() {
     Status gone = remove(key);
     if (out.ok() && !gone.ok()) out.status = gone;
     return out;
+}
+
+bool isTimeout(const Status &s) { return s.message.find("timed out") != std::string::npos; }
+
+namespace {
+
+// A 2xx whose body is an error document (Complete does this) or a web page.
+bool errorDocument(const HttpResponse &r) {
+    if (r.body.empty() || r.body.size() > kSmallBody) return false;
+    bool found = false;
+    parseXml(r.body, XmlLimits(), [&](const std::string &path, std::string &&) {
+        if (path.compare(0, 6, "Error/") == 0) found = true;
+        return true;
+    });
+    return found;
+}
+
+bool allDigits(const std::string &s, uint64_t &v) { return numeric(s, v); }
+
+}  // namespace
+
+Result<std::string> S3Store::startUpload(const std::string &key) {
+    Result<std::string> out;
+    out.status = d_->keyCheck(key);
+    if (!out.status.ok()) return out;
+    Impl::Req q;
+    q.method = "POST";
+    q.key = key;
+    q.query.emplace_back("uploads", "");
+    q.maxBody = kSmallBody;
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) { out.status = r.status; return out; }
+    const HttpResponse &h = r.r;
+    if (h.status != 200 || looksLikeWebPage(h)) { out.status = d_->failure(h); return out; }
+    std::string id;
+    bool bad = false;
+    std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+        if (path == "InitiateMultipartUploadResult/UploadId") {
+            if (!id.empty() || !uploadIdOk(text)) { bad = true; return false; }
+            id = std::move(text);
+        } else if (path.compare(0, 6, "Error/") == 0) { bad = true; return false; }
+        return true;
+    });
+    if (!why.empty() || bad || id.empty()) { out.status = fail(Status::IoError, "the reply to starting an upload in parts is not a valid answer"); return out; }
+    out.value = id;
+    return out;
+}
+
+Result<std::string> S3Store::uploadPart(const std::string &key, const std::string &uploadId, uint32_t number, Bytes &data) {
+    Result<std::string> out;
+    out.status = d_->keyCheck(key);
+    if (!out.status.ok()) return out;
+    if (number < 1 || number > kMaxParts || !uploadIdOk(uploadId) || data.size() > kMaxPartSize) {
+        out.status = fail(Status::BadArgument, "the part number or the upload is not usable");
+        return out;
+    }
+    Impl::Req q;
+    q.method = "PUT";
+    q.key = key;
+    q.query.emplace_back("partNumber", std::to_string(number));
+    q.query.emplace_back("uploadId", uploadId);
+    q.body = &data;
+    q.movable = &data;
+    q.maxBody = kSmallBody;
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) { out.status = r.status; return out; }
+    const HttpResponse &h = r.r;
+    if (h.status != 200 || looksLikeWebPage(h)) { out.status = d_->failure(h); return out; }
+    std::string tag = stripEtag(h.header("etag"));
+    if (!etagOk(tag)) { out.status = fail(Status::IoError, "the service did not give a usable tag for the part"); return out; }
+    out.value = tag;
+    return out;
+}
+
+Status S3Store::completeUpload(const std::string &key, const std::string &uploadId, const std::vector<UploadPart> &parts) {
+    Status k = d_->keyCheck(key);
+    if (!k.ok()) return k;
+    bool ok = uploadIdOk(uploadId) && !parts.empty() && parts.size() <= kMaxParts;
+    uint32_t last = 0;
+    for (const UploadPart &p : parts) {
+        if (p.number <= last || p.number > kMaxParts || !etagOk(p.etag)) ok = false;
+        last = p.number;
+    }
+    if (!ok) return fail(Status::BadArgument, "the parts to join are not in order, or are missing a tag");
+    std::string xml = "<CompleteMultipartUpload>";
+    for (const UploadPart &p : parts)
+        xml += "<Part><PartNumber>" + std::to_string(p.number) + "</PartNumber><ETag>&quot;" + xmlText(p.etag) + "&quot;</ETag></Part>";
+    xml += "</CompleteMultipartUpload>";
+    Bytes body(xml.begin(), xml.end());
+    Impl::Req q;
+    q.method = "POST";
+    q.key = key;
+    q.query.emplace_back("uploadId", uploadId);
+    q.body = &body;
+    q.maxBody = kSmallBody;
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) return r.status;
+    const HttpResponse &h = r.r;
+    if (h.status != 200) return d_->failure(h);
+    if (looksLikeWebPage(h)) return d_->failure(h);
+    if (errorDocument(h)) return fail(Status::IoError, "the service could not join the parts");
+    return Status::good();
+}
+
+Status S3Store::abortUpload(const std::string &key, const std::string &uploadId) {
+    Status k = d_->keyCheck(key);
+    if (!k.ok()) return k;
+    if (!uploadIdOk(uploadId)) return fail(Status::BadArgument, "the upload is not usable");
+    Impl::Req q;
+    q.method = "DELETE";
+    q.key = key;
+    q.query.emplace_back("uploadId", uploadId);
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) return r.status;
+    int st = r.r.status;
+    if (st == 200 || st == 204 || st == 404) return looksLikeWebPage(r.r) && st != 404 ? d_->failure(r.r) : Status::good();
+    return d_->failure(r.r);
+}
+
+Result<std::vector<UploadPart>> S3Store::listParts(const std::string &key, const std::string &uploadId) {
+    Result<std::vector<UploadPart>> out;
+    out.status = d_->keyCheck(key);
+    if (!out.status.ok()) return out;
+    if (!uploadIdOk(uploadId)) { out.status = fail(Status::BadArgument, "the upload is not usable"); return out; }
+    auto bad = [&](const char *why) {
+        out.value.clear();
+        out.status = fail(Status::IoError, why);
+        return out;
+    };
+    constexpr size_t kPerPage = 1000, kMaxListPages = 12;
+    uint64_t marker = 0;
+    for (size_t page = 0;; ++page) {
+        if (page >= kMaxListPages) return bad("the service keeps sending more parts than an upload can have");
+        Impl::Req q;
+        q.method = "GET";
+        q.key = key;
+        q.maxBody = d_->opt.maxListBytes;
+        q.query.emplace_back("uploadId", uploadId);
+        q.query.emplace_back("max-parts", std::to_string(kPerPage));
+        if (marker) q.query.emplace_back("part-number-marker", std::to_string(marker));
+        Impl::Sent r = d_->send(q);
+        if (!r.status.ok()) { out.status = r.status; out.value.clear(); return out; }
+        const HttpResponse &h = r.r;
+        if (h.status != 200 || looksLikeWebPage(h)) { out.status = d_->failure(h); out.value.clear(); return out; }
+        if (h.truncated) return bad("the list of parts is larger than the allowed size");
+        // The fields of a part come in any order (Garage sends the tag first): a field seen twice starts the next part.
+        struct Entry { uint64_t number = 0, size = 0; std::string etag; bool haveNumber = false, haveSize = false, haveTag = false; };
+        std::vector<Entry> entries;
+        Entry cur;
+        auto flush = [&] {
+            if (cur.haveNumber || cur.haveSize || cur.haveTag) entries.push_back(cur);
+            cur = Entry();
+        };
+        bool truncated = false, sawTruncated = false, broken = false;
+        std::string markerText;
+        std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+            if (path == "ListPartsResult/Part/PartNumber") {
+                uint64_t n;
+                if (cur.haveNumber) flush();
+                if (entries.size() >= kPerPage || !allDigits(text, n) || n < 1 || n > kMaxParts) { broken = true; return false; }
+                cur.number = n;
+                cur.haveNumber = true;
+            } else if (path == "ListPartsResult/Part/Size") {
+                uint64_t n;
+                if (cur.haveSize) flush();
+                if (!allDigits(text, n) || n > kMaxPartSize) { broken = true; return false; }
+                cur.size = n;
+                cur.haveSize = true;
+            } else if (path == "ListPartsResult/Part/ETag") {
+                std::string t = stripEtag(text);
+                if (cur.haveTag) flush();
+                if (!etagOk(t)) { broken = true; return false; }
+                cur.etag = t;
+                cur.haveTag = true;
+            } else if (path == "ListPartsResult/IsTruncated") {
+                if (text != "true" && text != "false") { broken = true; return false; }
+                truncated = text == "true";
+                sawTruncated = true;
+            } else if (path == "ListPartsResult/NextPartNumberMarker") {
+                markerText = std::move(text);
+            }
+            return true;
+        });
+        flush();
+        if (entries.size() > kPerPage) broken = true;
+        if (!why.empty() || broken || !sawTruncated) return bad("the reply is not a valid list of parts");
+        for (const Entry &e : entries) {
+            if (!e.haveNumber || !e.haveSize || !e.haveTag || e.number <= marker || (!out.value.empty() && e.number <= out.value.back().number))
+                return bad("the list of parts is out of order or incomplete");
+            if (out.value.size() >= kMaxParts) return bad("the service lists more parts than an upload can have");
+            UploadPart p;
+            p.number = uint32_t(e.number);
+            p.size = e.size;
+            p.etag = e.etag;
+            out.value.push_back(p);
+        }
+        if (!truncated) return out;
+        uint64_t next;
+        if (!allDigits(markerText, next) || next <= marker || next > kMaxParts || entries.empty() ||
+            (!out.value.empty() && next < out.value.back().number))
+            return bad("the list of parts has no usable next page");
+        marker = next;
+    }
+}
+
+Result<std::vector<UnfinishedUpload>> S3Store::listUnfinished(const std::string &prefix, size_t limit) {
+    Result<std::vector<UnfinishedUpload>> out;
+    if (limit == 0) return out;
+    if (hasControl(prefix) || prefix.size() + d_->s.keyPrefix.size() > kMaxKeyBytes) {
+        out.status = fail(Status::InvalidKey, "invalid key");
+        return out;
+    }
+    const std::string &area = d_->s.keyPrefix;
+    const std::string wanted = area + prefix;
+    const size_t maxPages = limit / 1000 * 2 + 12;
+    std::string keyMarker, idMarker;
+    std::set<std::string> seen;
+    for (size_t page = 0;; ++page) {
+        auto bad = [&](const char *why) {
+            out.value.clear();
+            out.status = fail(Status::IoError, why);
+            return out;
+        };
+        if (page >= maxPages) return bad("the service keeps sending more unfinished uploads than there are");
+        const size_t pageMax = std::min<size_t>(1000, limit - out.value.size());
+        Impl::Req q;
+        q.method = "GET";
+        q.maxBody = d_->opt.maxListBytes;
+        q.query.emplace_back("uploads", "");
+        q.query.emplace_back("encoding-type", "url");
+        q.query.emplace_back("max-uploads", std::to_string(pageMax));
+        if (!wanted.empty()) q.query.emplace_back("prefix", wanted);
+        if (!keyMarker.empty()) q.query.emplace_back("key-marker", keyMarker);
+        if (!idMarker.empty()) q.query.emplace_back("upload-id-marker", idMarker);
+        Impl::Sent r = d_->send(q);
+        if (!r.status.ok()) { out.status = r.status; out.value.clear(); return out; }
+        const HttpResponse &h = r.r;
+        if (h.status != 200 || looksLikeWebPage(h)) { out.status = d_->failure(h); out.value.clear(); return out; }
+        if (h.truncated) return bad("the list of unfinished uploads is larger than the allowed size");
+        struct Entry { std::string key, id; bool haveKey = false, haveId = false; };
+        std::vector<Entry> entries;
+        Entry cur;
+        auto flush = [&] {
+            if (cur.haveKey || cur.haveId) entries.push_back(cur);
+            cur = Entry();
+        };
+        bool truncated = false, sawTruncated = false, broken = false;
+        std::string nextKey, nextId, encoding;
+        std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+            if (path == "ListMultipartUploadsResult/Upload/Key") {
+                if (cur.haveKey) flush();
+                if (entries.size() >= pageMax) { broken = true; return false; }
+                cur.key = std::move(text);
+                cur.haveKey = true;
+            } else if (path == "ListMultipartUploadsResult/Upload/UploadId") {
+                if (cur.haveId) flush();
+                if (!uploadIdOk(text)) { broken = true; return false; }
+                cur.id = std::move(text);
+                cur.haveId = true;
+            } else if (path == "ListMultipartUploadsResult/IsTruncated") {
+                if (text != "true" && text != "false") { broken = true; return false; }
+                truncated = text == "true";
+                sawTruncated = true;
+            } else if (path == "ListMultipartUploadsResult/NextKeyMarker") nextKey = std::move(text);
+            else if (path == "ListMultipartUploadsResult/NextUploadIdMarker") nextId = std::move(text);
+            else if (path == "ListMultipartUploadsResult/EncodingType") encoding = std::move(text);
+            return true;
+        });
+        flush();
+        if (entries.size() > pageMax) broken = true;
+        if (!why.empty() || broken || !sawTruncated) return bad("the reply is not a valid list of unfinished uploads");
+        if (encoding != "" && encoding != "url") return bad("the list reply uses an encoding that is not understood");
+        for (Entry &e : entries) {
+            std::string key;
+            if (!e.haveKey || !e.haveId) return bad("the list of unfinished uploads has an entry that is not usable");
+            if (encoding == "url") { if (!urlDecode(e.key, key)) return bad("the list of unfinished uploads has an entry that is not usable"); }
+            else key = e.key;
+            if (key.empty() || key.size() > kMaxKeyBytes || key.compare(0, wanted.size(), wanted) != 0 || key.size() == area.size())
+                return bad("the list of unfinished uploads holds a key that was not asked for");
+            UnfinishedUpload u;
+            u.key = key.substr(area.size());
+            u.uploadId = e.id;
+            out.value.push_back(u);
+        }
+        if (!truncated || out.value.size() >= limit) break;
+        std::string dKey;
+        if (encoding == "url") { if (!urlDecode(nextKey, dKey)) return bad("the list of unfinished uploads has no usable next page"); }
+        else dKey = nextKey;
+        if (dKey.empty() || dKey.size() > kMaxKeyBytes || hasControl(dKey) || nextId.size() > 1024 || hasControl(nextId) ||
+            !seen.insert(dKey + "\n" + nextId).second || entries.empty())
+            return bad("the list of unfinished uploads has no usable next page");
+        keyMarker = dKey;
+        idMarker = nextId;
+    }
+    return out;
+}
+
+Result<std::string> S3Store::presignGet(const std::string &key, int64_t expiresSeconds) {
+    Result<std::string> out;
+    out.status = d_->keyCheck(key);
+    if (!out.status.ok()) return out;
+    if (expiresSeconds < 1 || expiresSeconds > kMaxPresignSeconds) {
+        out.status = fail(Status::BadArgument, "a link can last from 1 second to 7 days");
+        return out;
+    }
+    PresignRequest pr;
+    d_->locate(key, pr.host, pr.path);
+    pr.accessKeyId = d_->s.accessKeyId.view();
+    pr.secret = reinterpret_cast<const uint8_t *>(d_->s.secretKey.view().data());
+    pr.secretSize = d_->s.secretKey.view().size();
+    pr.region = d_->s.region;
+    pr.date = amzDate(d_->opt.now ? d_->opt.now() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+    pr.expiresSeconds = expiresSeconds;
+    const std::string query = presignGetQuery(pr);
+    if (query.empty()) { out.status = fail(Status::BadArgument, "the link could not be made"); return out; }
+    out.value = std::string(d_->ep.https ? "https://" : "http://") + pr.host + uriEncode(pr.path, true) + "?" + query;
+    return out;
+}
+
+Diagnosis S3Store::diagnose() {
+    Diagnosis d;
+    Impl::Req q;
+    q.method = "GET";
+    q.maxBody = kSmallBody * 4;
+    q.query.emplace_back("list-type", "2");
+    q.query.emplace_back("max-keys", "1");
+    if (!d_->s.keyPrefix.empty()) q.query.emplace_back("prefix", d_->s.keyPrefix);
+    static const Bytes none;
+    HttpRequest h = d_->build(q, sha256Hex(none), none);
+    ++d_->sent;
+    HttpResult res = d_->http->perform(h);
+    if (res.error != HttpError::None) {
+        d.problem = res.error == HttpError::TlsFailed ? Problem::Certificate : res.error == HttpError::Timeout ? Problem::TooSlow : Problem::CannotReach;
+        return d;
+    }
+    const HttpResponse &r = res.response;
+    d.httpStatus = r.status;
+    int64_t service;
+    if (parseHttpDate(r.header("date"), service)) {
+        d.haveServiceTime = true;
+        d.serviceMinusLocal = service - (d_->opt.now ? d_->opt.now() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+    }
+    if (looksLikeWebPage(r) || bodyLooksHtml(r)) { d.problem = Problem::NotS3; return d; }
+    std::string code, region;
+    if (!r.body.empty() && r.body.size() <= kSmallBody * 4 && !r.truncated) {
+        parseXml(r.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+            if (path == "Error/Code" && code.empty()) {
+                for (char c : text) if (std::isalnum(static_cast<unsigned char>(c)) && code.size() < 40) code += c;
+            } else if (path == "Error/Region" && region.empty()) region = text;
+            return true;
+        });
+    }
+    d.code = code;
+    d.regionHint = cleanRegion(r.header("x-amz-bucket-region"));
+    if (d.regionHint.empty()) d.regionHint = cleanRegion(region);
+    if (r.status == 200) {
+        bool root = false, sawTruncated = false;
+        std::string why = parseXml(r.body, XmlLimits(), [&](const std::string &path, std::string &&) {
+            if (path.compare(0, 16, "ListBucketResult") == 0) root = true;
+            if (path == "ListBucketResult/IsTruncated") sawTruncated = true;
+            return true;
+        });
+        d.problem = (why.empty() && root && sawTruncated) ? Problem::None : Problem::NotS3;
+        return d;
+    }
+    if (code == "InvalidAccessKeyId") d.problem = Problem::BadAccessKey;
+    else if (code == "SignatureDoesNotMatch") d.problem = Problem::BadSecret;
+    else if (code == "NoSuchBucket") d.problem = Problem::NoBucket;
+    else if (code == "RequestTimeTooSkewed") d.problem = Problem::ClockOff;
+    else if (code == "AuthorizationHeaderMalformed" || code == "PermanentRedirect" || code == "IllegalLocationConstraintException" ||
+             (r.status >= 300 && r.status < 400 && !d.regionHint.empty()))
+        d.problem = Problem::WrongRegion;
+    else if (code == "AccessDenied" && r.status == 403) d.problem = Problem::NoListPermission;
+    else d.problem = Problem::Other;
+    return d;
 }
 
 }  // namespace jd

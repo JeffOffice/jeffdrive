@@ -9,12 +9,14 @@
 // 412 and 409 on putIfAbsent Exists; 5xx, timeouts, and lost connections are
 // retried with capped, jittered back-off and then Unavailable.
 //
-// Safe to call from several threads at once (a device's workers do). What is not here yet: multipart
-// upload, resuming, a request budget (see docs/services.md).
+// Safe to call from several threads at once (a device's workers do). Uploads in parts, time-limited links,
+// and a diagnosis of a bucket that does not work are below; what is not here yet is a request budget (see
+// docs/services.md). engine/partupload.h drives the parts, with a resume record.
 #pragma once
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 #include <string>
 #include "http.h"
 #include "secret.h"
@@ -55,6 +57,39 @@ struct S3Options {
     std::shared_ptr<const SecretText> proxyUser, proxyPassword;
 };
 
+// Uploads in parts (not part of the ObjectStore interface): a service takes a large object as numbered
+// parts of 5 MiB or more (only the last may be smaller), at most 10,000 of them, then joins them.
+constexpr uint64_t kMinPartSize = uint64_t(5) << 20;
+constexpr uint64_t kMaxPartSize = uint64_t(5) << 30;
+constexpr uint32_t kMaxParts = 10000;
+
+struct UploadPart {
+    uint32_t number = 0;   // 1 to 10,000
+    uint64_t size = 0;
+    std::string etag;      // the service's tag for the part, without quotes; at most 256 characters
+};
+struct UnfinishedUpload {
+    std::string key;       // without the store's key prefix
+    std::string uploadId;
+};
+
+// What went wrong with a bucket that could not be listed, told apart for the "Test This Bucket" sentences.
+enum class Problem {
+    None, CannotReach, TooSlow, Certificate, NotS3, BadAccessKey, BadSecret, NoBucket, NoListPermission,
+    WrongRegion, ClockOff, Other
+};
+struct Diagnosis {
+    Problem problem = Problem::None;
+    int httpStatus = 0;
+    std::string code;           // the service's error code, letters and digits only
+    std::string regionHint;     // the region the service names, if it names one (a-z, 0-9, "-")
+    bool haveServiceTime = false;
+    int64_t serviceMinusLocal = 0;  // seconds the service's clock is ahead of this computer's (from its Date header)
+};
+
+// True when a failure was a timeout (the status text says so).
+bool isTimeout(const Status &s);
+
 class S3Store : public ObjectStore {
 public:
     // BadArgument for settings that cannot work (a bad endpoint, plain http to
@@ -81,6 +116,26 @@ public:
     // honored. False: the second write replaced the first (a service that
     // ignores the header). The probe is removed. An error means the answer is unknown.
     Result<bool> probeConditionalPut();
+
+    // ---- uploads in parts. Each reply is checked as hostile input: part numbers in range, ETags capped.
+    Result<std::string> startUpload(const std::string &key);
+    // Sends `data` as part `number` and gives back the service's tag. `data` is handed to the network layer
+    // and back, never copied, so a part is in memory once.
+    Result<std::string> uploadPart(const std::string &key, const std::string &uploadId, uint32_t number, Bytes &data);
+    // Joins the parts (in number order, each with the tag uploadPart gave).
+    Status completeUpload(const std::string &key, const std::string &uploadId, const std::vector<UploadPart> &parts);
+    Status abortUpload(const std::string &key, const std::string &uploadId);  // an upload the service no longer has counts as aborted
+    // The parts the service holds for an upload (NotFound if it holds no such upload).
+    Result<std::vector<UploadPart>> listParts(const std::string &key, const std::string &uploadId);
+    // Uploads started and not finished whose key begins with `prefix`, at most `limit`.
+    Result<std::vector<UnfinishedUpload>> listUnfinished(const std::string &prefix, size_t limit);
+
+    // A link anyone can GET until it expires, 1 second to 7 days (BadArgument outside that). Holds the key
+    // id and a signature, never the secret.
+    Result<std::string> presignGet(const std::string &key, int64_t expiresSeconds);
+
+    // One list request, not retried, read for what it says about the setup (see Problem).
+    Diagnosis diagnose();
 
     // Requests sent so far, retries included (for tests and the budget later).
     uint64_t requestsSent() const;

@@ -1,9 +1,11 @@
 // Fake network layers for S3Store tests: one plays scripted replies, one is a
 // small honest S3 in memory. Neither opens a socket.
 #pragma once
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include "http.h"
 #include "sigv4.h"
@@ -112,10 +114,38 @@ public:
     std::map<std::string, jd::Bytes> objects;  // full keys
     std::vector<std::string> problems;         // what the fake found wrong with a request
     int requests = 0;
+    // What a service that does more or less than the honest one does. Tests set these.
+    bool multipart = true;                    // false: the upload calls answer 501 NotImplemented
+    bool presign = true;                      // false: a link's query is ignored and the request is refused
+    bool suffixRange = true;                  // false: a "bytes=-N" range is refused
+    int64_t nowSeconds = 1369353600;          // the fake's clock, for a link's expiry
+    std::string dateHeader;                   // when set, every answer carries it as its Date
+    std::function<std::optional<jd::HttpResult>(const jd::HttpRequest &)> intercept;  // answers instead of the fake
+    std::vector<int> partsReceived;           // the part number of every part upload, in order
+    std::vector<std::string> methodsSeen;     // "METHOD url" of every request
+    struct Upload { std::string key; std::map<int, jd::Bytes> parts; };
+    std::map<std::string, Upload> uploads;
+    int nextUpload = 1;
 
     std::unique_ptr<jd::HttpClient> ref() { return refTo(*this); }
     jd::HttpResult perform(const jd::HttpRequest &req) override {
         ++requests;
+        methodsSeen.push_back(req.method + " " + req.url);
+        jd::HttpResult r;
+        if (intercept) {
+            auto o = intercept(req);
+            if (o) r = *o;
+            else r = handle(req);
+        } else r = handle(req);
+        if (!dateHeader.empty()) r.response.headers.emplace_back("date", dateHeader);
+        jd::capBody(r.response, req.maxBody);
+        return r;
+    }
+
+    static std::string etagOf(const jd::Bytes &b) { return "\"" + jd::sha256Hex(b).substr(0, 32) + "\""; }
+
+private:
+    jd::HttpResult handle(const jd::HttpRequest &req) {
         std::string url = req.url;
         size_t p = url.find("://");
         size_t slash = url.find('/', p + 3);
@@ -138,11 +168,13 @@ public:
             for (auto &h : req.headers) if (h.first == n) return h.second;
             return std::string();
         };
-        if (header("x-amz-content-sha256") != jd::sha256Hex(req.body)) problems.push_back("payload hash mismatch");
-        if (header("authorization").compare(0, 16, "AWS4-HMAC-SHA256") != 0) problems.push_back("unsigned");
-        if (header("host") != host) problems.push_back("host header differs from the URL");
-        if (header("x-amz-date").size() != 16) problems.push_back("no date");
-
+        const bool link = rawQuery.find("X-Amz-Signature") != std::string::npos;
+        if (!link) {
+            if (header("x-amz-content-sha256") != jd::sha256Hex(req.body)) problems.push_back("payload hash mismatch");
+            if (header("authorization").compare(0, 16, "AWS4-HMAC-SHA256") != 0) problems.push_back("unsigned");
+            if (header("host") != host) problems.push_back("host header differs from the URL");
+            if (header("x-amz-date").size() != 16) problems.push_back("no date");
+        }
         jd::QueryParams q;
         for (size_t i = 0; i < rawQuery.size();) {
             size_t e = rawQuery.find('&', i);
@@ -157,6 +189,24 @@ public:
             return std::string();
         };
         if (!rawQuery.empty() && rawQuery != jd::canonicalQuery(q)) problems.push_back("query not canonical");
+        auto has = [&](const std::string &n) {
+            for (auto &x : q) if (x.first == n) return true;
+            return false;
+        };
+        if (has("X-Amz-Signature")) {  // a time-limited link: no signing headers, the query says it all
+            if (!presign || req.method != "GET") return reply(403, errorXml("AccessDenied"));
+            if (!header("authorization").empty()) problems.push_back("a link with a header");
+            int64_t expires = std::atoll(qv("X-Amz-Expires").c_str());
+            if (qv("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || qv("X-Amz-Signature").size() != 64 || expires < 1 || expires > 604800)
+                return reply(400, errorXml("AuthorizationQueryParametersError"));
+            auto it0 = objects.find(key);
+            if (it0 == objects.end()) return okReply(404, errorXml("NoSuchKey"));
+            return okReply(200, std::string(it0->second.begin(), it0->second.end()));
+        }
+        if (has("uploads") || has("uploadId") || has("partNumber")) {
+            if (!multipart) return reply(501, errorXml("NotImplemented"));
+            return multipartCall(req, key, q, qv, has);
+        }
 
         if (key.empty() && req.method == "GET") return list(q, qv);
         if (req.method == "PUT") {
@@ -178,6 +228,7 @@ public:
         uint64_t a, b;
         std::string spec = range.substr(6);
         if (spec[0] == '-') {
+            if (!suffixRange) return reply(416, errorXml("InvalidRange"));
             uint64_t n = std::stoull(spec.substr(1));
             if (o.empty()) return reply(416, errorXml("InvalidRange"));
             a = o.size() > n ? o.size() - n : 0;
@@ -194,6 +245,96 @@ public:
     }
 
 private:
+    template <class F, class H>
+    jd::HttpResult multipartCall(const jd::HttpRequest &req, const std::string &key, const jd::QueryParams &, F qv, H has) {
+        const std::string head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+        auto xmlOk = [&](const std::string &x) { return okReply(200, x, {{"content-type", "application/xml"}}); };
+        if (req.method == "POST" && has("uploads")) {
+            std::string id = "up-" + std::to_string(nextUpload++);
+            uploads[id].key = key;
+            return xmlOk(head + "<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>" + bucket +
+                         "</Bucket><Key>" + xmlEscape(key) + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
+        }
+        if (req.method == "GET" && key.empty() && has("uploads")) {
+            std::string prefix = qv("prefix");
+            std::vector<std::pair<std::string, std::string>> all;  // key, id: in key order, then id
+            for (auto &u : uploads)
+                if (u.second.key.compare(0, prefix.size(), prefix) == 0) all.emplace_back(u.second.key, u.first);
+            std::sort(all.begin(), all.end());
+            const std::string keyMarker = qv("key-marker"), idMarker = qv("upload-id-marker");
+            size_t max = qv("max-uploads").empty() ? 1000 : std::stoul(qv("max-uploads")), n = 0;
+            std::string x = head + "<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>" + bucket +
+                            "</Bucket><EncodingType>url</EncodingType>";
+            bool more = false;
+            std::pair<std::string, std::string> last;
+            for (auto &u : all) {
+                if (!keyMarker.empty() && u <= std::make_pair(keyMarker, idMarker)) continue;
+                if (n == max) { more = true; break; }
+                x += "<Upload><Key>" + urlEncodeKey(u.first) + "</Key><UploadId>" + u.second + "</UploadId></Upload>";
+                last = u;
+                ++n;
+            }
+            x += std::string("<IsTruncated>") + (more ? "true" : "false") + "</IsTruncated>";
+            if (more) x += "<NextKeyMarker>" + urlEncodeKey(last.first) + "</NextKeyMarker><NextUploadIdMarker>" + last.second + "</NextUploadIdMarker>";
+            return xmlOk(x + "</ListMultipartUploadsResult>");
+        }
+        auto it = uploads.find(qv("uploadId"));
+        if (it == uploads.end() || it->second.key != key) return okReply(404, errorXml("NoSuchUpload"));
+        if (req.method == "PUT" && has("partNumber")) {
+            int n = std::atoi(qv("partNumber").c_str());
+            if (n < 1 || n > 10000) return okReply(400, errorXml("InvalidArgument"));
+            partsReceived.push_back(n);
+            it->second.parts[n] = req.body;
+            return reply(200, "", {{"etag", etagOf(req.body)}});
+        }
+        if (req.method == "DELETE") { uploads.erase(it); return okReply(204, ""); }
+        if (req.method == "GET") {
+            std::string x = head + "<ListPartsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>" + bucket + "</Bucket><Key>" +
+                            xmlEscape(key) + "</Key>";
+            int marker = std::atoi(qv("part-number-marker").c_str());
+            size_t max = qv("max-parts").empty() ? 1000 : std::stoul(qv("max-parts")), n = 0;
+            bool more = false;
+            int last = 0;
+            for (auto &p : it->second.parts) {
+                if (p.first <= marker) continue;
+                if (n == max) { more = true; break; }
+                x += "<Part><PartNumber>" + std::to_string(p.first) + "</PartNumber><Size>" + std::to_string(p.second.size()) +
+                     "</Size><ETag>&quot;" + etagOf(p.second).substr(1, 32) + "&quot;</ETag></Part>";
+                last = p.first;
+                ++n;
+            }
+            x += std::string("<IsTruncated>") + (more ? "true" : "false") + "</IsTruncated>";
+            if (more) x += "<NextPartNumberMarker>" + std::to_string(last) + "</NextPartNumberMarker>";
+            return xmlOk(x + "</ListPartsResult>");
+        }
+        if (req.method == "POST") {  // complete: the listed parts, in order, each with the tag it was given
+            std::string body(req.body.begin(), req.body.end());
+            jd::Bytes whole;
+            int prev = 0;
+            size_t at = 0;
+            while ((at = body.find("<PartNumber>", at)) != std::string::npos) {
+                int n = std::atoi(body.c_str() + at + 12);
+                size_t e1 = body.find("<ETag>", at), e2 = body.find("</ETag>", at);
+                std::string tag = pctDecode(body.substr(e1 + 6, e2 - e1 - 6));
+                for (size_t k; (k = tag.find("&quot;")) != std::string::npos;) tag.replace(k, 6, "\"");
+                auto part = it->second.parts.find(n);
+                if (n <= prev || part == it->second.parts.end() || tag != etagOf(part->second))
+                    return okReply(400, errorXml("InvalidPart"));
+                bool lastPart = body.find("<PartNumber>", e2) == std::string::npos;
+                if (!lastPart && part->second.size() < (size_t(5) << 20)) return okReply(400, errorXml("EntityTooSmall"));
+                whole.insert(whole.end(), part->second.begin(), part->second.end());
+                prev = n;
+                at = e2;
+            }
+            if (prev == 0) return okReply(400, errorXml("MalformedXML"));
+            objects[key] = std::move(whole);
+            uploads.erase(it);
+            return xmlOk(head + "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>" + bucket +
+                         "</Bucket><Key>" + xmlEscape(key) + "</Key><ETag>&quot;x-2&quot;</ETag></CompleteMultipartUploadResult>");
+        }
+        return reply(405, errorXml("MethodNotAllowed"));
+    }
+
     template <class F>
     jd::HttpResult list(const jd::QueryParams &, F qv) {
         std::string prefix = qv("prefix"), after = qv("start-after"), token = qv("continuation-token");

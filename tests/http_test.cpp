@@ -134,6 +134,30 @@ TEST(http_client_basic_get_head_and_put) {
     CHECK_EQ(seen.size(), seen.find("\r\n\r\n") + 4 + 100000);
 }
 
+TEST(http_client_posts_a_body_and_an_empty_post) {
+    std::string seen;
+    LoopServer srv([&](int fd, const std::string &req) {
+        seen = req;
+        sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+    auto c = makeCurlClient();
+    HttpRequest p;
+    p.method = "POST";
+    p.url = srv.url("/key?uploadId=u");
+    p.body = Bytes(3000, 'q');
+    HttpResult r = c->perform(p);
+    CHECK(r.error == HttpError::None && r.response.status == 200);
+    CHECK(seen.compare(0, 24, "POST /key?uploadId=u HTT") == 0);
+    CHECK(seen.find("Content-Length: 3000") != std::string::npos);
+    CHECK_EQ(seen.size(), seen.find("\r\n\r\n") + 4 + 3000);
+    p.body.clear();
+    p.url = srv.url("/key?uploads");
+    HttpResult e = c->perform(p);
+    CHECK(e.error == HttpError::None && e.response.status == 200);
+    CHECK(seen.compare(0, 4, "POST") == 0);
+    CHECK(seen.find("Content-Length: 0") != std::string::npos);
+}
+
 TEST(http_client_stops_reading_at_the_cap) {
     LoopServer srv([](int fd, const std::string &) {
         sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\n\r\n");
