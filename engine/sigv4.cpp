@@ -79,7 +79,7 @@ std::string amzDate(int64_t t) {
     int64_t d = doy - (153 * mp + 2) / 5 + 1;
     int64_t m = mp < 10 ? mp + 3 : mp - 9;
     if (m <= 2) ++y;
-    char buf[32];
+    char buf[96];
     std::snprintf(buf, sizeof buf, "%04lld%02lld%02lldT%02lld%02lld%02lldZ", (long long)y, (long long)m, (long long)d,
                   (long long)(rem / 3600), (long long)(rem % 3600 / 60), (long long)(rem % 60));
     return buf;

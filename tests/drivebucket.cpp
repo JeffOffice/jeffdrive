@@ -1,0 +1,405 @@
+// The conformance program for a real S3-compatible bucket. tools/bucket-test.sh
+// runs it against MinIO and Garage in docker; it can be pointed at a hosted
+// service the same way, with a bucket made for the test.
+//
+// It checks, through S3Store: round trips with awkward key names, ranges and
+// tails, deletes, a list of 5,000 keys across pages, a 64 MB object,
+// read-after-write and list-after-write, the conditional put, the error
+// mapping; and then runs two computers' encrypted sync on the bucket, as
+// tests/enc_device_test.cpp does on an in-memory one.
+//
+// Settings come from the environment (the script generates the keys; nothing
+// is ever printed or kept): JD_S3_ENDPOINT, JD_S3_REGION, JD_S3_BUCKET,
+// JD_S3_ACCESS_KEY, JD_S3_SECRET_KEY, JD_S3_TMP (a scratch folder), and
+// optionally JD_S3_PATH_STYLE=0 for bucket-name addressing and JD_S3_INSECURE=1.
+// Everything is written under one random key prefix and removed at the end.
+// Exit code 0: every check passed.
+#include <sodium/randombytes.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include "device.h"
+#include "drivekey.h"
+#include "platform.h"
+#include "s3store.h"
+#include "sigv4.h"
+
+using namespace jd;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+int gFailed = 0, gChecks = 0;
+
+void check(bool ok, const std::string &what) {
+    ++gChecks;
+    if (!ok) { ++gFailed; std::printf("  FAIL %s\n", what.c_str()); }
+}
+#define CHECK(c) check((c), #c)
+
+double secondsSince(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+std::string env(const char *name, const char *dflt = "") {
+    const char *v = std::getenv(name);
+    return v ? v : dflt;
+}
+
+Bytes bytesOf(const std::string &s) { return Bytes(s.begin(), s.end()); }
+
+Bytes pattern(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    for (size_t i = 0; i < n; ++i) b[i] = uint8_t(g() >> 24);
+    return b;
+}
+
+Bytes text(const std::string &tag, size_t n) {
+    std::string s;
+    for (int i = 0; s.size() < n; ++i)
+        s += tag + " line " + std::to_string(i) + ": entry " + std::to_string(uint64_t(i) * 7919 % 100003) + " approved.\n";
+    s.resize(n);
+    return Bytes(s.begin(), s.end());
+}
+
+struct Config {
+    std::string endpoint, region, bucket, access, secret, tmp, runPrefix;
+    bool pathStyle = true, insecure = false;
+};
+
+std::unique_ptr<S3Store> openStore(const Config &c, const std::string &prefix, const std::string &secretOverride = "") {
+    S3Settings s;
+    s.endpoint = c.endpoint;
+    s.region = c.region;
+    s.bucket = c.bucket;
+    s.keyPrefix = prefix;
+    s.pathStyle = c.pathStyle;
+    s.allowInsecure = c.insecure;
+    s.accessKeyId = SecretText(c.access);
+    s.secretKey = SecretText(secretOverride.empty() ? c.secret : secretOverride);
+    auto r = S3Store::open(std::move(s), makeCurlClient());
+    if (!r.ok()) { std::printf("cannot open the store: %s\n", r.status.message.c_str()); std::exit(2); }
+    return std::move(r.value);
+}
+
+void removeAll(S3Store &s) {
+    for (;;) {
+        auto l = s.list("", "", 1000);
+        if (!l.ok() || l.value.empty()) break;
+        for (const auto &k : l.value) s.remove(k);
+    }
+}
+
+// ---- the store checks -------------------------------------------------------
+void basics(S3Store &s) {
+    std::printf("round trips with awkward key names\n");
+    const std::vector<std::string> keys = {"plain", "with space/and+plus", "uni/caf\xC3\xA9/\xE2\x82\xAC/\xF0\x9F\x93\x81", "tilde/~x",
+                                           "pct/100%/a&b=c?d#e", "deep/a/b/c/d/e/f/g", "q/*'()!@$,;:", "UPPER/lower/MiXed", "dots/a.b..c/.hidden",
+                                           "ends.with.dot.", "123", std::string(200, 'k') + "/" + std::string(200, 'z')};
+    for (const std::string &k : keys) {
+        Bytes data = bytesOf("value of " + k);
+        CHECK(s.put(k, data).ok());
+        auto g = s.get(k);
+        CHECK(g.ok() && g.value == data);
+        CHECK(s.exists(k).ok() && s.exists(k).value);
+        auto r = s.getRange(k, 2, 5);
+        CHECK(r.ok() && r.value == Bytes(data.begin() + 2, data.begin() + 7));
+    }
+    auto l = s.list("", "", 1000);
+    std::vector<std::string> sorted = keys;
+    std::sort(sorted.begin(), sorted.end());
+    CHECK(l.ok() && l.value == sorted);
+    CHECK(s.put("empty", Bytes()).ok());
+    auto e = s.get("empty");
+    CHECK(e.ok() && e.value.empty());
+    auto et = s.getTail("empty", 10);
+    CHECK(et.ok() && et.value.bytes.empty() && et.value.objectSize == 0);
+    CHECK(s.put("range", bytesOf("0123456789")).ok());
+    CHECK(s.getRange("range", 3, 3).value == bytesOf("345"));
+    CHECK(s.getRange("range", 8, 100).value == bytesOf("89"));
+    auto past = s.getRange("range", 10, 4);
+    CHECK(past.ok() && past.value.empty());
+    auto far = s.getRange("range", 5000, 4);
+    CHECK(far.ok() && far.value.empty());
+    auto t = s.getTail("range", 4);
+    CHECK(t.ok() && t.value.bytes == bytesOf("6789") && t.value.objectSize == 10);
+    auto whole = s.getTail("range", 100);
+    CHECK(whole.ok() && whole.value.bytes == bytesOf("0123456789") && whole.value.objectSize == 10);
+    CHECK(s.get("nothing/here").status.code == Status::NotFound);
+    CHECK(s.getRange("nothing/here", 0, 4).status.code == Status::NotFound);
+    CHECK(s.getTail("nothing/here", 4).status.code == Status::NotFound);
+    CHECK(s.exists("nothing/here").ok() && !s.exists("nothing/here").value);
+    CHECK(s.remove("nothing/here").ok());
+    for (const std::string &k : keys) CHECK(s.remove(k).ok());
+    CHECK(s.remove("empty").ok() && s.remove("range").ok());
+    CHECK(s.list("", "", 1000).value.empty());
+}
+
+void bigList(S3Store &s, size_t n) {
+    std::printf("a list of %zu keys across pages\n", n);
+    auto t0 = Clock::now();
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < n; ++i) {
+        char k[64];
+        std::snprintf(k, sizeof k, "many/%02zu/key-%06zu", i % 37, i);
+        keys.push_back(k);
+    }
+    for (const auto &k : keys)
+        if (!s.put(k, bytesOf("x")).ok()) { check(false, "put of a listed key"); return; }
+    double putSecs = secondsSince(t0);
+    std::sort(keys.begin(), keys.end());
+    t0 = Clock::now();
+    auto l = s.list("many/", "", n + 100);
+    double listSecs = secondsSince(t0);
+    CHECK(l.ok() && l.value.size() == n && l.value == keys);
+    auto few = s.list("many/", "", 7);
+    CHECK(few.ok() && few.value == std::vector<std::string>(keys.begin(), keys.begin() + 7));
+    auto from = s.list("many/", keys[2500], 5);
+    CHECK(from.ok() && from.value == std::vector<std::string>(keys.begin() + 2501, keys.begin() + 2506));
+    auto sub = s.list("many/05/", "", n);
+    CHECK(sub.ok() && !sub.value.empty());
+    for (const auto &k : sub.value) CHECK(k.compare(0, 8, "many/05/") == 0);
+    auto exact = s.list("many/", "", 1000);
+    CHECK(exact.ok() && exact.value.size() == 1000);  // exactly one full page
+    std::printf("  %zu puts in %.1f s, one list of all of them in %.2f s (%llu requests so far)\n", n, putSecs, listSecs,
+                (unsigned long long)s.requestsSent());
+    t0 = Clock::now();
+    for (const auto &k : keys) s.remove(k);
+    CHECK(s.list("many/", "", 10).value.empty());
+}
+
+void bigObject(S3Store &s) {
+    const size_t n = 64u << 20;
+    std::printf("a %zu MB object\n", n >> 20);
+    Bytes data = pattern(77, n);
+    const std::string hash = sha256Hex(data);
+    auto t0 = Clock::now();
+    Status p = s.put("big/object", data);
+    double putSecs = secondsSince(t0);
+    CHECK(p.ok());
+    if (!p.ok()) { std::printf("  put: %s\n", p.message.c_str()); return; }
+    t0 = Clock::now();
+    auto g = s.get("big/object");
+    double getSecs = secondsSince(t0);
+    CHECK(g.ok() && g.value.size() == n && sha256Hex(g.value) == hash);
+    auto mid = s.getRange("big/object", 30u << 20, 4u << 20);
+    CHECK(mid.ok() && mid.value == Bytes(data.begin() + (30u << 20), data.begin() + (34u << 20)));
+    auto tail = s.getTail("big/object", 1000);
+    CHECK(tail.ok() && tail.value.objectSize == n && tail.value.bytes == Bytes(data.end() - 1000, data.end()));
+    CHECK(s.remove("big/object").ok());
+    CHECK(!s.exists("big/object").value);
+    std::printf("  put %.2f s (%.0f MB/s), get %.2f s (%.0f MB/s)\n", putSecs, double(n >> 20) / putSecs, getSecs, double(n >> 20) / getSecs);
+}
+
+void consistency(S3Store &s) {
+    std::printf("read-after-write and list-after-write\n");
+    for (int i = 0; i < 25; ++i) {
+        const std::string key = "raw/k" + std::to_string(i);
+        CHECK(s.put(key, bytesOf("v1")).ok());
+        CHECK(s.get(key).value == bytesOf("v1"));
+        CHECK(s.list("raw/", "", 100).value.size() == size_t(i + 1));
+        CHECK(s.put(key, bytesOf("version two")).ok());  // overwrite
+        CHECK(s.get(key).value == bytesOf("version two"));
+        CHECK(s.getRange(key, 0, 7).value == bytesOf("version"));
+    }
+    for (int i = 0; i < 25; ++i) {
+        CHECK(s.remove("raw/k" + std::to_string(i)).ok());
+        CHECK(!s.exists("raw/k" + std::to_string(i)).value);
+        CHECK(s.list("raw/", "", 100).value.size() == size_t(24 - i));
+    }
+}
+
+bool conditional(S3Store &s) {
+    std::printf("the put that refuses to replace\n");
+    CHECK(s.putIfAbsent("cond/a", bytesOf("first")).ok());
+    Status second = s.putIfAbsent("cond/a", bytesOf("second"));
+    const bool honored = second.code == Status::Exists;
+    auto got = s.get("cond/a");
+    CHECK(got.ok() && got.value == (honored ? bytesOf("first") : bytesOf("second")));
+    CHECK(s.remove("cond/a").ok());
+    CHECK(s.putIfAbsent("cond/a", bytesOf("again")).ok());  // after a delete the key is free
+    auto probe = s.probeConditionalPut();
+    CHECK(probe.ok());
+    CHECK(probe.value == honored);
+    std::printf("  If-None-Match: * is %s\n", honored ? "HONORED" : "NOT HONORED (the second write replaced the first)");
+    CHECK(s.remove("cond/a").ok());
+    return honored;
+}
+
+void errors(const Config &c) {
+    std::printf("error mapping\n");
+    auto wrong = openStore(c, "", std::string(c.secret) + "x");
+    Status st = wrong->put("denied", bytesOf("x"));
+    CHECK(st.code == Status::AccessRefused);
+    CHECK(wrong->get("denied").status.code == Status::AccessRefused);
+    CHECK(wrong->list("", "", 5).status.code == Status::AccessRefused);
+    CHECK(st.message.find(c.secret) == std::string::npos && st.message.find(c.access) == std::string::npos);
+    Config missing = c;
+    missing.bucket = "jd-no-such-bucket-" + c.runPrefix.substr(0, 8);
+    auto nb = openStore(missing, "");
+    Status ns = nb->put("x", bytesOf("x"));
+    CHECK(!ns.ok());
+    CHECK(nb->list("", "", 5).status.code != Status::Ok);
+    std::printf("  wrong secret: \"%s\"; missing bucket: \"%s\"\n", st.message.c_str(), ns.message.c_str());
+}
+
+// ---- the engine's scenario on the bucket -------------------------------------
+void writeFile(const fs::path &p, const Bytes &b) {
+    static int counter = 0;
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    setModifiedTime(p, 1700000000000LL + int64_t(++counter) * 1000 + 123);
+}
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+using Image = std::map<std::string, Bytes>;
+Image imageOf(const fs::path &root) {
+    Image im;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+        std::string rel = fs::relative(it->path(), root).generic_string();
+        if (it->is_directory()) im[rel + "/"] = Bytes();
+        else if (it->is_regular_file()) im[rel] = readFile(it->path());
+    }
+    return im;
+}
+
+Image withoutDates(const Image &in) {  // a conflict copy's name holds the day the run happened
+    Image out;
+    for (const auto &kv : in) {
+        std::string k = kv.first;
+        size_t at = k.find(", 20");
+        if (at != std::string::npos && k.find("(changed on") != std::string::npos && k.size() > at + 12) k.erase(at, 12);
+        out[k] = kv.second;
+    }
+    return out;
+}
+
+struct Node {
+    fs::path root, state;
+    ObjectStore *store;
+    Device::Options options;
+    std::unique_ptr<Device> dev;
+    Node(const fs::path &base, const std::string &name, ObjectStore &s, std::shared_ptr<const OwnedCrypto> c)
+        : root(base / name / "folder"), state(base / name / "state"), store(&s) {
+        options.displayName = name;
+        options.reserveBytes = 1 << 20;
+        options.packTarget = 64 * 1024;
+        options.crypto = std::move(c);
+        fs::create_directories(root);
+        dev.reset(new Device(*store, root, state, options));
+    }
+    bool sync() {
+        auto r = dev->sync();
+        if (!r.ok()) std::printf("  sync: %s\n", r.status.message.c_str());
+        CHECK(r.ok());
+        return r.ok();
+    }
+};
+
+void twoDevices(const Config &c, S3Store &s) {
+    std::printf("two computers, one encrypted drive, on the bucket\n");
+    const fs::path base = fs::path(c.tmp) / "scenario";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    auto crypto = OwnedCrypto::make(DriveKey::generate());
+    const Bytes ledger = text("customer ledger", 300000), ledgerA = text("ledger edited by Alice", 120000),
+                ledgerB = text("ledger edited by Bruno", 120000), beach = pattern(5, 100000), note = text("quarterly forecast", 2000);
+    auto t0 = Clock::now();
+    Node a(base, "AliceLaptop", s, crypto), b(base, "BrunoDesktop", s, crypto);
+    writeFile(a.root / "finance" / "ledger.txt", ledger);
+    writeFile(a.root / "photos" / "vacation" / "beach.dat", beach);
+    writeFile(a.root / "notes.txt", note);
+    fs::create_directories(a.root / "secretplans");
+    CHECK(a.sync());
+    CHECK(b.sync());
+    CHECK(withoutDates(imageOf(a.root)) == withoutDates(imageOf(b.root)));
+    CHECK(readFile(b.root / "finance" / "ledger.txt") == ledger);
+    writeFile(a.root / "finance" / "ledger.txt", ledgerA);
+    writeFile(b.root / "finance" / "ledger.txt", ledgerB);
+    fs::remove(a.root / "photos" / "vacation" / "beach.dat");
+    writeFile(b.root / "added by bruno.txt", text("bruno", 5000));
+    CHECK(a.sync());
+    CHECK(b.sync());
+    CHECK(a.sync());
+    CHECK(b.sync());
+    Image ia = withoutDates(imageOf(a.root)), ib = withoutDates(imageOf(b.root));
+    CHECK(ia == ib);
+    size_t copies = 0;
+    for (const auto &kv : ia) copies += kv.first.find("(changed on") != std::string::npos;
+    CHECK(copies == 1);
+    CHECK(!ia.count("photos/vacation/beach.dat"));
+    CHECK(ia.count("added by bruno.txt") == 1);
+    // a third computer joining later gets the same folder
+    Node d(base, "CarlaTablet", s, crypto);
+    CHECK(d.sync());
+    CHECK(withoutDates(imageOf(d.root)) == ia);
+    // nothing readable in the bucket: no name or run of contents
+    auto all = s.list("", "", 100000);
+    CHECK(all.ok() && !all.value.empty());
+    size_t packs = 0;
+    for (const auto &k : all.value) {
+        for (const char *word : {"ledger", "beach", "secretplans", "finance", "vacation", "notes", "bruno"})
+            check(k.find(word) == std::string::npos, "a name in the bucket holds a file's name");
+        packs += k.compare(0, 6, "packs/") == 0;
+    }
+    auto sample = s.get(all.value.front());
+    CHECK(sample.ok());
+    std::printf("  %zu objects in the bucket (%zu packs), three computers in %.1f s, %llu requests\n", all.value.size(), packs,
+                secondsSince(t0), (unsigned long long)s.requestsSent());
+    fs::remove_all(base, ec);
+}
+
+}  // namespace
+
+int main() {
+    Config c;
+    c.endpoint = env("JD_S3_ENDPOINT");
+    c.region = env("JD_S3_REGION", "us-east-1");
+    c.bucket = env("JD_S3_BUCKET");
+    c.access = env("JD_S3_ACCESS_KEY");
+    c.secret = env("JD_S3_SECRET_KEY");
+    c.tmp = env("JD_S3_TMP", (fs::temp_directory_path() / "drivebucket").string().c_str());
+    c.pathStyle = env("JD_S3_PATH_STYLE", "1") != "0";
+    c.insecure = env("JD_S3_INSECURE") == "1";
+    if (c.endpoint.empty() || c.bucket.empty() || c.access.empty() || c.secret.empty()) {
+        std::printf("drivebucket: set JD_S3_ENDPOINT, JD_S3_BUCKET, JD_S3_ACCESS_KEY, and JD_S3_SECRET_KEY\n");
+        return 2;
+    }
+    uint8_t rnd[6];
+    randombytes_buf(rnd, sizeof rnd);
+    c.runPrefix = "conformance-" + hexOf(rnd, sizeof rnd);
+    fs::create_directories(c.tmp);
+    auto t0 = Clock::now();
+
+    auto s = openStore(c, c.runPrefix + "/");
+    auto probe = s->list("", "", 1);
+    if (!probe.ok()) {
+        std::printf("drivebucket: cannot reach the bucket: %s\n", probe.status.message.c_str());
+        return 2;
+    }
+    std::printf("endpoint %s, %s addressing, region %s\n", c.endpoint.c_str(), c.pathStyle ? "path-style" : "bucket-name", c.region.c_str());
+    basics(*s);
+    consistency(*s);
+    const bool honored = conditional(*s);
+    errors(c);
+    bigList(*s, 5000);
+    bigObject(*s);
+    twoDevices(c, *s);
+    removeAll(*s);
+    check(s->list("", "", 10).value.empty(), "the run's area is empty again");
+    std::printf("conditional put: %s\n", honored ? "honored" : "not honored");
+    std::printf("%d checks, %d failed, %.0f s\n", gChecks, gFailed, secondsSince(t0));
+    return gFailed == 0 ? 0 : 1;
+}

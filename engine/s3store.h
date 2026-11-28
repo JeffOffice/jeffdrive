@@ -63,6 +63,10 @@ struct S3Options {
     uint64_t maxGetBytes = uint64_t(512) << 20;  // the largest object get() will take
     uint64_t maxListBytes = uint64_t(4) << 20;   // the largest list reply (XML) read
     size_t keysPerPage = 1000;
+    // False for a service that ignores "If-None-Match: *" (probeConditionalPut
+    // found out): putIfAbsent then looks first and writes after, which two
+    // writers can still race through.
+    bool trustConditionalPut = true;
     int connectTimeoutSec = 15;
     int stallTimeoutSec = 30;
 };

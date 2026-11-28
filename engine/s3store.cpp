@@ -458,6 +458,14 @@ struct S3Store::Impl {
     Status putWith(const std::string &key, const Bytes &data, bool onlyIfAbsent) {
         Status k = keyCheck(key);
         if (!k.ok()) return k;
+        if (onlyIfAbsent && !opt.trustConditionalPut) {
+            // The service ignores the condition: look first, then write. Two
+            // writers can still both pass the look; that gap is the price.
+            auto there = hasObject(key);
+            if (!there.ok()) return there.status;
+            if (there.value) return fail(Status::Exists, "object exists");
+            onlyIfAbsent = false;
+        }
         Req q;
         q.method = "PUT";
         q.key = key;
@@ -523,6 +531,19 @@ struct S3Store::Impl {
             return out;
         }
         out.value = h.body;
+        return out;
+    }
+
+    Result<bool> hasObject(const std::string &key) {
+        Result<bool> out;
+        Req q;
+        q.method = "HEAD";
+        q.key = key;
+        Sent r = send(q);
+        if (!r.status.ok()) { out.status = r.status; return out; }
+        if (r.r.status == 404) return out;
+        if (r.r.status != 200 || looksLikeWebPage(r.r)) { out.status = failure(r.r); return out; }
+        out.value = true;
         return out;
     }
 
@@ -625,9 +646,15 @@ Result<Tail> S3Store::getTail(const std::string &key, uint64_t length) {
         out.status = fail(Status::IoError, "the service sent more than the tail asked for");
         return out;
     }
+    const std::string cr = h.header("content-range");
+    if (h.status == 206 && h.body.empty() && cr.compare(0, 6, "bytes ") == 0 && cr.size() >= 8 &&
+        cr.compare(cr.size() - 2, 2, "/0") == 0) {
+        out.value.objectSize = 0;  // an empty object: Garage answers a suffix range with 206 and a nonsense range
+        return out;
+    }
     if (h.status == 206) {
         uint64_t a, b, total;
-        if (!parseContentRange(h.header("content-range"), a, b, total) || b + 1 != total || b - a + 1 != h.body.size()) {
+        if (!parseContentRange(cr, a, b, total) || b + 1 != total || b - a + 1 != h.body.size()) {
             out.status = fail(Status::IoError, "the reply's byte range does not match the request");
             return out;
         }
@@ -643,16 +670,7 @@ Result<bool> S3Store::exists(const std::string &key) {
     Result<bool> out;
     out.status = d_->keyCheck(key);
     if (!out.status.ok()) return out;
-    Impl::Req q;
-    q.method = "HEAD";
-    q.key = key;
-    Impl::Sent r = d_->send(q);
-    if (!r.status.ok()) { out.status = r.status; return out; }
-    if (r.r.status == 404) return out;
-    if (r.r.status != 200) { out.status = d_->failure(r.r); return out; }
-    if (looksLikeWebPage(r.r)) { out.status = d_->failure(r.r); return out; }
-    out.value = true;
-    return out;
+    return d_->hasObject(key);
 }
 
 Status S3Store::remove(const std::string &key) {

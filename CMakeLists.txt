@@ -84,3 +84,12 @@ if(MSVC)
 else()
   target_compile_options(drivesim PRIVATE -Wall -Wextra)
 endif()
+
+# The conformance program for a real bucket: tools/bucket-test.sh runs it.
+add_executable(drivebucket tests/drivebucket.cpp)
+target_link_libraries(drivebucket PRIVATE driveengine)
+if(MSVC)
+  target_compile_options(drivebucket PRIVATE /W4)
+else()
+  target_compile_options(drivebucket PRIVATE -Wall -Wextra)
+endif()

@@ -648,3 +648,27 @@ TEST(s3_store_runs_a_journal_and_refuses_a_second_writer) {
     auto devices = rd.devices();
     CHECK(devices.ok() && devices.value.size() == 1);
 }
+
+TEST(s3_a_service_that_ignores_the_condition_gets_look_then_write) {
+    Slept sl;
+    FakeS3 careless;
+    careless.honorsIfNoneMatch = false;
+    S3Options o = fastOptions(sl);
+    o.trustConditionalPut = false;
+    auto s = open(settings(), refTo(careless), o);
+    CHECK(s->putIfAbsent("j/1", toBytes("first")).ok());
+    CHECK(s->putIfAbsent("j/1", toBytes("second")).code == Status::Exists);  // the look refuses it
+    CHECK_EQ(str(s->get("j/1").value), std::string("first"));
+}
+
+TEST(s3_an_empty_object_tail_from_garage_is_size_zero) {
+    // Garage answers a suffix range on an empty object with a 206 and a range that makes no sense.
+    Slept sl;
+    FakeHttp http;
+    http.fallback = [](const HttpRequest &) {
+        return okReply(206, "", {{"content-range", "bytes 0-18446744073709551615/0"}});
+    };
+    auto s = open(settings(), http.ref(), fastOptions(sl));
+    auto t = s->getTail("k", 10);
+    CHECK(t.ok() && t.value.bytes.empty() && t.value.objectSize == 0);
+}
