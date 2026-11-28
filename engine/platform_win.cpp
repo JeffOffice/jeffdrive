@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <mutex>
 
 namespace jd {
 
@@ -31,10 +32,30 @@ bool syncFiles(const std::vector<std::filesystem::path> &files) {
 // Windows has no way to flush a folder; the rename itself is journaled.
 bool syncFolder(const std::filesystem::path &) { return true; }
 
+static std::mutex g_faultLock;
+static std::function<bool(const std::filesystem::path &)> g_fault;
+void setNoExecutableFlag(bool) {}
+bool hasExecutableFlag() { return false; }
+void setFactsFault(std::function<bool(const std::filesystem::path &)> fault) {
+    std::lock_guard<std::mutex> g(g_faultLock);
+    g_fault = std::move(fault);
+}
+
 FileFacts fileFacts(const std::filesystem::path &path) {
     FileFacts f;
+    {
+        std::lock_guard<std::mutex> g(g_faultLock);
+        if (g_fault && g_fault(path)) {
+            f.kind = FileFacts::Unknown;
+            return f;
+        }
+    }
     WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return f;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) {
+        const DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) f.kind = FileFacts::Unknown;
+        return f;
+    }
     if (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) f.kind = FileFacts::Link;
     else if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) f.kind = FileFacts::Folder;
     else f.kind = FileFacts::File;

@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <random>
 #include <set>
@@ -785,4 +786,76 @@ SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
     CHECK_EQ(r.value.storeRequests, uint64_t(0));
     std::printf("  speed: first publish of 20000 small files %.2f s; unchanged-tree publish %.3f s (Release build only means anything)\n",
                 std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
+}
+
+namespace {
+// Makes the system answer "unknown" for the paths the test names, and stops doing so at the end.
+struct FactsFault {
+    explicit FactsFault(std::function<bool(const fs::path &)> f) { setFactsFault(std::move(f)); }
+    ~FactsFault() { setFactsFault(nullptr); }
+};
+}  // namespace
+
+TEST(device_publish_never_journals_a_delete_for_what_the_system_refuses_to_show) {
+    Rig a("dev_unk_pub");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "keep.txt", randomBytes(1, 500));
+    writeFile(a.root / "dir/inner/deep.txt", randomBytes(2, 500));
+    writeFile(a.root / "dir/side.txt", randomBytes(3, 500));
+    CHECK(da.publish().ok());
+    {
+        // The system refuses to say anything about one file and about one folder.
+        FactsFault fault([&](const fs::path &p) { return p == a.root / "keep.txt" || p == a.root / "dir"; });
+        auto r = da.publish();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+        CHECK(r.value.skipped >= 2);
+    }
+    // The system answers again: nothing changed, so nothing is journaled, and the drive still has all three.
+    auto r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled + r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(stateOf(mem).files.size(), size_t(3));
+}
+
+TEST(device_pull_never_replaces_or_deletes_what_the_system_refuses_to_show) {
+    Rig a("dev_unk_a"), b("dev_unk_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "gone.txt", randomBytes(1, 500));
+    writeFile(a.root / "new.txt", randomBytes(2, 500));
+    CHECK(da.publish().ok());
+    Device db(mem, b.root, b.state);
+    CHECK(db.pull().ok());
+    // The first computer changes one file and deletes the other.
+    writeFile(a.root / "new.txt", randomBytes(3, 600));
+    fs::remove(a.root / "gone.txt");
+    CHECK(da.publish().ok());
+    // On the second, the user has a file where a third path is to appear.
+    writeFile(a.root / "third.txt", randomBytes(4, 100));
+    CHECK(da.publish().ok());
+    const Bytes mine = randomBytes(9, 77);
+    writeFile(b.root / "third.txt", mine);
+    const Bytes goneBytes = readFile(b.root / "gone.txt"), newBytes = readFile(b.root / "new.txt");
+    {
+        FactsFault fault([&](const fs::path &p) {
+            return p == b.root / "gone.txt" || p == b.root / "new.txt" || p == b.root / "third.txt";
+        });
+        auto g = db.pull();
+        CHECK(g.ok());
+        CHECK_EQ(g.value.fetched, uint64_t(0));
+        CHECK_EQ(g.value.deleted, uint64_t(0));
+        CHECK_EQ(g.value.waiting, uint64_t(3));
+    }
+    CHECK(readFile(b.root / "gone.txt") == goneBytes);
+    CHECK(readFile(b.root / "new.txt") == newBytes);
+    CHECK(readFile(b.root / "third.txt") == mine);
+    // Once the system answers, the pull goes on: two apply, and the user's own file is still safe.
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.fetched, uint64_t(1));
+    CHECK_EQ(g.value.deleted, uint64_t(1));
+    CHECK(readFile(b.root / "third.txt") == mine);
 }

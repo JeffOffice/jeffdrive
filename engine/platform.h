@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <vector>
 
 namespace jd {
@@ -32,13 +33,28 @@ bool syncFolder(const std::filesystem::path &dir);
 // What the file system says about one name, without following a link. One
 // call per name keeps a scan of a big folder cheap.
 struct FileFacts {
-    enum Kind { Missing, File, Folder, Link, Other };
+    // Unknown: the system refused to say (no permission, an I/O error, a
+    // sharing violation). That is not "missing", and no caller may treat it so.
+    enum Kind { Missing, File, Folder, Link, Other, Unknown };
     Kind kind = Missing;
     uint64_t size = 0;
     int64_t mtimeMs = 0;  // modification time, ms since 1970 UTC
     bool executable = false;
+    // Where the system has them: when the file's metadata last changed (ns
+    // since 1970 UTC) and which file it is. 0 where there is no such thing.
+    // A copy that keeps size and modification time still changes both.
+    int64_t changeNs = 0;
+    uint64_t inode = 0;
 };
 FileFacts fileFacts(const std::filesystem::path &path);
+// True if the system keeps an executable flag on files. Where it does not
+// (Windows), fileFacts reports false for every file.
+bool hasExecutableFlag();
+// Test switches. A fault makes fileFacts answer Unknown for the paths it
+// returns true for (an empty function: none). noExecutableFlag(true) makes
+// this system behave as one with no executable flag.
+void setFactsFault(std::function<bool(const std::filesystem::path &)> fault);
+void setNoExecutableFlag(bool on);
 // How much room the file system holding `path` has. `available` is what a
 // program running as this user may still write; `total` is the file system's
 // size. `known` is false if the system would not say.

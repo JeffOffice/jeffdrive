@@ -476,6 +476,14 @@ Status Device::publishInner(PublishSummary &sum) {
                 continue;
             }
             if (facts.kind == FileFacts::Missing) continue;  // gone since the listing
+            if (facts.kind == FileFacts::Unknown) {
+                // The system would not say what it is (it may be a folder with files under it):
+                // not a delete of anything, now or under it. The next round looks again.
+                ++sum.skipped;
+                seenOther.insert(childRel);
+                blocked.push_back(childRel);
+                continue;
+            }
             if (facts.kind != FileFacts::File) {
                 ++sum.skipped;
                 seenOther.insert(childRel);

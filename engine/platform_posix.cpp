@@ -3,6 +3,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <atomic>
+#include <cerrno>
+#include <mutex>
 #include <set>
 
 namespace jd {
@@ -45,17 +47,40 @@ bool syncFiles(const std::vector<std::filesystem::path> &files) {
 }
 bool syncFolder(const std::filesystem::path &dir) { return !g_durable || syncPath(dir, O_RDONLY); }
 
+static std::atomic<bool> g_noExec{false};
+static std::mutex g_faultLock;
+static std::function<bool(const std::filesystem::path &)> g_fault;
+void setNoExecutableFlag(bool on) { g_noExec = on; }
+bool hasExecutableFlag() { return !g_noExec; }
+void setFactsFault(std::function<bool(const std::filesystem::path &)> fault) {
+    std::lock_guard<std::mutex> g(g_faultLock);
+    g_fault = std::move(fault);
+}
+
 FileFacts fileFacts(const std::filesystem::path &path) {
     FileFacts f;
+    {
+        std::lock_guard<std::mutex> g(g_faultLock);
+        if (g_fault && g_fault(path)) {
+            f.kind = FileFacts::Unknown;
+            return f;
+        }
+    }
     struct stat st;
-    if (::lstat(path.c_str(), &st) != 0) return f;
+    if (::lstat(path.c_str(), &st) != 0) {
+        // Only "there is no such name" is Missing; any other refusal is not an answer.
+        if (errno != ENOENT && errno != ENOTDIR) f.kind = FileFacts::Unknown;
+        return f;
+    }
     if (S_ISREG(st.st_mode)) f.kind = FileFacts::File;
     else if (S_ISDIR(st.st_mode)) f.kind = FileFacts::Folder;
     else if (S_ISLNK(st.st_mode)) f.kind = FileFacts::Link;
     else f.kind = FileFacts::Other;
     f.size = uint64_t(st.st_size);
     f.mtimeMs = int64_t(st.st_mtim.tv_sec) * 1000 + int64_t(st.st_mtim.tv_nsec / 1000000);
-    f.executable = (st.st_mode & S_IXUSR) != 0;
+    f.executable = !g_noExec && (st.st_mode & S_IXUSR) != 0;
+    f.changeNs = int64_t(st.st_ctim.tv_sec) * 1000000000LL + int64_t(st.st_ctim.tv_nsec);
+    f.inode = uint64_t(st.st_ino);
     return f;
 }
 
@@ -72,6 +97,7 @@ bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs) {
 
 // The execute bit goes where the read bit already is, as a shell's chmod +x does.
 bool setExecutable(const std::filesystem::path &file, bool executable) {
+    if (g_noExec) return true;
     struct stat st;
     if (::lstat(file.c_str(), &st) != 0) return false;
     mode_t mode = st.st_mode & 07777, x = 0;
