@@ -167,3 +167,76 @@ TEST(sigv4_date_and_hash) {
     CHECK_EQ(amzDate(4102444799), std::string("20991231T235959Z"));
     CHECK_EQ(sha256Hex(Bytes()), std::string(kEmptyHash));
 }
+
+// ---- time-limited links ("Authenticating Requests: Using Query Parameters", the examplebucket GET)
+
+namespace {
+
+PresignRequest link(const std::string &path, int64_t seconds) {
+    PresignRequest r;
+    r.host = "examplebucket.s3.amazonaws.com";
+    r.path = path;
+    r.accessKeyId = kAccess;
+    r.secret = reinterpret_cast<const uint8_t *>(kSecret);
+    r.secretSize = std::strlen(kSecret);
+    r.region = "us-east-1";
+    r.date = "20130524T000000Z";
+    r.expiresSeconds = seconds;
+    return r;
+}
+
+}  // namespace
+
+TEST(presignPublishedExample) {
+    const std::string q = presignGetQuery(link("/test.txt", 86400));
+    CHECK_EQ(q,
+             "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request"
+             "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400"
+             "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404&X-Amz-SignedHeaders=host");
+}
+
+TEST(presignExpiryBounds) {
+    CHECK(presignGetQuery(link("/a", 0)).empty());
+    CHECK(presignGetQuery(link("/a", -5)).empty());
+    CHECK(presignGetQuery(link("/a", kMaxPresignSeconds + 1)).empty());
+    CHECK(!presignGetQuery(link("/a", 1)).empty());
+    CHECK(!presignGetQuery(link("/a", kMaxPresignSeconds)).empty());
+    CHECK_EQ(kMaxPresignSeconds, int64_t(604800));
+    PresignRequest bad = link("/a", 60);
+    bad.date = "2013";
+    CHECK(presignGetQuery(bad).empty());
+}
+
+TEST(presignEncodingAndSecret) {
+    const std::string plain = presignGetQuery(link("/a/b.txt", 60));
+    // each part of the request moves the signature
+    CHECK(plain != presignGetQuery(link("/a/c.txt", 60)));
+    CHECK(plain != presignGetQuery(link("/a/b.txt", 61)));
+    PresignRequest port = link("/a/b.txt", 60);
+    port.host += ":9000";
+    CHECK(plain != presignGetQuery(port));
+    // a path with a space, a tilde, a plus, and a non-ASCII letter is signed in its encoded form: the same
+    // request as the signer builds by hand gives the same signature
+    const std::string odd = "/dir one/\xC3\xBC~+.txt";
+    SigV4Request sr;
+    sr.method = "GET";
+    sr.path = odd;
+    sr.query = {{"X-Amz-Algorithm", "AWS4-HMAC-SHA256"},
+                {"X-Amz-Credential", std::string(kAccess) + "/20130524/us-east-1/s3/aws4_request"},
+                {"X-Amz-Date", "20130524T000000Z"}, {"X-Amz-Expires", "60"}, {"X-Amz-SignedHeaders", "host"}};
+    sr.headers = {{"host", "examplebucket.s3.amazonaws.com"}};
+    sr.payloadHash = "UNSIGNED-PAYLOAD";
+    sr.accessKeyId = kAccess;
+    sr.secret = reinterpret_cast<const uint8_t *>(kSecret);
+    sr.secretSize = std::strlen(kSecret);
+    sr.region = "us-east-1";
+    sr.date = "20130524T000000Z";
+    const SigV4Signature s = signV4(sr);
+    CHECK(s.canonicalRequest.find("GET\n/dir%20one/%C3%BC~%2B.txt\n") == 0);
+    const std::string q = presignGetQuery(link(odd, 60));
+    CHECK(q.find("X-Amz-Signature=" + s.signature) != std::string::npos);
+    // the link holds the key id and a signature, never the secret or any piece of it
+    for (const std::string &part : {std::string(kSecret), std::string(kSecret).substr(0, 12), std::string(kSecret).substr(20)})
+        CHECK(q.find(part) == std::string::npos);
+    CHECK(q.find("%2F") != std::string::npos);  // the slashes in the credential scope are encoded
+}

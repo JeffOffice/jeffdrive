@@ -156,4 +156,28 @@ SigV4Signature signV4(const SigV4Request &r) {
     return out;
 }
 
+std::string presignGetQuery(const PresignRequest &r) {
+    if (r.expiresSeconds < 1 || r.expiresSeconds > kMaxPresignSeconds || r.date.size() != 16) return std::string();
+    const std::string scope = r.date.substr(0, 8) + "/" + r.region + "/" + r.service + "/aws4_request";
+    SigV4Request sr;
+    sr.method = "GET";
+    sr.path = r.path;
+    sr.query = {{"X-Amz-Algorithm", "AWS4-HMAC-SHA256"},
+                {"X-Amz-Credential", r.accessKeyId + "/" + scope},
+                {"X-Amz-Date", r.date},
+                {"X-Amz-Expires", std::to_string(r.expiresSeconds)},
+                {"X-Amz-SignedHeaders", "host"}};
+    sr.headers = {{"host", r.host}};
+    sr.payloadHash = "UNSIGNED-PAYLOAD";
+    sr.accessKeyId = r.accessKeyId;
+    sr.secret = r.secret;
+    sr.secretSize = r.secretSize;
+    sr.region = r.region;
+    sr.service = r.service;
+    sr.date = r.date;
+    SigV4Signature sig = signV4(sr);
+    sr.query.emplace_back("X-Amz-Signature", sig.signature);
+    return canonicalQuery(sr.query);
+}
+
 }  // namespace jd

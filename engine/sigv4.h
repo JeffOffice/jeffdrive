@@ -55,4 +55,23 @@ struct SigV4Signature {
 
 SigV4Signature signV4(const SigV4Request &r);
 
+// A time-limited link: the same signing with everything in the query string, for a GET that anyone
+// holding the link can make until it runs out. The secret signs the link and is never in it.
+struct PresignRequest {
+    std::string host;           // as in the URL, with the port if it is not the scheme's own
+    std::string path;           // the object path as it is, not encoded, starting with "/"
+    std::string accessKeyId;
+    const uint8_t *secret = nullptr;
+    size_t secretSize = 0;
+    std::string region;
+    std::string service = "s3";
+    std::string date;           // as amzDate() gives it
+    int64_t expiresSeconds = 0;
+};
+constexpr int64_t kMaxPresignSeconds = 7 * 24 * 3600;
+
+// The query string for the link ("X-Amz-Algorithm=...&X-Amz-Signature=..."), names in sorted order,
+// or "" when the expiry is outside 1 second to 7 days.
+std::string presignGetQuery(const PresignRequest &r);
+
 }  // namespace jd
