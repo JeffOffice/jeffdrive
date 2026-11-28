@@ -1221,7 +1221,23 @@ struct Sim {
         log(~0u, "a bit flips in the sealed index of the pack " + key.substr(6, 12));
     }
     // No object of the bucket, in its name or its bytes, holds a name the seed has used.
-    void checkSecrecy() {
+    // `final`: the last check, which looks at every object again; the others look only at objects that
+    // are new or changed since the check before (an object that was clean stays clean, apart from a name
+    // the seed first used since, and the final check covers that).
+    std::map<std::string, std::pair<size_t, uint64_t>> secrecySeen;  // object -> (size, hash) when last looked at
+    static uint64_t quickHash(const Bytes &b) {
+        uint64_t h = 0x9E3779B97F4A7C15ULL ^ b.size();
+        size_t i = 0;
+        for (; i + 8 <= b.size(); i += 8) {
+            uint64_t w;
+            std::memcpy(&w, b.data() + i, 8);
+            h = (h ^ w) * 0xFF51AFD7ED558CCDULL;
+            h ^= h >> 32;
+        }
+        for (; i < b.size(); ++i) h = (h ^ b[i]) * 0x100000001B3ULL;
+        return h;
+    }
+    void checkSecrecy(bool final) {
         Scope prof("secrecy");
         if (!encrypted) return;
         ++nSecrecy;
@@ -1239,6 +1255,11 @@ struct Sim {
         for (auto it = names.begin(); it != names.end();) it = it->size() < 6 ? names.erase(it) : std::next(it);
         for (const auto &kv : mem.objects) {
             if (plantKeys.count(kv.first)) continue;  // the sim's own unsealed batch
+            const std::pair<size_t, uint64_t> stamp{kv.second.size(), quickHash(kv.second)};
+            auto seen = secrecySeen.find(kv.first);
+            const bool same = seen != secrecySeen.end() && seen->second == stamp;
+            secrecySeen[kv.first] = stamp;
+            if (same && !final) continue;
             const std::string_view bytes(reinterpret_cast<const char *>(kv.second.data()), kv.second.size());
             for (const std::string &n : names) {
                 if (kv.first.find(n) != std::string::npos) fail("secrecy", kv.first, "the name of an object holds \"" + n + "\"");
@@ -1627,7 +1648,7 @@ struct Sim {
             if (!theirs.count(kv.first)) fail("join", kv.first, "only on the new computer");
         fs::remove_all(base, ec);
     }
-    void check() {
+    void check(bool final) {
         Scope prof("check");
         ++nChecks;
         healFlips();
@@ -1641,7 +1662,7 @@ struct Sim {
         checkTemp();
         checkQuiet();
         if (convergence) checkJoin();
-        checkSecrecy();
+        checkSecrecy(final);
         log(~0u, "-- checked");
     }
 
@@ -1668,9 +1689,9 @@ struct Sim {
         });
         for (step = 0; step < opt.steps;) {
             doStep();
-            if (opt.checkEvery && step % opt.checkEvery == 0 && step < opt.steps) check();
+            if (opt.checkEvery && step % opt.checkEvery == 0 && step < opt.steps) check(false);
         }
-        check();
+        check(true);
         res.steps = step;
     }
 };
