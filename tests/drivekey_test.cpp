@@ -388,3 +388,29 @@ TEST(drivekey_objects_that_need_key_stretching_share_one_budget_per_open) {
     CHECK_EQ(r.drive.sequence, uint64_t(1));
     CHECK_EQ(r.drive.skipped.size(), size_t(6));
 }
+
+TEST(drivekey_a_thousand_planted_key_names_cost_at_most_16_range_reads) {
+    jdtest::MemStore mem;
+    createEncryptedDrive(mem, "pw", kFast);
+    for (int i = 2; i <= 1001; ++i) mem.objects[keyObjectName(uint64_t(i), {1, 2, 3, 4, 5, 6, 7, 8})] = Bytes(50, 1);
+    jdtest::CountingStore cs(mem);
+    KeyResult r = openWithPassphrase(cs, "pw");
+    CHECK(cs.ranges <= 16);
+    CHECK_EQ(cs.gets, 0);
+    CHECK(r.error == KeyError::NoKeyObject);  // the real object is below the 16 highest names
+    CHECK_EQ(r.drive.skipped.size(), size_t(16));
+    // Sixteen is enough for the drive's own history to open.
+    jdtest::MemStore few;
+    createEncryptedDrive(few, "pw", kFast);
+    for (int i = 2; i <= 16; ++i) few.objects[keyObjectName(uint64_t(i), {1, 2, 3, 4, 5, 6, 7, 8})] = Bytes(50, 1);
+    CHECK(openWithPassphrase(few, "pw").ok());
+}
+
+TEST(drivekey_a_key_object_name_with_a_huge_object_costs_at_most_the_limit) {
+    jdtest::MemStore mem;
+    createEncryptedDrive(mem, "pw", kFast);
+    mem.objects[keyObjectName(2, {9, 9, 9, 9, 9, 9, 9, 9})] = Bytes(200u << 20, 7);
+    jdtest::CountingStore cs(mem);
+    CHECK(openWithPassphrase(cs, "pw").ok());
+    CHECK(cs.bytesGot <= 2 * (kMaxKeyObjectBytes + 1) + 1000);
+}

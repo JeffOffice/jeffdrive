@@ -58,6 +58,11 @@ constexpr size_t kMaxNameBytes = 256;
 // list of changes across batches, so no batch is ever near the limit.
 constexpr size_t kMaxChangesPerBatch = 100000;
 constexpr size_t kChangesPerWrittenBatch = 10000;
+// The most bytes a batch object may have, sealed or not. The biggest batch a writer makes without
+// long recipes is kChangesPerWrittenBatch changes with 4,096-byte paths, about 42 MB; this leaves
+// room for about 3.4 million pieces of recipe on top. A reader never fetches more than this plus one
+// byte of an object in a journal folder, and a longer object is damaged.
+constexpr uint64_t kMaxBatchObjectBytes = 128ull << 20;
 
 struct Batch {
     uint32_t version = kJournalVersion;

@@ -266,6 +266,8 @@ Result<Bytes> encodeBatch(const Batch &b) {
                 put32(o, p.length);
             }
         }
+        // Encoding refuses what a reader would refuse (with room for the seal).
+        if (o.size() + kSealOverhead > kMaxBatchObjectBytes) return fail("batch is too large");
     }
     return r;
 }
@@ -456,9 +458,15 @@ Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint
             DeviceId d;
             uint64_t seq;
             if (!parseJournalKey(k, d, seq) || seq != expect) return r;  // a gap: the rest has not arrived
-            auto got = store_.get(k);
+            // One byte more than a batch may have shows that an object is too long, without fetching it.
+            auto got = store_.getRange(k, 0, kMaxBatchObjectBytes + 1);
             if (got.status.code == Status::NotFound) return r;
             if (!got.ok()) { r.status = got.status; return r; }
+            if (got.value.size() > kMaxBatchObjectBytes) {
+                r.status = corrupt("object is larger than any batch a writer makes");
+                if (damagedKey) *damagedKey = k;
+                return r;
+            }
             auto b = decodeBatch(got.value, k, crypto_);
             if (!b.ok()) {
                 r.status = b.status;

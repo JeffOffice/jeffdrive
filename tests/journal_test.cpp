@@ -451,3 +451,18 @@ TEST(journal_batch_size_limits) {
     b.changes.push_back(b.changes.back());
     CHECK(!encodeBatch(b).ok());
 }
+
+TEST(journal_an_oversize_object_at_the_next_key_is_damaged_and_barely_fetched) {
+    MemStore mem;
+    const std::string key = journalKey(dev(1), 1);
+    mem.objects[key] = Bytes(200u << 20, 0x41);
+    jdtest::CountingStore cs(mem);
+    JournalReader reader(cs, nullptr);
+    std::string damaged;
+    auto got = reader.readAfter(dev(1), 0, 10, &damaged);
+    CHECK(!got.ok());
+    CHECK_EQ(got.status.code, Status::Corrupt);
+    CHECK_EQ(damaged, key);
+    CHECK(got.value.empty());
+    CHECK(cs.bytesGot <= kMaxBatchObjectBytes + 1);
+}

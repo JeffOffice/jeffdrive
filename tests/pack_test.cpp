@@ -438,3 +438,19 @@ TEST(pack_random_corruption_never_crashes) {
     CHECK(errors > 1000);  // most damage is caught (the rest is in data bytes that were hit only by chance of no-op edits)
     (void)accepted;
 }
+
+TEST(pack_an_oversize_object_at_a_pack_name_is_damaged_and_barely_fetched) {
+    MemStore mem;
+    const std::string key = std::string(kPackPrefix) + std::string(64, 'a');
+    mem.objects[key] = Bytes(200u << 20, 0x41);
+    jdtest::CountingStore cs(mem);
+    auto whole = readWholePack(cs, key);
+    CHECK(!whole.ok());
+    CHECK_EQ(whole.status.code, Status::Corrupt);
+    CHECK(cs.bytesGot <= kMaxPackObjectBytes + 1);
+    // Even with a trailer that says it is a pack, the index of an oversize object is never asked for.
+    cs.bytesGot = 0;
+    auto idx = readPackIndex(cs, key, nullptr);
+    CHECK(!idx.ok());
+    CHECK(cs.bytesGot <= kPackTrailerSize);
+}

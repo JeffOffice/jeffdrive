@@ -26,6 +26,11 @@ constexpr uint32_t kPackVersion = 1;        // plain
 constexpr uint32_t kPackVersionSealed = 2;  // pieces and index sealed
 constexpr size_t kPackEntrySize = 44;    // 32 fingerprint + 8 offset + 4 length
 constexpr size_t kPackTrailerSize = 32;
+// The most bytes a pack object may have. The biggest a writer makes is a data area of 16 MiB plus one
+// piece (4 MiB, and 48 for a seal), an index of at most 1,048,576 entries of 44 bytes plus 48, and the
+// 32-byte trailer: under 64 MiB, and in practice far less because tiny pieces fill the data area first.
+// A longer object is damaged and is never fetched whole.
+constexpr uint64_t kMaxPackObjectBytes = 96ull << 20;
 constexpr const char *kPackPrefix = "packs/";
 
 struct PackEntry {
@@ -72,6 +77,9 @@ inline uint32_t storedLength(const DriveCrypto *crypto, uint32_t plainLength) {
 // plain drive, inside `scratch` for a sealed one) and the fingerprint matched.
 Status openPiece(const DriveCrypto *crypto, const uint8_t *data, size_t stored, const Fingerprint &fp,
                  Bytes &scratch, const uint8_t **plain, size_t *plainSize);
+// The whole pack, for a reader that checks many pieces of it. A pack longer than kMaxPackObjectBytes
+// is Corrupt, and no more than that many bytes plus one are fetched.
+Result<Bytes> readWholePack(ObjectStore &store, const std::string &packKey);
 // One byte-range request. The bytes come back (opened) only if they hash to `fp`.
 Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fingerprint &fp,
                         const DriveCrypto *crypto = nullptr);

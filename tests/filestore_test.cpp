@@ -369,8 +369,9 @@ TEST(filestore_restore_many_gets_the_whole_pack_when_over_a_third_is_wanted) {
     std::vector<std::string> all(r.names.begin(), r.names.end());
     auto st = r.restore(all);
     for (const Status &s : st) CHECK(s.ok());
-    CHECK_EQ(r.counted.gets, 1);
-    CHECK_EQ(r.counted.ranges, 0);
+    CHECK_EQ(r.counted.gets, 0);
+    CHECK_EQ(r.counted.ranges, 1);  // the whole pack, asked as one range that is never longer than a pack may be
+    CHECK(r.counted.biggestRangeAsked <= kMaxPackObjectBytes + 1);
     for (const std::string &n : all) CHECK(sameContents(r.src / n, r.out / n));
 }
 

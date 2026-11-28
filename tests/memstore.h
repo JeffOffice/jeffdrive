@@ -64,14 +64,27 @@ public:
     int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0, existsCalls = 0, removes = 0;
     int total() const { return puts + gets + ranges + tails + lists + existsCalls + removes; }
     uint64_t biggestRangeAsked = 0;  // the largest length any range request asked for
+    uint64_t bytesGot = 0;           // bytes that came back from get, getRange, and getTail
     jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.put(k, d); }
-    jd::Result<jd::Bytes> get(const std::string &k) override { ++gets; return inner_.get(k); }
+    jd::Result<jd::Bytes> get(const std::string &k) override {
+        ++gets;
+        auto r = inner_.get(k);
+        bytesGot += r.value.size();
+        return r;
+    }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         ++ranges;
         biggestRangeAsked = std::max(biggestRangeAsked, l);
-        return inner_.getRange(k, o, l);
+        auto r = inner_.getRange(k, o, l);
+        bytesGot += r.value.size();
+        return r;
     }
-    jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { ++tails; return inner_.getTail(k, l); }
+    jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override {
+        ++tails;
+        auto r = inner_.getTail(k, l);
+        bytesGot += r.value.bytes.size();
+        return r;
+    }
     jd::Result<bool> exists(const std::string &k) override { ++existsCalls; return inner_.exists(k); }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         ++lists;

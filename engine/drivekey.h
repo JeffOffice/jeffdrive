@@ -14,6 +14,8 @@ constexpr size_t kMaxLocks = 64;
 constexpr size_t kMaxPassphraseLocks = 2;
 // Argon2id runs a reader may spend in one open call, across every object it examines.
 constexpr int kMaxDerivationsPerOpen = 2;
+// An open call looks at this many key objects at most, the highest sequences first.
+constexpr size_t kMaxKeyObjectsExamined = 16;
 constexpr size_t kMaxKeyObjectBytes = 64 * 1024;
 enum LockType : uint8_t { LockPassphrase = 1, LockRecovery = 2 };
 

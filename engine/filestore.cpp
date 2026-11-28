@@ -308,7 +308,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     };
     // The request itself failed: a missing pack is the pack's fault, anything else is not.
     auto failAll = [&](const std::string &key, const Want &w, const Status &st) {
-        if (st.code == Status::NotFound) return condemn(key, w, st);
+        if (st.code == Status::NotFound || st.code == Status::Corrupt) return condemn(key, w, st);
         for (const Dest &d : w.dests) fail(d.job, st);
     };
 
@@ -319,7 +319,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         for (auto &pw : pieces) total += pw.first.second;
         const uint64_t size = index_.packSizeEstimate(key);
         if (size != 0 && total * kWholePackShare > size) {
-            auto got = store_.get(key);
+            auto got = readWholePack(store_, key);
             for (auto &pw : pieces) {
                 if (!got.ok()) { failAll(key, pw.second, got.status); continue; }
                 const uint64_t off = pw.first.first;

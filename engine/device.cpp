@@ -713,9 +713,9 @@ Status Device::verifyInner(VerifySummary &sum) {
                 if (!index_.isBad(p.fp, l.packKey)) byPack[l.packKey].push_back({p.fp, l.offset, l.length});
         }
     for (const auto &pk : byPack) {  // one whole pack in memory at a time
-        auto got = store_->get(pk.first);
+        auto got = readWholePack(*store_, pk.first);
         ++sum.packsRead;
-        if (!got.ok() && got.status.code != Status::NotFound) return got.status;
+        if (!got.ok() && got.status.code != Status::NotFound && got.status.code != Status::Corrupt) return got.status;
         Bytes scratch;
         for (const Want &w : pk.second) {
             ++sum.piecesChecked;

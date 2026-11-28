@@ -73,6 +73,7 @@ std::string packKeyFor(const Bytes &pack) {
 
 Status parseTrailer(const Bytes &trailer, uint64_t objectSize, PackTrailer &out, const DriveCrypto *crypto) {
     if (objectSize < kPackTrailerSize || trailer.size() != kPackTrailerSize) return corrupt("too short");
+    if (objectSize > kMaxPackObjectBytes) return corrupt("larger than any pack a writer makes");
     const uint8_t *t = trailer.data();
     if (std::memcmp(t + 24, kMagic, sizeof kMagic) != 0) return corrupt("not a pack");
     // A later version may add data and change the entry size; this reader
@@ -131,6 +132,15 @@ Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<Pa
         out.push_back(e);
     }
     return Status::good();
+}
+
+Result<Bytes> readWholePack(ObjectStore &store, const std::string &packKey) {
+    Result<Bytes> r = store.getRange(packKey, 0, kMaxPackObjectBytes + 1);
+    if (r.ok() && r.value.size() > kMaxPackObjectBytes) {
+        r.value.clear();
+        r.status = corrupt("pack is larger than any pack a writer makes");
+    }
+    return r;
 }
 
 Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::string &packKey, const DriveCrypto *crypto) {

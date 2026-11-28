@@ -281,7 +281,9 @@ KeyResult openAny(ObjectStore &s, const Secretish &how) {
     if (!listNames(s, names, err)) return err;
     std::vector<std::string> skipped;
     Stretching stretch;
+    size_t examined = 0;
     for (const Name &n : names) {
+        if (++examined > kMaxKeyObjectsExamined) break;
         auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
         if (!got.ok()) return fail(KeyError::Store, got.status.message);
         OpenedDrive d;
