@@ -211,6 +211,7 @@ struct Entry {  // a version the user made that is not published yet
 
 struct Dev {
     int idx = 0;
+    DeviceId id{};  // the fixed identity the computer starts with
     std::string name;
     fs::path root, state;
     std::unique_ptr<SimStore> store;
@@ -354,7 +355,7 @@ struct Sim {
             fs::create_directories(d->state);
             // A fixed identity: the order of versions depends on it, and a
             // replay must settle every conflict the same way.
-            DeviceId id{};
+            DeviceId &id = d->id;
             std::mt19937_64 ig(opt.seed * 7919 + uint64_t(i));
             for (auto &b : id) b = uint8_t(ig() >> 16);
             std::string text = "JDDEVICE 1\n" + toHex(id) + "\n" + d->name + "\n";
@@ -712,9 +713,16 @@ struct Sim {
             ~InDevice() { s.inDevice = false; s.current = nullptr; }
         };
         auto doPublish = [&]() {
+            uint64_t seqBefore = 0;
+            {
+                JournalReader reader(mem);
+                auto top = reader.highestSequence(d.id);
+                if (top.ok()) seqBefore = top.value;
+            }
             InDevice scope(*this, d);
             auto p = d.dev->publish();
             if (p.ok()) {
+                checkDeletes(d, seqBefore);
                 if (p.value.skipped == 0) commitLedger(d);
                 else ++nSkipped;
                 nKeeps += p.value.keepsJournaled;
@@ -750,6 +758,17 @@ struct Sim {
         if (cut && fault == Fault::Power) powerLost(d);
         else if (cut) powerLost(d);
         checkLedger(d, "after a network step");
+    }
+
+    // A delete this computer's publish has just journaled for a file must be for a file that is gone.
+    // A listing that broke off, or a path the system would not describe, must never read as a delete.
+    void checkDeletes(Dev &d, uint64_t after) {
+        JournalReader reader(mem);
+        auto got = reader.readAfter(d.id, after);
+        for (const Batch &b : got.value)
+            for (const Change &c : b.changes)
+                if (c.kind == Change::Delete && !c.base.none() && fileFacts(d.root / c.path).kind == FileFacts::File)
+                    fail("false-delete", c.path, d.name + " journaled a delete of a file that is still on its disk", 1u << d.idx);
     }
 
     // ---- the faults of the review: one step each

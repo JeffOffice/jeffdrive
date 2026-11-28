@@ -1185,3 +1185,21 @@ TEST(device_an_entry_recorded_within_a_clock_tick_of_the_change_is_read_again) {
     r = da.publish();
     CHECK_EQ(r.value.filesRechecked, uint64_t(0));
 }
+
+// The top folder is a folder too: a listing of it that breaks off leaves most names unseen, and none of them is a delete.
+TEST(device_a_top_folder_listing_that_breaks_off_journals_no_deletes) {
+    Rig a("dev_top_listing");
+    MemStore mem;
+    Device da(mem, a.root, a.state, smallReserve());
+    for (int i = 0; i < 6; ++i) writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i), 300));
+    CHECK(da.publish().ok());
+    da.hooks.breakListing = [](const std::string &rel, size_t listed) { return rel.empty() && listed == 1; };
+    auto p = da.publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    CHECK(p.value.skipped >= 1);
+    da.hooks.breakListing = nullptr;
+    p = da.publish();
+    CHECK_EQ(p.value.deletesJournaled + p.value.putsJournaled, uint64_t(0));
+    CHECK_EQ(stateOf(mem).files.size(), size_t(6));
+}

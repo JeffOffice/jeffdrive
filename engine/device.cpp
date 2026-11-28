@@ -895,7 +895,7 @@ Status Device::publishInner(PublishSummary &sum) {
 
     auto isBlocked = [&](const std::string &path) {
         for (const std::string &b : blocked)
-            if (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/')) return true;
+            if (b.empty() || (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/'))) return true;  // "" is the top folder: all of it
         return false;
     };
     // What the snapshot has and the disk no longer shows may be gone.
