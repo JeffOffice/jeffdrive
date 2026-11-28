@@ -31,6 +31,23 @@ bool sameRecipe(const Recipe &a, const Recipe &b) {
     return true;
 }
 
+// A hash of what a file holds (size and pieces), so versions with the same
+// content can be found without comparing every pair. Equal content gives an
+// equal hash; the callers still compare, so a collision costs only time.
+uint64_t contentHash(const Recipe &r) {
+    uint64_t h = 1469598103934665603ULL ^ r.size;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; h ^= h >> 29; };
+    for (const RecipePiece &p : r.pieces) {
+        uint64_t w;
+        for (size_t i = 0; i < 32; i += 8) {
+            std::memcpy(&w, p.fp.data() + i, 8);
+            mix(w);
+        }
+        mix(p.length);
+    }
+    return h;
+}
+
 // Days since 1970-01-01 to a civil date (proleptic Gregorian, UTC).
 void civilFromDays(int64_t z, int64_t &y, unsigned &m, unsigned &d) {
     z += 719468;
@@ -210,12 +227,13 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
 // not one of v's own ancestors. An ancestor is no repeat: going back to older
 // content is an edit. Only versions that count as bases are followed, so the
 // answer depends on the set of batches and on nothing else.
-bool DriveState::repeatsSuperseded(const PathRec &p, uint32_t v) const {
+bool DriveState::repeatsSuperseded(const ContentIndex &superseded, uint32_t v) const {
     const Recipe &r = changeOf(v).recipe;
-    std::vector<uint32_t> same;
-    for (uint32_t u : p.versions)
-        if (u != v && vers_[u].superseded && changeOf(u).kind == Change::Put && sameRecipe(changeOf(u).recipe, r))
-            same.push_back(u);
+    auto bucket = superseded.find(contentHash(r));
+    if (bucket == superseded.end()) return false;
+    std::unordered_set<uint32_t> same;
+    for (uint32_t u : bucket->second)
+        if (u != v && sameRecipe(changeOf(u).recipe, r)) same.insert(u);
     if (same.empty()) return false;
     // walk v's chain of bases; each step goes to a version that sorts before
     uint32_t cur = v;
@@ -224,8 +242,7 @@ bool DriveState::repeatsSuperseded(const PathRec &p, uint32_t v) const {
         auto it = byId_.find(c.base);
         if (c.base.none() || it == byId_.end() || !(keyOf(it->second) < keyOf(cur))) break;
         cur = it->second;
-        same.erase(std::remove(same.begin(), same.end(), cur), same.end());
-        if (same.empty()) return false;
+        if (same.erase(cur) != 0 && same.empty()) return false;
     }
     return true;
 }
@@ -261,16 +278,24 @@ void DriveState::resolve(PathRec &p) const {
     // from tells the user nothing as a conflict copy, so it counts as
     // superseded. Never when that would drop every head (the file would be
     // lost, and a delete does not beat an edit).
+    ContentIndex superseded;
+    for (uint32_t u : p.versions)
+        if (vers_[u].superseded && changeOf(u).kind == Change::Put) superseded[contentHash(changeOf(u).recipe)].push_back(u);
     std::vector<uint32_t> live;
     for (uint32_t v : puts)
-        if (!repeatsSuperseded(p, v)) live.push_back(v);
+        if (!repeatsSuperseded(superseded, v)) live.push_back(v);
     if (!live.empty()) puts.swap(live);
     std::sort(puts.begin(), puts.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
+    // Of the heads with the same content only the earliest stays.
     std::vector<uint32_t> distinct;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> kept;
     for (uint32_t v : puts) {
+        std::vector<uint32_t> &same = kept[contentHash(changeOf(v).recipe)];
         bool twin = false;
-        for (uint32_t k : distinct) twin = twin || sameRecipe(changeOf(k).recipe, changeOf(v).recipe);
-        if (!twin) distinct.push_back(v);
+        for (uint32_t k : same) twin = twin || sameRecipe(changeOf(k).recipe, changeOf(v).recipe);
+        if (twin) continue;
+        same.push_back(v);
+        distinct.push_back(v);
     }
     p.main = distinct[0];
     p.copies.assign(distinct.begin() + 1, distinct.end());
@@ -311,11 +336,21 @@ State DriveState::assemble() const {
     // Copies are named in the order of their keys, so a name that two want
     // goes to the same one everywhere.
     std::sort(copies.begin(), copies.end(), [](const Copy &a, const Copy &b) { return a.key < b.key; });
+    // Names only get taken, never freed, while the copies are named, so the
+    // numbers tried for one name need not be tried again for the next copy of it.
+    std::unordered_map<std::string, int> nextNumber;
     for (const Copy &c : copies) {
         const std::string &orig = paths_[vers_[c.ver].path].path;
         std::string candidate;
         bool named = conflictName(orig, batchOf(c.ver), 1, candidate);
-        for (int n = 2; named && s.files.count(candidate); ++n) named = conflictName(orig, batchOf(c.ver), n, candidate);
+        if (named && s.files.count(candidate)) {
+            int &n = nextNumber.try_emplace(candidate, 2).first->second;
+            for (; named; ++n) {
+                named = conflictName(orig, batchOf(c.ver), n, candidate);
+                if (!named || !s.files.count(candidate)) break;
+            }
+            if (named) ++n;
+        }
         if (!named) {
             ++s.copiesNotNamed;
             continue;
@@ -330,37 +365,50 @@ State DriveState::assemble() const {
     // copy. Only entries count, not folder records, so every computer agrees.
     // The moved ones are named in the order of their versions, after
     // everything else; a name is taken if it is a file or has entries under it.
-    std::vector<Copy> shadowed;
+    struct Shadow {
+        Key key;
+        uint32_t ver;
+        std::string path;  // where it is in the state now
+    };
+    std::vector<Shadow> shadowed;
     for (const auto &kv : s.files) {
         std::string dir = kv.first;
         for (size_t slash = dir.rfind('/'); slash != std::string::npos; slash = dir.rfind('/')) {
             dir.resize(slash);
             auto it = s.files.find(dir);
-            if (it != s.files.end()) shadowed.push_back({keyOf(byId_.at(it->second.version)), byId_.at(it->second.version)});
+            if (it != s.files.end()) {
+                const uint32_t v = byId_.at(it->second.version);
+                shadowed.push_back({keyOf(v), v, dir});
+            }
         }
     }
     if (!shadowed.empty()) {
-        std::sort(shadowed.begin(), shadowed.end(), [](const Copy &a, const Copy &b) { return a.key < b.key; });
-        shadowed.erase(std::unique(shadowed.begin(), shadowed.end(), [](const Copy &a, const Copy &b) { return a.ver == b.ver; }), shadowed.end());
+        std::sort(shadowed.begin(), shadowed.end(), [](const Shadow &a, const Shadow &b) { return a.key < b.key; });
+        shadowed.erase(std::unique(shadowed.begin(), shadowed.end(), [](const Shadow &a, const Shadow &b) { return a.ver == b.ver; }), shadowed.end());
         std::vector<FileEntry> moved;
-        for (const Copy &c : shadowed) {
-            for (auto it = s.files.begin(); it != s.files.end(); ++it)
-                if (it->second.version == idOf(c.ver)) {
-                    moved.push_back(std::move(it->second));
-                    s.files.erase(it);
-                    break;
-                }
+        for (const Shadow &c : shadowed) {
+            auto it = s.files.find(c.path);
+            moved.push_back(std::move(it->second));
+            s.files.erase(it);
         }
         auto taken = [&](const std::string &name) {
             if (s.files.count(name)) return true;
             auto it = s.files.lower_bound(name + "/");
             return it != s.files.end() && it->first.compare(0, name.size() + 1, name + "/") == 0;
         };
+        std::unordered_map<std::string, int> nextMoved;
         for (FileEntry &e : moved) {
             const std::string at = e.path;
             std::string candidate;
             bool named = conflictName(at, *e.batch, 1, candidate);
-            for (int n = 2; named && taken(candidate); ++n) named = conflictName(at, *e.batch, n, candidate);
+            if (named && taken(candidate)) {
+                int &n = nextMoved.try_emplace(candidate, 2).first->second;
+                for (; named; ++n) {
+                    named = conflictName(at, *e.batch, n, candidate);
+                    if (!named || !taken(candidate)) break;
+                }
+                if (named) ++n;
+            }
             if (!named) {
                 ++s.copiesNotNamed;
                 continue;

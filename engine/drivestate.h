@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "journal.h"
 
@@ -97,7 +98,9 @@ private:
     const Batch &batchOf(uint32_t v) const { return *batches_[vers_[v].batch]; }
     VersionId idOf(uint32_t v) const;
     Key keyOf(uint32_t v) const;
-    bool repeatsSuperseded(const PathRec &p, uint32_t v) const;
+    // Superseded puts of one path by a hash of their content.
+    using ContentIndex = std::unordered_map<uint64_t, std::vector<uint32_t>>;
+    bool repeatsSuperseded(const ContentIndex &superseded, uint32_t v) const;
     void resolve(PathRec &p) const;
     State assemble() const;
 

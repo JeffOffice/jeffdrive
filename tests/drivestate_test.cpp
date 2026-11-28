@@ -810,6 +810,52 @@ TEST(state_the_date_in_a_conflict_name_is_exact_for_odd_times) {
     CHECK_EQ(dateFor(INT64_MAX), "f (changed on B, 9999-12-31).txt");
 }
 
+namespace {
+// One batch of n puts at one path, no bases: n heads of n different contents
+// (plus every fourth one a twin of an earlier one), so n copies need names.
+double headsAtOnePath(int n, size_t expectFiles) {
+    Batch b = batch(1, 1, 1, kT0, {}, "Kitchen PC");
+    for (int i = 0; i < n; ++i) {
+        Change c = put("dir/a.txt", 1);
+        const int content = i % 4 == 3 ? i - 3 : i;  // every fourth repeats the one before it
+        c.recipe.size = 1 + uint64_t(content);
+        c.recipe.pieces[0].length = uint32_t(1 + content);
+        c.recipe.pieces[0].fp = Fingerprint{};
+        c.recipe.pieces[0].fp[0] = uint8_t(content);
+        c.recipe.pieces[0].fp[1] = uint8_t(content >> 8);
+        c.recipe.pieces[0].fp[2] = uint8_t(content >> 16);
+        b.changes.push_back(std::move(c));
+    }
+    DriveState d;
+    d.addBatch(b);
+    auto t0 = std::chrono::steady_clock::now();
+    State s = d.state();
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK_EQ(s.files.size(), expectFiles);
+    // the earliest version keeps the name; every copy has its own name and number
+    const FileEntry *main = file(s, "dir/a.txt");
+    CHECK(main != nullptr && main->version == vid(1, 1, 0));
+    CHECK(file(s, "dir/a (changed on Kitchen PC, 2023-11-14).txt") != nullptr);
+    CHECK(file(s, "dir/a (changed on Kitchen PC, 2023-11-14) 2.txt") != nullptr);
+    CHECK(file(s, "dir/a (changed on Kitchen PC, 2023-11-14) " + std::to_string(expectFiles - 1) + ".txt") != nullptr);
+    CHECK(file(s, "dir/a (changed on Kitchen PC, 2023-11-14) " + std::to_string(expectFiles) + ".txt") == nullptr);
+    return secs;
+}
+}  // namespace
+
+TEST(state_thousands_of_heads_at_one_path_take_no_quadratic_time) {
+    // 5,000 puts: 3,750 distinct contents, so 3,750 files at the path and its copies
+    const double secs = headsAtOnePath(5000, 3750);
+    printf("  5,000 puts at one path: %.3f s\n", secs);
+    CHECK(secs < 1.5);  // the pairwise code took several seconds
+}
+
+SLOW_TEST(state_speed_100000_heads_at_one_path) {
+    const double secs = headsAtOnePath(100000, 75000);
+    printf("  100,000 puts at one path: %.2f s\n", secs);
+    CHECK(secs < 30.0);
+}
+
 SLOW_TEST(state_speed_200000_changes) {
     // Printed, not asserted. Three devices, 100 changes a batch, each mostly in its own third of the paths.
     std::mt19937_64 g(5);
