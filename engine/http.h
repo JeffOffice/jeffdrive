@@ -57,6 +57,7 @@ enum class HttpError { None, Connect, Timeout, TlsFailed, Other };
 struct HttpResult {
     HttpError error = HttpError::None;
     std::string message;  // short, fixed wording; never carries a header, a URL, or a key
+    bool tlsHandshake = false;  // with TlsFailed: the secure handshake was refused (not a certificate that failed the check)
     HttpResponse response;
 };
 

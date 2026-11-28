@@ -47,6 +47,10 @@ std::string setupSentence(const Diagnosis &d) {
         return "The service took too long to answer, so it could not be tested. Try again, and check that this computer's connection is working.";
     case Problem::Certificate:
         return "The service's security certificate could not be verified. Check the address, and that this computer's date and time are right.";
+    case Problem::SecureFailed:
+        return "A secure connection to the service could not be made. Check the address, a part of it may be misspelled, and that this computer's date and time are right.";
+    case Problem::UseHttps:
+        return "The service only takes secure connections. Use an address that begins with \"https\", not \"http\".";
     case Problem::NotS3:
         return "The address answered with a web page, or with something that is not an S3 service. Check the address.";
     case Problem::BadAccessKey:
@@ -56,7 +60,7 @@ std::string setupSentence(const Diagnosis &d) {
     case Problem::NoBucket:
         return "The bucket was not found. Check the bucket name, and that the address and region are the ones for that bucket.";
     case Problem::NoListPermission:
-        return "This key is not allowed to list the files in the bucket. JeffDrive needs permission to list, read, write, and delete files.";
+        return "This key is not allowed to list the files in the bucket, or the bucket name is not right (some services answer a missing bucket this way). JeffDrive needs permission to list, read, write, and delete files.";
     case Problem::WrongRegion:
         if (!d.regionHint.empty())
             return "The region looks wrong. The service says this bucket is in the region \"" + d.regionHint + "\".";

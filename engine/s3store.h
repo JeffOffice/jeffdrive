@@ -76,7 +76,7 @@ struct UnfinishedUpload {
 // What went wrong with a bucket that could not be listed, told apart for the "Test This Bucket" sentences.
 enum class Problem {
     None, CannotReach, TooSlow, Certificate, NotS3, BadAccessKey, BadSecret, NoBucket, NoListPermission,
-    WrongRegion, ClockOff, Other
+    WrongRegion, ClockOff, SecureFailed, UseHttps, Other
 };
 struct Diagnosis {
     Problem problem = Problem::None;

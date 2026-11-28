@@ -501,6 +501,64 @@ TEST(bucketTestSetupMistakesEachHaveTheirOwnSentence) {
     CHECK(s.find("30 minutes") != std::string::npos);
 }
 
+// What Cloudflare R2 really answered on Nov 28 2026 to each set-up mistake (the account id and the
+// request ids are left out of these copies).
+TEST(bucketTestSetupMistakesAsCloudflareR2AnswersThem) {
+    auto sentenceFor = [&](std::function<void(FakeS3 &, BucketTestOptions &)> arrange) {
+        FakeS3 fake;
+        std::string s;
+        setupProblem(fake, arrange, s);
+        return s;
+    };
+    const std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
+    // a wrong access key id: 401, and a code of its own
+    const std::string badId = sentenceFor([&](FakeS3 &f, BucketTestOptions &) {
+        f.intercept = [xml](const HttpRequest &) {
+            return std::optional<HttpResult>(reply(401, xml + "<Error><Code>Unauthorized</Code><Message>Unauthorized</Message></Error>", {{"content-type", "application/xml"}}));
+        }; });
+    CHECK(badId.find("does not know this access key") != std::string::npos);
+    // a wrong secret
+    const std::string badSecret = sentenceFor([&](FakeS3 &f, BucketTestOptions &) {
+        f.intercept = [xml](const HttpRequest &) {
+            return std::optional<HttpResult>(reply(403, xml + "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided. Check your secret access key and signing method.</Message></Error>"));
+        }; });
+    CHECK(badSecret.find("secret key") != std::string::npos);
+    // a bucket that does not exist, to a key that is limited to one bucket: the same 403 as a key that may not list
+    const std::string noBucket = sentenceFor([&](FakeS3 &f, BucketTestOptions &) {
+        f.intercept = [xml](const HttpRequest &) {
+            return std::optional<HttpResult>(reply(403, xml + "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"));
+        }; });
+    CHECK(noBucket.find("not allowed to list") != std::string::npos);
+    CHECK(noBucket.find("bucket name") != std::string::npos);
+    // a region name R2 does not have
+    const std::string badRegion = sentenceFor([&](FakeS3 &f, BucketTestOptions &) {
+        f.intercept = [xml](const HttpRequest &) {
+            return std::optional<HttpResult>(reply(400, xml + "<Error><Code>InvalidRegionName</Code><Message>The region name 'eu-west-1' is not valid. Must be one of: wnam, enam, weur, eeur, apac, oc, auto</Message></Error>"));
+        }; });
+    CHECK(badRegion.find("region looks wrong") != std::string::npos);
+    // another account's address: the secure handshake fails (an alert, not a bad certificate)
+    const std::string otherAccount = sentenceFor([&](FakeS3 &f, BucketTestOptions &) {
+        f.intercept = [](const HttpRequest &) {
+            HttpResult r = netError(HttpError::TlsFailed);
+            r.tlsHandshake = true;
+            return std::optional<HttpResult>(r);
+        }; });
+    CHECK(otherAccount.find("secure connection") != std::string::npos);
+    CHECK(otherAccount.find("address") != std::string::npos);
+    CHECK(otherAccount.find("certificate") == std::string::npos);
+    // http:// with plain connections allowed: a 301 to the same address with https://, and a page
+    const std::string plain = sentenceFor([&](FakeS3 &f, BucketTestOptions &o) {
+        o.settings.endpoint = "http://account.r2.example.com";
+        o.settings.allowInsecure = true;
+        f.intercept = [](const HttpRequest &) {
+            return std::optional<HttpResult>(reply(301, "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n</body>\r\n</html>\r\n",
+                                                   {{"content-type", "text/html; charset=UTF-8"}, {"location", "https://account.r2.example.com/bkt?list-type=2"}}));
+        }; });
+    CHECK(plain.find("begins with \"https\"") != std::string::npos);
+    std::set<std::string> distinct{badId, badSecret, noBucket, badRegion, otherAccount, plain};
+    CHECK_EQ(distinct.size(), size_t(6));
+}
+
 TEST(bucketTestRegionHintIsCleaned) {
     FakeS3 fake;
     std::string s;

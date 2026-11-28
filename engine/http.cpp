@@ -199,6 +199,7 @@ public:
             case CURLE_SSL_CERTPROBLEM:
             case CURLE_SSL_CACERT_BADFILE:
                 out.error = HttpError::TlsFailed;
+                out.tlsHandshake = rc == CURLE_SSL_CONNECT_ERROR;  // a refused handshake (R2 does this for an account it does not have)
                 out.message = "the service's certificate or secure connection failed the check";
                 break;
             default:
