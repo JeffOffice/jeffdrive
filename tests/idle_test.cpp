@@ -350,6 +350,6 @@ SLOW_TEST(startup_and_catch_up_requests_on_a_long_drive) {
     CHECK_EQ(n.restart.bytesIn, uint64_t(0));
     CHECK_EQ(n.catchUp.list, uint64_t(1));
     CHECK(n.catchUp.total() <= 4 + 2 * n.packsAdded + 50);
-    CHECK_EQ(n.join.list, uint64_t(1));
+    CHECK_EQ(n.join.list, uint64_t(2));  // the checkpoint folder (nothing there in this drive) and the journal folders
     CHECK(n.join.total() < n.batches + 60);  // the journals once, and only the packs the files need
 }

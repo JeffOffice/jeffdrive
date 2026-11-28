@@ -1875,6 +1875,17 @@ struct Sim {
                 full.knownSequence(id, y);
                 if (x != y) fail("join", "", "a computer that started from a checkpoint has read " + std::to_string(x) + " batches of " + toHex(id).substr(0, 8) + ", one that read every journal " + std::to_string(y));
             }
+            {  // a computer that lost its state folder: the same files, a new state (it publishes nothing here)
+                fs::copy(devs[0]->root, base / "folder3", fs::copy_options::recursive, ec);
+                Device nj(store, base / "folder3", base / "state3", o);
+                nj.hooks.clock = nd.hooks.clock;
+                auto g3 = nj.pull();
+                if (!g3.ok()) fail("join", "", "a computer with a new state folder cannot pull: " + g3.status.message);
+                if (nj.openReport().checkpointUsed) ++nJoinFromCkpt;
+                ++nRejoin;
+                if (!(nj.knownDriveState() == full.knownDriveState()))
+                    fail("join", "", "a computer with a new state folder has another view of the drive than one that read every journal");
+            }
         }
         std::map<std::string, Facts> mine = scan(base / "folder"), theirs = scan(devs[0]->root);
         for (const auto &kv : theirs) {
@@ -1978,7 +1989,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nJoinFromCkpt << " joins from a checkpoint (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
