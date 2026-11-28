@@ -91,6 +91,7 @@ private:
     const Batch &batchOf(uint32_t v) const { return *batches_[vers_[v].batch]; }
     VersionId idOf(uint32_t v) const;
     Key keyOf(uint32_t v) const;
+    bool repeatsSuperseded(const PathRec &p, uint32_t v) const;
     void resolve(PathRec &p) const;
     State assemble() const;
 

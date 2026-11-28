@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <random>
 #include "check.h"
 #include "drivestate.h"
@@ -285,6 +286,71 @@ TEST(state_a_folder_record_implies_its_parents) {
     // the parents stay only as long as some record or file needs them
     s = build({batch(1, 1, 1, kT0, {folder("a/b/c")}), batch(1, 2, 2, kT0, {del("a/b/c")})});
     CHECK(s.folders.empty());
+}
+
+namespace {
+// Every order the batches can be read in gives the same state.
+void checkEveryOrder(std::vector<Batch> bs, const std::function<void(const State &)> &check) {
+    std::vector<size_t> idx(bs.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+    do {
+        std::vector<Batch> v;
+        for (size_t i : idx) v.push_back(bs[i]);
+        check(build(v));
+    } while (std::next_permutation(idx.begin(), idx.end()));
+}
+}  // namespace
+
+TEST(state_twins_then_one_edited_leave_no_copy) {
+    // A and B make the same edit from one base; A keeps the name. A then
+    // edits again. B's twin is content the path already had and moved on from.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 7, vid(1, 1))}),
+                             batch(2, 1, 3, kT0, {put("f.txt", 7, vid(1, 1))}),
+                             batch(1, 3, 4, kT0, {put("f.txt", 8, vid(1, 2))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 8));
+    });
+    // before the edit the twins are still one file
+    checkEveryOrder({bs[0], bs[1], bs[2]}, [](const State &s) { CHECK_EQ(s.files.size(), size_t(1)); });
+}
+
+TEST(state_a_head_equal_to_an_older_superseded_version_is_dropped) {
+    // B writes content 1 from nothing, but the path had content 1 once and moved on.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(2, 1, 3, kT0, {put("f.txt", 1)})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 2));
+    });
+    // different content at the same path is still a conflict
+    bs[2] = batch(2, 1, 3, kT0, {put("f.txt", 3)});
+    checkEveryOrder(bs, [](const State &s) { CHECK_EQ(copies(s), size_t(1)); });
+}
+
+TEST(state_going_back_to_older_content_is_an_edit_not_a_twin) {
+    // A's own revert has the older content in its history; it must keep the path.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {put("f.txt", 1, vid(1, 2))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 1));
+    });
+}
+
+TEST(state_twins_then_one_deleted_keep_the_other) {
+    // Dropping every head would lose the file; a delete never beats an edit.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 7, vid(1, 1))}),
+                             batch(2, 1, 3, kT0, {put("f.txt", 7, vid(1, 1))}),
+                             batch(1, 3, 4, kT0, {del("f.txt", vid(1, 2))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 7));
+    });
 }
 
 TEST(state_a_version_whose_base_has_not_arrived) {

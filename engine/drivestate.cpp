@@ -160,6 +160,30 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
     return true;
 }
 
+// True if some superseded put at this path has the same content as `v` and is
+// not one of v's own ancestors. An ancestor is no repeat: going back to older
+// content is an edit. Only versions that count as bases are followed, so the
+// answer depends on the set of batches and on nothing else.
+bool DriveState::repeatsSuperseded(const PathRec &p, uint32_t v) const {
+    const Recipe &r = changeOf(v).recipe;
+    std::vector<uint32_t> same;
+    for (uint32_t u : p.versions)
+        if (u != v && vers_[u].superseded && changeOf(u).kind == Change::Put && sameRecipe(changeOf(u).recipe, r))
+            same.push_back(u);
+    if (same.empty()) return false;
+    // walk v's chain of bases; each step goes to a version that sorts before
+    uint32_t cur = v;
+    for (;;) {
+        const Change &c = changeOf(cur);
+        auto it = byId_.find(c.base);
+        if (c.base.none() || it == byId_.end() || !(keyOf(it->second) < keyOf(cur))) break;
+        cur = it->second;
+        same.erase(std::remove(same.begin(), same.end(), cur), same.end());
+        if (same.empty()) return false;
+    }
+    return true;
+}
+
 // Works out one path: its heads, which of them keeps the name, which become
 // conflict copies, and whether an explicit folder record is there.
 void DriveState::resolve(PathRec &p) const {
@@ -187,6 +211,14 @@ void DriveState::resolve(PathRec &p) const {
     // Delete heads never matter: a delete does not beat a put, and with no
     // put head the path is gone anyway.
     if (puts.empty()) return;
+    // A head whose content is something this path already had and moved on
+    // from tells the user nothing as a conflict copy, so it counts as
+    // superseded. Never when that would drop every head (the file would be
+    // lost, and a delete does not beat an edit).
+    std::vector<uint32_t> live;
+    for (uint32_t v : puts)
+        if (!repeatsSuperseded(p, v)) live.push_back(v);
+    if (!live.empty()) puts.swap(live);
     std::sort(puts.begin(), puts.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
     std::vector<uint32_t> distinct;
     for (uint32_t v : puts) {
