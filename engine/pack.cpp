@@ -72,6 +72,23 @@ std::string packKeyFor(const Bytes &pack) {
     return std::string(kPackPrefix) + toHex(fingerprint(pack.data(), pack.size()));
 }
 
+std::string packKeyOfName(const Fingerprint &name) { return std::string(kPackPrefix) + toHex(name); }
+
+bool packNameOfKey(const std::string &key, Fingerprint &name) {
+    const size_t pre = std::strlen(kPackPrefix);
+    if (key.size() != pre + 64 || key.compare(0, pre, kPackPrefix) != 0) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        int v[2];
+        for (int k = 0; k < 2; ++k) {
+            const char c = key[pre + 2 * i + size_t(k)];
+            v[k] = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (v[k] < 0) return false;
+        }
+        name[i] = uint8_t(v[0] * 16 + v[1]);
+    }
+    return true;
+}
+
 Status parseTrailer(const Bytes &trailer, uint64_t objectSize, PackTrailer &out, const DriveCrypto *crypto) {
     if (objectSize < kPackTrailerSize || trailer.size() != kPackTrailerSize) return corrupt("too short");
     if (objectSize > kMaxPackObjectBytes) return corrupt("larger than any pack a writer makes");
@@ -245,6 +262,7 @@ Status PackWriter::seal() {
         return st;
     }
     for (const PackEntry &e : entries_) index_.add(e.fp, key, e.offset, e.length, true);
+    index_.packWritten(key);
     ++packsPut_;
     data_.clear();
     entries_.clear();

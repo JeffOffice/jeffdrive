@@ -47,7 +47,10 @@ struct Change {
     bool executable = false;  // Put only
 };
 
-constexpr uint32_t kJournalVersion = 1;
+// 2: a batch ends with the names of the packs its writer finished since its previous batch.
+constexpr uint32_t kJournalVersion = 2;
+// At most this many pack names in one batch; a writer with more to announce carries the rest in its next batch.
+constexpr size_t kMaxAnnouncedPacks = 1024;
 constexpr size_t kMaxPathBytes = 4096;
 // No clock value or sequence number above this is read or written: a forged
 // batch with the largest 64-bit clock would otherwise make the next clock
@@ -72,6 +75,9 @@ struct Batch {
     uint64_t lamport = 0;
     int64_t timeMs = 0;  // wall clock of the writer, ms since 1970 UTC
     std::vector<Change> changes;
+    // The packs its writer finished since its previous batch, by name (the 32 bytes after "packs/").
+    // A hint to readers where pieces are: it grants nothing, since a piece is checked by fingerprint.
+    std::vector<Fingerprint> packs;
 };
 
 // A path is UTF-8, relative, parts separated by "/", with no empty part, no
@@ -117,8 +123,9 @@ public:
     // is one more than the largest clock seen.
     void observe(uint64_t lamport) { if (lamport > lamportSeen_) lamportSeen_ = lamport; }
     // Writes the next batch and returns it as written. Refuses to replace an
-    // object that already exists: that would be two writers on one key.
-    Result<Batch> append(std::vector<Change> changes, int64_t timeMs);
+    // object that already exists: that would be two writers on one key (the
+    // status is Exists then). `packs`: the names to announce, at most kMaxAnnouncedPacks.
+    Result<Batch> append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs = {});
     uint64_t nextSequence() const { return next_; }
     uint64_t lamportSeen() const { return lamportSeen_; }
     const DeviceId &device() const { return device_; }

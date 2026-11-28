@@ -208,6 +208,65 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
     return Status::good();
 }
 
+// ---- the journal cache: files in state/cache, each ending in the SHA-256 of what comes before it
+
+const char kSegMagic[8] = {'J', 'D', 'J', 'C', 'A', 'C', 0x01, '\n'};
+const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
+const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
+constexpr int kMaxSegments = 16;  // more files than this for one computer are joined into one
+
+Bytes withChecksum(Bytes body) {
+    const Fingerprint f = fingerprint(body.data(), body.size());
+    body.insert(body.end(), f.begin(), f.end());
+    return body;
+}
+bool checksumOk(const Bytes &raw) {
+    if (raw.size() < 8 + 32) return false;
+    const Fingerprint f = fingerprint(raw.data(), raw.size() - 32);
+    return std::memcmp(f.data(), raw.data() + raw.size() - 32, 32) == 0;
+}
+std::string pad12(uint64_t n) {
+    std::string s = std::to_string(n);
+    return std::string(12 - std::min<size_t>(12, s.size()), '0') + s;
+}
+std::string segmentName(const DeviceId &d, uint64_t first, uint64_t last) { return "j-" + toHex(d) + "-" + pad12(first) + "-" + pad12(last); }
+bool parseSegmentName(const std::string &name, DeviceId &d, uint64_t &first, uint64_t &last) {
+    if (name.size() != 2 + 32 + 1 + 12 + 1 + 12 || name.compare(0, 2, "j-") != 0 || name[34] != '-' || name[47] != '-') return false;
+    if (!deviceFromHex(name.substr(2, 32), d)) return false;
+    for (size_t i : {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59})
+        if (name[i] < '0' || name[i] > '9') return false;
+    first = std::stoull(name.substr(35, 12));
+    last = std::stoull(name.substr(48, 12));
+    return first >= 1 && last >= first;
+}
+
+// The batches a cache file holds, each as the bytes it was encoded to; false if the file is not what its name says.
+bool readSegment(const fs::path &path, uint64_t first, uint64_t last, std::vector<Bytes> &out) {
+    Bytes raw;
+    if (!readWhole(path, raw) || !checksumOk(raw) || std::memcmp(raw.data(), kSegMagic, 8) != 0) return false;
+    const size_t body = raw.size() - 32;
+    In in{raw, 8};
+    const uint32_t count = in.u32();
+    if (in.bad || uint64_t(count) != last - first + 1) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t len = in.u32();
+        if (in.bad || len > body - in.at) return false;
+        out.emplace_back(raw.begin() + long(in.at), raw.begin() + long(in.at + len));
+        in.at += len;
+    }
+    return in.at == body;
+}
+
+Bytes segmentBytes(const std::vector<const Bytes *> &batches) {
+    Bytes o(kSegMagic, kSegMagic + 8);
+    put32(o, uint32_t(batches.size()));
+    for (const Bytes *b : batches) {
+        put32(o, uint32_t(b->size()));
+        o.insert(o.end(), b->begin(), b->end());
+    }
+    return withChecksum(std::move(o));
+}
+
 }  // namespace
 
 Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder)
@@ -218,6 +277,14 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
       options_(std::move(options)) {
     if (options_.changesPerBatch == 0) options_.changesPerBatch = 1;
     if (options_.changesPerBatch > kMaxChangesPerBatch) options_.changesPerBatch = kMaxChangesPerBatch;
+    // A pack this program has just put is written down at once, before any batch can announce it.
+    index_.onPackWritten = [this](const std::string &key) {
+        Fingerprint name;
+        if (!packNameOfKey(key, name)) return;
+        if (std::find(unannounced_.begin(), unannounced_.end(), name) != unannounced_.end()) return;
+        unannounced_.push_back(name);
+        saveUnannounced();
+    };
 }
 
 Device::~Device() = default;
@@ -460,6 +527,304 @@ Status Device::saveSnapshot() const {
     return writeAtomic(state_ / "snapshot", o);
 }
 
+// ---- the packs written and not announced yet
+
+void Device::loadUnannounced() {
+    unannounced_.clear();
+    Bytes raw;
+    if (!readWhole(state_ / "unannounced", raw)) return;
+    if (!checksumOk(raw) || std::memcmp(raw.data(), kUnannMagic, 8) != 0) return;  // lost: the fallback list finds them
+    In in{raw, 8};
+    const uint64_t n = in.u64();
+    if (in.bad || n > (raw.size() - 8 - 8 - 32) / 32) return;
+    for (uint64_t i = 0; i < n; ++i) {
+        Fingerprint name;
+        std::memcpy(name.data(), &raw[in.at], 32);
+        in.at += 32;
+        unannounced_.push_back(name);
+    }
+}
+
+Status Device::saveUnannounced() {
+    Bytes o(kUnannMagic, kUnannMagic + 8);
+    put64(o, unannounced_.size());
+    for (const Fingerprint &n : unannounced_) o.insert(o.end(), n.begin(), n.end());
+    std::error_code ec;
+    fs::create_directories(state_, ec);
+    unannouncedDirty_ = false;
+    return writeAtomic(state_ / "unannounced", withChecksum(std::move(o)));
+}
+
+// A batch of this computer's own that names packs: they are announced now.
+void Device::forgetAnnounced(const Batch &b) {
+    for (const Fingerprint &n : b.packs) {
+        auto it = std::find(unannounced_.begin(), unannounced_.end(), n);
+        if (it == unannounced_.end()) continue;
+        unannounced_.erase(it);
+        unannouncedDirty_ = true;
+    }
+}
+
+// Packs a batch announces that this computer has not read yet.
+void Device::noteAnnounced(const Batch &b) {
+    for (const Fingerprint &n : b.packs) {
+        const std::string key = packKeyOfName(n);
+        if (!index_.hasPack(key) && pendingSet_.insert(key).second) pendingPacks_.push_back(key);
+    }
+}
+
+Status Device::readPendingPack(const std::string &key) {
+    pendingSet_.erase(key);
+    return index_.addPack(*store_, key, crypto());
+}
+
+Status Device::findPieces(const FileEntry &fe) {
+    auto missing = [&]() {
+        for (const RecipePiece &p : fe.recipe().pieces)
+            if (!index_.knows(p.fp)) return true;
+        return false;
+    };
+    if (!missing()) return Status::good();
+    for (const Fingerprint &n : fe.batch->packs) {
+        const std::string key = packKeyOfName(n);
+        if (!pendingSet_.count(key)) continue;
+        if (Status st = readPendingPack(key); !st.ok()) return st;
+    }
+    while (missing() && !pendingPacks_.empty()) {
+        const std::string key = pendingPacks_.back();
+        pendingPacks_.pop_back();
+        if (!pendingSet_.count(key)) continue;
+        if (Status st = readPendingPack(key); !st.ok()) return st;
+    }
+    return Status::good();
+}
+
+void Device::loadPackIndex() {
+    Bytes raw;
+    if (!readWhole(state_ / "cache" / "packs", raw)) { index_.clear(); index_.saved(); return; }
+    if (!index_.load(raw)) {
+        ++cacheDamaged_;
+        std::error_code ec;
+        fs::remove(state_ / "cache" / "packs", ec);
+    }
+}
+
+void Device::savePackIndex() {
+    if (!index_.changed()) return;
+    std::error_code ec;
+    fs::create_directories(state_ / "cache", ec);
+    if (writeAtomic(state_ / "cache" / "packs", index_.save()).ok()) index_.saved();
+}
+
+// ---- the journal cache
+
+void Device::dropCache() {
+    std::error_code ec;
+    for (fs::directory_iterator it(state_ / "cache", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string n = it->path().filename().string();
+        if (n.compare(0, 2, "j-") == 0 || n == "meta") fs::remove(it->path());
+    }
+    unsaved_.clear();
+    cachedLast_.clear();
+    cacheSegments_.clear();
+    metaOnDisk_.clear();
+}
+
+void Device::noteUnsaved(const Batch &b) {
+    auto e = encodeBatch(b);
+    if (e.ok()) unsaved_[b.device].push_back({b.sequence, std::move(e.value)});
+}
+
+// Folds what the cache files hold into the drive's state (and this computer's own batches after the snapshot
+// into the snapshot). A file that fails its check, or does not follow on from the one before it, is removed
+// along with the later ones of that computer, which are read from the bucket again.
+void Device::loadCache() {
+    readSeq_.clear();
+    cachedLast_.clear();
+    cacheSegments_.clear();
+    unsaved_.clear();
+    pendingPacks_.clear();
+    pendingSet_.clear();
+    metaOnDisk_.clear();
+    ownCachedSeq_ = 0;
+    ownCachedBytes_.clear();
+    ownVerified_ = false;
+    const fs::path dir = state_ / "cache";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    struct Seg {
+        fs::path path;
+        uint64_t first, last;
+    };
+    std::map<DeviceId, std::vector<Seg>> segs;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) { fs::remove(it->path()); continue; }
+        if (name.compare(0, 2, "j-") != 0) continue;
+        DeviceId d;
+        Seg sg;
+        sg.path = it->path();
+        if (!parseSegmentName(name, d, sg.first, sg.last)) {
+            ++cacheDamaged_;
+            fs::remove(it->path());
+            continue;
+        }
+        segs[d].push_back(sg);
+    }
+    for (auto &kv : segs) {
+        const DeviceId &d = kv.first;
+        auto &list = kv.second;
+        std::sort(list.begin(), list.end(), [](const Seg &a, const Seg &b) { return a.first != b.first ? a.first < b.first : a.last > b.last; });
+        uint64_t expected = 1;
+        bool broken = false;
+        for (const Seg &sg : list) {
+            if (broken || sg.last < expected) { fs::remove(sg.path); continue; }  // after a damaged file, or an old piece of a joined one
+            std::vector<Bytes> raws;
+            bool good = sg.first <= expected && readSegment(sg.path, sg.first, sg.last, raws);
+            std::vector<Batch> batches;
+            for (size_t i = 0; good && i < raws.size(); ++i) {
+                auto b = decodeBatch(raws[i], journalKey(d, sg.first + i), nullptr);
+                good = b.ok() && b.value.sequence == sg.first + i;
+                if (good) batches.push_back(std::move(b.value));
+            }
+            if (!good) {
+                ++cacheDamaged_;
+                broken = true;
+                fs::remove(sg.path);
+                continue;
+            }
+            for (size_t i = 0; i < batches.size(); ++i) {
+                Batch &b = batches[i];
+                if (b.sequence < expected) continue;
+                if (d == id_) {
+                    ownCachedSeq_ = b.sequence;
+                    ownCachedBytes_ = raws[i];
+                    forgetAnnounced(b);
+                    if (b.sequence > snap_.lastSequence) {
+                        fold(snap_, b);
+                        dirty_ = true;
+                        for (const Change &c : b.changes)
+                            if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
+                    }
+                }
+                noteAnnounced(b);
+                drive_->addBatch(std::move(b));
+                stateStale_ = true;
+            }
+            expected = sg.last + 1;
+            ++cacheSegments_[d];
+        }
+        if (expected > 1) {
+            readSeq_[d] = expected - 1;
+            cachedLast_[d] = expected - 1;
+        }
+    }
+    Bytes raw;
+    if (readWhole(dir / "meta", raw)) {
+        bool good = checksumOk(raw) && std::memcmp(raw.data(), kMetaMagic, 8) == 0 && raw.size() >= 8 + 1 + 4 + 32;
+        if (good) {
+            In in{raw, 9};
+            const uint32_t n = in.u32();
+            good = !in.bad && uint64_t(n) * 16 <= raw.size() - in.at - 32;
+            for (uint32_t i = 0; good && i < n; ++i) {
+                DeviceId d;
+                std::memcpy(d.data(), &raw[in.at], 16);
+                in.at += 16;
+                readSeq_.emplace(d, 0);
+            }
+            if (good) {
+                probeMemory_.forbiddenMeansMissing = raw[8] != 0;
+                metaOnDisk_ = raw;
+            }
+        }
+        if (!good) {
+            ++cacheDamaged_;
+            fs::remove(dir / "meta");
+        }
+    }
+}
+
+void Device::saveCache() {
+    const fs::path dir = state_ / "cache";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    for (auto &kv : unsaved_) {
+        const DeviceId &d = kv.first;
+        auto &v = kv.second;
+        uint64_t &last = cachedLast_[d];
+        size_t at = 0;
+        while (at < v.size() && v[at].first <= last) ++at;  // read again, already in a file
+        if (at == v.size()) { v.clear(); continue; }
+        bool joined = v[at].first == last + 1;
+        for (size_t i = at + 1; joined && i < v.size(); ++i) joined = v[i].first == v[i - 1].first + 1;
+        if (!joined) { v.clear(); continue; }  // would leave a gap in the files: these are read from the bucket next time
+        std::vector<const Bytes *> bytes;
+        for (size_t i = at; i < v.size(); ++i) bytes.push_back(&v[i].second);
+        const uint64_t first = v[at].first, newLast = v.back().first;
+        if (!writeAtomic(dir / segmentName(d, first, newLast), segmentBytes(bytes)).ok()) continue;  // tried again next time
+        last = newLast;
+        v.clear();
+        if (++cacheSegments_[d] > kMaxSegments) {  // join this computer's files into one
+            std::vector<std::pair<uint64_t, fs::path>> files;
+            std::map<fs::path, std::pair<uint64_t, uint64_t>> spans;
+            for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                DeviceId fd;
+                uint64_t a, b;
+                if (parseSegmentName(it->path().filename().string(), fd, a, b) && fd == d) files.push_back({a, it->path()}), spans[it->path()] = {a, b};
+            }
+            std::sort(files.begin(), files.end());
+            std::vector<Bytes> all;
+            bool ok = true;
+            uint64_t next = 1;
+            for (const auto &f : files) {
+                const auto span = spans[f.second];
+                std::vector<Bytes> one;
+                if (span.first > next || !readSegment(f.second, span.first, span.second, one)) { ok = false; break; }
+                for (size_t i = 0; i < one.size(); ++i)
+                    if (span.first + i >= next) all.push_back(std::move(one[i]));
+                next = std::max(next, span.second + 1);
+            }
+            if (ok && !all.empty() && all.size() == next - 1) {
+                std::vector<const Bytes *> ptrs;
+                for (const Bytes &b : all) ptrs.push_back(&b);
+                const fs::path merged = dir / segmentName(d, 1, next - 1);
+                if (writeAtomic(merged, segmentBytes(ptrs)).ok()) {
+                    for (const auto &f : files)
+                        if (f.second != merged) fs::remove(f.second, ec);
+                    cacheSegments_[d] = 1;
+                }
+            }
+        }
+    }
+    // The set of known computers and what a refused request for a missing key has meant so far.
+    Bytes meta(kMetaMagic, kMetaMagic + 8);
+    meta.push_back(probeMemory_.forbiddenMeansMissing ? 1 : 0);
+    put32(meta, uint32_t(readSeq_.size()));
+    for (const auto &kv : readSeq_) meta.insert(meta.end(), kv.first.begin(), kv.first.end());
+    meta = withChecksum(std::move(meta));
+    if (meta != metaOnDisk_ && writeAtomic(dir / "meta", meta).ok()) metaOnDisk_ = meta;
+}
+
+Status Device::verifyOwnJournal(bool &same) {
+    same = true;
+    if (ownVerified_ || ownCachedSeq_ == 0) {
+        ownVerified_ = true;
+        return Status::good();
+    }
+    JournalReader reader(*store_, crypto(), &probeMemory_);
+    std::string damagedKey;
+    auto got = reader.readAfter(id_, ownCachedSeq_ - 1, 1, &damagedKey);
+    if (!got.ok() && damagedKey.empty()) return got.status;  // the store failed: nothing is known
+    if (got.ok() && got.value.size() == 1 && got.value[0].sequence == ownCachedSeq_) {
+        auto e = encodeBatch(got.value[0]);
+        same = e.ok() && e.value == ownCachedBytes_;
+    } else {
+        same = false;
+    }
+    if (same) ownVerified_ = true;
+    return Status::good();
+}
+
 int64_t Device::clockMs() const { return hooks.clock ? hooks.clock() : nowMs(); }
 
 void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
@@ -521,41 +886,44 @@ Status Device::open() {
     if (fi == f.end()) return Status::error(Status::BadArgument, "the state folder is inside the synced folder");
     if (Status st = checkPin(); !st.ok()) return st;
     if (Status st = loadIdentity(); !st.ok()) return st;
+    cacheDamaged_ = 0;
     if (!pieceIndexLoaded_) {
         loadBadList();
-        // Pieces a stopped program stored are found again, not uploaded twice.
-        if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) return st;
+        loadPackIndex();
+        loadUnannounced();
         pieceIndexLoaded_ = true;
+    }
+    // Only when this computer's own journal disagreed with its cache: everything is read from the bucket.
+    const bool ignoredCache = cacheSuspect_;
+    if (cacheSuspect_) {
+        dropCache();
+        if (dropSnapshot_) fs::remove(state_ / "snapshot", ec);
+        cacheSuspect_ = false;
+        dropSnapshot_ = false;
     }
     loadSnapshot();
     dirty_ = false;
-    // Batches this device wrote after the snapshot was saved.
     damaged_.clear();
-    JournalReader reader(*store_, crypto(), &probeMemory_);
-    uint64_t nextSequence = 0;  // 0: right after the snapshot
-    std::vector<std::pair<std::string, VersionId>> keepCandidates;  // puts folded here that name a base
-    for (;;) {
-        std::string damagedKey;
-        auto got = reader.readAfter(id_, snap_.lastSequence, 256, &damagedKey);
-        for (const Batch &b : got.value) {
-            fold(snap_, b);
-            dirty_ = true;
-            for (const Change &c : b.changes)
-                if (c.kind == Change::Put && !c.base.none()) keepCandidates.push_back({c.path, c.base});
-        }
-        if (!got.ok()) {
-            if (damagedKey.empty()) return got.status;
-            // Reported, and never written over: the next batch goes after the last key there is.
-            damaged_[id_] = damagedKey;
-            auto top = reader.highestSequence(id_);
-            if (!top.ok()) return top.status;
-            nextSequence = std::max(snap_.lastSequence, top.value) + 1;
-            break;
-        }
-        if (got.value.empty()) break;
+    keepCandidates_.clear();
+    drive_.reset(new DriveState);
+    stateStale_ = true;
+    pollFound_ = false;
+    // The cache, then the bucket's own journal after it (refresh() below): batches of this computer's that
+    // the snapshot lacks are folded into it either way. The writer is made again once the end is known.
+    writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport, crypto()));
+    loadCache();
+    writer_->observe(drive_->maxLamport());
+    // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
+    if (Status st = refresh(true, true); !st.ok()) return st;
+    if (auto own = damaged_.find(id_); own == damaged_.end()) {
+        writer_.reset(new JournalWriter(*store_, id_, name_, std::max(snap_.lastSequence, readSeq_[id_]) + 1,
+                                        std::max(snap_.lamport, drive_->maxLamport()), crypto()));
     }
-    if (nextSequence == 0) nextSequence = snap_.lastSequence + 1;
-    writer_.reset(new JournalWriter(*store_, id_, name_, nextSequence, snap_.lamport, crypto()));
+    // Packs of this computer's own that no batch announced, and the index file does not know (it was lost, or
+    // the program was stopped before it was saved): read now, so that nothing is stored twice.
+    for (const Fingerprint &n : unannounced_)
+        if (!index_.hasPack(packKeyOfName(n)))
+            if (Status st = index_.addPack(*store_, packKeyOfName(n), crypto()); !st.ok()) return st;
     // Temporary files of a pull that was stopped, and files it had moved aside.
     {
         std::vector<fs::path> leftovers, aside;
@@ -596,18 +964,14 @@ Status Device::open() {
             }
         }
     }
-    // The whole drive is read again here (see refresh()).
-    drive_.reset(new DriveState);
-    readSeq_.clear();
-    stateStale_ = true;
-    pollFound_ = false;
-    if (Status st = refresh(true, true); !st.ok()) return st;
+    openReport_.cacheFilesDamaged = cacheDamaged_;
+    openReport_.cacheIgnored = ignoredCache;
     // A keep of a copy this device had not fetched is journaled before the snapshot
     // is saved, and the normal path drops it from the snapshot again. After a stop
     // between the two, the snapshot would claim a copy that is not on the disk, pull
     // would skip it, and the next publish would journal its delete. Drop such entries.
     // A keep is a put whose base is a version at another path (its own copy's original).
-    for (const auto &kc : keepCandidates) {
+    for (const auto &kc : keepCandidates_) {
         std::string basePath;
         if (!drive_->pathOf(kc.second, basePath) || basePath == kc.first) continue;
         auto it = snap_.files.find(kc.first);
@@ -619,11 +983,20 @@ Status Device::open() {
         if (Status st = retireIdentity(own->second); !st.ok()) return st;
         return open();  // as the new id: nothing of its own to be damaged
     }
+    if (unannouncedDirty_) saveUnannounced();
+    savePackIndex();
+    schedule_ = PollSchedule(clockMs());
     opened_ = true;
     return Status::good();
 }
 
 Status Device::refresh(bool findNew, bool ownToo) {
+    Status st = refreshInner(findNew, ownToo);
+    saveCache();  // what was read before a failure is as good as the rest
+    return st;
+}
+
+Status Device::refreshInner(bool findNew, bool ownToo) {
     JournalReader reader(*store_, crypto(), &probeMemory_);
     if (findNew) {
         auto devs = reader.devices();
@@ -651,6 +1024,17 @@ Status Device::refresh(bool findNew, bool ownToo) {
                     seq = std::max(seq, b.sequence);
                     writer_->observe(b.lamport);
                     if (d != id_) ++batchesReadOfOthers_;
+                    noteUnsaved(b);
+                    noteAnnounced(b);
+                    if (d == id_) {
+                        forgetAnnounced(b);
+                        if (b.sequence > snap_.lastSequence) {  // written after the snapshot was saved
+                            fold(snap_, b);
+                            dirty_ = true;
+                            for (const Change &c : b.changes)
+                                if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
+                        }
+                    }
                     if (drive_->addBatch(std::move(b))) stateStale_ = true;
                 }
                 if (!got.ok()) {
@@ -694,15 +1078,30 @@ const State &Device::currentState() {
 Result<PublishSummary> Device::publish() {
     Result<PublishSummary> r;
     const uint64_t req0 = store_->requests, put0 = store_->bytesPut;
-    Status st = opened_ ? Status::good() : open();
-    if (st.ok()) st = publishInner(r.value);
-    // After any failure the next call starts again from the disk and the
-    // journal: a request that failed may still have done its work.
-    if (!st.ok()) opened_ = false;
-    saveBadList();
+    killed_ = false;
+    bool rebuilt = false;
+    Status st;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        r.value = PublishSummary();
+        ownDiverged_ = false;
+        st = opened_ ? Status::good() : open();
+        if (st.ok()) st = publishInner(r.value);
+        // After any failure the next call starts again from the disk and the
+        // journal: a request that failed may still have done its work.
+        if (!st.ok()) opened_ = false;
+        // This computer's journal and its cache disagree: once more, reading everything from the bucket.
+        if (!ownDiverged_ || attempt == 1) break;
+        rebuilt = true;
+    }
+    if (!killed_) {
+        saveBadList();
+        savePackIndex();
+    }
+    r.value.cacheRebuilt = rebuilt;
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
+    if (st.ok() && r.value.batchesWritten > 0) schedule_.localChange(clockMs());
     r.status = st;
     return r;
 }
@@ -720,6 +1119,14 @@ Result<PollSummary> Device::poll(bool findNewDevices) {
     r.value.newBatches = batchesReadOfOthers_ - batches0;
     r.value.newDevices = devicesFound_ - devices0;
     r.value.somethingNew = st.ok() && (r.value.newBatches > 0 || r.value.newDevices > 0);
+    const int64_t now = clockMs();
+    if (st.ok()) {
+        schedule_.polled(now, r.value.somethingNew, r.value.listed);
+        r.value.nextPollAtMs = schedule_.nextPollAtMs();
+        r.value.nextPollFindsDevices = schedule_.findDevicesDue(r.value.nextPollAtMs);
+    } else {
+        r.value.nextPollAtMs = now + kPollActiveMs;  // try again soon
+    }
     // What was found is in the drive's state; the next pull applies it without asking again.
     if (st.ok() && r.value.somethingNew) pollFound_ = true;
     r.value.storeRequests = store_->requests - req0;
@@ -742,10 +1149,14 @@ Result<SyncSummary> Device::sync() {
 Result<VerifySummary> Device::verify() {
     Result<VerifySummary> r;
     const uint64_t req0 = store_->requests;
-    Status st = opened_ ? Status::good() : open();
+    // A check of the drive trusts nothing local: every journal is read again, and the pack index is rebuilt below.
+    cacheSuspect_ = true;
+    opened_ = false;
+    Status st = open();
     if (st.ok()) st = verifyInner(r.value);
     if (!st.ok()) opened_ = false;
     saveBadList();
+    savePackIndex();
     r.value.storeRequests = store_->requests - req0;
     r.status = st;
     return r;
@@ -754,6 +1165,8 @@ Result<VerifySummary> Device::verify() {
 Status Device::verifyInner(VerifySummary &sum) {
     // Look at the bucket as it is now, not as it was at open().
     if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) return st;
+    pendingPacks_.clear();
+    pendingSet_.clear();
     // The pieces this device's files need, grouped by the pack that should hold them.
     struct Want {
         Fingerprint fp;
@@ -849,6 +1262,7 @@ Result<PullSummary> Device::pull() {
     if (st.ok()) st = pullInner(r.value);
     if (!st.ok()) opened_ = false;
     saveBadList();
+    savePackIndex();
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;
@@ -1179,14 +1593,35 @@ Status Device::publishInner(PublishSummary &sum) {
     // journal, (3) the snapshot. A batch must never name a piece that is not
     // stored, and the snapshot must never be ahead of the journal.
     if (Status s = fstore.flush(); !s.ok()) return s;
+    if (hooks.stopAfterPacks && hooks.stopAfterPacks()) {
+        killed_ = true;
+        return io("stopped after the packs (test)");
+    }
+    // The newest batch the cache holds is checked once against the bucket before this computer writes after it.
+    if (!units.empty() && !ownVerified_) {
+        bool same = true;
+        if (Status s = verifyOwnJournal(same); !s.ok()) return s;
+        if (!same) {
+            ownDiverged_ = cacheSuspect_ = dropSnapshot_ = true;
+            return io("this computer's journal differs from its local cache");
+        }
+    }
     for (size_t at = 0; at < units.size();) {
         std::vector<Change> chunk;
         while (at < units.size() && (chunk.empty() || chunk.size() + units[at].size() <= options_.changesPerBatch)) {
             for (Change &c : units[at]) chunk.push_back(std::move(c));
             ++at;
         }
-        auto w = writer_->append(std::move(chunk), clockMs());
-        if (!w.ok()) return w.status;
+        const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
+        auto w = writer_->append(std::move(chunk), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + long(announce)));
+        if (!w.ok()) {
+            // A batch of this computer's stands where its next one goes: another program used this identity, or
+            // this one's idea of its journal is out of date. Read it all again, then write.
+            if (w.status.code == Status::Exists) ownDiverged_ = cacheSuspect_ = true;
+            return w.status;
+        }
+        forgetAnnounced(w.value);
+        noteUnsaved(w.value);
         fold(snap_, w.value);
         for (const Change &c : w.value.changes) {
             if (c.kind != Change::Put) continue;
@@ -1198,6 +1633,12 @@ Status Device::publishInner(PublishSummary &sum) {
         drive_->addBatch(w.value);
         readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
         stateStale_ = true;
+        if (hooks.stopBeforeCacheWrite && hooks.stopBeforeCacheWrite()) {
+            killed_ = true;
+            return io("stopped before the cache write (test)");
+        }
+        saveCache();
+        if (unannouncedDirty_) saveUnannounced();
         ++sum.batchesWritten;
         for (const Change &c : w.value.changes) {
             if (c.kind == Change::Put) ++sum.putsJournaled;
@@ -1451,6 +1892,8 @@ Status Device::pullInner(PullSummary &sum) {
                     groupStatus = st;
                     return true;
                 }
+                pendingPacks_.clear();
+                pendingSet_.clear();
                 std::vector<FileStore::RestoreJob> retry;
                 for (size_t i : again) retry.push_back(jobs[i]);
                 std::vector<Status> second = fstore.restoreMany(retry);
@@ -1630,11 +2073,15 @@ Status Device::pullInner(PullSummary &sum) {
             if (Status st = applied(); !st.ok()) return finish(st, false);
             continue;
         }
+        // The packs the batches announced, read as the files need them; the list of packs/ only when a
+        // piece is in none of them (a batch that did not announce its pack, or an announcing journal gone).
+        if (Status st = findPieces(fe); !st.ok()) return finish(st, false);
         bool inIndex = true;
         for (const RecipePiece &p : fe.recipe().pieces) inIndex = inIndex && index_.contains(p.fp);
         if (!inIndex && !indexRefreshed) {
-            // Packs another device uploaded since this one looked: only those are read.
             if (Status st = index_.addNewPacks(*store_, nullptr, crypto()); !st.ok()) return finish(st, false);
+            pendingPacks_.clear();
+            pendingSet_.clear();
             indexRefreshed = true;
         }
         if (!makeFolders(path, false)) {

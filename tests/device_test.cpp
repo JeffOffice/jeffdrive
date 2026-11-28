@@ -458,7 +458,7 @@ void stoppedAtAnyRequest(int files) {
         checkAfterRecovery(s, 0);
     }
     std::printf("  stopped at each of %d requests of one round\n", covered);
-    CHECK(covered >= 10);
+    CHECK(covered >= 6);  // the round no longer lists and reads every pack first, so it makes fewer requests
 }
 }  // namespace
 

@@ -18,6 +18,7 @@
 #include "journal.h"
 #include "pieceindex.h"
 #include "platform.h"
+#include "pollschedule.h"
 #include "store.h"
 
 namespace jd {
@@ -40,6 +41,10 @@ struct PublishSummary {
     uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back
     uint64_t bytesUploaded = 0;
     uint64_t storeRequests = 0;  // every request made to the store
+    // This computer's own journal in the bucket was shorter than, or different from, its local cache (or a
+    // batch of its own already stood where the next one goes): the cache and the snapshot were set aside and
+    // the journal was read again in full, and then the publish was done.
+    bool cacheRebuilt = false;
     // Journal objects that are damaged: that device's later batches wait.
     std::vector<std::string> damagedJournalKeys;
 };
@@ -81,6 +86,8 @@ struct OpenReport {
     uint64_t quarantineMovedBack = 0;   // the name was free: the file is back where it was
     uint64_t quarantineRemoved = 0;     // the name was taken and the file is what was last synced
     uint64_t quarantineKeptAside = 0;   // the name was taken and the file is not: kept under a visible name
+    uint64_t cacheFilesDamaged = 0;     // local journal-cache files that failed their check (and were read from the bucket again)
+    bool cacheIgnored = false;          // the whole local cache was left unused: this computer's journal differed from it
 };
 
 // What poll() learned.
@@ -91,6 +98,9 @@ struct PollSummary {
     bool listed = false;         // the poll also looked for computers it did not know
     uint64_t storeRequests = 0;
     std::vector<std::string> damagedJournalKeys;  // as for publish()
+    // When the next poll is due (the clock of Device::Options, ms), and whether it should look for new computers.
+    int64_t nextPollAtMs = 0;
+    bool nextPollFindsDevices = false;
 };
 
 struct SyncSummary {
@@ -118,6 +128,10 @@ public:
         std::function<void(const std::string &path)> afterStore;  // file stored, not yet re-checked
         std::function<bool(size_t batchesWritten)> stopAfterBatch;  // true: stop here, as if killed
         std::function<bool()> stopBeforeSnapshot;                   // true: stop here, as if killed (publish and pull)
+        // publish(): every pack is uploaded and no batch is written yet. true: stop here, as if killed.
+        std::function<bool()> stopAfterPacks;
+        // publish(): a batch is in the bucket and the local journal cache does not have it yet. true: stop here, as if killed.
+        std::function<bool()> stopBeforeCacheWrite;
         // pull(): a file is restored to its temporary file, not yet checked a last time.
         std::function<void(const std::string &path)> beforeRename;
         // pull(): the disk has just changed (renamed into place, deleted, a folder made or
@@ -176,6 +190,7 @@ public:
     // pull() that follows does not ask for it again; that pull() also skips
     // its own look at the journals, once: it applies what this poll found.
     // Nothing is changed on disk. See PollSchedule for when to call it.
+    // The result says when the next poll is due (PollSchedule), so the caller keeps no timing of its own.
     Result<PollSummary> poll(bool findNewDevices = false);
     // Reads every piece the files of this device's snapshot need, whole packs
     // one at a time, and notes each location that fails its fingerprint (or
@@ -260,8 +275,31 @@ private:
     // sequence 1). `ownToo`: read this computer's own journal as well (at open; afterward its batches are
     // added as they are written).
     Status refresh(bool findNew, bool ownToo);
+    Status refreshInner(bool findNew, bool ownToo);
     const State &currentState();
     std::vector<std::string> damagedKeys() const;
+
+    // ---- local state beside the snapshot (all of it rebuilt from the bucket if lost or damaged)
+    // The journal cache: every batch this computer has read and checked, own and others', as files in
+    // state/cache, each with a checksum. open() folds from it and then asks only for each computer's next batch.
+    void loadCache();
+    void saveCache();
+    void dropCache();
+    void noteUnsaved(const Batch &b);
+    // The packs this computer has written and no batch of its own has announced yet (state/unannounced).
+    void loadUnannounced();
+    Status saveUnannounced();
+    void forgetAnnounced(const Batch &b);
+    void loadPackIndex();
+    void savePackIndex();
+    // Announced packs not read yet. `readPendingPack`: two requests; a missing or damaged pack is noted, not fatal.
+    void noteAnnounced(const Batch &b);
+    Status readPendingPack(const std::string &key);
+    // Reads packs until every piece of the recipe is known, or nothing is left to read: first the packs the
+    // version's own batch announced, then the others newest first.
+    Status findPieces(const FileEntry &fe);
+    // False in `same` if this computer's newest cached batch is not what the bucket holds under its key.
+    Status verifyOwnJournal(bool &same);
 
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;
@@ -281,6 +319,26 @@ private:
     uint64_t devicesFound_ = 0;
     bool pollFound_ = false;       // a poll found something that no pull has applied yet
     std::map<DeviceId, std::string> damaged_;  // each device's damaged journal object, if the last read met one
+    // The journal cache, in memory: batches read and not written to a cache file yet (encoded plain), what the
+    // files hold of each computer, and the own batch the cache ended with (checked once against the bucket).
+    std::map<DeviceId, std::vector<std::pair<uint64_t, Bytes>>> unsaved_;
+    std::map<DeviceId, uint64_t> cachedLast_;
+    std::map<DeviceId, int> cacheSegments_;
+    Bytes metaOnDisk_;
+    bool unannouncedDirty_ = false;
+    uint64_t ownCachedSeq_ = 0;
+    Bytes ownCachedBytes_;
+    bool ownVerified_ = false;
+    bool cacheSuspect_ = false;     // the next open() reads everything from the bucket
+    bool dropSnapshot_ = false;     // ... and starts the snapshot over
+    bool ownDiverged_ = false;      // publish() found its journal and its cache disagree
+    bool killed_ = false;           // a test stopped the run as if it were killed: nothing more is saved
+    uint64_t cacheDamaged_ = 0;
+    std::vector<std::pair<std::string, VersionId>> keepCandidates_;
+    std::vector<Fingerprint> unannounced_;
+    std::vector<std::string> pendingPacks_;
+    std::set<std::string> pendingSet_;
+    PollSchedule schedule_{0};
     State state_cache_;
     bool stateStale_ = true;
     uint64_t tmpCounter_ = 0;

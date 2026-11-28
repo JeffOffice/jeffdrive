@@ -1,5 +1,6 @@
 #include "pieceindex.h"
 #include <algorithm>
+#include <cstring>
 #include "pack.h"
 
 namespace jd {
@@ -62,6 +63,7 @@ void PieceIndex::clearBad(const Fingerprint &f, const std::string &packKey) {
 
 void PieceIndex::add(const Fingerprint &f, const std::string &packKey, uint64_t offset, uint32_t length, bool justWritten) {
     if (justWritten) clearBad(f, packKey);
+    changed_ = true;
     auto id = packIds_.find(packKey);
     if (id == packIds_.end()) {
         id = packIds_.emplace(packKey, uint32_t(packKeys_.size())).first;
@@ -98,6 +100,7 @@ void PieceIndex::clear() {
     packKeys_.clear();
     packIds_.clear();
     unreadable_.clear();
+    changed_ = true;
 }
 
 Status PieceIndex::rebuild(ObjectStore &store, std::vector<std::string> *damaged, const DriveCrypto *crypto, std::vector<std::string> *unknownKey) {
@@ -113,6 +116,108 @@ Status PieceIndex::addNewPacks(ObjectStore &store, std::vector<std::string> *dam
     if (damaged) damaged->clear();
     if (unknownKey) unknownKey->clear();
     return scanPacks(store, true, damaged, crypto, unknownKey);
+}
+
+Status PieceIndex::addPack(ObjectStore &store, const std::string &key, const DriveCrypto *crypto, bool *damaged) {
+    if (damaged) *damaged = false;
+    if (hasPack(key)) return Status::good();
+    auto entries = readPackIndex(store, key, crypto);
+    if (entries.status.code == Status::NotFound || entries.status.code == Status::Corrupt) {
+        unreadable_.insert(key);
+        changed_ = true;
+        if (damaged) *damaged = true;
+        return Status::good();
+    }
+    if (!entries.ok()) return entries.status;
+    if (entries.value.empty()) { unreadable_.insert(key); changed_ = true; }
+    for (const PackEntry &e : entries.value) add(e.fp, key, e.offset, e.length);
+    return Status::good();
+}
+
+namespace {
+const char kIndexMagic[8] = {'J', 'D', 'P', 'I', 'D', 'X', 0x01, '\n'};
+void p32(Bytes &o, uint32_t v) { for (int i = 0; i < 4; ++i) o.push_back(uint8_t(v >> (8 * i))); }
+void p64(Bytes &o, uint64_t v) { for (int i = 0; i < 8; ++i) o.push_back(uint8_t(v >> (8 * i))); }
+}  // namespace
+
+Bytes PieceIndex::save() const {
+    std::vector<std::vector<PackEntry>> byPack(packKeys_.size());
+    auto put = [&](const Fingerprint &f, const Slot &s) { byPack[s.pack].push_back({f, s.offset, s.length}); };
+    for (const auto &kv : pieces_) put(kv.first, kv.second);
+    for (const auto &kv : more_)
+        for (const Slot &s : kv.second) put(kv.first, s);
+    Bytes o(kIndexMagic, kIndexMagic + 8);
+    uint64_t count = 0;
+    for (size_t i = 0; i < packKeys_.size(); ++i) {
+        Fingerprint name;
+        if (packNameOfKey(packKeys_[i], name)) ++count;
+    }
+    p64(o, count);
+    for (size_t i = 0; i < packKeys_.size(); ++i) {
+        Fingerprint name;
+        if (!packNameOfKey(packKeys_[i], name)) continue;
+        o.insert(o.end(), name.begin(), name.end());
+        p32(o, uint32_t(byPack[i].size()));
+        for (const PackEntry &e : byPack[i]) {
+            o.insert(o.end(), e.fp.begin(), e.fp.end());
+            p64(o, e.offset);
+            p32(o, e.length);
+        }
+    }
+    uint64_t bad = 0;
+    for (const std::string &k : unreadable_) { Fingerprint n; if (packNameOfKey(k, n)) ++bad; }
+    p64(o, bad);
+    for (const std::string &k : unreadable_) {
+        Fingerprint n;
+        if (packNameOfKey(k, n)) o.insert(o.end(), n.begin(), n.end());
+    }
+    const Fingerprint sum = fingerprint(o.data(), o.size());
+    o.insert(o.end(), sum.begin(), sum.end());
+    return o;
+}
+
+bool PieceIndex::load(const Bytes &raw) {
+    clear();
+    changed_ = false;
+    auto fail = [&]() { clear(); changed_ = false; return false; };
+    if (raw.size() < 8 + 8 + 8 + 32 || std::memcmp(raw.data(), kIndexMagic, 8) != 0) return fail();
+    const size_t body = raw.size() - 32;
+    const Fingerprint sum = fingerprint(raw.data(), body);
+    if (std::memcmp(sum.data(), raw.data() + body, 32) != 0) return fail();
+    size_t at = 8;
+    auto left = [&]() { return body - at; };
+    auto u32 = [&]() { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= uint32_t(raw[at + size_t(i)]) << (8 * i); at += 4; return v; };
+    auto u64 = [&]() { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= uint64_t(raw[at + size_t(i)]) << (8 * i); at += 8; return v; };
+    uint64_t packs = u64();
+    for (uint64_t p = 0; p < packs; ++p) {
+        if (left() < 36) return fail();
+        Fingerprint name;
+        std::memcpy(name.data(), &raw[at], 32);
+        at += 32;
+        const std::string key = packKeyOfName(name);
+        const uint32_t n = u32();
+        if (n > left() / kPackEntrySize) return fail();
+        for (uint32_t i = 0; i < n; ++i) {
+            Fingerprint f;
+            std::memcpy(f.data(), &raw[at], 32);
+            at += 32;
+            const uint64_t off = u64();
+            const uint32_t len = u32();
+            add(f, key, off, len);
+        }
+    }
+    if (left() < 8) return fail();
+    const uint64_t bad = u64();
+    if (bad > left() / 32) return fail();
+    for (uint64_t i = 0; i < bad; ++i) {
+        Fingerprint name;
+        std::memcpy(name.data(), &raw[at], 32);
+        at += 32;
+        unreadable_.insert(packKeyOfName(name));
+    }
+    if (left() != 0) return fail();
+    changed_ = false;
+    return true;
 }
 
 Status PieceIndex::scanPacks(ObjectStore &store, bool onlyNew, std::vector<std::string> *damaged, const DriveCrypto *crypto, std::vector<std::string> *unknownKey) {

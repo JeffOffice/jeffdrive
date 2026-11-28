@@ -13,7 +13,7 @@
 #   --jobs     processes at once (default 8, at most 8)
 #   --timeout  seconds one seed may take (default 1200)
 #   --encrypted / --plain  force every seed to one kind (default: the seed decides, about half each)
-#   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, and on
+#   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, and on
 #              encrypted drives moved, plain-plant, flip); may be given several times
 #   --replay-check  runs 4 seeds (first, first+1, ...; the first and third forced encrypted, the
 #              others plain; 2000 steps unless --steps) twice in a row and compares the two summary

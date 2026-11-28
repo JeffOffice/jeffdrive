@@ -238,6 +238,7 @@ Result<Bytes> encodeBatch(const Batch &b) {
     if (b.sequence == 0 || b.sequence > kMaxSequence || b.sequence > kMaxClock) return fail("bad sequence");
     if (b.lamport == 0 || b.lamport > kMaxClock) return fail("bad clock value");
     if (b.changes.size() > kMaxChangesPerBatch) return fail("too many changes");
+    if (b.packs.size() > kMaxAnnouncedPacks) return fail("too many pack names");
     Bytes &o = r.value;
     o.insert(o.end(), kMagic, kMagic + 8);
     put32(o, b.version);
@@ -269,6 +270,8 @@ Result<Bytes> encodeBatch(const Batch &b) {
         // Encoding refuses what a reader would refuse (with room for the seal).
         if (o.size() + kSealOverhead > kMaxBatchObjectBytes) return fail("batch is too large");
     }
+    put32(o, uint32_t(b.packs.size()));
+    for (const Fingerprint &name : b.packs) o.insert(o.end(), name.begin(), name.end());
     return r;
 }
 
@@ -345,7 +348,15 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
         }
         b.changes.push_back(std::move(ch));
     }
-    if (c.left() != 0) return fail("bytes after the last change");
+    uint32_t packs;
+    if (!c.u32(packs)) return fail("truncated pack names");
+    if (packs > kMaxAnnouncedPacks || packs > c.left() / 32) return fail("pack name count exceeds the object");
+    b.packs.resize(packs);
+    for (Fingerprint &name : b.packs) {
+        if (!c.take(32, q)) return fail("truncated pack name");
+        std::memcpy(name.data(), q, 32);
+    }
+    if (c.left() != 0) return fail("bytes after the last pack name");
     return r;
 }
 
@@ -378,7 +389,7 @@ Status JournalWriter::resume() {
     return Status::good();
 }
 
-Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs) {
+Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs) {
     Result<Batch> r;
     if (changes.empty()) { r.status = bad("a batch needs at least one change"); return r; }
     if (next_ > kMaxSequence) { r.status = bad("journal is full"); return r; }
@@ -389,6 +400,7 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs)
     b.lamport = lamportSeen_ + 1;
     b.timeMs = timeMs;
     b.changes = std::move(changes);
+    b.packs = std::move(packs);
     auto bytes = encodeBatch(b);
     if (!bytes.ok()) { r.status = bytes.status; return r; }
     const std::string key = journalKey(device_, b.sequence);
@@ -396,7 +408,7 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs)
     // One step that refuses to replace: another writer holding this sequence
     // is never overwritten, however the two requests would have interleaved.
     Status s = store_.putIfAbsent(key, bytes.value);
-    if (s.code == Status::Exists) { r.status = bad("journal object already exists: " + key); return r; }
+    if (s.code == Status::Exists) { r.status = Status::error(Status::Exists, "journal object already exists: " + key); return r; }
     if (!s.ok()) { r.status = s; return r; }
     ++next_;
     lamportSeen_ = b.lamport;

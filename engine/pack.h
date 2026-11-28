@@ -53,6 +53,10 @@ void sealPack(Bytes &pack, const std::vector<PackEntry> &entries, const DriveCry
 // "packs/" plus the hex SHA-256 of the whole pack.
 std::string packKeyFor(const Bytes &pack);
 
+// A pack's name as a batch announces it (the 32 bytes behind "packs/"), and back. False if `key` is not a pack key.
+std::string packKeyOfName(const Fingerprint &name);
+bool packNameOfKey(const std::string &key, Fingerprint &name);
+
 // `trailer` is the last bytes of the object (at most kPackTrailerSize), and
 // objectSize its whole size. Nothing is trusted: every field is checked.
 // A pack of the other kind (plain on an encrypted drive, or sealed on a plain

@@ -56,6 +56,21 @@ The bar (design.md, "version 1 bar"): three computers, nothing changing, a simul
 
 For comparison, before this change an idle pull listed 7 times (measured with 3 computers and 2,000 files). At the same 30-second pace for 8 hours a day with no back-off, that is 604,800 LISTs for the three computers in the month, about $3.02 at Amazon's list price below.
 
+### Starting up and catching up
+
+The test `startup_and_catch_up_requests_on_a_long_drive` (`tools/check.sh --slow`) builds a drive of three computers with 2,000 journal batches and 400 packs, and counts what one computer asks for in three cases. (a) The program restarts and nothing is new. (b) It pulls after another computer has published 50 changed files in 5 new packs. (c) A new computer joins the drive. "Before" is the engine as it was when a start listed `packs/` and read every pack's index, and read every batch of every computer again; "after" is now, when a batch names the packs it holds and a start folds the batches it has already read from its state folder.
+
+| Case | | LIST | GET (range, tail, or whole) | Bytes read |
+|---|---|---|---|---|
+| a. Restart, nothing new | before | 2 | 2,804 | 222,911 |
+| | after | 1 | 3 | 0 |
+| b. Pull after 50 files in 5 new packs | before | 2 | 18 | 339,873 |
+| | after | 1 | 18 | 340,037 |
+| c. A new computer joins | before | 2 | 2,820 | 562,784 |
+| | after | 1 | 2,019 | 553,348 |
+
+After a restart the one LIST is the journal folders (to hear of a new computer) and the three GETs are each computer's next batch, answered "not there". A pull never lists `packs/` now: it reads the two ranges (trailer and index) of each announced pack, 10 of the 18 requests in (b), and the rest fetch the 50 files, whose bytes are almost all of what is read. A new computer reads every batch once (2,000 GETs, the same as before) but only the 8 packs that the files in the folder need, not all 400, and makes no list of packs. A restarted computer keeps the batches it has read in its state folder: for this drive 228 KB in 16 or fewer files per computer, plus 13 KB of pack index.
+
 ### Inputs: prices
 
 Everything below is computed from this one table. A blank "not confirmed" means the price page could not be read or does not say; no number is taken from memory. Fetched November 28, 2026.
@@ -78,7 +93,7 @@ Everything below is computed from this one table. A blank "not confirmed" means 
 | Wasabi | **$0** in requests | Under for requests (its storage minimum is a different matter) |
 | MinIO, Garage | No request price | Not applicable |
 
-This is the cost of idle polling only. It does not include the full read at each start of the program, a start that follows a change, the cost of the changes themselves, storage, or egress. A computer that is in use more than 8 hours a day, or whose program restarts every day, costs more in proportion (a restart reads every batch of the drive's history once, one GET each). A bucket whose key cannot list (Amazon answers 403, not 404, for a missing key then) adds one list per computer per search for new computers, as the reader checks that a 403 still means "not there".
+This is the cost of idle polling only. It does not include the full read at each start of the program, a start that follows a change, the cost of the changes themselves, storage, or egress. A computer that is in use more than 8 hours a day, or whose program restarts every day, costs more in proportion (a restart is a few requests: see "Starting up and catching up"). A bucket whose key cannot list (Amazon answers 403, not 404, for a missing key then) adds one list per computer per search for new computers, as the reader checks that a 403 still means "not there".
 
 ## When a bucket says 403 for a missing key
 

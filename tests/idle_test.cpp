@@ -97,9 +97,9 @@ TEST(poll_reads_a_new_batch_and_the_pull_after_it_asks_for_no_journal_object_aga
     CHECK_EQ(g.value.fetched, uint64_t(1));
     CHECK(hasFile(r, 0, "d0/new.txt"));
     d = a.counts() - before;
-    // the pull looks for the new piece's pack (one list of packs/, then that pack's two reads) and fetches the piece
-    CHECK_EQ(d.list, uint64_t(1));
-    CHECK(d.total() <= 5);
+    // the pull reads the pack the batch announced (two requests, no list of packs/) and fetches the piece
+    CHECK_EQ(d.list, uint64_t(0));
+    CHECK(d.total() <= 4);
     CHECK_EQ(mostAskedJournalKey(a), 1);
     // and a second pull is a plain quiet one
     before = a.counts();
@@ -118,8 +118,8 @@ TEST(a_pull_without_a_poll_finds_the_batch_without_a_list_of_journals_and_reread
     CHECK(g.ok());
     CHECK(hasFile(r, 0, "d3/fresh.txt"));
     const auto d = a.counts() - before;
-    CHECK_EQ(d.list, uint64_t(2));  // the journal folders, and packs/
-    CHECK(d.total() <= 9);          // folders, batch, two misses, packs/, the new pack's two reads, the piece
+    CHECK_EQ(d.list, uint64_t(1));  // the journal folders only
+    CHECK(d.total() <= 8);          // folders, batch, two misses, the new pack's two reads, the piece
 }
 
 TEST(a_poll_after_a_poll_that_found_nothing_does_not_hide_a_later_batch) {
@@ -183,9 +183,10 @@ TEST(a_probe_that_answers_403_for_a_missing_key_is_confirmed_once_with_a_list) {
     auto p = r.pcs[0].dev->poll();
     CHECK(p.ok());
     auto d = a.counts() - before;
-    // the folders of the journals, packs/, one list to confirm the first 403, and (a start looks for computers, and
-    // where 403 means "not there" that look checks each journal once with a list) two more, one for each computer
-    CHECK_EQ(d.list, uint64_t(5));
+    // the folders of the journals, one list to confirm the first 403, and (a start looks for computers, and where
+    // 403 means "not there" that look checks each journal once with a list) one more for the second computer: the
+    // first one's check was that confirmation
+    CHECK_EQ(d.list, uint64_t(3));
     CHECK(r.pcs[0].dev->pull().ok());
     // the meaning is remembered: nothing new costs one probe each, and no list
     before = a.counts();
@@ -272,4 +273,82 @@ SLOW_TEST(ledger_three_computers_nothing_changing_for_a_simulated_month) {
     std::printf("  LEDGER list %llu get %llu\n", (unsigned long long)total.list, (unsigned long long)(total.get + total.range + total.head));
     CHECK(total.list < 1000);
     CHECK(total.get + total.range + total.head < 30000);
+}
+
+// ------------------------------------------------------- starting up and catching up
+
+namespace {
+struct StartupNumbers {
+    RequestCounts restart, catchUp, join;
+    size_t packsBefore = 0, packsAdded = 0;
+    uint64_t batches = 0;
+};
+
+// a: a restart with nothing new. b: a pull after fifty changed files in new packs. c: a computer that joins.
+StartupNumbers measureStartup(IdleRig &r, int batches) {
+    StartupNumbers n;
+    buildLongDrive(r, batches);
+    n.packsBefore = packsInBucket(r.mem);
+    n.batches = 0;
+    for (const auto &kv : r.mem.objects)
+        if (kv.first.compare(0, 8, "journal/") == 0) ++n.batches;
+    CountingStore &a = *r.pcs[0].store;
+    r.restart(0);
+    auto before = a.counts();
+    auto o = r.pcs[0].dev->pull();
+    CHECK(o.ok());
+    n.restart = a.counts() - before;
+    fillFifty(r, 1, 77);
+    CHECK(r.pcs[1].dev->publish().ok());
+    n.packsAdded = packsInBucket(r.mem) - n.packsBefore;
+    before = a.counts();
+    auto g = r.pcs[0].dev->pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.fetched, uint64_t(50));
+    n.catchUp = a.counts() - before;
+    CountingStore &c = *r.pcs[2].store;
+    r.newComputerIn(2, "pc2b");
+    before = c.counts();
+    auto j = r.pcs[2].dev->pull();
+    CHECK(j.ok());
+    n.join = c.counts() - before;
+    return n;
+}
+}  // namespace
+
+SLOW_TEST(startup_and_catch_up_requests_on_a_long_drive) {
+    IdleRig r("startup_long", 3);
+    StartupNumbers n = measureStartup(r, 2000);
+    std::printf("  drive: %llu batches, %zu packs, then %zu new packs\n", (unsigned long long)n.batches, n.packsBefore, n.packsAdded);
+    std::printf("  STARTUP a restart:  %s\n", n.restart.text().c_str());
+    std::printf("  STARTUP b catch-up: %s\n", n.catchUp.text().c_str());
+    std::printf("  STARTUP c join:     %s\n", n.join.text().c_str());
+    // what the state folder of the first computer holds after all of it
+    uint64_t journalBytes = 0, packBytes = 0, otherBytes = 0, files = 0;
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(r.pcs[0].state, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file()) continue;
+        const std::string name = it->path().filename().string();
+        const uint64_t size = std::filesystem::file_size(it->path());
+        ++files;
+        if (name.compare(0, 2, "j-") == 0) journalBytes += size;
+        else if (name == "packs" || name == "unannounced") packBytes += size;
+        else otherBytes += size;
+    }
+    std::printf("  STATE FOLDER: %llu files; journal cache %llu bytes, pack index and list %llu, the rest (snapshot, meta, identity) %llu\n",
+                (unsigned long long)files, (unsigned long long)journalBytes, (unsigned long long)packBytes, (unsigned long long)otherBytes);
+    // the second restart is as cheap as the first
+    CountingStore &a = *r.pcs[0].store;
+    r.restart(0);
+    const auto before = a.counts();
+    CHECK(r.pcs[0].dev->pull().ok());
+    CHECK_EQ((a.counts() - before).total(), uint64_t(4));
+    CHECK_EQ((a.counts() - before).bytesIn, uint64_t(0));
+    CHECK_EQ(n.restart.list, uint64_t(1));
+    CHECK_EQ(n.restart.total(), uint64_t(4));
+    CHECK_EQ(n.restart.bytesIn, uint64_t(0));
+    CHECK_EQ(n.catchUp.list, uint64_t(1));
+    CHECK(n.catchUp.total() <= 4 + 2 * n.packsAdded + 50);
+    CHECK_EQ(n.join.list, uint64_t(1));
+    CHECK(n.join.total() < n.batches + 60);  // the journals once, and only the packs the files need
 }

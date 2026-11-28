@@ -361,7 +361,7 @@ struct Sim {
     TruthStore truth;
     std::shared_ptr<const OwnedCrypto> crypto;  // null on a plain drive
     bool encrypted = false;
-    bool usePoll = false;  // the seed decides: some steps ask poll() first, and pull only if it says there is news
+    bool usePoll = false;  // some pull steps ask poll() first, and pull only if it says there is news
     uint64_t nPoll = 0, nPollNew = 0;
     const DriveCrypto *cr() const { return crypto ? crypto->crypto() : nullptr; }
     std::vector<std::unique_ptr<Dev>> devs;
@@ -379,7 +379,7 @@ struct Sim {
              nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0;
     size_t maxCopies = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
-    uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0;
+    uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
     std::set<std::string> flippedPacks;  // packs whose index has a changed bit (never put back)
     std::set<std::string> usedNames;     // every name a file or folder of the seed has had
     std::set<std::string> plantKeys;     // the sim's unsealed batches
@@ -394,7 +394,7 @@ struct Sim {
     std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
     bool faultOn(const char *name) const { return opt.off.count(name) == 0; }
     bool anyFaultOn() const {
-        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip"})
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot"})
             if (faultOn(n)) return true;
         return false;
     }
@@ -486,7 +486,7 @@ struct Sim {
             z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
             z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
             z ^= z >> 31;
-            usePoll = opt.seed % 2 == 0;
+            usePoll = true;
             encrypted = opt.crypt == Options::Crypt::Encrypted || (opt.crypt == Options::Crypt::Auto && (z & 1));
             if (encrypted) {
                 DriveKey k;
@@ -939,10 +939,12 @@ struct Sim {
                     auto p = d.dev->poll(find);
                     ++nPoll;
                     if (!p.ok()) { pollFailed = true; g.status = p.status; }
-                    else if (!p.value.somethingNew) {
-                        pull = false;
-                        // A poll that says "nothing new" must be right: no computer it knows has a batch it has not read.
-                        // (A damaged batch, or a computer the poll did not look for, is not a miss.)
+                    else {
+                        if (!p.value.somethingNew) pull = false;
+                        else ++nPollNew;
+                        // A poll must have read every batch that is there for the computers it knows: afterward no one of
+                        // them has a batch past the last one it read. (A damaged batch, or a computer the poll did not
+                        // look for, is not a miss.)
                         if (p.value.damagedJournalKeys.empty()) {
                             JournalReader reader(truth, cr());
                             auto all = reader.devices();
@@ -950,10 +952,10 @@ struct Sim {
                                 uint64_t seq;
                                 if (other == d.dev->id() || !d.dev->knownSequence(other, seq)) continue;
                                 if (!reader.readAfter(other, seq, 1).value.empty())
-                                    fail("poll-missed", "", d.name + " was told there was nothing new, but " + toHex(other).substr(0, 8) + " has a batch after " + std::to_string(seq), 1u << d.idx);
+                                    fail("poll-missed", "", d.name + " polled, but " + toHex(other).substr(0, 8) + " has a batch after " + std::to_string(seq) + " that it did not read", 1u << d.idx);
                             }
                         }
-                    } else ++nPollNew;
+                    }
                 }
                 if (!pollFailed && pull) g = d.dev->pull();
             }
@@ -1016,6 +1018,33 @@ struct Sim {
         logDev(d, "a folder listing will break off before name " + std::to_string(d.listBreakK));
         net(d, "sp"[rnd(2)], Fault::None);
         d.listBreakArmed = false;
+    }
+    // The program stops (not a power cut: it is shut down), a file of its local cache is damaged or removed
+    // while it is not running, and it starts again on the same folders at its next step. It must read what
+    // it lost from the bucket and end up exactly where a computer with no damage would.
+    void cacheRotStep(Dev &d) {
+        std::vector<fs::path> files;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(d.state / "cache", ec), end; !ec && it != end; it.increment(ec))
+            if (it->is_regular_file()) files.push_back(it->path());
+        if (files.empty()) return;
+        std::sort(files.begin(), files.end());
+        d.dev.reset();
+        const int how = int(rnd(5));
+        for (size_t n = chance(25) ? files.size() : 1, i = 0; i < n; ++i) {
+            const fs::path f = n == 1 ? pick(files) : files[i];
+            Bytes b = readFile(f);
+            if (how == 0 || b.empty()) fs::remove(f, ec);
+            else if (how == 1) fs::resize_file(f, b.size() / 2, ec);
+            else if (how == 2) fs::resize_file(f, 0, ec);
+            else {
+                for (int k = 0, flips = 1 + int(rnd(3)); k < flips; ++k) b[size_t(rnd(b.size()))] ^= uint8_t(1 + rnd(255));
+                std::ofstream o(f, std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+            }
+        }
+        ++nCacheRot;
+        logDev(d, "stops, and " + std::string(files.size() == 1 ? "its one" : "some of its") + " local cache file(s) are damaged or removed");
     }
     // A file changes in place, keeping its size and its modification time.
     void quietEditStep(Dev &d) {
@@ -1391,12 +1420,12 @@ struct Sim {
         Dev &d = *up[size_t(rnd(up.size()))];
         if (anyFaultOn()) {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, and on an encrypted drive 3, 3, and 6.
-            static const char *const names[8] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip"};
-            static const uint64_t weight[8] = {8, 8, 12, 4, 2, 3, 3, 6};
-            uint64_t w[8];
-            for (int k = 0; k < 8; ++k) w[k] = faultOn(names[k]) && (k < 5 || encrypted) ? weight[k] : 0;
+            static const char *const names[9] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot"};
+            static const uint64_t weight[9] = {8, 8, 12, 4, 2, 3, 3, 6, 10};
+            uint64_t w[9];
+            for (int k = 0; k < 9; ++k) w[k] = faultOn(names[k]) && (k < 5 || k == 8 || encrypted) ? weight[k] : 0;
             uint64_t f = rnd(1000);
-            for (int k = 0; k < 8; ++k) {
+            for (int k = 0; k < 9; ++k) {
                 if (f < w[k]) {
                     if (k == 0) unknownStep(d);
                     else if (k == 1) listingStep(d);
@@ -1405,7 +1434,8 @@ struct Sim {
                     else if (k == 4) junkStep();
                     else if (k == 5) movedStep();
                     else if (k == 6) plainPlantStep();
-                    else flipStep();
+                    else if (k == 7) flipStep();
+                    else cacheRotStep(d);
                     return;
                 }
                 f -= w[k];
@@ -1777,7 +1807,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);

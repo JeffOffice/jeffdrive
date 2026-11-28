@@ -141,9 +141,9 @@ TEST(journal_bad_paths_refused_on_write_and_read) {
     std::string key = journalKey(b.device, b.sequence);
     CHECK(decodeBatch(enc, key).ok());
     Bytes evil = enc;
-    evil[evil.size() - 2] = '/';  // "a/c" is still fine
+    evil[evil.size() - 4 - 2] = '/';  // "a/c" is still fine
     CHECK(decodeBatch(evil, key).ok());
-    evil[evil.size() - 1] = '/';  // "a//" has an empty part
+    evil[evil.size() - 4 - 1] = '/';  // "a//" has an empty part
     CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
     evil = enc;
     evil[evil.size() - 1] = 0x01;
@@ -246,7 +246,10 @@ TEST(journal_bad_batches_refused_on_write) {
     b.changes[2].base = b.changes[0].base;  // a folder has no base
     CHECK(!encodeBatch(b).ok());
     b = sample();
-    b.version = 2;
+    b.version = kJournalVersion + 1;
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.packs.assign(kMaxAnnouncedPacks + 1, Fingerprint{});
     CHECK(!encodeBatch(b).ok());
 }
 
@@ -261,7 +264,7 @@ TEST(journal_writer_refuses_to_overwrite) {
     // a second writer for the same device that thinks it is at sequence 1
     JournalWriter again(s, dev(1), "A");
     auto bad = again.append({put("b", 2)}, 1000);
-    CHECK_EQ(bad.status.code, Status::BadArgument);
+    CHECK_EQ(bad.status.code, Status::Exists);
     CHECK_EQ(s.objects.size(), size_t(1));
     // resume() finds the end of its own journal and the clock
     CHECK(again.resume().ok());
@@ -353,7 +356,10 @@ TEST(journal_damage_is_refused_cleanly) {
     m[0] ^= 1;
     CHECK_EQ(decodeBatch(m, key).status.code, Status::Corrupt);
     Bytes v = ok;
-    v[8] = 2;  // unknown version
+    v[8] = uint8_t(kJournalVersion + 1);  // unknown version
+    Bytes old = ok;
+    old[8] = 1;  // the form before batches named packs: not read
+    CHECK_EQ(decodeBatch(old, key).status.code, Status::Corrupt);
     CHECK_EQ(decodeBatch(v, key).status.code, Status::Corrupt);
     // the header must match its own key: another device, another sequence
     CHECK_EQ(decodeBatch(ok, journalKey(dev(9), b.sequence)).status.code, Status::Corrupt);
@@ -389,7 +395,7 @@ TEST(journal_lying_counts_do_not_allocate) {
     one.changes = {put("p", 1)};
     Bytes o = encodeBatch(one).value;
     const size_t c0 = 8 + 4 + 16 + 8 + 8 + 8 + 4 + 1 + 4;  // the first change starts here
-    for (size_t at : {c0 + 1, o.size() - 2 * 36 - 4}) {     // path length, piece count
+    for (size_t at : {c0 + 1, o.size() - 4 - 2 * 36 - 4}) {     // path length, piece count
         Bytes x = o;
         for (int i = 0; i < 4; ++i) x[at + size_t(i)] = 0xFF;
         gBiggestAlloc = 0;
@@ -465,4 +471,30 @@ TEST(journal_an_oversize_object_at_the_next_key_is_damaged_and_barely_fetched) {
     CHECK_EQ(damaged, key);
     CHECK(got.value.empty());
     CHECK(cs.bytesGot <= kMaxBatchObjectBytes + 1);
+}
+
+TEST(journal_batch_names_its_packs_and_the_count_is_checked) {
+    Batch b = sample();
+    for (uint8_t i = 1; i <= 3; ++i) {
+        Fingerprint f{};
+        f.fill(i);
+        b.packs.push_back(f);
+    }
+    auto enc = encodeBatch(b);
+    CHECK(enc.ok());
+    const std::string key = journalKey(b.device, b.sequence);
+    auto dec = decodeBatch(enc.value, key);
+    CHECK(dec.ok());
+    CHECK(dec.value.packs == b.packs);
+    // a count that the bytes cannot hold, and one over the limit, are refused without allocating from them
+    Bytes lie = enc.value;
+    const size_t at = lie.size() - 3 * 32 - 4;
+    for (uint32_t n : {uint32_t(4), uint32_t(kMaxAnnouncedPacks + 1), uint32_t(0xFFFFFFFFu)})
+        for (int i = 0; i < 4; ++i) {
+            lie[at + size_t(i)] = uint8_t(n >> (8 * i));
+            if (i == 3) CHECK_EQ(decodeBatch(lie, key).status.code, Status::Corrupt);
+        }
+    // the biggest allowed list is written and read
+    b.packs.assign(kMaxAnnouncedPacks, Fingerprint{});
+    CHECK(encodeBatch(b).ok());
 }

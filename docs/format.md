@@ -72,6 +72,8 @@ A pack is one object that holds many pieces, so that a hundred thousand small fi
 
 **Reading many pieces.** A reader that wants many pieces groups them by pack. When the pieces wanted from one pack add up to more than a third of the pack's size, it may read the whole pack in one request and cut the pieces from it; otherwise it reads byte ranges, and may merge ranges that touch or lie within 64 KB of each other into one request. This is only a choice of requests: each piece is checked against its fingerprint as below.
 
+**Finding packs.** A reader learns the names of packs from the batches it reads (see "Announcing packs" under Journals), and lists `packs/` only as the last step there. It never needs to list `packs/` to start up.
+
 **Reading.** To find a piece, a reader needs the pack's index, and gets it with two byte-range requests, without downloading the pack: first the last 32 bytes (a request for the last 32 bytes also tells the object's total size), then the index. A reader must check everything it reads before using it, since a pack comes from a bucket and may be damaged:
 
 - The object is at least 32 bytes, the magic matches, the version is one it knows, the reserved field is 0, and the entry size is the one the version defines.
@@ -117,7 +119,7 @@ All integers are little-endian and unsigned unless said to be signed. A string i
 | Field | Size | Notes |
 |---|---|---|
 | magic | 8 | the bytes `4A 44 4A 52 4E 4C 1A 0A` ("JDJRNL", then 1A and a newline) |
-| format version | 4 | 1 |
+| format version | 4 | 2 |
 | device id | 16 | must equal the id in the key |
 | sequence | 8 | at least 1 and at most 2^62; must equal the number in the key |
 | clock | 8 | at least 1 and at most 2^62 |
@@ -125,6 +127,8 @@ All integers are little-endian and unsigned unless said to be signed. A string i
 | device display name | string | 1 to 256 bytes, UTF-8, no control characters |
 | change count | 4 | at most 100,000 (a writer writes at most 10,000 and splits longer lists across batches) |
 | the changes | | one after another |
+| pack count | 4 | at most 1,024 |
+| pack names | 32 each | the packs this batch announces (below) |
 
 A change starts with a 1-byte kind and the path as a string, then:
 
@@ -134,7 +138,20 @@ A change starts with a 1-byte kind and the path as a string, then:
 
 The **base** names the version of a path that the writing device had in its state when it made the change: 16 bytes device id, 8 bytes sequence, 4 bytes index. "No base" is 28 zero bytes (sequence 0 with everything else 0; any other form with sequence 0 is refused). The id of a version is (device id, sequence, index), where the index is the change's position in its batch, counting from 0. A rename is a delete plus a put.
 
-**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A batch object is at most 128 MiB (see "Sealed journals"). A damaged batch is not used; the batches before it still are. A reader stops reading that one device's journal at the damaged batch, exactly as at a gap: the device's later batches wait, the damaged key is reported to the user, and every other device's journal is read as usual. A device whose own batch is damaged never writes that sequence number again; its next batch goes after the highest key it finds.
+**Announcing packs.** A batch ends with the names of the packs its writer finished uploading since the batch before it (or since it began, for its first batch): the 32 bytes that follow `packs/` in each pack's key, that is, the SHA-256 of the pack. A writer writes the name of a pack down before it writes any batch that could name a piece in it, keeps the names of packs not announced yet, and puts them in its next batch, at most 1,024 in one (more wait for the batch after). A writer announces a name once, but a reader must accept a name more than once, and a name of a pack that is not there. A reader that learns of a batch learns of its packs: it reads a pack's trailer and index (the two requests of "Reading" under Packs) when it needs a piece that is in none of the packs it has read, and not otherwise. The names are a hint from a holder of the drive key and grant nothing: a piece is used only if its bytes match its fingerprint, wherever the reader found the pack. A pack that is announced and missing or damaged is handled as a damaged pack is (see Packs). A reader that needs a piece that is in no pack it has read or been told of (the batch that announced the pack is damaged, or its writer stopped before it wrote the batch) may list `packs/` and read the index of each pack it does not know, as a last step; a reader that checks the whole drive does that list too.
+
+**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last pack name, and one whose pack count is over 1,024 or more than the bytes that remain can hold. A version other than 2 is not read. A batch object is at most 128 MiB (see "Sealed journals"). A damaged batch is not used; the batches before it still are. A reader stops reading that one device's journal at the damaged batch, exactly as at a gap: the device's later batches wait, the damaged key is reported to the user, and every other device's journal is read as usual. A device whose own batch is damaged never writes that sequence number again; its next batch goes after the highest key it finds.
+
+### What a computer keeps locally
+
+Not part of the bucket format, so another program may keep other files, but this is what the engine keeps in its state folder to start without reading the drive's history again. All of it can be thrown away: whatever is missing or fails its check is read from the bucket, and nothing is ever used in part.
+
+- `cache/j-<device id>-<first>-<last>`: the batches of one computer from sequence *first* to *last*, each in its plain form (as under "The batch", after any opening of a sealed blob), one after another, with a SHA-256 of the whole file at its end. Files of one computer follow on from each other from sequence 1; more than 16 of them are joined into one. A file that fails its check, or does not follow on, is removed with the later ones of that computer, and those batches are read again.
+- `cache/meta`: the computers it knows, and whether a refused request for a missing key has meant "not there" in this bucket, with a SHA-256 at its end.
+- `cache/packs`: every pack read so far with each piece's fingerprint, offset, and length, and the packs found damaged or missing, with a SHA-256 at its end. Lost, it is rebuilt as packs are needed.
+- `unannounced`: the packs this computer has uploaded and no batch of its own has announced yet. It is written when a pack is uploaded, before any batch can name it, and a pack leaves it when a batch that names it has been written.
+
+At a start the computer folds its cache, then asks for each known computer's next batch (one request each, answered "not there" when nothing is new) and lists the journal folders once for computers it has not heard of. Before it first writes after a start it reads its own newest cached batch again from the bucket: if that batch is missing or different, the cache and the snapshot are set aside and its own journal is read in full. So is the case when a batch of its own already stands where its next one would go. A check of the whole drive reads every journal again.
 
 ## Encryption
 

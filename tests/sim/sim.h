@@ -51,6 +51,9 @@ struct Options {
     //              computer runs verify() first. A rotted piece that no computer still holds
     //              is allowed to stay lost (see checkRot in sim.cpp)
     //   junk       an object in a journal folder that belongs to no computer
+    //   cache-rot  a computer is stopped and a file of its local journal cache or pack index is
+    //              damaged or removed; it starts again at its next step and must read what it lost
+    //              from the bucket
     // Encrypted drives only:
     //   moved      a sealed batch of a computer is copied into the journal folder of another
     //              computer; no computer may apply it

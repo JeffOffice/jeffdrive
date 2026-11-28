@@ -1071,6 +1071,8 @@ TEST(sync_a_pack_that_lies_about_a_piece_is_repaired_by_verify) {
     sealPack(pack, {e});
     w.mem.put(std::string(kPackPrefix) + std::string(64, '0'), pack);  // the name is not checked
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    // A has listed the packs (verify does), so it knows the lying one and does not store the piece again.
+    CHECK(a.dev->verify().ok());
     writeFile(a.root / "doc.txt", Bytes(content.begin(), content.end()));
     CHECK(a.dev->publish().ok());
     const size_t journals = journalObjects(w.mem);
@@ -1186,6 +1188,8 @@ TEST(sync_a_damaged_batch_in_its_own_journal_moves_the_device_to_a_new_id) {
     CHECK(a.dev->publish().ok());  // still under the old id: this run has not looked back
     const size_t oldObjects = objectsOf(w.mem, oldId);
     a.restart();
+    // A restart trusts its cache of batches it has read and checked; the check of the drive reads them all again.
+    CHECK(a.dev->verify().ok());
     writeFile(a.root / "f5", randomBytes(5, 400));
     CHECK(a.sync().ok());
     CHECK(a.dev->id() != oldId);

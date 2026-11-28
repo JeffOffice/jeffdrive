@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -67,6 +68,27 @@ public:
     // Forgets every location (not the bad list).
     void clear();
 
+    // True if the index has read this pack, or found it unreadable.
+    bool hasPack(const std::string &packKey) const { return packIds_.count(packKey) != 0 || unreadable_.count(packKey) != 0; }
+    // True if some pack is known to hold the piece, bad location or not.
+    bool knows(const Fingerprint &f) const { return pieces_.count(f) != 0; }
+    // Reads one pack's trailer and index (two requests) and adds its pieces. A pack that is missing, damaged, or
+    // empty is noted as unreadable (and not asked for again until rebuild()), and that is not an error here; any
+    // other failure is returned and the pack stays unread. `unknownKey` is set when a sealed pack needs a key
+    // number the drive lacks.
+    Status addPack(ObjectStore &store, const std::string &packKey, const DriveCrypto *crypto = nullptr, bool *damaged = nullptr);
+    // Called with a pack's key right after this program has put it.
+    std::function<void(const std::string &packKey)> onPackWritten;
+    void packWritten(const std::string &packKey) const { if (onPackWritten) onPackWritten(packKey); }
+    // The known packs with every piece they hold, and the unreadable ones, as bytes for a local file, ending in a
+    // checksum of everything before it. load() takes only bytes whose checksum and every count check out;
+    // otherwise it leaves the index empty and returns false.
+    Bytes save() const;
+    bool load(const Bytes &bytes);
+    // The set of known packs changed since the last saved() (or load()).
+    bool changed() const { return changed_; }
+    void saved() { changed_ = false; }
+
     // Forgets everything, then lists packs/ and reads each pack's trailer and
     // index by byte range. A pack that cannot be read as a pack is skipped
     // (its key goes into `damaged` when given): one bad object must not make
@@ -110,6 +132,7 @@ private:
     };
     std::vector<PackFacts> packFacts_;  // by position in packKeys_
     std::set<std::string> unreadable_;  // packs addNewPacks() read and found damaged (or empty)
+    bool changed_ = false;
 };
 
 }  // namespace jd
