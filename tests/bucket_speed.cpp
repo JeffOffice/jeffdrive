@@ -1,0 +1,281 @@
+#include "bucket_speed.h"
+#include <sys/resource.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <utility>
+#include <vector>
+#include "device.h"
+#include "ratelimit.h"
+#include "s3store.h"
+
+using namespace jd;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+namespace jdspeed {
+namespace {
+
+double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+std::string loadAvg() {
+    std::ifstream in("/proc/loadavg");
+    std::string a, b, c;
+    in >> a >> b >> c;
+    return a + " " + b + " " + c;
+}
+
+double cpuSeconds() {
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    return double(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) + double(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
+}
+
+// The process's peak resident memory since the last reset, in MB. The reset (writing 5 to clear_refs) makes
+// each phase's peak its own; where that is not allowed the number is the peak of the whole run so far.
+void resetPeak() {
+    std::ofstream o("/proc/self/clear_refs");
+    if (o) o << "5";
+}
+double peakMb() {
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    while (std::getline(in, line))
+        if (line.compare(0, 6, "VmHWM:") == 0) return double(std::stoll(line.substr(6))) / 1024.0;
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    return double(ru.ru_maxrss) / 1024.0;
+}
+
+void fill(Bytes &b, std::mt19937_64 &g) {
+    size_t i = 0;
+    for (; i + 8 <= b.size(); i += 8) {
+        const uint64_t v = g();
+        for (int k = 0; k < 8; ++k) b[i + size_t(k)] = uint8_t(v >> (8 * k));
+    }
+    for (; i < b.size(); ++i) b[i] = uint8_t(g());
+}
+
+std::unique_ptr<S3Store> open(const Target &t, const std::string &prefix, std::shared_ptr<TransferLimits> limits = nullptr) {
+    S3Settings s;
+    s.endpoint = t.endpoint;
+    s.region = t.region;
+    s.bucket = t.bucket;
+    s.keyPrefix = prefix;
+    s.pathStyle = t.pathStyle;
+    s.allowInsecure = t.insecure;
+    s.accessKeyId = SecretText(t.access);
+    s.secretKey = SecretText(t.secret);
+    S3Options o;
+    o.maxGetBytes = uint64_t(4) << 30;
+    auto r = S3Store::open(std::move(s), makeCurlClient(std::move(limits)), std::move(o));
+    if (!r.ok()) { std::printf("cannot open the store: %s\n", r.status.message.c_str()); std::exit(2); }
+    return std::move(r.value);
+}
+
+void clearArea(S3Store &s) {
+    for (;;) {
+        auto l = s.list("", "", 1000);
+        if (!l.ok() || l.value.empty()) break;
+        for (const auto &k : l.value) s.remove(k);
+    }
+}
+
+// The device's number of workers, where the engine has the option.
+template <class O> auto setTransfers(O &o, int n, int) -> decltype((void)o.transfers, void()) { if (n > 0) o.transfers = n; }
+template <class O> void setTransfers(O &, int, long) {}
+
+struct Tree {
+    uint64_t bytes = 0;
+    int files = 0;
+};
+
+// 2,000 small files (1 KB to about 100 KB) and four large ones that fill the rest.
+Tree makeTree(const fs::path &root, uint64_t totalBytes) {
+    std::mt19937_64 g(20260607);
+    Tree tree;
+    fs::create_directories(root);
+    auto put = [&](const fs::path &p, size_t size) {
+        Bytes b(size);
+        fill(b, g);
+        fs::create_directories(p.parent_path());
+        std::ofstream o(p, std::ios::binary);
+        o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+        tree.bytes += size;
+        ++tree.files;
+    };
+    for (int i = 0; i < 2000; ++i) put(root / ("small" + std::to_string(i % 40)) / ("f" + std::to_string(i)), 1024 + size_t(g() % 100000));
+    const uint64_t left = totalBytes > tree.bytes ? totalBytes - tree.bytes : 0;
+    for (int i = 0; i < 4; ++i) put(root / "large" / ("big" + std::to_string(i)), size_t(left / 4));
+    return tree;
+}
+
+bool sameTree(const fs::path &a, const fs::path &b) {
+    std::map<std::string, uint64_t> x, y;
+    for (auto it = fs::recursive_directory_iterator(a); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file()) x[fs::relative(it->path(), a).generic_string()] = it->file_size();
+    for (auto it = fs::recursive_directory_iterator(b); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file()) y[fs::relative(it->path(), b).generic_string()] = it->file_size();
+    if (x != y) return false;
+    Bytes bufA(1 << 20), bufB(1 << 20);
+    for (const auto &kv : x) {
+        std::ifstream fa(a / kv.first, std::ios::binary), fb(b / kv.first, std::ios::binary);
+        while (fa && fb) {
+            fa.read(reinterpret_cast<char *>(bufA.data()), std::streamsize(bufA.size()));
+            fb.read(reinterpret_cast<char *>(bufB.data()), std::streamsize(bufB.size()));
+            if (fa.gcount() != fb.gcount() || !std::equal(bufA.begin(), bufA.begin() + fa.gcount(), bufB.begin())) return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb) {
+    const std::string prefix = "speed-" + std::to_string(std::random_device{}() % 1000000) + "/";
+    const fs::path base = fs::path(t.tmp) / "speed";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base);
+    auto store = open(t, prefix);
+    int bad = 0;
+    std::printf("speed: workers %d, data %d MB, raw object %d MB, load at start %s\n", workers, totalMb, rawMb, loadAvg().c_str());
+
+    // The line: one plain put and get through S3Store.
+    double rawPut = 0, rawGet = 0;
+    if (rawMb > 0) {
+        Bytes big(size_t(rawMb) << 20);
+        std::mt19937_64 g(7);
+        fill(big, g);
+        resetPeak();
+        double cpu0 = cpuSeconds();
+        auto t0 = Clock::now();
+        Status st = store->put("raw", big);
+        double secs = since(t0);
+        if (!st.ok()) { std::printf("  raw put failed: %s\n", st.message.c_str()); return 1; }
+        rawPut = rawMb / secs;
+        std::printf("  raw put   %7.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", rawPut, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        big = Bytes();
+        resetPeak();
+        cpu0 = cpuSeconds();
+        t0 = Clock::now();
+        auto got = store->get("raw");
+        secs = since(t0);
+        if (!got.ok()) { std::printf("  raw get failed: %s\n", got.status.message.c_str()); return 1; }
+        rawGet = rawMb / secs;
+        std::printf("  raw get   %7.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", rawGet, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        got.value = Bytes();
+        store->remove("raw");
+    }
+
+    const Tree tree = makeTree(base / "a", uint64_t(totalMb) << 20);
+    std::printf("  made %d files, %.0f MB\n", tree.files, double(tree.bytes) / 1048576.0);
+
+    // What cutting and fingerprinting alone cost, on one thread: the share of the publish that stays on one.
+    {
+        const double cpu0 = cpuSeconds();
+        auto t0 = Clock::now();
+        for (auto it = fs::recursive_directory_iterator(base / "a"); it != fs::recursive_directory_iterator(); ++it)
+            if (it->is_regular_file()) cutRecipe(it->path());
+        std::printf("  cut and fingerprint alone: %.1f s wall, %.1f s cpu, %.0f MB/s\n", since(t0), cpuSeconds() - cpu0, double(tree.bytes) / 1048576.0 / since(t0));
+    }
+
+    Device::Options o;
+    setTransfers(o, workers, 0);
+    resetPeak();
+    double cpu0 = cpuSeconds();
+    auto t0 = Clock::now();
+    {
+        Device a(*store, base / "a", base / "sa", o);
+        auto r = a.publish();
+        const double secs = since(t0);
+        if (!r.ok()) { std::printf("  publish failed: %s\n", r.status.message.c_str()); return 1; }
+        const double mbs = double(tree.bytes) / 1048576.0 / secs;
+        std::printf("  publish   %7.1f MB/s  (%.1f s, %.0f%% of the raw put, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
+                    rawPut > 0 ? 100.0 * mbs / rawPut : 0.0, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+    }
+    fs::create_directories(base / "b");
+    resetPeak();
+    cpu0 = cpuSeconds();
+    t0 = Clock::now();
+    {
+        Device b(*store, base / "b", base / "sb", o);
+        auto r = b.pull();
+        const double secs = since(t0);
+        if (!r.ok()) { std::printf("  pull failed: %s\n", r.status.message.c_str()); return 1; }
+        const double mbs = double(tree.bytes) / 1048576.0 / secs;
+        std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the raw get, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
+                    rawGet > 0 ? 100.0 * mbs / rawGet : 0.0, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        if (r.value.fetched != uint64_t(tree.files)) { std::printf("  FAIL: fetched %llu of %d files\n", (unsigned long long)r.value.fetched, tree.files); ++bad; }
+    }
+    if (!sameTree(base / "a", base / "b")) { std::printf("  FAIL: the pulled folder differs\n"); ++bad; }
+    clearArea(*store);
+    fs::remove_all(base, ec);
+    std::printf("speed: %s\n", bad ? "FAILED" : "done");
+    return bad ? 1 : 0;
+}
+
+namespace {
+
+// Four threads move 1 MB objects for `seconds` through one limited client; the rate is what the whole
+// device got, from the first request to the last answer.
+double measure(S3Store &s, bool up, int seconds, std::atomic<int> &next, int keyCount, double &elapsed) {
+    std::atomic<uint64_t> bytes{0};
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::seconds(seconds);
+    std::vector<std::thread> threads;
+    for (int w = 0; w < 4; ++w)
+        threads.emplace_back([&, w] {
+            Bytes data(1 << 20, uint8_t(w + 1));
+            while (Clock::now() < deadline) {
+                const int k = next++ % keyCount;
+                if (up) {
+                    if (s.put("lim/" + std::to_string(k), data).ok()) bytes += data.size();
+                } else {
+                    auto g = s.get("lim/" + std::to_string(k));
+                    if (g.ok()) bytes += g.value.size();
+                }
+            }
+        });
+    for (auto &th : threads) th.join();
+    elapsed = since(start);
+    return double(bytes.load()) / elapsed;
+}
+
+}  // namespace
+
+int runLimitCheck(const Target &t, unsigned long long rate, int seconds) {
+    const std::string prefix = "limit-" + std::to_string(std::random_device{}() % 1000000) + "/";
+    auto limits = std::make_shared<TransferLimits>();
+    auto store = open(t, prefix, limits);
+    const int keyCount = 64;
+    // Put the objects the download reads, without a limit.
+    {
+        auto free = open(t, prefix);
+        Bytes data(1 << 20, 9);
+        for (int k = 0; k < keyCount; ++k) free->put("lim/" + std::to_string(k), data);
+    }
+    limits->upload.setRate(rate);
+    limits->download.setRate(rate);
+    std::atomic<int> next{0};
+    int bad = 0;
+    for (bool up : {true, false}) {
+        double elapsed = 0;
+        const double got = measure(*store, up, seconds, next, keyCount, elapsed);
+        const double pct = 100.0 * got / double(rate);
+        std::printf("limit: %s %.2f MB/s of %.2f MB/s asked (%.1f%%) over %.1f s, load %s\n", up ? "upload  " : "download", got / 1048576.0,
+                    double(rate) / 1048576.0, pct, elapsed, loadAvg().c_str());
+        if (pct < 90 || pct > 110) ++bad;
+    }
+    clearArea(*store);
+    std::printf("limit: %s\n", bad ? "FAILED" : "within 10%");
+    return bad ? 1 : 0;
+}
+
+}  // namespace jdspeed

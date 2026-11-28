@@ -23,6 +23,7 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include "bucket_speed.h"
 #include "device.h"
 #include "drivekey.h"
 #include "memstore.h"
@@ -463,7 +464,24 @@ void polling(const Config &c) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 1024]   what the engine moves, against the line
+    // drivebucket --limit-check [--rate 2097152] [--seconds 20]       a speed limit, held both ways
+    bool speed = false, limit = false;
+    int workers = 0, mb = 2048, rawMb = 1024, seconds = 20;
+    unsigned long long rate = 2097152;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&](long long dflt) { return i + 1 < argc ? std::atoll(argv[++i]) : dflt; };
+        if (a == "--speed") speed = true;
+        else if (a == "--limit-check") limit = true;
+        else if (a == "--workers") workers = int(next(0));
+        else if (a == "--mb") mb = int(next(2048));
+        else if (a == "--raw-mb") rawMb = int(next(1024));
+        else if (a == "--rate") rate = (unsigned long long)next(2097152);
+        else if (a == "--seconds") seconds = int(next(20));
+        else { std::printf("drivebucket: unknown option %s\n", a.c_str()); return 2; }
+    }
     Config c;
     c.endpoint = env("JD_S3_ENDPOINT");
     c.region = env("JD_S3_REGION", "us-east-1");
@@ -476,6 +494,13 @@ int main() {
     if (c.endpoint.empty() || c.bucket.empty() || c.access.empty() || c.secret.empty()) {
         std::printf("drivebucket: set JD_S3_ENDPOINT, JD_S3_BUCKET, JD_S3_ACCESS_KEY, and JD_S3_SECRET_KEY\n");
         return 2;
+    }
+    if (speed || limit) {
+        jdspeed::Target t;
+        t.endpoint = c.endpoint; t.region = c.region; t.bucket = c.bucket; t.access = c.access; t.secret = c.secret;
+        t.tmp = c.tmp; t.pathStyle = c.pathStyle; t.insecure = c.insecure;
+        fs::create_directories(c.tmp);
+        return speed ? jdspeed::runSpeed(t, workers, mb, rawMb) : jdspeed::runLimitCheck(t, rate, seconds);
     }
     uint8_t rnd[6];
     randombytes_buf(rnd, sizeof rnd);

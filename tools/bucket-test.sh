@@ -3,7 +3,9 @@
 # bucket, runs the conformance program (drivebucket) against it, and removes
 # the container and its data at the end, even when something fails.
 #
-# Usage: tools/bucket-test.sh <garage|minio>
+# Usage: tools/bucket-test.sh <garage|minio> [drivebucket options]
+#   Options go to drivebucket (--speed, --limit-check: see tests/drivebucket.cpp); with --speed the
+#   server's in-memory disk is 12 GB instead of 3, and the data and the server stay in memory.
 #   garage  dxflrs/garage (the Garage project's own image), container jd-test-garage
 #   minio   container jd-test-minio from the image named in JD_MINIO_IMAGE. MinIO's
 #           community edition no longer publishes images (docs/services.md says why), so there
@@ -14,6 +16,9 @@
 # every check passed.
 root=$(cd "$(dirname "$0")/.." && pwd)
 svc=$1
+shift
+disk=3g
+for a in "$@"; do [ "$a" = --speed ] && disk=12g; done
 case "$svc" in
     garage) name=jd-test-garage; port=29190 ;;
     minio)  name=jd-test-minio;  port=29191 ;;
@@ -64,7 +69,7 @@ api_bind_addr = "[::]:3900"
 api_bind_addr = "127.0.0.1:3903"
 TOML
     export GARAGE_RPC_SECRET=$(hex 32) GARAGE_ADMIN_TOKEN=$(hex 24) GARAGE_METRICS_TOKEN=$(hex 24)
-    docker run -d --name "$name" -p 127.0.0.1:$port:3900 --tmpfs /var/lib/garage:rw,size=3g \
+    docker run -d --name "$name" -p 127.0.0.1:$port:3900 --tmpfs /var/lib/garage:rw,size=$disk \
         -v "$work/garage.toml:/etc/garage.toml:ro" \
         -e GARAGE_RPC_SECRET -e GARAGE_ADMIN_TOKEN -e GARAGE_METRICS_TOKEN "$image" >/dev/null || { echo "bucket-test: cannot start $image"; exit 1; }
     unset GARAGE_RPC_SECRET GARAGE_ADMIN_TOKEN GARAGE_METRICS_TOKEN
@@ -93,7 +98,7 @@ minio)
     fi
     access=$(hex 8); secret=$(hex 16)
     export MINIO_ROOT_USER=$access MINIO_ROOT_PASSWORD=$secret
-    docker run -d --name "$name" -p 127.0.0.1:$port:9000 --tmpfs /data:rw,size=3g \
+    docker run -d --name "$name" -p 127.0.0.1:$port:9000 --tmpfs /data:rw,size=$disk \
         -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$image" server /data >/dev/null || { echo "bucket-test: cannot start $image"; exit 1; }
     unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD
     ;;
@@ -117,7 +122,7 @@ if [ "$svc" = minio ]; then
     rm -f "$work/curlrc"
 fi
 start=$(date +%s)
-$cap timeout -k 10 1500 "$bin/drivebucket"
+$cap timeout -k 10 1500 "$bin/drivebucket" "$@"
 code=$?
 echo "bucket-test: $svc exit $code in $(( $(date +%s) - start )) s"
 exit $code
