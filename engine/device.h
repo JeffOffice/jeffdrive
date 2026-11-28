@@ -11,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 #include "filestore.h"
 #include "drivestate.h"
 #include "journal.h"
@@ -36,6 +37,8 @@ struct PublishSummary {
     uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back
     uint64_t bytesUploaded = 0;
     uint64_t storeRequests = 0;  // every request made to the store
+    // Journal objects that are damaged: that device's later batches wait.
+    std::vector<std::string> damagedJournalKeys;
 };
 
 // What pull() did.
@@ -49,6 +52,7 @@ struct PullSummary {
     uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
+    std::vector<std::string> damagedJournalKeys;  // as for publish()
 };
 
 struct SyncSummary {
@@ -143,6 +147,7 @@ private:
     // batches. (A saved state is a later step, for very large drives.)
     Status refresh();
     const State &currentState();
+    std::vector<std::string> damagedKeys() const;
 
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;
@@ -157,6 +162,7 @@ private:
     std::unique_ptr<JournalWriter> writer_;
     std::unique_ptr<DriveState> drive_;
     std::map<DeviceId, uint64_t> readSeq_;  // the last batch read of each device
+    std::map<DeviceId, std::string> damaged_;  // each device's damaged journal object, if the last read met one
     State state_cache_;
     bool stateStale_ = true;
     uint64_t tmpCounter_ = 0;

@@ -132,7 +132,7 @@ A change starts with a 1-byte kind and the path as a string, then:
 
 The **base** names the version of a path that the writing device had in its state when it made the change: 16 bytes device id, 8 bytes sequence, 4 bytes index. "No base" is 28 zero bytes (sequence 0 with everything else 0; any other form with sequence 0 is refused). The id of a version is (device id, sequence, index), where the index is the change's position in its batch, counting from 0. A rename is a delete plus a put.
 
-**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A damaged batch is not used; the batches before it still are.
+**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A damaged batch is not used; the batches before it still are. A reader stops reading that one device's journal at the damaged batch, exactly as at a gap: the device's later batches wait, the damaged key is reported to the user, and every other device's journal is read as usual. A device whose own batch is damaged never writes that sequence number again; its next batch goes after the highest key it finds.
 
 ## Putting journals together
 

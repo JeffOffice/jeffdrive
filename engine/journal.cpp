@@ -335,12 +335,20 @@ Status JournalWriter::resume() {
     JournalReader reader(store_);
     uint64_t after = 0;
     for (;;) {
-        auto got = reader.readAfter(device_, after, 256);
+        std::string damaged;
+        auto got = reader.readAfter(device_, after, 256, &damaged);
         for (const Batch &b : got.value) {
             after = b.sequence;
             observe(b.lamport);
         }
-        if (!got.ok()) return got.status;
+        if (!got.ok()) {
+            if (damaged.empty()) return got.status;
+            // A damaged object is not written over: start after the last key there is.
+            auto top = reader.highestSequence(device_);
+            if (!top.ok()) return top.status;
+            after = std::max(after, top.value);
+            break;
+        }
         if (got.value.empty()) break;
     }
     next_ = after + 1;
@@ -394,7 +402,25 @@ Result<std::vector<DeviceId>> JournalReader::devices() {
     return r;
 }
 
-Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint64_t after, size_t maxBatches) {
+Result<uint64_t> JournalReader::highestSequence(const DeviceId &device) {
+    Result<uint64_t> r;
+    const std::string prefix = journalPrefix(device);
+    std::string cursor;
+    for (;;) {
+        auto l = store_.list(prefix, cursor, 500);
+        if (!l.ok()) { r.status = l.status; return r; }
+        if (l.value.empty()) return r;
+        for (const std::string &k : l.value) {
+            DeviceId d;
+            uint64_t seq;
+            if (parseJournalKey(k, d, seq) && d == device) r.value = std::max(r.value, seq);
+            cursor = k;
+        }
+    }
+}
+
+Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint64_t after, size_t maxBatches,
+                                                    std::string *damagedKey) {
     Result<std::vector<Batch>> r;
     uint64_t expect = after + 1;
     std::string cursor = after == 0 ? "" : journalKey(device, after);
@@ -412,7 +438,11 @@ Result<std::vector<Batch>> JournalReader::readAfter(const DeviceId &device, uint
             if (got.status.code == Status::NotFound) return r;
             if (!got.ok()) { r.status = got.status; return r; }
             auto b = decodeBatch(got.value, k);
-            if (!b.ok()) { r.status = b.status; return r; }
+            if (!b.ok()) {
+                r.status = b.status;
+                if (damagedKey) *damagedKey = k;
+                return r;
+            }
             r.value.push_back(std::move(b.value));
             ++expect;
             cursor = k;

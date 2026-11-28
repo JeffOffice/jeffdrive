@@ -305,17 +305,29 @@ Status Device::open() {
     loadSnapshot();
     dirty_ = false;
     // Batches this device wrote after the snapshot was saved.
+    damaged_.clear();
     JournalReader reader(*store_);
+    uint64_t nextSequence = 0;  // 0: right after the snapshot
     for (;;) {
-        auto got = reader.readAfter(id_, snap_.lastSequence, 256);
+        std::string damagedKey;
+        auto got = reader.readAfter(id_, snap_.lastSequence, 256, &damagedKey);
         for (const Batch &b : got.value) {
             fold(snap_, b);
             dirty_ = true;
         }
-        if (!got.ok()) return got.status;
+        if (!got.ok()) {
+            if (damagedKey.empty()) return got.status;
+            // Reported, and never written over: the next batch goes after the last key there is.
+            damaged_[id_] = damagedKey;
+            auto top = reader.highestSequence(id_);
+            if (!top.ok()) return top.status;
+            nextSequence = std::max(snap_.lastSequence, top.value) + 1;
+            break;
+        }
         if (got.value.empty()) break;
     }
-    writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport));
+    if (nextSequence == 0) nextSequence = snap_.lastSequence + 1;
+    writer_.reset(new JournalWriter(*store_, id_, name_, nextSequence, snap_.lamport));
     // Temporary files of a pull that was stopped.
     {
         std::vector<fs::path> leftovers;
@@ -340,18 +352,32 @@ Status Device::refresh() {
     for (const DeviceId &d : devs.value) {
         uint64_t &seq = readSeq_[d];
         for (;;) {
-            auto got = reader.readAfter(d, seq, 256);
+            std::string damagedKey;
+            auto got = reader.readAfter(d, seq, 256, &damagedKey);
             const size_t n = got.value.size();
             for (Batch &b : got.value) {
                 seq = std::max(seq, b.sequence);
                 writer_->observe(b.lamport);
                 if (drive_->addBatch(std::move(b))) stateStale_ = true;
             }
-            if (!got.ok()) return got.status;
+            if (!got.ok()) {
+                if (damagedKey.empty()) return got.status;  // the store failed
+                // One damaged object stops the reading of this device only: its
+                // later batches wait, as for a gap, and the others go on.
+                damaged_[d] = damagedKey;
+                break;
+            }
+            damaged_.erase(d);
             if (n < 256) break;
         }
     }
     return Status::good();
+}
+
+std::vector<std::string> Device::damagedKeys() const {
+    std::vector<std::string> keys;
+    for (const auto &kv : damaged_) keys.push_back(kv.second);
+    return keys;
 }
 
 const State &Device::currentState() {
@@ -371,6 +397,7 @@ Result<PublishSummary> Device::publish() {
     // journal: a request that failed may still have done its work.
     if (!st.ok()) opened_ = false;
     r.value.storeRequests = store_->requests - req0;
+    r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
     r.status = st;
     return r;
@@ -396,6 +423,7 @@ Result<PullSummary> Device::pull() {
     if (st.ok()) st = pullInner(r.value);
     if (!st.ok()) opened_ = false;
     r.value.storeRequests = store_->requests - req0;
+    r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;
     r.status = st;
     return r;

@@ -583,6 +583,75 @@ TEST(device_counts_skipped_names_by_reason) {
 }
 #endif
 
+TEST(device_one_damaged_journal_object_does_not_stop_the_others) {
+    Rig a("dev_damaged_a"), b("dev_damaged_b");
+    MemStore mem;
+    // a junk object under a device that sorts before every real one
+    const std::string junkKey = "journal/00000000000000000000000000000001/000000000001";
+    mem.put(junkKey, Bytes{'j', 'u', 'n', 'k'});
+    writeFile(a.root / "one.txt", randomBytes(1, 500));
+    Device da(mem, a.root, a.state), db(mem, b.root, b.state);
+    auto p = da.publish();
+    CHECK(p.ok());
+    if (!p.ok()) std::printf("  publish: %s\n", p.status.message.c_str());
+    CHECK_EQ(p.value.damagedJournalKeys.size(), size_t(1));
+    if (!p.value.damagedJournalKeys.empty()) CHECK_EQ(p.value.damagedJournalKeys[0], junkKey);
+    CHECK_EQ(p.value.putsJournaled, uint64_t(1));
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.fetched, uint64_t(1));
+    CHECK_EQ(g.value.damagedJournalKeys.size(), size_t(1));
+    CHECK(fs::exists(b.root / "one.txt"));
+    // a later round still works, and still says so
+    writeFile(a.root / "two.txt", randomBytes(2, 500));
+    auto s = da.sync();
+    CHECK(s.ok());
+    CHECK_EQ(s.value.pulled.damagedJournalKeys.size(), size_t(1));
+    CHECK(db.pull().ok());
+    CHECK(fs::exists(b.root / "two.txt"));
+}
+
+TEST(device_a_damaged_batch_in_the_middle_makes_the_later_ones_wait) {
+    Rig a("dev_damaged_mid_a"), b("dev_damaged_mid_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    for (int i = 1; i <= 3; ++i) {
+        writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i), 300));
+        CHECK(da.publish().ok());
+    }
+    const std::string key2 = journalKey(da.id(), 2);
+    mem.objects[key2] = Bytes{1, 2, 3, 4};
+    Device db(mem, b.root, b.state);
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.fetched, uint64_t(1));  // batch 1 only: 3 waits behind the damaged 2
+    CHECK(fs::exists(b.root / "f1") && !fs::exists(b.root / "f2") && !fs::exists(b.root / "f3"));
+    CHECK_EQ(g.value.damagedJournalKeys.size(), size_t(1));
+    if (!g.value.damagedJournalKeys.empty()) CHECK_EQ(g.value.damagedJournalKeys[0], key2);
+}
+
+TEST(device_its_own_damaged_batch_is_not_written_over) {
+    Rig a("dev_damaged_own");
+    MemStore mem;
+    DeviceId id;
+    {
+        Device da(mem, a.root, a.state);
+        writeFile(a.root / "f1", randomBytes(1, 300));
+        CHECK(da.publish().ok());
+        id = da.id();
+    }
+    mem.objects[journalKey(id, 2)] = Bytes{9, 9};
+    Device again(mem, a.root, a.state);
+    writeFile(a.root / "f2", randomBytes(2, 300));
+    auto p = again.publish();
+    CHECK(p.ok());
+    if (!p.ok()) std::printf("  publish: %s\n", p.status.message.c_str());
+    CHECK_EQ(p.value.damagedJournalKeys.size(), size_t(1));
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK(mem.objects.count(journalKey(id, 3)) == 1);  // written at 3: 2 is not reused
+    CHECK(mem.objects[journalKey(id, 2)] == (Bytes{9, 9}));
+}
+
 SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
     Rig rig("dev_speed");
     for (int i = 0; i < 20000; ++i) {

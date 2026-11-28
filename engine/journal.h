@@ -123,8 +123,14 @@ public:
     // The batches of `device` after sequence `after`, in order, up to
     // `maxBatches`. It stops at the first missing sequence: that batch has
     // not arrived yet, and the ones after it wait. If a batch is damaged the
-    // status says so and `value` holds the good batches before it.
-    Result<std::vector<Batch>> readAfter(const DeviceId &device, uint64_t after, size_t maxBatches = SIZE_MAX);
+    // status says so (Corrupt), `value` holds the good batches before it, and
+    // `damagedKey`, if given, gets the key of the damaged object; the batches
+    // after it wait, as for a gap.
+    Result<std::vector<Batch>> readAfter(const DeviceId &device, uint64_t after, size_t maxBatches = SIZE_MAX,
+                                         std::string *damagedKey = nullptr);
+    // The highest sequence among the device's journal keys, whatever the
+    // objects hold (0 if none): where a writer must start after a damaged one.
+    Result<uint64_t> highestSequence(const DeviceId &device);
 
 private:
     ObjectStore &store_;
