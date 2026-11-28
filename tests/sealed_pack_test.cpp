@@ -541,3 +541,125 @@ SLOW_TEST(sealed_speed_line_200_mb_plain_and_sealed) {
     }
     fs::remove_all(src);
 }
+
+namespace {
+
+void le(Bytes &b, uint64_t v, int n) { for (int i = 0; i < n; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+
+// The pack's own trailer bytes with another count or offset (same magic, same version).
+Bytes retrailer(const Bytes &pack, uint64_t indexOffset, uint32_t count) {
+    Bytes t(pack.end() - long(kPackTrailerSize), pack.end());
+    for (int i = 0; i < 8; ++i) t[size_t(i)] = uint8_t(indexOffset >> (8 * i));
+    for (int i = 0; i < 4; ++i) t[8 + size_t(i)] = uint8_t(count >> (8 * i));
+    return t;
+}
+
+}  // namespace
+
+TEST(sealed_the_index_is_bound_to_its_label_offset_and_count) {
+    fs::path dir = freshDir("sealed-ad");
+    Drive d;
+    MemStore bucket;
+    writeFile(dir / "a", randomBytes(61, 5000));
+    PieceIndex ia;
+    Recipe ra = storeOne(bucket, ia, &d.dc, dir / "a");
+    PieceLocation la;
+    CHECK(ia.find(ra.pieces[0].fp, la));
+    const Bytes obj = bucket.objects[la.packKey];
+    PackTrailer tr;
+    CHECK(parseTrailer(Bytes(obj.end() - long(kPackTrailerSize), obj.end()), obj.size(), tr, &d.dc).ok());
+    const Bytes blob(obj.begin() + long(tr.indexOffset), obj.end() - long(kPackTrailerSize));
+    const std::string label = "JDPACKIX";
+    auto ad = [&](bool withOffset, uint64_t offset, bool withCount, uint32_t count) {
+        Bytes a(label.begin(), label.end());
+        if (withOffset) le(a, offset, 8);
+        if (withCount) le(a, count, 4);
+        return a;
+    };
+    // The documented layout: the label, the 8-byte index offset, the 4-byte count.
+    CHECK(open(d.ring, Purpose::Pieces, blob, ad(true, tr.indexOffset, true, tr.count)).ok());
+    CHECK(!open(d.ring, Purpose::Pieces, blob, ad(false, 0, true, tr.count)).ok());              // no offset
+    CHECK(!open(d.ring, Purpose::Pieces, blob, ad(true, tr.indexOffset, false, 0)).ok());        // no count
+    CHECK(!open(d.ring, Purpose::Pieces, blob, ad(true, tr.indexOffset + 1, true, tr.count)).ok());
+    CHECK(!open(d.ring, Purpose::Pieces, blob, ad(true, tr.indexOffset, true, tr.count + 1)).ok());
+    fs::remove_all(dir);
+}
+
+TEST(sealed_an_index_copied_onto_another_pack_with_the_same_count_is_refused) {
+    fs::path dir = freshDir("sealed-splice");
+    Drive d;
+    MemStore bucket;
+    writeFile(dir / "x", randomBytes(62, 1000));
+    writeFile(dir / "y", randomBytes(63, 3000));
+    PieceIndex ix, iy;
+    Recipe rx = storeOne(bucket, ix, &d.dc, dir / "x");
+    Recipe ry = storeOne(bucket, iy, &d.dc, dir / "y");
+    PieceLocation lx, ly;
+    CHECK(ix.find(rx.pieces[0].fp, lx));
+    CHECK(iy.find(ry.pieces[0].fp, ly));
+    const Bytes px = bucket.objects[lx.packKey], py = bucket.objects[ly.packKey];
+    PackTrailer tx, ty;
+    CHECK(parseTrailer(Bytes(px.end() - long(kPackTrailerSize), px.end()), px.size(), tx, &d.dc).ok());
+    CHECK(parseTrailer(Bytes(py.end() - long(kPackTrailerSize), py.end()), py.size(), ty, &d.dc).ok());
+    CHECK_EQ(tx.count, ty.count);
+    CHECK(tx.indexOffset < ty.indexOffset);  // x's entries lie inside y's data area
+    // y's data and trailer with x's sealed index in between.
+    Bytes spliced(py.begin(), py.begin() + long(ty.indexOffset));
+    spliced.insert(spliced.end(), px.begin() + long(tx.indexOffset), px.end() - long(kPackTrailerSize));
+    spliced.insert(spliced.end(), py.end() - long(kPackTrailerSize), py.end());
+    const std::string key = packKeyFor(spliced);
+    bucket.objects[key] = spliced;
+    auto r = readPackIndex(bucket, key, &d.dc);
+    CHECK(!r.ok());
+    CHECK_EQ(r.status.code, Status::Corrupt);
+    // The untouched packs still read.
+    CHECK(readPackIndex(bucket, ly.packKey, &d.dc).ok());
+    fs::remove_all(dir);
+}
+
+TEST(sealed_the_index_length_checks_each_refuse_their_own_case) {
+    Drive d;
+    const uint64_t sealOnly = kSealOverhead;
+    PackTrailer tr;
+    auto parse = [&](uint64_t indexOffset, uint32_t count, uint64_t room) {
+        // The magic and version are a real pack's own; only the offset and count change.
+        static Bytes real;
+        if (real.empty()) {
+            fs::path dir = freshDir("sealed-len");
+            MemStore bucket;
+            PieceIndex idx;
+            writeFile(dir / "a", randomBytes(64, 500));
+            Recipe r = storeOne(bucket, idx, &d.dc, dir / "a");
+            PieceLocation l;
+            idx.find(r.pieces[0].fp, l);
+            const Bytes &o = bucket.objects[l.packKey];
+            real.assign(o.end() - long(kPackTrailerSize), o.end());
+            fs::remove_all(dir);
+        }
+        Bytes full = retrailer(real, indexOffset, count);
+        return parseTrailer(full, indexOffset + room + kPackTrailerSize, tr, &d.dc);
+    };
+    CHECK(parse(100, 3, 3 * kPackEntrySize + sealOnly).ok());
+    Status shortRoom = parse(100, 0, sealOnly - 1);
+    CHECK_EQ(shortRoom.code, Status::Corrupt);
+    CHECK(shortRoom.message.find("index is too short") != std::string::npos);
+    Status tooMany = parse(100, 4, 3 * kPackEntrySize + sealOnly);
+    CHECK_EQ(tooMany.code, Status::Corrupt);
+    CHECK(tooMany.message.find("entry count too large") != std::string::npos);
+    Status mismatch = parse(100, 2, 3 * kPackEntrySize + sealOnly);  // room for 3, count 2: a gap
+    CHECK_EQ(mismatch.code, Status::Corrupt);
+    CHECK(mismatch.message.find("does not match count") != std::string::npos);
+    Status slack = parse(100, 3, 3 * kPackEntrySize + sealOnly + 5);
+    CHECK_EQ(slack.code, Status::Corrupt);
+    CHECK(slack.message.find("does not match count") != std::string::npos);
+    // parseIndex also wants exactly the bytes the trailer says.
+    PackTrailer good;
+    good.version = kPackVersionSealed;
+    good.count = 1;
+    good.indexOffset = 100;
+    good.indexBytes = kPackEntrySize + sealOnly;
+    std::vector<PackEntry> out;
+    Status wrongSize = parseIndex(Bytes(good.indexBytes - 1, 0), good, out, &d.dc);
+    CHECK_EQ(wrongSize.code, Status::Corrupt);
+    CHECK(wrongSize.message.find("index size") != std::string::npos);
+}

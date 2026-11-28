@@ -31,10 +31,11 @@ Status corrupt(const char *what) { return Status::error(Status::Corrupt, std::st
 constexpr const char *kUnknownKeyText = "damaged pack: unknown key number";
 
 // What the sealed index is bound to besides the drive and the purpose: a fixed
-// label and the number of entries it holds.
-Bytes indexAssociated(uint32_t count) {
+// label, where the index starts in the pack, and the number of entries it holds.
+Bytes indexAssociated(uint64_t indexOffset, uint32_t count) {
     static const char label[] = "JDPACKIX";
     Bytes ad(label, label + 8);
+    put64(ad, indexOffset);
     put32(ad, count);
     return ad;
 }
@@ -57,7 +58,7 @@ void sealPack(Bytes &pack, const std::vector<PackEntry> &entries, const DriveCry
         put64(index, e.offset);
         put32(index, e.length);
     }
-    if (crypto) index = seal(*crypto->key, Purpose::Pieces, index, indexAssociated(uint32_t(entries.size())));
+    if (crypto) index = seal(*crypto->key, Purpose::Pieces, index, indexAssociated(indexOffset, uint32_t(entries.size())));
     pack.insert(pack.end(), index.begin(), index.end());
     put64(pack, indexOffset);
     put32(pack, uint32_t(entries.size()));
@@ -110,7 +111,7 @@ Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<Pa
     if (index.size() != trailer.indexBytes) return corrupt("index size");
     Bytes opened;
     if (sealed) {
-        Opened o = open(*crypto->ring, Purpose::Pieces, index, indexAssociated(trailer.count));
+        Opened o = open(*crypto->ring, Purpose::Pieces, index, indexAssociated(trailer.indexOffset, trailer.count));
         if (!o.ok()) return openFailure(o.error, "index does not open");
         opened = std::move(o.data);
     }
