@@ -1,0 +1,71 @@
+# libcurl, built as a static library from the pinned release tarball, with
+# only what an S3 client needs: HTTP and HTTPS over HTTP/1.1, no cookies, no
+# netrc, no compression, no other protocols, no optional libraries.
+#
+# The tarball's SHA-256 below was computed by us over a download whose PGP
+# signature (curl-8.23.0.tar.xz.asc from curl.se/download) verified against
+# Daniel Stenberg's key (RSA 27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2, from
+# daniel.haxx.se/mykey.asc). curl.se's release page lists the archive and its
+# signature but publishes no checksum, so the signature is the project's own
+# word and this hash pins exactly the file that passed it.
+#
+# TLS is the system's: OpenSSL on Linux (headers and library from the machine,
+# found by find_package). Other systems, for their ports:
+#   Windows (MinGW or MSVC): set CURL_USE_SCHANNEL ON and CURL_USE_OPENSSL OFF
+#     below; Schannel uses the Windows certificate store, and Windows adds the
+#     system library ws2_32 (curl's CMake already links it) and crypt32.
+#   macOS: current curl no longer has Secure Transport, so either the macOS
+#     port ships a pinned OpenSSL (a second cmake file like this one) or it
+#     implements HttpClient (engine/http.h) on NSURLSession and skips libcurl.
+include(FetchContent)
+
+set(JD_CURL_VERSION 8.23.0)
+FetchContent_Declare(libcurl_src
+  URL https://curl.se/download/curl-${JD_CURL_VERSION}.tar.xz
+  URL_HASH SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(BUILD_LIBCURL_DOCS OFF CACHE BOOL "" FORCE)
+set(BUILD_MISC_DOCS OFF CACHE BOOL "" FORCE)
+set(ENABLE_CURL_MANUAL OFF CACHE BOOL "" FORCE)
+set(CURL_ENABLE_EXPORT_TARGET OFF CACHE BOOL "" FORCE)
+set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+# Every protocol but HTTP and HTTPS is left out (curl 8.23 has no HTTP_ONLY switch).
+foreach(_p DICT FILE FTP GOPHER IMAP LDAP MQTT POP3 RTSP SMTP TELNET TFTP IPFS WEBSOCKETS)
+  set(CURL_DISABLE_${_p} ON CACHE BOOL "" FORCE)
+endforeach()
+set(CURL_DISABLE_COOKIES ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_PROGRESS_METER ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_NETRC ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_ALTSVC ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_HSTS ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_AWS ON CACHE BOOL "" FORCE)      # we sign requests ourselves
+set(CURL_DISABLE_DOH ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_MIME ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_FORM_API ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_NTLM ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_KERBEROS_AUTH ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_NEGOTIATE_AUTH ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_DIGEST_AUTH ON CACHE BOOL "" FORCE)
+set(CURL_USE_LIBPSL OFF CACHE BOOL "" FORCE)
+set(USE_NGHTTP2 OFF CACHE BOOL "" FORCE)          # HTTP/1.1 only
+set(USE_LIBIDN2 OFF CACHE BOOL "" FORCE)
+set(CURL_ZLIB OFF CACHE STRING "" FORCE)
+set(CURL_BROTLI OFF CACHE STRING "" FORCE)
+set(CURL_ZSTD OFF CACHE STRING "" FORCE)
+set(CURL_USE_LIBSSH2 OFF CACHE BOOL "" FORCE)
+set(CURL_USE_LIBSSH OFF CACHE BOOL "" FORCE)
+set(CURL_USE_GSSAPI OFF CACHE BOOL "" FORCE)
+set(ENABLE_ARES OFF CACHE BOOL "" FORCE)
+if(WIN32)
+  set(CURL_USE_SCHANNEL ON CACHE BOOL "" FORCE)
+  set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
+else()
+  set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
+endif()
+
+FetchContent_MakeAvailable(libcurl_src)

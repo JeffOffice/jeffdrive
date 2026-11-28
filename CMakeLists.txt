@@ -12,6 +12,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(cmake/libsodium.cmake)
+include(cmake/libcurl.cmake)
 
 add_library(driveengine STATIC
   engine/cutter.cpp
@@ -20,18 +21,21 @@ add_library(driveengine STATIC
   engine/drivekey.cpp
   engine/fingerprint.cpp
   engine/filestore.cpp
+  engine/http.cpp
   engine/folderstore.cpp
   engine/drivestate.cpp
   engine/journal.cpp
   engine/pack.cpp
-  engine/pieceindex.cpp)
+  engine/pieceindex.cpp
+  engine/s3store.cpp
+  engine/sigv4.cpp)
 if(WIN32)
   target_sources(driveengine PRIVATE engine/platform_win.cpp)
 else()
   target_sources(driveengine PRIVATE engine/platform_posix.cpp)
 endif()
 target_include_directories(driveengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine)
-target_link_libraries(driveengine PUBLIC drivesodium)
+target_link_libraries(driveengine PUBLIC drivesodium PRIVATE CURL::libcurl)
 if(MSVC)
   target_compile_options(driveengine PRIVATE /W4)
 else()
@@ -54,6 +58,9 @@ add_executable(drivetests
   tests/device_test.cpp
   tests/enc_device_test.cpp
   tests/sync_test.cpp
+  tests/sigv4_test.cpp
+  tests/s3store_test.cpp
+  tests/http_test.cpp
   tests/sim_test.cpp
   tests/sim/sim.cpp)
 target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
