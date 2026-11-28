@@ -176,7 +176,9 @@ TEST(crypto_passphrase_key) {
 TEST(crypto_hostile_parameters_refused_before_use) {
     std::array<uint8_t, kSaltBytes> salt{};
     CHECK(fine(3, 256ull << 20));
-    CHECK(fine(16, 1ull << 30));
+    CHECK(fine(8, 1ull << 30));
+    CHECK(!fine(9, 8192));
+    CHECK(!fine(16, 1ull << 30));
     CHECK(fine(1, 8192));
     CHECK(!fine(3, (1ull << 30) + 1));
     CHECK(!fine(3, 1ull << 40));

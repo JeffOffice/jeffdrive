@@ -10,6 +10,10 @@
 namespace jd {
 
 constexpr size_t kMaxLocks = 64;
+// Version 1 writes exactly one passphrase lock; an object with more than this is damaged.
+constexpr size_t kMaxPassphraseLocks = 2;
+// Argon2id runs a reader may spend in one open call, across every object it examines.
+constexpr int kMaxDerivationsPerOpen = 2;
 constexpr size_t kMaxKeyObjectBytes = 64 * 1024;
 enum LockType : uint8_t { LockPassphrase = 1, LockRecovery = 2 };
 

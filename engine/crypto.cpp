@@ -178,11 +178,19 @@ bool PassphraseParams::acceptable() const {
            memoryBytes >= crypto_pwhash_argon2id_MEMLIMIT_MIN && memoryBytes <= kMaxMemoryBytes;
 }
 
+namespace testing {
+uint64_t &derivationCount() {
+    static uint64_t n = 0;
+    return n;
+}
+}  // namespace testing
+
 DerivedKey keyFromPassphrase(const std::string &passphrase, const std::array<uint8_t, kSaltBytes> &salt,
                              const PassphraseParams &p) {
     ensureSodium();
     DerivedKey d;
     if (!p.acceptable()) return d;
+    ++testing::derivationCount();
     d.ok = crypto_pwhash(d.key.data(), 32, passphrase.data(), passphrase.size(), salt.data(), p.passes,
                          size_t(p.memoryBytes), crypto_pwhash_ALG_ARGON2ID13) == 0;
     return d;

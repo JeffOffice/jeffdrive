@@ -17,6 +17,32 @@ public:
 
 // Header: magic 4, version 2, mode 1, reserved 4, drive id 16, key number 4, count 2 = 33.
 constexpr size_t kHeader = 33;
+constexpr size_t kCountAt = kHeader - 2;
+
+// A passphrase lock that looks real (cheap parameters, random-looking rest) but opens nothing.
+Bytes bogusPassphraseLock(uint8_t salt) {
+    Bytes l{LockPassphrase, 100, 0, 0, 0};
+    l.insert(l.end(), 16, salt);
+    const uint8_t passes[4] = {1, 0, 0, 0};
+    l.insert(l.end(), passes, passes + 4);
+    const uint8_t mem[8] = {0, 0x20, 0, 0, 0, 0, 0, 0};  // 8192
+    l.insert(l.end(), mem, mem + 8);
+    l.insert(l.end(), 72, 0x5a);
+    return l;
+}
+
+// `locks` more passphrase locks (distinct salts) put in front of the others, signed as a later version would.
+Bytes withBogusPassphraseLocks(const Bytes &obj, const DriveKey &k, int locks, uint8_t firstSalt) {
+    Bytes o(obj.begin(), obj.end() - 32);
+    for (int i = 0; i < locks; ++i) {
+        Bytes l = bogusPassphraseLock(uint8_t(firstSalt + i));
+        o.insert(o.begin() + long(kHeader), l.begin(), l.end());
+    }
+    uint16_t count = uint16_t(o[kCountAt] | (o[kCountAt + 1] << 8)) + uint16_t(locks);
+    o[kCountAt] = uint8_t(count);
+    o[kCountAt + 1] = uint8_t(count >> 8);
+    return testing::signKeyObject(k, o);
+}
 
 }  // namespace
 
@@ -133,9 +159,9 @@ namespace {
 // re-signs it as a later version would. count is raised by `times`.
 Bytes withExtraLocks(const Bytes &obj, const DriveKey &k, uint8_t type, size_t bodyLen, int times, bool resign) {
     Bytes o(obj.begin(), obj.end() - 32);
-    uint16_t count = uint16_t(o[kHeader - 2] | (o[kHeader - 1] << 8)) + uint16_t(times);
-    o[kHeader - 2] = uint8_t(count);
-    o[kHeader - 1] = uint8_t(count >> 8);
+    uint16_t count = uint16_t(o[kCountAt] | (o[kCountAt + 1] << 8)) + uint16_t(times);
+    o[kCountAt] = uint8_t(count);
+    o[kCountAt + 1] = uint8_t(count >> 8);
     for (int t = 0; t < times; ++t) {
         o.push_back(type);
         for (int i = 0; i < 4; ++i) o.push_back(uint8_t(bodyLen >> (8 * i)));
@@ -198,7 +224,7 @@ TEST(drivekey_altered_lock_list_detected) {
     size_t lockLen = 1 + 4 + (16 + 4 + 8 + 24 + 48);
     Bytes cut(good.begin(), good.begin() + long(kHeader + lockLen));
     cut.insert(cut.end(), good.end() - 32, good.end());
-    cut[kHeader - 2] = 1;
+    cut[kCountAt] = 1;
     s.objects[name] = cut;
     CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
     // The drive id changed.
@@ -265,4 +291,42 @@ TEST(drivekey_hostile_params_in_a_lock_refused) {
 TEST(drivekey_name_format) {
     std::array<uint8_t, 8> rnd{0, 1, 2, 3, 4, 5, 0xab, 0xff};
     CHECK_EQ(keyObjectName(12, rnd), std::string("keys/000000000012-000102030405abff"));
+}
+
+TEST(drivekey_an_object_with_many_passphrase_locks_costs_no_derivation) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    const Bytes good = s.objects[name];
+    // Version 1 writes one passphrase lock; more than two is damaged before any key stretching.
+    s.objects[name] = withBogusPassphraseLocks(good, c.drive.key, 62, 1);  // 63 passphrase locks
+    uint64_t before = testing::derivationCount();
+    KeyResult r = openWithPassphrase(s, "pw");
+    CHECK_EQ(testing::derivationCount() - before, uint64_t(0));
+    CHECK(r.error == KeyError::NoKeyObject);
+    CHECK_EQ(r.drive.skipped.size(), size_t(1));
+    s.objects[name] = withBogusPassphraseLocks(good, c.drive.key, 2, 1);  // 3 passphrase locks
+    before = testing::derivationCount();
+    CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
+    CHECK_EQ(testing::derivationCount() - before, uint64_t(0));
+}
+
+TEST(drivekey_two_passphrase_locks_cost_at_most_two_derivations) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    std::string name = s.objects.begin()->first;
+    s.objects[name] = withBogusPassphraseLocks(s.objects[name], c.drive.key, 1, 1);  // 2 passphrase locks
+    uint64_t before = testing::derivationCount();
+    CHECK(openWithPassphrase(s, "wrong").error == KeyError::WrongSecret);
+    CHECK(testing::derivationCount() - before <= 2);
+    before = testing::derivationCount();
+    CHECK(openWithPassphrase(s, "pw").ok());
+    CHECK(testing::derivationCount() - before <= 2);
+}
+
+TEST(drivekey_passphrase_parameters_stop_at_8_passes_and_1_gib) {
+    CHECK((PassphraseParams{8, 1ull << 30}).acceptable());
+    CHECK(!(PassphraseParams{9, 8192}).acceptable());
+    CHECK(!(PassphraseParams{1, (1ull << 30) + 1}).acceptable());
+    CHECK(PassphraseParams{}.passes == 3 && PassphraseParams{}.memoryBytes == (256ull << 20));
 }

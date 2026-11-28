@@ -99,7 +99,7 @@ Fingerprint keyedFingerprint(const DriveKey &k, const uint8_t *data, size_t size
 struct PassphraseParams {
     uint32_t passes = 3;
     uint64_t memoryBytes = 256ull << 20;
-    static constexpr uint32_t kMaxPasses = 16;
+    static constexpr uint32_t kMaxPasses = 8;
     static constexpr uint64_t kMaxMemoryBytes = 1ull << 30;
     bool acceptable() const;  // within libsodium's minimums and our maximums
 };
@@ -120,5 +120,10 @@ RecoveryParse parseRecoveryText(const std::string &text, RecoverySecret &out);
 SecretKey lockKeyFromRecovery(const RecoverySecret &s);
 
 void randomBytes(uint8_t *out, size_t n);
+
+namespace testing {
+// How many Argon2id derivations keyFromPassphrase has run in this process (tests read the difference).
+uint64_t &derivationCount();
+}
 
 }  // namespace jd

@@ -8,6 +8,7 @@
 #include <sodium/utils.h>
 #include <algorithm>
 #include <cstring>
+#include <map>
 
 namespace jd {
 
@@ -51,6 +52,7 @@ struct Parsed {
     DriveId driveId{};
     uint32_t number = 0;
     std::vector<Lock> locks;
+    size_t passphraseLocks = 0;
 };
 
 // Returns None, Damaged, or Unsupported.
@@ -78,6 +80,7 @@ KeyError parse(const Bytes &o, Parsed &p) {
         if (l.bodyLen > o.size() - l.bodyAt) return KeyError::Damaged;
         if (l.type == LockPassphrase && l.bodyLen != kPassphraseBody) return KeyError::Damaged;
         if (l.type == LockRecovery && l.bodyLen != kRecoveryBody) return KeyError::Damaged;
+        if (l.type == LockPassphrase && ++p.passphraseLocks > kMaxPassphraseLocks) return KeyError::Damaged;
         p.locks.push_back(l);
         at = l.bodyAt + l.bodyLen;
     }
@@ -206,8 +209,15 @@ struct Secretish {
     RecoverySecret recoverySecret;
 };
 
+// What one open call may spend on Argon2id, whatever the objects in the bucket say: each distinct
+// (salt, parameters) once, and kMaxDerivationsPerOpen in all.
+struct Stretching {
+    int runs = 0;
+    std::map<Bytes, SecretKey> done;
+};
+
 // Opens one object with the given secret. On success fills drive.
-KeyError openObject(const Bytes &o, const Secretish &how, OpenedDrive &drive) {
+KeyError openObject(const Bytes &o, const Secretish &how, Stretching &stretch, OpenedDrive &drive) {
     Parsed p;
     KeyError e = parse(o, p);
     if (e != KeyError::None) return e;
@@ -234,9 +244,16 @@ KeyError openObject(const Bytes &o, const Secretish &how, OpenedDrive &drive) {
             params.passes = uint32_t(getLE(&o[l.bodyAt + kSaltBytes], 4));
             params.memoryBytes = getLE(&o[l.bodyAt + kSaltBytes + 4], 8);
             if (!params.acceptable()) return KeyError::BadParams;
-            DerivedKey d = keyFromPassphrase(how.passphrase, salt, params);
-            if (!d.ok) return KeyError::BadParams;
-            lockKey = std::move(d.key);
+            const Bytes id(&o[l.bodyAt], &o[l.bodyAt] + kSaltBytes + 12);
+            auto have = stretch.done.find(id);
+            if (have == stretch.done.end()) {
+                if (stretch.runs >= kMaxDerivationsPerOpen) return KeyError::Damaged;  // out of budget: skipped
+                ++stretch.runs;
+                DerivedKey d = keyFromPassphrase(how.passphrase, salt, params);
+                if (!d.ok) return KeyError::BadParams;
+                have = stretch.done.emplace(id, std::move(d.key)).first;
+            }
+            std::memcpy(lockKey.data(), have->second.data(), 32);
             nonceAt = &o[l.bodyAt + kSaltBytes + 12];
         }
         DriveKey dk;
@@ -256,11 +273,12 @@ KeyResult openAny(ObjectStore &s, const Secretish &how) {
     std::vector<Name> names;
     if (!listNames(s, names, err)) return err;
     std::vector<std::string> skipped;
+    Stretching stretch;
     for (const Name &n : names) {
         auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
         if (!got.ok()) return fail(KeyError::Store, got.status.message);
         OpenedDrive d;
-        KeyError e = openObject(got.value, how, d);
+        KeyError e = openObject(got.value, how, stretch, d);
         if (e == KeyError::Damaged) {
             skipped.push_back(n.key);
             continue;
