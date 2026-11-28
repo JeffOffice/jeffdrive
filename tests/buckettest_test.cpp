@@ -14,8 +14,8 @@ namespace {
 const char *kBtKeyId = "AKIABUCKETTESTKEYID";
 const char *kBtSecret = "bucket-test-secret-must-never-show-0123456789";
 
-const char *kAllIds[] = {"connect", "store", "fetch", "part", "list", "delete", "parts_upload", "link", "read_after_write",
-                         "list_after_write", "suffix_range", "conditional_put", "clock", "missing_key", "cleanup"};
+const char *kAllIds[] = {"connect", "store", "fetch", "part", "list", "delete", "suffix_range", "parts_upload", "link", "read_after_write",
+                         "list_after_write", "conditional_put", "clock", "missing_key", "cleanup"};
 
 BucketTestOptions optionsFor(FakeS3 &fake, const std::string &keyPrefix = "") {
     BucketTestOptions o;
@@ -98,8 +98,8 @@ TEST(bucketTestEverythingWorks) {
         CHECK(!r.checks[i].sentence.empty());
         CHECK(r.checks[i].ms >= 0);
     }
-    for (const char *id : {"connect", "store", "fetch", "part", "list", "delete"}) CHECK(get(r, id).required);
-    for (const char *id : {"parts_upload", "link", "read_after_write", "list_after_write", "suffix_range", "conditional_put", "clock", "missing_key", "cleanup"})
+    for (const char *id : {"connect", "store", "fetch", "part", "list", "delete", "suffix_range"}) CHECK(get(r, id).required);
+    for (const char *id : {"parts_upload", "link", "read_after_write", "list_after_write", "conditional_put", "clock", "missing_key", "cleanup"})
         CHECK(!get(r, id).required);
     CHECK(r.canShareLinks && r.canUploadInParts && r.honorsConditionalPut);
     CHECK_EQ(r.missingKeyAnswer, std::string("404"));
@@ -166,15 +166,6 @@ TEST(bucketTestOptionalFeaturesSwitchOff) {
         CHECK(get(r, "link").state == CheckState::Failed);
         CHECK(r.usable);
     }
-    {   // no byte range from the end
-        FakeS3 fake;
-        fake.suffixRange = false;
-        BucketReport r = testBucket(optionsFor(fake));
-        CHECK(r.usable);
-        CHECK(get(r, "suffix_range").state == CheckState::Failed);
-        CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
-        leftovers(fake);
-    }
     {   // a conditional put that is ignored
         FakeS3 fake;
         fake.honorsIfNoneMatch = false;
@@ -182,7 +173,9 @@ TEST(bucketTestOptionalFeaturesSwitchOff) {
         CHECK(r.usable);
         CHECK(get(r, "conditional_put").state == CheckState::Failed);
         CHECK(!r.honorsConditionalPut);
-        CHECK(get(r, "conditional_put").sentence.find("Everything else will work.") != std::string::npos);
+        CHECK_EQ(get(r, "conditional_put").sentence,
+                 std::string("This service ignores \"only if absent\" writes. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working."));
+        CHECK(!get(r, "conditional_put").required);
         CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
         leftovers(fake);
     }
@@ -233,6 +226,59 @@ TEST(bucketTestOptionalFeaturesSwitchOff) {
         BucketReport r = testBucket(optionsFor(fake));
         CHECK(get(r, "missing_key").state == CheckState::Failed);
         CHECK(r.usable);
+    }
+}
+
+TEST(bucketTestNeedsTheEndOfAFile) {
+    FakeS3 fake;
+    fake.suffixRange = false;
+    BucketReport r = testBucket(optionsFor(fake));
+    CHECK(!r.usable);
+    CHECK(get(r, "suffix_range").state == CheckState::Failed);
+    CHECK(get(r, "suffix_range").required);
+    CHECK_EQ(get(r, "suffix_range").sentence, std::string("This service cannot fetch the end of a file, so it cannot be used for JeffDrive."));
+    CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
+    leftovers(fake);
+}
+
+TEST(bucketTestLeftoversOnlyOfOldRunsAndOnlyExactNames) {
+    FakeS3 fake;
+    fake.dateHeader = "Fri, 24 May 2013 00:00:00 GMT";  // the service's clock
+    const std::string fresh = "jeffdrive-test-20130523T230000Z-0123456789abcdef/x";  // one hour old
+    const std::string old = "jeffdrive-test-20130522T230000Z-0123456789abcdef/x";    // 25 hours old
+    const std::string notes = "jeffdrive-test-notes.txt";
+    const std::string badHex = "jeffdrive-test-20261128T000000Z-zzzz/x";
+    const std::string upperHex = "jeffdrive-test-20130101T000000Z-0123456789ABCDEF/x";
+    const std::string mine = "jeffdrive-test-20130101T000000Z/x";
+    for (const std::string &k : {fresh, old, notes, badHex, upperHex, mine}) fake.objects[k] = Bytes{'q'};
+    BucketReport r = testBucket(optionsFor(fake));
+    CHECK(r.usable);
+    CHECK(fake.objects.count(fresh) == 1);
+    CHECK(fake.objects.count(old) == 0);
+    for (const std::string &k : {notes, badHex, upperHex, mine}) CHECK(fake.objects.count(k) == 1);
+    CHECK_EQ(fake.objects.size(), size_t(5));
+    CHECK(fake.uploads.empty());
+    CHECK(get(r, "cleanup").state == CheckState::Passed);
+}
+
+TEST(bucketTestRunPrefixHasTheTimestampAndRandomName) {
+    FakeS3 fake;
+    std::set<std::string> seen;
+    fake.intercept = [&](const HttpRequest &q) -> std::optional<HttpResult> {
+        if (q.method == "PUT" && endsWith(pathOf(q), "/store")) {
+            std::string p = pathOf(q);
+            size_t at = p.find("jeffdrive-test-");
+            seen.insert(p.substr(at, p.size() - at - 6));
+        }
+        return std::nullopt;
+    };
+    BucketReport r = testBucket(optionsFor(fake));  // local clock is 2013-05-24T00:00:00Z
+    CHECK(r.usable);
+    CHECK_EQ(seen.size(), size_t(1));
+    for (const std::string &p : seen) {
+        CHECK_EQ(p.size(), std::string("jeffdrive-test-20130524T000000Z-0123456789abcdef").size());
+        CHECK_EQ(p.substr(0, 31), std::string("jeffdrive-test-20130524T000000Z"));
+        CHECK_EQ(p[31], '-');
     }
 }
 
@@ -353,19 +399,33 @@ TEST(bucketTestCleansUpAfterAFailureInTheMiddle) {
 
 TEST(bucketTestRemovesAnAbortedRunsLeftoversAndOnlyThose) {
     FakeS3 fake;
-    fake.objects["jeffdrive-test-0123456789ab/part"] = Bytes(10, 1);
-    fake.objects["jeffdrive-test-0123456789ab/dir/more"] = Bytes(10, 1);
-    fake.uploads["up-old"].key = "jeffdrive-test-0123456789ab/big";
+    fake.dateHeader = "Fri, 24 May 2013 00:00:00 GMT";
+    const std::string run = "jeffdrive-test-20130101T000000Z-0123456789abcdef/";  // long ago
+    fake.objects[run + "part"] = Bytes(10, 1);
+    fake.objects[run + "dir/more"] = Bytes(10, 1);
+    fake.uploads["up-old"].key = run + "big";
     fake.uploads["up-old"].parts[1] = Bytes(10, 1);
     fake.objects["other/keep"] = Bytes(10, 1);
     fake.objects["jeffdrive-testing/keep"] = Bytes(10, 1);  // not under the prefix of a test
+    fake.objects["jeffdrive-test-0123456789ab/part"] = Bytes(10, 1);  // the old naming: not an exact name, so never touched
     fake.uploads["up-keep"].key = "other/big";
+    fake.uploads["up-fresh"].key = "jeffdrive-test-20130523T230000Z-0123456789abcdef/big";
     BucketReport r = testBucket(optionsFor(fake));
     CHECK(r.usable);
-    CHECK_EQ(fake.objects.size(), size_t(2));
+    CHECK_EQ(fake.objects.size(), size_t(3));
     CHECK(fake.objects.count("other/keep") == 1 && fake.objects.count("jeffdrive-testing/keep") == 1);
-    CHECK_EQ(fake.uploads.size(), size_t(1));
-    CHECK(fake.uploads.count("up-keep") == 1);
+    CHECK(fake.objects.count("jeffdrive-test-0123456789ab/part") == 1);
+    CHECK_EQ(fake.uploads.size(), size_t(2));
+    CHECK(fake.uploads.count("up-keep") == 1 && fake.uploads.count("up-fresh") == 1);
+}
+
+TEST(bucketTestSaysWhenMoreLeftoversRemain) {
+    FakeS3 fake;
+    for (int i = 0; i < 1001; ++i) fake.objects["jeffdrive-test-notes-" + std::to_string(i)] = Bytes{'q'};
+    BucketReport r = testBucket(optionsFor(fake));
+    CHECK(r.usable);
+    CHECK(get(r, "cleanup").sentence.find("1,000") != std::string::npos);
+    CHECK_EQ(fake.objects.size(), size_t(1001));
 }
 
 TEST(bucketTestCleanupThatCannotFinishSaysSo) {

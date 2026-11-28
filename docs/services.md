@@ -143,23 +143,22 @@ The line itself in those runs: put 72 to 85 MB/s, get 174 to 264 MB/s. Publish i
 
 - Uploads in parts: supported, and `testBucket`'s 10 MiB object (two parts) takes about 0.3 s. Garage lists a part's tag before its number, so the list of parts is read with its fields in any order.
 - Time-limited links: supported. A link fetched with plain curl and no signing headers gives the object's bytes; a link whose signature was changed answers 403; a link made for 2 seconds answers 200 at once and **400** (not 403) after 4 seconds.
-- Conditional put: not honored (as above), so `testBucket` reports it and JeffDrive looks first and then writes.
+- Conditional put: not honored (as above), so `testBucket` reports it. Nothing stops working, because each computer writes only its own records.
 - A missing key answers 404.
 - The whole `testBucket` takes about 0.4 s on this computer (loopback), and removes everything it wrote.
 
 ## Test This Bucket
 
-`testBucket` (`engine/buckettest.*`) checks what a service can do in under a minute and says, in plain words, what will not work. The report is data: for each check an id, passed, failed, skipped, or too slow, the time taken, and a sentence for the user. It writes under one `jeffdrive-test-<random>/` name, removes all of it at the end (even after a failure in the middle), and removes what an earlier run that was stopped half way left under the same name, unfinished uploads included. It holds no key, secret, or signed link.
+`testBucket` (`engine/buckettest.*`) checks what a service can do in under a minute and says, in plain words, what will not work. The report is data: for each check an id, passed, failed, skipped, or too slow, the time taken, and a sentence for the user. It writes under one `jeffdrive-test-<UTC yyyymmddThhmmssZ>-<16 hex random>/` name and removes all of it at the end (even after a failure in the middle). It also removes what an earlier run that was stopped half way left (files and unfinished uploads), but only under a name that matches that pattern exactly and whose time is more than 24 hours older than the service's clock (its Date header, or this computer's clock if there is none). Another run's fresh files, and any object with a different name such as `jeffdrive-test-notes.txt`, are never touched. The cleanup looks at 1,000 keys at most per run, and its sentence says when more remain. It holds no key, secret, or signed link.
 
 | Check | Required | If it fails |
 |---|---|---|
 | connect (the bucket can be listed) | yes | the setup mistake gets its own sentence: wrong access key, wrong secret, no such bucket, no permission to list, wrong region (the region the service names, if it names one), an address that is not an S3 service (a web page came back), a certificate problem, an address that cannot be reached, a clock too far off |
-| store, fetch, part of an object, list by name, delete | yes | the bucket cannot be used |
+| store, fetch, part of an object, list by name, delete, the end of an object (suffix range; every pack's trailer is read this way) | yes | the bucket cannot be used |
 | uploads in parts (a 10 MiB object, two parts) | no | "large shared files will not upload" |
 | time-limited link (made, then fetched with no signing headers) | no | "Share Link will not be available" |
 | read-after-write, list-after-write | no | changes may reach another computer late |
-| end of an object (suffix range) | no | some files may open more slowly |
-| conditional put | no | JeffDrive looks first and then writes |
+| conditional put | no | "Nothing stops working": each computer writes only its own records |
 | clock difference (from the Date header) | no | said in minutes, ahead or behind; signing fails past about 15 |
 | a missing key answers 404 or 403 | no | reported, not a failure (403 is what an unlisted key gets from Amazon) |
 

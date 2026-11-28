@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include "partupload.h"
 #include "sigv4.h"
 
@@ -13,8 +14,8 @@ namespace {
 
 struct Spec { const char *id; bool required; };
 const Spec kSpecs[] = {{"connect", true},           {"store", true},         {"fetch", true},         {"part", true},
-                       {"list", true},              {"delete", true},        {"parts_upload", false}, {"link", false},
-                       {"read_after_write", false}, {"list_after_write", false}, {"suffix_range", false},
+                       {"list", true},              {"delete", true},        {"suffix_range", true},  {"parts_upload", false},
+                       {"link", false},             {"read_after_write", false}, {"list_after_write", false},
                        {"conditional_put", false},  {"clock", false},        {"missing_key", false},  {"cleanup", false}};
 
 constexpr uint64_t kBigSize = uint64_t(10) << 20;  // two parts of 5 MiB
@@ -77,6 +78,52 @@ std::string setupSentence(const Diagnosis &d) {
     return "The service answered with an error. Try again in a few minutes, and check the address.";
 }
 
+constexpr size_t kLeftoverLimit = 1000;
+constexpr int64_t kLeftoverAgeSeconds = 24 * 3600;
+const std::string kTestName = "jeffdrive-test-";
+
+int64_t daysFromCivil(int64_t y, int m, int d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+std::string stampOf(int64_t t) {
+    std::time_t tt = std::time_t(t);
+    std::tm tm{};
+    gmtime_r(&tt, &tm);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%04d%02d%02dT%02d%02d%02dZ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return buf;
+}
+
+// The run name at the start of a key, "jeffdrive-test-<yyyymmddThhmmssZ>-<16 lowercase hex>/", and its time in
+// seconds. Anything that does not match exactly is not a run of ours.
+bool parseRunName(const std::string &key, std::string &name, int64_t &when) {
+    const size_t stampLen = 16, hexLen = 16, total = kTestName.size() + stampLen + 1 + hexLen + 1;
+    if (key.size() < total || key.compare(0, kTestName.size(), kTestName) != 0) return false;
+    const char *p = key.c_str() + kTestName.size();
+    auto digits = [&](size_t at, size_t n) {
+        for (size_t i = 0; i < n; ++i) if (p[at + i] < '0' || p[at + i] > '9') return false;
+        return true;
+    };
+    if (!digits(0, 8) || p[8] != 'T' || !digits(9, 6) || p[15] != 'Z' || p[16] != '-') return false;
+    for (size_t i = 0; i < hexLen; ++i) {
+        const char c = p[17 + i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    if (p[33] != '/') return false;
+    auto num = [&](size_t at, size_t n) { int v = 0; for (size_t i = 0; i < n; ++i) v = v * 10 + (p[at + i] - '0'); return v; };
+    const int y = num(0, 4), mo = num(4, 2), d = num(6, 2), h = num(9, 2), mi = num(11, 2), se = num(13, 2);
+    if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) return false;
+    when = daysFromCivil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se;
+    name = key.substr(0, total);
+    return true;
+}
+
 uint8_t patternByte(uint64_t i) { return uint8_t(((i * 2654435761ULL) >> 13) ^ (i >> 7)); }
 Bytes patternRange(uint64_t offset, size_t n) {
     Bytes b(n);
@@ -94,6 +141,7 @@ struct Run {
     bool startedUpload = false;        // an upload in parts was started, so the service must be able to list them
     BucketReport rep;
     Diagnosis diag;
+    bool moreLeftovers = false;  // the bucket holds more test names than one run looks through
 
     int64_t elapsed() { return steady() - startMs; }
     bool outOfTime() { return elapsed() >= int64_t(o.totalSeconds) * 1000; }
@@ -128,14 +176,34 @@ struct Run {
         return failed(failSentence);
     }
 
-    // The leftovers of an earlier run that stopped half way: its files and unfinished uploads, under the test's own name only.
-    void clearLeftovers() {
-        auto open = store->listUnfinished("jeffdrive-test-", 1000);
-        if (open.ok())
-            for (const auto &u : open.value) store->abortUpload(u.key, u.uploadId);
-        auto old = store->list("jeffdrive-test-", "", 1000);
-        if (old.ok())
-            for (const auto &k : old.value) store->remove(k);
+    // The leftovers of an earlier run that stopped half way: its files and unfinished uploads. Only a name that is
+    // exactly one of ours, and more than 24 hours older than the service's clock, is touched. At most 1,000 keys
+    // are looked at per run.
+    void clearLeftovers(int64_t serviceNow) {
+        size_t budget = kLeftoverLimit;
+        auto old = [&](const std::string &key) {
+            std::string name;
+            int64_t when = 0;
+            return key.compare(0, prefix.size(), prefix) != 0 && parseRunName(key, name, when) && serviceNow - when > kLeftoverAgeSeconds;
+        };
+        auto open = store->listUnfinished(kTestName, kLeftoverLimit);
+        if (open.ok()) {
+            if (open.value.size() >= kLeftoverLimit) moreLeftovers = true;
+            for (const auto &u : open.value) {
+                if (budget == 0) { moreLeftovers = true; break; }
+                --budget;
+                if (old(u.key)) store->abortUpload(u.key, u.uploadId);
+            }
+        }
+        auto keys = store->list(kTestName, "", kLeftoverLimit);
+        if (keys.ok()) {
+            if (keys.value.size() >= kLeftoverLimit) moreLeftovers = true;
+            for (const auto &k : keys.value) {
+                if (budget == 0) { moreLeftovers = true; break; }
+                --budget;
+                if (old(k)) store->remove(k);
+            }
+        }
     }
 
     Outcome cleanup() {
@@ -159,8 +227,8 @@ struct Run {
             slowOnes = slowOnes || isTimeout(left.status) || isTimeout(leftUploads.status);
         }
         if (clean) return passed("Removed every file the test wrote.");
-        if (slowOnes) return {CheckState::TooSlow, "The service was too slow to finish removing the test's files. Files whose names start with jeffdrive-test- in the bucket can be deleted by hand."};
-        return failed("The test could not remove everything it wrote. Files whose names start with jeffdrive-test- in the bucket can be deleted by hand.");
+        if (slowOnes) return {CheckState::TooSlow, "The service was too slow to finish removing the test's files. Files in the bucket whose names start with jeffdrive-test- and then a date can be deleted by hand."};
+        return failed("The test could not remove everything it wrote. Files in the bucket whose names start with jeffdrive-test- and then a date can be deleted by hand.");
     }
 
     Outcome partsUpload() {
@@ -304,10 +372,11 @@ BucketReport testBucket(BucketTestOptions options) {
         }
     }
 
-    uint8_t rnd[6];
+    const int64_t localNow = options.s3.now ? options.s3.now() : int64_t(std::time(nullptr));
+    uint8_t rnd[8];
     randombytes_buf(rnd, sizeof rnd);
-    run.prefix = "jeffdrive-test-" + hexOf(rnd, sizeof rnd) + "/";
-    run.clearLeftovers();
+    run.prefix = kTestName + stampOf(localNow) + "-" + hexOf(rnd, sizeof rnd) + "/";
+    run.clearLeftovers(localNow + (rep.clockKnown ? rep.clockOffsetSeconds : 0));
     const std::string noStore = "Not checked, because the test could not store a file first.";
     S3Store &st = *run.store;
     const std::string P = run.prefix;
@@ -347,6 +416,13 @@ BucketReport testBucket(BucketTestOptions options) {
         if (r.ok() && left.ok() && left.value.empty()) return passed("Deletes files.");
         return run.fromStatus(r.ok() ? left.status : r, "This service did not delete a file we asked it to delete, so it cannot be used for JeffDrive.", true);
     });
+    run.check("suffix_range", true, [&] {
+        const Bytes data = patternRange(9, 1000);
+        if (!run.put("suffix", data).ok()) return skipped(noStore);
+        auto got = st.getTail(P + "suffix", 100);
+        if (got.ok() && got.value.objectSize == 1000 && got.value.bytes == Bytes(data.end() - 100, data.end())) return passed("Fetches the end of a file.");
+        return run.fromStatus(got.status, "This service cannot fetch the end of a file, so it cannot be used for JeffDrive.", true);
+    });
     run.check("parts_upload", false, [&] { return run.partsUpload(); });
     run.check("link", false, [&] { return run.link(); });
     run.check("read_after_write", false, [&] {
@@ -362,20 +438,13 @@ BucketReport testBucket(BucketTestOptions options) {
         if (got.ok() && got.value == std::vector<std::string>{P + "late/x"}) return passed("Lists a new file right after it is stored.");
         return run.fromStatus(got.status, "This service does not always list a new file right away, so a new file can reach another computer later than it should. Everything else will work.", false);
     });
-    run.check("suffix_range", false, [&] {
-        const Bytes data = patternRange(9, 1000);
-        if (!run.put("suffix", data).ok()) return skipped(noStore);
-        auto got = st.getTail(P + "suffix", 100);
-        if (got.ok() && got.value.objectSize == 1000 && got.value.bytes == Bytes(data.end() - 100, data.end())) return passed("Fetches the end of a file directly.");
-        return run.fromStatus(got.status, "This service cannot fetch the end of a file directly. JeffDrive may be slower to open some files.", false);
-    });
     run.check("conditional_put", false, [&] {
         run.written.push_back(P + "cond");
         Status first = st.putIfAbsent(P + "cond", Bytes{'a'});
-        if (!first.ok()) return run.fromStatus(first, "This service did not accept a conditional write, so JeffDrive will look first and then write. Everything else will work.", false);
+        if (!first.ok()) return run.fromStatus(first, "This service did not accept a conditional write. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working.", false);
         Status second = st.putIfAbsent(P + "cond", Bytes{'b'});
         if (second.code == Status::Exists) return passed("Honors \"only if absent\" writes.");
-        return run.fromStatus(second, "This service ignores \"only if absent\" writes, so two computers writing at the same moment could replace each other's files. JeffDrive will look first and then write, which is safe except in a rare race. Everything else will work.", false);
+        return run.fromStatus(second, "This service ignores \"only if absent\" writes. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working.", false);
     });
     run.check("clock", false, [&] {
         if (!rep.clockKnown) return skipped("The service did not tell us the time, so the two clocks were not compared.");
@@ -397,7 +466,10 @@ BucketReport testBucket(BucketTestOptions options) {
     // Whatever happened above, what was written is removed.
     {
         const int64_t t0 = run.steady();
-        run.record("cleanup", false, t0, run.cleanup());
+        Outcome out = run.cleanup();
+        if (run.moreLeftovers)
+            out.sentence += " The bucket holds more than 1,000 files whose names start with jeffdrive-test-, so older leftovers past the first 1,000 were not looked at.";
+        run.record("cleanup", false, t0, out);
     }
     finish();
     return rep;
