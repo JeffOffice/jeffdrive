@@ -61,7 +61,8 @@ public:
 class CountingStore : public jd::ObjectStore {
 public:
     explicit CountingStore(jd::ObjectStore &inner) : inner_(inner) {}
-    int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0;
+    int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0, existsCalls = 0, removes = 0;
+    int total() const { return puts + gets + ranges + tails + lists + existsCalls + removes; }
     uint64_t biggestRangeAsked = 0;  // the largest length any range request asked for
     jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.put(k, d); }
     jd::Result<jd::Bytes> get(const std::string &k) override { ++gets; return inner_.get(k); }
@@ -71,15 +72,50 @@ public:
         return inner_.getRange(k, o, l);
     }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { ++tails; return inner_.getTail(k, l); }
-    jd::Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    jd::Result<bool> exists(const std::string &k) override { ++existsCalls; return inner_.exists(k); }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         ++lists;
         return inner_.list(p, a, n);
     }
-    jd::Status remove(const std::string &k) override { return inner_.remove(k); }
+    jd::Status remove(const std::string &k) override { ++removes; return inner_.remove(k); }
 
 private:
     jd::ObjectStore &inner_;
+};
+
+// Makes one request fail: the `failAt`-th one counted from arm() (1 is the
+// next request). The request is not carried out. Every other request goes through.
+class FailingStore : public jd::ObjectStore {
+public:
+    explicit FailingStore(jd::ObjectStore &inner) : inner_(inner) {}
+    void arm(int failAt) { seen = 0; failAt_ = failAt; }
+    int seen = 0;       // requests since arm()
+    bool failed = false;  // the failure happened
+    jd::Status put(const std::string &k, const jd::Bytes &d) override { return hit() ? bad<jd::Status>() : inner_.put(k, d); }
+    jd::Result<jd::Bytes> get(const std::string &k) override { return hit() ? bad<jd::Result<jd::Bytes>>() : inner_.get(k); }
+    jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        return hit() ? bad<jd::Result<jd::Bytes>>() : inner_.getRange(k, o, l);
+    }
+    jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override {
+        return hit() ? bad<jd::Result<jd::Tail>>() : inner_.getTail(k, l);
+    }
+    jd::Result<bool> exists(const std::string &k) override { return hit() ? bad<jd::Result<bool>>() : inner_.exists(k); }
+    jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
+        return hit() ? bad<jd::Result<std::vector<std::string>>>() : inner_.list(p, a, n);
+    }
+    jd::Status remove(const std::string &k) override { return hit() ? bad<jd::Status>() : inner_.remove(k); }
+
+private:
+    bool hit() {
+        ++seen;
+        if (failAt_ != 0 && seen == failAt_) { failed = true; return true; }
+        return false;
+    }
+    static void set(jd::Status &s) { s = jd::Status::error(jd::Status::IoError, "injected failure"); }
+    template <class T> static void set(T &r) { r.status = jd::Status::error(jd::Status::IoError, "injected failure"); }
+    template <class T> static T bad() { T t; set(t); return t; }
+    jd::ObjectStore &inner_;
+    int failAt_ = 0;
 };
 
 }  // namespace jdtest

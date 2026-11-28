@@ -1,0 +1,574 @@
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <set>
+#include "check.h"
+#include "device.h"
+#include "drivestate.h"
+#include "memstore.h"
+
+using namespace jd;
+using jdtest::CountingStore;
+using jdtest::FailingStore;
+using jdtest::MemStore;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path freshDir(const std::string &name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+
+// Bytes from a fixed seed, from the engine's raw output only (the same on every compiler).
+Bytes randomBytes(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v = g();
+        for (int k = 0; k < 8; ++k) b[i + size_t(k)] = uint8_t(v >> (8 * k));
+    }
+    for (; i < n; ++i) b[i] = uint8_t(g());
+    return b;
+}
+
+// Every call gives the file a time no other call gave, so an edit never hides
+// behind an unchanged size and time.
+void setMtime(const fs::path &p) {
+    static const fs::file_time_type base = fs::file_time_type::clock::now() - std::chrono::hours(24);
+    static int counter = 0;
+    fs::last_write_time(p, base + std::chrono::seconds(++counter));
+}
+
+void writeFile(const fs::path &p, const Bytes &b) {
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    setMtime(p);
+}
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+struct Disk {
+    std::map<std::string, Bytes> files;
+    std::set<std::string> dirs;
+};
+Disk readDisk(const fs::path &root) {
+    Disk d;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+        std::string rel = fs::relative(it->path(), root).generic_string();
+        if (it->is_directory()) d.dirs.insert(rel);
+        else if (it->is_regular_file()) d.files[rel] = readFile(it->path());
+    }
+    return d;
+}
+
+State stateOf(ObjectStore &store, std::vector<Batch> *all = nullptr) {
+    DriveState ds;
+    JournalReader reader(store);
+    auto devs = reader.devices();
+    CHECK(devs.ok());
+    for (const DeviceId &d : devs.value) {
+        auto got = reader.readAfter(d, 0);
+        CHECK(got.ok());
+        for (Batch &b : got.value) {
+            if (all) all->push_back(b);
+            ds.addBatch(std::move(b));
+        }
+    }
+    return ds.state();
+}
+
+// The drive's state is exactly the folder, and every file restores to the same bytes.
+void checkDrive(ObjectStore &store, const fs::path &root, const fs::path &scratch) {
+    Disk disk = readDisk(root);
+    State s = stateOf(store);
+    CHECK_EQ(s.files.size(), disk.files.size());
+    CHECK(s.folders == disk.dirs);
+    PieceIndex index;
+    CHECK(index.rebuild(store).ok());
+    FileStore fstore(store, index);
+    int n = 0;
+    for (const auto &kv : disk.files) {
+        auto it = s.files.find(kv.first);
+        CHECK(it != s.files.end());
+        if (it == s.files.end()) continue;
+        CHECK(!it->second.conflictCopy);
+        CHECK_EQ(it->second.size, uint64_t(kv.second.size()));
+        fs::path out = scratch / ("restored" + std::to_string(n++));
+        Status st = fstore.restoreFile(it->second.recipe(), out);
+        CHECK(st.ok());
+        if (st.ok()) CHECK(readFile(out) == kv.second);
+        std::error_code ec;
+        fs::remove(out, ec);
+    }
+}
+
+// Reads the journal as one device wrote it, and checks that nothing was written
+// twice: every put and delete names the version the path had before it, a put
+// changes something, a delete removes something, and folders are added once.
+// Also that every piece any batch names is stored and reads back.
+void checkJournal(ObjectStore &store, const DeviceId &dev) {
+    JournalReader reader(store);
+    auto got = reader.readAfter(dev, 0);
+    CHECK(got.ok());
+    PieceIndex index;
+    CHECK(index.rebuild(store).ok());
+    std::map<std::string, std::pair<VersionId, Change>> current;
+    std::set<std::string> folders;
+    uint64_t seq = 0;
+    for (const Batch &b : got.value) {
+        CHECK_EQ(b.sequence, ++seq);
+        for (uint32_t i = 0; i < b.changes.size(); ++i) {
+            const Change &c = b.changes[i];
+            VersionId v;
+            v.device = b.device;
+            v.sequence = b.sequence;
+            v.index = i;
+            auto it = current.find(c.path);
+            if (c.kind == Change::Folder) {
+                CHECK(folders.insert(c.path).second);
+            } else if (c.kind == Change::Delete && c.base.none()) {
+                CHECK(folders.erase(c.path) == 1);
+            } else if (c.kind == Change::Delete) {
+                CHECK(it != current.end());
+                if (it != current.end()) {
+                    CHECK(c.base == it->second.first);
+                    current.erase(it);
+                }
+            } else {
+                if (it == current.end()) {
+                    CHECK(c.base.none());
+                } else {
+                    CHECK(c.base == it->second.first);
+                    const Change &old = it->second.second;
+                    bool same = old.recipe.size == c.recipe.size && old.executable == c.executable &&
+                                old.recipe.pieces.size() == c.recipe.pieces.size();
+                    for (size_t k = 0; same && k < c.recipe.pieces.size(); ++k)
+                        same = old.recipe.pieces[k].fp == c.recipe.pieces[k].fp;
+                    CHECK(!same);  // the same change twice
+                }
+                current[c.path] = {v, c};
+                for (const RecipePiece &p : c.recipe.pieces) {
+                    PieceLocation where;
+                    CHECK(index.find(p.fp, where));
+                    if (index.find(p.fp, where)) CHECK(readPiece(store, where, p.fp).ok());
+                }
+            }
+        }
+    }
+}
+
+// A tree from a fixed seed: nested folders, empty files, and mostly small ones.
+void buildTree(const fs::path &root, uint64_t seed, int files, size_t bigFile) {
+    std::mt19937_64 g(seed);
+    for (int i = 0; i < files; ++i) {
+        std::string dir;
+        for (uint64_t d = g() % 4; d > 0; --d) dir += "d" + std::to_string(g() % 5) + "/";
+        size_t size = i % 17 == 0 ? 0 : size_t(1 + g() % 6000);
+        if (i % 50 == 7) size = 200000 + size_t(g() % 300000);
+        writeFile(root / (dir + "f" + std::to_string(i) + (i % 3 ? ".txt" : "")), randomBytes(seed * 1000 + uint64_t(i), size));
+    }
+    if (bigFile) writeFile(root / "big/data.bin", randomBytes(seed + 7, bigFile));
+    fs::create_directories(root / "empty/inner");
+}
+
+struct Rig {
+    fs::path root, state, scratch;
+    explicit Rig(const std::string &name) {
+        fs::path base = freshDir(name);
+        root = base / "folder";
+        state = base / "state";
+        scratch = base / "scratch";
+        fs::create_directories(root);
+        fs::create_directories(scratch);
+    }
+};
+
+}  // namespace
+
+TEST(device_first_publish_lists_the_tree_and_restores_every_file) {
+    Rig rig("dev_first");
+    buildTree(rig.root, 11, 300, 20u << 20);
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    auto r = dev.publish();
+    CHECK(r.ok());
+    if (!r.ok()) std::printf("  publish: %s\n", r.status.message.c_str());
+    Disk disk = readDisk(rig.root);
+    CHECK_EQ(r.value.filesScanned, uint64_t(disk.files.size()));
+    CHECK_EQ(r.value.putsJournaled, uint64_t(disk.files.size()));
+    CHECK_EQ(r.value.filesStored, uint64_t(disk.files.size()));
+    CHECK_EQ(r.value.skipped, uint64_t(0));
+    CHECK(r.value.bytesUploaded > (20u << 20));
+    CHECK(r.value.storeRequests > 0);
+    CHECK(r.value.batchesWritten == 1);
+    checkDrive(mem, rig.root, rig.scratch);
+    checkJournal(mem, dev.id());
+    CHECK(fs::exists(rig.state / "snapshot"));
+    CHECK(!fs::exists(rig.root / "snapshot"));
+}
+
+TEST(device_second_publish_with_nothing_changed_makes_no_request) {
+    Rig rig("dev_second");
+    buildTree(rig.root, 12, 200, 0);
+    MemStore mem;
+    CountingStore counting(mem);
+    Device dev(counting, rig.root, rig.state);
+    CHECK(dev.publish().ok());
+    const int before = counting.total();
+    const size_t objects = mem.objects.size();
+    auto r = dev.publish();
+    CHECK(r.ok());
+    CHECK_EQ(counting.total(), before);
+    CHECK_EQ(mem.objects.size(), objects);
+    CHECK_EQ(r.value.storeRequests, uint64_t(0));
+    CHECK_EQ(r.value.putsJournaled + r.value.deletesJournaled + r.value.batchesWritten + r.value.filesStored,
+             uint64_t(0));
+    // a restarted program does need to look at the bucket once (its pieces, its journal), but writes nothing
+    Device again(counting, rig.root, rig.state);
+    auto r2 = again.publish();
+    CHECK(r2.ok());
+    CHECK(again.id() == dev.id());
+    CHECK_EQ(mem.objects.size(), objects);
+    CHECK_EQ(r2.value.filesStored, uint64_t(0));
+}
+
+TEST(device_a_lost_snapshot_is_rebuilt_from_the_journal) {
+    Rig rig("dev_lostsnap");
+    buildTree(rig.root, 13, 60, 0);
+    MemStore mem;
+    {
+        Device dev(mem, rig.root, rig.state);
+        CHECK(dev.publish().ok());
+    }
+    fs::remove(rig.state / "snapshot");
+    Device dev(mem, rig.root, rig.state);
+    auto r = dev.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.filesStored, uint64_t(0));
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    // a damaged one too
+    { std::ofstream o(rig.state / "snapshot", std::ios::binary | std::ios::trunc); o << "JDSNAP junk"; }
+    Device dev2(mem, rig.root, rig.state);
+    r = dev2.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    checkJournal(mem, dev.id());
+}
+
+TEST(device_state_folder_inside_the_folder_is_refused) {
+    Rig rig("dev_stateinside");
+    MemStore mem;
+    Device dev(mem, rig.root, rig.root / "state");
+    CHECK(!dev.publish().ok());
+}
+
+TEST(device_follows_edit_delete_rename_new_folder_and_touch) {
+    Rig rig("dev_changes");
+    buildTree(rig.root, 14, 80, 0);
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    CHECK(dev.publish().ok());
+    // touched but unchanged: the time moves, nothing is journaled, nothing is uploaded
+    fs::path some = rig.root / "f1.txt";
+    if (!fs::exists(some)) some = readDisk(rig.root).files.begin()->first, some = rig.root / some;
+    setMtime(some);
+    size_t objects = mem.objects.size();
+    auto r = dev.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.filesStored, uint64_t(1));
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.value.bytesUploaded, uint64_t(0));
+    CHECK_EQ(mem.objects.size(), objects);
+    // and the new time is remembered: the next round does not read it again
+    r = dev.publish();
+    CHECK_EQ(r.value.filesStored, uint64_t(0));
+    Device restarted(mem, rig.root, rig.state);
+    r = restarted.publish();
+    CHECK_EQ(r.value.filesStored, uint64_t(0));
+    // edit, delete, rename, new empty folder
+    Disk before = readDisk(rig.root);
+    auto nth = [&](size_t k) { auto it = before.files.begin(); std::advance(it, long(k)); return it->first; };
+    writeFile(rig.root / nth(3), randomBytes(901, 777));
+    fs::remove(rig.root / nth(5));
+    fs::create_directories(rig.root / "moved");
+    fs::rename(rig.root / nth(9), rig.root / "moved/renamed.bin");
+    fs::create_directories(rig.root / "brand/new/folder");
+    r = restarted.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(2));    // the edit and the new name
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(2));  // the delete and the old name
+    CHECK_EQ(r.value.foldersJournaled, uint64_t(1));  // brand/new/folder, the one empty leaf
+    checkDrive(mem, rig.root, rig.scratch);
+    checkJournal(mem, dev.id());
+    // removing a folder, and a folder that gets a file in it
+    fs::remove_all(rig.root / "empty");
+    writeFile(rig.root / "brand/new/folder/x.txt", randomBytes(5, 50));
+    r = restarted.publish();
+    CHECK(r.ok());
+    checkDrive(mem, rig.root, rig.scratch);
+    checkJournal(mem, dev.id());
+}
+
+TEST(device_alone_over_30_rounds_of_random_changes_makes_no_conflict) {
+    Rig rig("dev_rounds");
+    buildTree(rig.root, 15, 120, 0);
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    CHECK(dev.publish().ok());
+    std::mt19937_64 g(424242);
+    int renames = 0;
+    for (int round = 0; round < 30; ++round) {
+        for (int step = 1 + int(g() % 6); step > 0; --step) {
+            Disk d = readDisk(rig.root);
+            if (d.files.empty()) break;
+            auto it = d.files.begin();
+            std::advance(it, long(g() % d.files.size()));
+            const fs::path p = rig.root / it->first;
+            switch (g() % 8) {
+            case 0: case 1: writeFile(p, randomBytes(g(), size_t(g() % 4000))); break;  // edit (maybe to empty)
+            case 2: fs::remove(p); break;
+            case 3: fs::create_directories(rig.root / "r" / std::to_string(round)); fs::rename(p, rig.root / "r" / std::to_string(round) / ("n" + std::to_string(renames++))); break;
+            case 4: fs::create_directories(rig.root / ("newdir" + std::to_string(round) + "_" + std::to_string(step))); break;
+            case 5: setMtime(p); break;  // touched, same bytes
+            case 6: writeFile(rig.root / ("new" + std::to_string(round) + "_" + std::to_string(step)), randomBytes(g(), size_t(g() % 3000))); break;
+            default:  // edit back to what some other file has: same pieces under a new path
+                writeFile(p, randomBytes(77, 1500));
+            }
+        }
+        // drop empty leftovers the way a user would, now and then
+        if (round % 7 == 6) {
+            for (auto &e : fs::directory_iterator(rig.root)) {
+                std::error_code ec;
+                if (e.is_directory() && fs::is_empty(e.path(), ec)) { fs::remove(e.path(), ec); break; }
+            }
+        }
+        auto r = dev.publish();
+        CHECK(r.ok());
+        if (!r.ok()) { std::printf("  round %d: %s\n", round, r.status.message.c_str()); break; }
+        checkDrive(mem, rig.root, rig.scratch);
+        checkJournal(mem, dev.id());
+        if (round % 10 == 9) { Device again(mem, rig.root, rig.state); CHECK(again.publish().ok()); }
+    }
+    State s = stateOf(mem);
+    for (auto &kv : s.files) CHECK(!kv.second.conflictCopy);
+}
+
+namespace {
+
+// One tree change, the same every time it is made: new files, edits, a delete,
+// a rename, an empty folder and a removed one.
+void changeTree(const fs::path &root) {
+    writeFile(root / "new/a.txt", randomBytes(1, 3000));
+    writeFile(root / "new/b.txt", randomBytes(2, 5000));
+    writeFile(root / "new/e.txt", Bytes());
+    Disk d = readDisk(root);
+    auto nth = [&](size_t k) { auto it = d.files.begin(); std::advance(it, long(k)); return it->first; };
+    writeFile(root / nth(1), randomBytes(3, 4000));
+    writeFile(root / nth(2), randomBytes(4, 100));
+    fs::remove(root / nth(4));
+    fs::create_directories(root / "moved");
+    fs::rename(root / nth(6), root / "moved/r.bin");
+    fs::create_directories(root / "fresh/empty");
+    fs::remove_all(root / "empty");
+}
+
+struct StopRig {
+    Rig rig;
+    MemStore mem;
+    FailingStore failing{mem};
+    Device::Options options;
+    explicit StopRig(const std::string &name) : rig(name) {
+        options.changesPerBatch = 4;     // several batches in a round
+        options.packTarget = 40 * 1024;  // and several packs
+        buildTree(rig.root, 21, 40, 0);
+        Device dev(failing, rig.root, rig.state, options);
+        CHECK(dev.publish().ok());
+        changeTree(rig.root);
+    }
+};
+
+void checkAfterRecovery(StopRig &s, uint64_t changesInTotal) {
+    Device fresh(s.failing, s.rig.root, s.rig.state, s.options);
+    s.failing.arm(0);
+    auto r = fresh.publish();
+    CHECK(r.ok());
+    if (!r.ok()) std::printf("  recovery: %s\n", r.status.message.c_str());
+    checkDrive(s.mem, s.rig.root, s.rig.scratch);
+    checkJournal(s.mem, fresh.id());
+    // the second publish after the stop has nothing left to do
+    auto again = fresh.publish();
+    CHECK(again.ok());
+    CHECK_EQ(again.value.putsJournaled + again.value.deletesJournaled + again.value.foldersJournaled, uint64_t(0));
+    (void)changesInTotal;
+}
+
+}  // namespace
+
+TEST(device_stopped_at_any_request_loses_and_repeats_nothing) {
+    int covered = 0;
+    for (int n = 1; n < 400; ++n) {
+        StopRig s("dev_stop_request");
+        {
+            Device dev(s.failing, s.rig.root, s.rig.state, s.options);
+            s.failing.arm(n);
+            auto r = dev.publish();
+            if (!s.failing.failed) {  // the round needed fewer than n requests: every point was tried
+                CHECK(r.ok());
+                CHECK(n > 5);
+                break;
+            }
+            CHECK(!r.ok());
+            ++covered;
+        }
+        checkAfterRecovery(s, 0);
+    }
+    std::printf("  stopped at each of %d requests of one round\n", covered);
+    CHECK(covered >= 10);
+}
+
+TEST(device_stopped_between_batches_and_before_the_snapshot_repeats_nothing) {
+    // after batch k, for every k; then after the last batch, just before the snapshot is saved
+    int covered = 0;
+    for (size_t stopAt = 1; stopAt < 100; ++stopAt) {
+        StopRig s("dev_stop_batch");
+        bool stopped = false;
+        {
+            Device dev(s.failing, s.rig.root, s.rig.state, s.options);
+            dev.hooks.stopAfterBatch = [&](size_t n) { return stopped = (n == stopAt); };
+            s.failing.arm(0);
+            auto r = dev.publish();
+            if (!stopped) { CHECK(r.ok()); break; }
+            CHECK(!r.ok());
+            ++covered;
+        }
+        checkAfterRecovery(s, 0);
+    }
+    CHECK(covered >= 3);
+    StopRig s("dev_stop_snapshot");
+    {
+        Device dev(s.failing, s.rig.root, s.rig.state, s.options);
+        dev.hooks.stopBeforeSnapshot = [] { return true; };
+        auto r = dev.publish();
+        CHECK(!r.ok());
+        // the snapshot on disk is the old one, though the journal is ahead of it
+        CHECK(r.value.batchesWritten >= 3);
+    }
+    checkAfterRecovery(s, 0);
+    std::printf("  stopped after each of %d batches, and before the snapshot\n", covered);
+}
+
+TEST(device_a_file_that_changes_while_it_is_read_waits_for_the_next_round) {
+    Rig rig("dev_changing");
+    writeFile(rig.root / "steady.txt", randomBytes(1, 500));
+    writeFile(rig.root / "moving.txt", randomBytes(2, 500));
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    int hits = 0;
+    dev.hooks.afterStore = [&](const std::string &path) {
+        if (path != "moving.txt") return;
+        ++hits;
+        writeFile(rig.root / path, randomBytes(3, 900));  // another program writes it
+    };
+    auto r = dev.publish();
+    CHECK(r.ok());
+    CHECK_EQ(hits, 1);
+    CHECK_EQ(r.value.skippedChangedWhileReading, uint64_t(1));
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+    State s = stateOf(mem);
+    CHECK(s.files.count("steady.txt") == 1);
+    CHECK(s.files.count("moving.txt") == 0);
+    dev.hooks.afterStore = nullptr;
+    r = dev.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+    checkDrive(mem, rig.root, rig.scratch);
+    // an existing file that changes again during the read keeps its old version in the journal
+    writeFile(rig.root / "moving.txt", randomBytes(4, 1200));
+    dev.hooks.afterStore = [&](const std::string &path) {
+        if (path == "moving.txt") writeFile(rig.root / path, randomBytes(5, 1300));
+    };
+    r = dev.publish();
+    CHECK_EQ(r.value.skippedChangedWhileReading, uint64_t(1));
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    CHECK_EQ(stateOf(mem).files["moving.txt"].size, uint64_t(900));
+    dev.hooks.afterStore = nullptr;
+    CHECK(dev.publish().ok());
+    checkDrive(mem, rig.root, rig.scratch);
+    checkJournal(mem, dev.id());
+}
+
+TEST(device_skips_invalid_names_and_counts_them) {
+    Rig rig("dev_names");
+    writeFile(rig.root / "good.txt", randomBytes(1, 100));
+    writeFile(rig.root / "dir/also good.txt", randomBytes(2, 100));
+    writeFile(rig.root / "line\nbreak.txt", randomBytes(3, 100));        // a control character
+    writeFile(rig.root / "badfolder\x01/inside.txt", randomBytes(4, 100));  // the folder name has one
+    writeFile(rig.root / ".jd-private", randomBytes(5, 100));            // a name kept for the program
+#ifndef _WIN32
+    {
+        std::string raw = (rig.root / "bad\xff" "utf8.txt").string();  // not UTF-8
+        std::ofstream o(raw, std::ios::binary);
+        o << "x";
+        fs::create_symlink("good.txt", rig.root / "link");
+    }
+#endif
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    auto r = dev.publish();
+    CHECK(r.ok());
+#ifndef _WIN32
+    CHECK_EQ(r.value.skippedInvalidName, uint64_t(3));
+    CHECK_EQ(r.value.skipped, uint64_t(5));  // and the program's own name and the link
+#else
+    CHECK_EQ(r.value.skippedInvalidName, uint64_t(2));
+#endif
+    CHECK_EQ(r.value.putsJournaled, uint64_t(2));
+    State s = stateOf(mem);
+    CHECK_EQ(s.files.size(), size_t(2));
+    CHECK(s.files.count("good.txt") == 1 && s.files.count("dir/also good.txt") == 1);
+    // the same names stay skipped, and nothing else happens
+    r = dev.publish();
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK(r.value.skippedInvalidName >= 2);
+}
+
+TEST(device_speed_unchanged_tree_of_20000_files) {
+    Rig rig("dev_speed");
+    for (int i = 0; i < 20000; ++i) {
+        fs::path p = rig.root / ("d" + std::to_string(i % 100)) / ("f" + std::to_string(i));
+        if (i % 100 == i / 100 % 100 && !fs::exists(p.parent_path())) fs::create_directories(p.parent_path());
+        fs::create_directories(p.parent_path());
+        std::ofstream o(p, std::ios::binary);
+        o << "file number " << i;
+    }
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    auto t0 = std::chrono::steady_clock::now();
+    auto r = dev.publish();
+    auto t1 = std::chrono::steady_clock::now();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(20000));
+    CHECK_EQ(r.value.batchesWritten, uint64_t(2));  // 10,000 changes at most in a batch
+    r = dev.publish();
+    auto t2 = std::chrono::steady_clock::now();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.filesScanned, uint64_t(20000));
+    CHECK_EQ(r.value.storeRequests, uint64_t(0));
+    std::printf("  speed: first publish of 20000 small files %.2f s; unchanged-tree publish %.3f s (Release build only means anything)\n",
+                std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
+}

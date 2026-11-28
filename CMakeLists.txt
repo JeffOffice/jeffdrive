@@ -15,6 +15,7 @@ include(cmake/libsodium.cmake)
 
 add_library(driveengine STATIC
   engine/cutter.cpp
+  engine/device.cpp
   engine/fingerprint.cpp
   engine/filestore.cpp
   engine/folderstore.cpp
@@ -44,7 +45,8 @@ add_executable(drivetests
   tests/pack_test.cpp
   tests/filestore_test.cpp
   tests/journal_test.cpp
-  tests/drivestate_test.cpp)
+  tests/drivestate_test.cpp
+  tests/device_test.cpp)
 target_link_libraries(drivetests PRIVATE driveengine)
 target_compile_definitions(drivetests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")
