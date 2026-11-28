@@ -206,9 +206,21 @@ private:
         size_t n = 0;
         bool more = false;
         std::string lastKey;
+        const bool delim = qv("delimiter") == "/";
         for (auto &kv : objects) {
             if (kv.first.compare(0, prefix.size(), prefix) != 0) continue;
-            if (!after.empty() && kv.first <= after) continue;
+            if (!after.empty() && (kv.first <= after || (delim && after.back() == '/' && kv.first.compare(0, after.size(), after) == 0))) continue;
+            if (delim) {  // folders only: a key with a "/" after the prefix is shown as its folder, once
+                size_t slash = kv.first.find('/', prefix.size());
+                if (slash == std::string::npos) continue;
+                std::string cp = kv.first.substr(0, slash + 1);
+                if (cp == lastKey) continue;
+                if (n == max) { more = true; break; }
+                x += "<CommonPrefixes><Prefix>" + (url ? urlEncodeKey(cp) : xmlEscape(cp)) + "</Prefix></CommonPrefixes>";
+                lastKey = cp;
+                ++n;
+                continue;
+            }
             if (n == max) { more = true; break; }
             x += "<Contents><Key>" + (url ? urlEncodeKey(kv.first) : xmlEscape(kv.first)) + "</Key><Size>" +
                  std::to_string(kv.second.size()) + "</Size><StorageClass>STANDARD</StorageClass></Contents>";
@@ -216,6 +228,7 @@ private:
             ++n;
         }
         x += "<KeyCount>" + std::to_string(n) + "</KeyCount><IsTruncated>" + (more ? "true" : "false") + "</IsTruncated>";
+        // (for folders the token is the folder; the next page skips keys inside it as well)
         if (more) x += "<NextContinuationToken>" + jd::uriEncode(lastKey, false) + "</NextContinuationToken>";
         x += "</ListBucketResult>";
         return okReply(200, x, {{"content-type", "application/xml"}});

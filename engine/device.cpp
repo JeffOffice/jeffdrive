@@ -37,6 +37,10 @@ public:
         ++requests;
         return inner_.list(p, a, n);
     }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
+        ++requests;
+        return inner_.listFolders(p, n);
+    }
     Status remove(const std::string &k) override { ++requests; return inner_.remove(k); }
 
 private:

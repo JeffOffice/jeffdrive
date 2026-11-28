@@ -38,6 +38,28 @@ TEST(store_round_trip) {
     CHECK(s.remove("packs/ab/cd").ok());  // removing twice is fine
 }
 
+namespace {
+void foldersOf(ObjectStore &s) {
+    for (const char *k : {"journal/b/000000000001", "journal/b/000000000002", "journal/a/000000000001", "journal/stray",
+                          "packs/x/y", "journal/c/z/deep"})
+        CHECK(s.put(k, bytes("1")).ok());
+    auto f = s.listFolders("journal/", 10);
+    CHECK(f.ok());
+    CHECK((f.value == std::vector<std::string>{"journal/a/", "journal/b/", "journal/c/"}));
+    auto two = s.listFolders("journal/", 2);
+    CHECK((two.value == std::vector<std::string>{"journal/a/", "journal/b/"}));
+    auto top = s.listFolders("", 10);
+    CHECK((top.value == std::vector<std::string>{"journal/", "packs/"}));
+    auto deep = s.listFolders("journal/c/", 10);
+    CHECK((deep.value == std::vector<std::string>{"journal/c/z/"}));
+    CHECK(s.listFolders("nope/", 10).value.empty());
+    CHECK(s.remove("journal/a/000000000001").ok());
+    CHECK((s.listFolders("journal/", 10).value == std::vector<std::string>{"journal/b/", "journal/c/"}));
+}
+}  // namespace
+TEST(store_list_folders_folderstore) { FolderStore s(freshDir("lf")); foldersOf(s); }
+TEST(store_list_folders_memstore) { jdtest::MemStore m; foldersOf(m); }
+
 TEST(store_ranges) {
     FolderStore s(freshDir("range"));
     s.put("o", bytes("0123456789"));

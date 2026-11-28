@@ -25,6 +25,7 @@ public:
     Result<bool> exists(const std::string &key) override;
     Result<std::vector<std::string>> list(const std::string &prefix, const std::string &startAfter,
                                           size_t limit) override;
+    Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override;
     Status remove(const std::string &key) override;
 
 private:

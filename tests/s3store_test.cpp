@@ -193,6 +193,30 @@ TEST(s3_key_prefix_is_its_own_area) {
     CHECK(!s->exists("other").value);
 }
 
+TEST(s3_list_folders_is_one_request_per_page_of_folders) {
+    FakeS3 fake;
+    fake.serverPageSize = 4;
+    Slept sl;
+    auto s = open(settings(), refTo(fake), fastOptions(sl));
+    std::vector<std::string> want;
+    for (int d = 0; d < 10; ++d) {
+        char dir[32];
+        std::snprintf(dir, sizeof dir, "journal/dev%02d/", d);
+        want.push_back(dir);
+        for (int n = 1; n <= 30; ++n) fake.objects[std::string(dir) + std::to_string(1000 + n)] = Bytes{1};
+    }
+    fake.objects["journal/stray"] = Bytes{1};  // directly under the prefix: not a folder
+    fake.objects["packs/aa/bb"] = Bytes{1};
+    const int before = fake.requests;
+    auto f = s->listFolders("journal/", 100);
+    CHECK(f.ok() && f.value == want);
+    CHECK_EQ(fake.requests - before, 3);  // 10 folders, 4 to a page, though the folders hold 300 keys
+    auto few = s->listFolders("journal/", 3);
+    CHECK(few.ok() && few.value.size() == 3 && few.value.back() == "journal/dev02/");
+    auto none = s->listFolders("nothing/", 10);
+    CHECK(none.ok() && none.value.empty());
+}
+
 TEST(s3_list_pages_and_limits) {
     FakeS3 fake;
     fake.serverPageSize = 7;  // the server pages sooner than we ask

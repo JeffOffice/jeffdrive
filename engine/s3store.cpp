@@ -688,6 +688,15 @@ Status S3Store::remove(const std::string &key) {
 }
 
 Result<std::vector<std::string>> S3Store::list(const std::string &prefix, const std::string &startAfter, size_t limit) {
+    return listWith(prefix, startAfter, limit, false);
+}
+
+Result<std::vector<std::string>> S3Store::listFolders(const std::string &prefix, size_t limit) {
+    return listWith(prefix, "", limit, true);
+}
+
+Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, const std::string &startAfter, size_t limit,
+                                                   bool folders) {
     Result<std::vector<std::string>> out;
     if (limit == 0) return out;
     if (hasControl(prefix) || hasControl(startAfter) || prefix.size() + d_->s.keyPrefix.size() > kMaxKeyBytes) {
@@ -710,6 +719,7 @@ Result<std::vector<std::string>> S3Store::list(const std::string &prefix, const 
         q.query.emplace_back("list-type", "2");
         q.query.emplace_back("encoding-type", "url");
         q.query.emplace_back("max-keys", std::to_string(std::min(perPage, limit - out.value.size())));
+        if (folders) q.query.emplace_back("delimiter", "/");
         if (!wanted.empty()) q.query.emplace_back("prefix", wanted);
         if (!token.empty()) q.query.emplace_back("continuation-token", token);
         else if (!startAfter.empty()) q.query.emplace_back("start-after", area + startAfter);
@@ -724,7 +734,7 @@ Result<std::vector<std::string>> S3Store::list(const std::string &prefix, const 
         bool truncated = false, sawTruncated = false, bad = false;
         const size_t pageMax = std::min(perPage, limit - out.value.size());
         std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
-            if (path == "ListBucketResult/Contents/Key") {
+            if (path == (folders ? "ListBucketResult/CommonPrefixes/Prefix" : "ListBucketResult/Contents/Key")) {
                 if (keys.size() >= pageMax) { bad = true; return false; }  // more than max-keys
                 keys.push_back(std::move(text));
             } else if (path == "ListBucketResult/IsTruncated") {
@@ -749,7 +759,7 @@ Result<std::vector<std::string>> S3Store::list(const std::string &prefix, const 
             if (encoding == "url") { if (!urlDecode(raw, key)) key.clear(); } else key = std::move(raw);
             if (key.empty() || key.size() > kMaxKeyBytes || key.find('\0') != std::string::npos ||
                 key.compare(0, wanted.size(), wanted) != 0 || key.size() == area.size() ||
-                (!last.empty() && key <= last)) {
+                (!last.empty() && key <= last) || (folders && key.back() != '/')) {
                 // outside what was asked for, or out of order: not our bucket's honest answer
                 out.value.clear();
                 out.status = fail(Status::IoError, "the list reply holds a key that was not asked for");

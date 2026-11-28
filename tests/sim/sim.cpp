@@ -158,6 +158,14 @@ public:
         after();
         return r;
     }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
+        int a = before();
+        if (a == 1) return bad<Result<std::vector<std::string>>>();
+        auto r = inner_.listFolders(p, n);
+        if (a == 2) return bad<Result<std::vector<std::string>>>();
+        after();
+        return r;
+    }
     Status remove(const std::string &k) override {
         int a = before();
         ++removes;
@@ -218,6 +226,7 @@ public:
     }
     Result<bool> exists(const std::string &k) override { return m_.exists(k); }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &s, size_t n) override { return m_.list(p, s, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return m_.listFolders(p, n); }
     Status remove(const std::string &k) override { return m_.remove(k); }
 
 private:

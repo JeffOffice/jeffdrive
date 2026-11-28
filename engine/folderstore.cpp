@@ -205,6 +205,14 @@ Result<std::vector<std::string>> FolderStore::list(const std::string &prefix, co
     return r;
 }
 
+Result<std::vector<std::string>> FolderStore::listFolders(const std::string &prefix, size_t limit) {
+    Result<std::vector<std::string>> r;
+    auto keys = list(prefix, "", SIZE_MAX);
+    r.status = keys.status;
+    if (keys.ok()) r.value = foldersIn(prefix, keys.value, limit);
+    return r;
+}
+
 Status FolderStore::remove(const std::string &key) {
     if (!keyIsValid(key)) return badKey();
     std::error_code ec;

@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <map>
+#include <string>
 #include "store.h"
 
 namespace jdtest {
@@ -55,11 +56,46 @@ public:
         }
         return r;
     }
+    jd::Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override {
+        jd::Result<std::vector<std::string>> r;
+        std::vector<std::string> keys;
+        for (auto &kv : objects) keys.push_back(kv.first);
+        r.value = jd::foldersIn(prefix, keys, limit);
+        return r;
+    }
     jd::Status remove(const std::string &key) override {
         objects.erase(key);
         return jd::Status::good();
     }
     std::map<std::string, jd::Bytes> objects;
+};
+
+// Requests by the class a service prices them in: a list costs about ten
+// times a get, and a range or tail is a get. Bytes are in and out of the store.
+struct RequestCounts {
+    uint64_t list = 0, get = 0, range = 0, head = 0, put = 0, del = 0;
+    uint64_t bytesIn = 0, bytesOut = 0;
+    uint64_t total() const { return list + get + range + head + put + del; }
+    RequestCounts &operator+=(const RequestCounts &o) {
+        list += o.list; get += o.get; range += o.range; head += o.head; put += o.put; del += o.del;
+        bytesIn += o.bytesIn; bytesOut += o.bytesOut;
+        return *this;
+    }
+    RequestCounts operator-(const RequestCounts &o) const {
+        RequestCounts r;
+        r.list = list - o.list; r.get = get - o.get; r.range = range - o.range; r.head = head - o.head;
+        r.put = put - o.put; r.del = del - o.del; r.bytesIn = bytesIn - o.bytesIn; r.bytesOut = bytesOut - o.bytesOut;
+        return r;
+    }
+    bool operator==(const RequestCounts &o) const {
+        return list == o.list && get == o.get && range == o.range && head == o.head && put == o.put &&
+               del == o.del && bytesIn == o.bytesIn && bytesOut == o.bytesOut;
+    }
+    std::string text() const {
+        return "list " + std::to_string(list) + ", get " + std::to_string(get) + ", range/tail " + std::to_string(range) +
+               ", head " + std::to_string(head) + ", put " + std::to_string(put) + ", delete " + std::to_string(del) +
+               "; bytes in " + std::to_string(bytesIn) + ", out " + std::to_string(bytesOut);
+    }
 };
 
 // Counts every request on its way to another store.
@@ -68,10 +104,21 @@ public:
     explicit CountingStore(jd::ObjectStore &inner) : inner_(inner) {}
     int puts = 0, gets = 0, ranges = 0, tails = 0, lists = 0, existsCalls = 0, removes = 0;
     int total() const { return puts + gets + ranges + tails + lists + existsCalls + removes; }
+    uint64_t bytesPut = 0;  // bytes sent by put and putIfAbsent
+    RequestCounts counts() const {
+        RequestCounts c;
+        c.list = lists; c.get = gets; c.range = ranges + tails; c.head = existsCalls; c.put = puts; c.del = removes;
+        c.bytesIn = bytesGot; c.bytesOut = bytesPut;
+        return c;
+    }
     uint64_t biggestRangeAsked = 0;  // the largest length any range request asked for
     uint64_t bytesGot = 0;           // bytes that came back from get, getRange, and getTail
-    jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.put(k, d); }
-    jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.putIfAbsent(k, d); }
+    jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; bytesPut += d.size(); return inner_.put(k, d); }
+    jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override {
+        ++puts;
+        bytesPut += d.size();
+        return inner_.putIfAbsent(k, d);
+    }
     jd::Result<jd::Bytes> get(const std::string &k) override {
         ++gets;
         auto r = inner_.get(k);
@@ -95,6 +142,12 @@ public:
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         ++lists;
         return inner_.list(p, a, n);
+    }
+    int folderLists = 0;  // of the lists: those made with a delimiter
+    jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
+        ++lists;
+        ++folderLists;
+        return inner_.listFolders(p, n);
     }
     jd::Status remove(const std::string &k) override { ++removes; return inner_.remove(k); }
 
@@ -124,6 +177,9 @@ public:
     jd::Result<bool> exists(const std::string &k) override { return hit() ? bad<jd::Result<bool>>() : inner_.exists(k); }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         return hit() ? bad<jd::Result<std::vector<std::string>>>() : inner_.list(p, a, n);
+    }
+    jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
+        return hit() ? bad<jd::Result<std::vector<std::string>>>() : inner_.listFolders(p, n);
     }
     jd::Status remove(const std::string &k) override { return hit() ? bad<jd::Status>() : inner_.remove(k); }
 

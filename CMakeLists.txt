@@ -36,6 +36,7 @@ add_library(driveengine STATIC
   engine/journal.cpp
   engine/pack.cpp
   engine/pieceindex.cpp
+  engine/pollschedule.cpp
   engine/s3store.cpp
   engine/sigv4.cpp)
 if(WIN32)
@@ -71,6 +72,8 @@ add_executable(drivetests
   tests/s3store_test.cpp
   tests/http_test.cpp
   tests/sim_test.cpp
+  tests/idle_test.cpp
+  tests/pollschedule_test.cpp
   tests/sim/sim.cpp)
 target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(drivetests PRIVATE driveengine)

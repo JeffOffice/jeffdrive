@@ -67,8 +67,30 @@ public:
     virtual Result<std::vector<std::string>> list(const std::string &prefix,
                                                   const std::string &startAfter,
                                                   size_t limit) = 0;
+    // The folders directly under `prefix` (empty, or ending in "/"): every
+    // distinct text up to and including the next "/" in the keys that begin
+    // with `prefix`, each returned whole ("journal/ab12/"), in key order, at
+    // most `limit` of them. Keys with no "/" after the prefix are not folders.
+    // One request on a service that lists with a delimiter (S3's "/"), however
+    // many keys the folders hold.
+    virtual Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) = 0;
     // Removing a key that is not there is not an error (as in S3).
     virtual Status remove(const std::string &key) = 0;
 };
+
+// The folders under `prefix` among `keys` (sorted, all beginning with the
+// prefix or not): what a store without a delimiter list works out for itself.
+inline std::vector<std::string> foldersIn(const std::string &prefix, const std::vector<std::string> &keys, size_t limit) {
+    std::vector<std::string> out;
+    for (const std::string &k : keys) {
+        if (out.size() >= limit) break;
+        if (k.compare(0, prefix.size(), prefix) != 0) continue;
+        size_t slash = k.find('/', prefix.size());
+        if (slash == std::string::npos) continue;
+        std::string f = k.substr(0, slash + 1);
+        if (out.empty() || out.back() != f) out.push_back(std::move(f));
+    }
+    return out;
+}
 
 }  // namespace jd

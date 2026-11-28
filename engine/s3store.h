@@ -87,6 +87,9 @@ public:
     Result<bool> exists(const std::string &key) override;
     Result<std::vector<std::string>> list(const std::string &prefix, const std::string &startAfter,
                                           size_t limit) override;
+    // One request (per 1,000 folders) with the delimiter "/": the folders
+    // under `prefix`, however many keys they hold.
+    Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override;
     Status remove(const std::string &key) override;
 
     // Asks the service whether it really honors "If-None-Match: *": writes a
@@ -99,6 +102,8 @@ public:
     uint64_t requestsSent() const;
 
 private:
+    Result<std::vector<std::string>> listWith(const std::string &prefix, const std::string &startAfter, size_t limit,
+                                              bool folders);
     struct Impl;
     explicit S3Store(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> d_;
