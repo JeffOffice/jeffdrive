@@ -28,6 +28,10 @@ struct HttpRequest {
     std::string url;     // absolute, already percent-encoded
     HttpHeaders headers;
     Bytes body;
+    // When set, these bytes are sent instead of `body`, without a copy: the caller's memory must stay put until
+    // perform() returns. Read the payload through payload().
+    const Bytes *bodyRef = nullptr;
+    const Bytes &payload() const { return bodyRef ? *bodyRef : body; }
     uint64_t maxBody = 1 << 20;  // the most response body bytes to keep
     int connectTimeoutSec = 15;
     int stallTimeoutSec = 30;  // no progress for this long ends the transfer

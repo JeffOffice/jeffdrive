@@ -108,7 +108,7 @@ public:
         HttpResult out;
         CURL *c = take();
         if (!c) { out.error = HttpError::Other; out.message = "cannot start the network library"; return out; }
-        Transfer t{&out.response, req.maxBody, &req.body};
+        Transfer t{&out.response, req.maxBody, &req.payload()};
         if (limits_) {
             t.up = &limits_->upload;
             t.down = &limits_->download;
@@ -152,7 +152,7 @@ public:
         } else if (req.method == "PUT" || req.method == "POST") {
             if (req.method == "POST") curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, "POST");
             curl_easy_setopt(c, CURLOPT_UPLOAD, 1L);
-            curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, curl_off_t(req.body.size()));
+            curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, curl_off_t(req.payload().size()));
             curl_easy_setopt(c, CURLOPT_READFUNCTION, onRead);
             curl_easy_setopt(c, CURLOPT_READDATA, &t);
             curl_easy_setopt(c, CURLOPT_SEEKFUNCTION, onSeek);

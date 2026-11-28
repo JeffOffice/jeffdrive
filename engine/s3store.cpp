@@ -418,7 +418,7 @@ struct S3Store::Impl {
                 else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             }
             HttpRequest h = build(q, payloadHash, q.movable ? empty : body);
-            if (q.movable) h.body = std::move(*q.movable);
+            if (q.movable) { h.body = std::move(*q.movable); h.bodyRef = nullptr; }
             ++sent;
             HttpResult res = http->perform(h);
             if (q.movable) *q.movable = std::move(h.body);
@@ -483,7 +483,7 @@ struct S3Store::Impl {
         if (!q.query.empty()) h.url += "?" + canonicalQuery(q.query);
         h.headers = sr.headers;
         h.headers.emplace_back("authorization", sig.authorization);
-        h.body = body;
+        h.bodyRef = &body;  // sent from the caller's own bytes: no second copy of a pack in memory
         h.maxBody = std::max<uint64_t>(q.maxBody, kSmallBody);
         h.connectTimeoutSec = opt.connectTimeoutSec;
         h.stallTimeoutSec = opt.stallTimeoutSec;
@@ -593,7 +593,7 @@ struct S3Store::Impl {
         q.maxBody = cap;
         Sent r = send(q);
         if (!r.status.ok()) { out.status = r.status; return out; }
-        const HttpResponse &h = r.r;
+        HttpResponse &h = r.r;
         if (h.status == 416 && ranged) return out;  // starts at or past the end
         if (h.status != 200 && h.status != 206) { out.status = failure(h); return out; }
         if (looksLikeWebPage(h)) { out.status = failure(h); return out; }
@@ -613,7 +613,7 @@ struct S3Store::Impl {
             out.status = fail(Status::IoError, "the service ignored the byte range");
             return out;
         }
-        out.value = h.body;
+        out.value = std::move(h.body);  // the reply is not copied
         return out;
     }
 
@@ -717,7 +717,7 @@ Result<Tail> S3Store::getTail(const std::string &key, uint64_t length) {
     q.maxBody = length;
     Impl::Sent r = d_->send(q);
     if (!r.status.ok()) { out.status = r.status; return out; }
-    const HttpResponse &h = r.r;
+    HttpResponse &h = r.r;
     if (h.status == 416) {  // a suffix of an empty object
         auto s = sizeOnly();
         if (s.ok() && s.value.objectSize != 0) { out = Result<Tail>(); out.status = fail(Status::IoError, "the service refused a range it should have served"); }
@@ -745,7 +745,7 @@ Result<Tail> S3Store::getTail(const std::string &key, uint64_t length) {
     } else {
         out.value.objectSize = h.body.size();  // the whole object was shorter than the tail
     }
-    out.value.bytes = h.body;
+    out.value.bytes = std::move(h.body);
     return out;
 }
 

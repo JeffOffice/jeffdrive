@@ -170,7 +170,7 @@ private:
         };
         const bool link = rawQuery.find("X-Amz-Signature") != std::string::npos;
         if (!link) {
-            if (header("x-amz-content-sha256") != jd::sha256Hex(req.body)) problems.push_back("payload hash mismatch");
+            if (header("x-amz-content-sha256") != jd::sha256Hex(req.payload())) problems.push_back("payload hash mismatch");
             if (header("authorization").compare(0, 16, "AWS4-HMAC-SHA256") != 0) problems.push_back("unsigned");
             if (header("host") != host) problems.push_back("host header differs from the URL");
             if (header("x-amz-date").size() != 16) problems.push_back("no date");
@@ -212,7 +212,7 @@ private:
         if (req.method == "PUT") {
             if (!header("if-none-match").empty() && honorsIfNoneMatch && objects.count(key))
                 return reply(412, errorXml("PreconditionFailed"));
-            objects[key] = req.body;
+            objects[key] = req.payload();
             return okReply(200, "");
         }
         if (req.method == "DELETE") { objects.erase(key); return okReply(204, ""); }
@@ -284,8 +284,8 @@ private:
             int n = std::atoi(qv("partNumber").c_str());
             if (n < 1 || n > 10000) return okReply(400, errorXml("InvalidArgument"));
             partsReceived.push_back(n);
-            it->second.parts[n] = req.body;
-            return reply(200, "", {{"etag", etagOf(req.body)}});
+            it->second.parts[n] = req.payload();
+            return reply(200, "", {{"etag", etagOf(req.payload())}});
         }
         if (req.method == "DELETE") { uploads.erase(it); return okReply(204, ""); }
         if (req.method == "GET") {
@@ -308,7 +308,7 @@ private:
             return xmlOk(x + "</ListPartsResult>");
         }
         if (req.method == "POST") {  // complete: the listed parts, in order, each with the tag it was given
-            std::string body(req.body.begin(), req.body.end());
+            std::string body(req.payload().begin(), req.payload().end());
             jd::Bytes whole;
             int prev = 0;
             size_t at = 0;
