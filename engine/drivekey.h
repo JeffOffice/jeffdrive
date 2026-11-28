@@ -22,6 +22,8 @@ enum class KeyError {
     Unsupported,       // made by a newer version
     BadRecoveryText,   // typed recovery key fails its check
     BadParams,         // key-stretching parameters out of bounds
+    NotEncrypted,      // opened with a secret, but the current key object says "encryption: none"
+    IsEncrypted,       // openUnencryptedDrive on a drive whose key object holds keys
     Store,             // the bucket failed
 };
 
@@ -48,9 +50,13 @@ KeyResult createEncryptedDrive(ObjectStore &s, const std::string &passphrase,
                                const PassphraseParams &params = {});
 // A new drive with encryption off: an object with no locks and no key.
 KeyResult createUnencryptedDrive(ObjectStore &s);
+// A secret opens only an encrypted drive: a key object that says "none" is
+// NotEncrypted (anyone who can write to the bucket could plant one), never success.
 KeyResult openWithPassphrase(ObjectStore &s, const std::string &passphrase);
 KeyResult openWithRecoveryKey(ObjectStore &s, const std::string &text);
 // Writes a new object (next sequence), then deletes the older ones.
+// The explicit call for a drive made with encryption off; IsEncrypted if the object holds keys.
+KeyResult openUnencryptedDrive(ObjectStore &s);
 KeyResult changePassphrase(ObjectStore &s, OpenedDrive &d, const std::string &newPassphrase,
                            const PassphraseParams &params = {});
 KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d);

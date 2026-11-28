@@ -235,12 +235,18 @@ TEST(drivekey_unencrypted_drive) {
     CHECK(c.ok());
     CHECK(!c.drive.encrypted);
     CHECK_EQ(s.objects.size(), size_t(1));
-    KeyResult a = openWithPassphrase(s, "anything");
+    // A secret never opens a "none" object: that is how a swapped-in one is noticed.
+    CHECK(openWithPassphrase(s, "anything").error == KeyError::NotEncrypted);
+    KeyResult a = openUnencryptedDrive(s);
     CHECK(a.ok());
     CHECK(!a.drive.encrypted);
     CHECK(a.drive.driveId == c.drive.driveId);
     CHECK(openWithRecoveryKey(s, "AAAA").error == KeyError::BadRecoveryText);
     CHECK(changePassphrase(s, a.drive, "x", kFast).error == KeyError::NoSuchLock);
+    // The explicit call refuses an encrypted drive.
+    jdtest::MemStore e;
+    createEncryptedDrive(e, "pw", kFast);
+    CHECK(openUnencryptedDrive(e).error == KeyError::IsEncrypted);
 }
 
 TEST(drivekey_hostile_params_in_a_lock_refused) {

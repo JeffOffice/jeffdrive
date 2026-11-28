@@ -201,6 +201,7 @@ bool listNames(ObjectStore &s, std::vector<Name> &out, KeyResult &err) {
 
 struct Secretish {
     bool recovery = false;
+    bool plainOnly = false;
     std::string passphrase;
     RecoverySecret recoverySecret;
 };
@@ -212,9 +213,11 @@ KeyError openObject(const Bytes &o, const Secretish &how, OpenedDrive &drive) {
     if (e != KeyError::None) return e;
     drive.driveId = p.driveId;
     if (!p.encrypted) {
+        if (!how.plainOnly) return KeyError::NotEncrypted;
         drive.encrypted = false;
         return KeyError::None;
     }
+    if (how.plainOnly) return KeyError::IsEncrypted;
     bool sawLock = false;
     for (const Lock &l : p.locks) {
         if (l.type != (how.recovery ? LockRecovery : LockPassphrase)) continue;
@@ -402,6 +405,12 @@ KeyResult openWithRecoveryKey(ObjectStore &s, const std::string &text) {
     how.recovery = true;
     if (parseRecoveryText(text, how.recoverySecret) != RecoveryParse::Ok)
         return fail(KeyError::BadRecoveryText, "the recovery key does not pass its check; check each character");
+    return openAny(s, how);
+}
+
+KeyResult openUnencryptedDrive(ObjectStore &s) {
+    Secretish how;
+    how.plainOnly = true;
     return openAny(s, how);
 }
 
