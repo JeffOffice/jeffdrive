@@ -2,9 +2,14 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <atomic>
 #include <set>
 
 namespace jd {
+
+static std::atomic<bool> g_durable{true};
+void setDurableCalls(bool on) { g_durable = on; }
+bool durableCalls() { return g_durable; }
 
 static bool syncPath(const std::filesystem::path &p, int flags) {
     int fd = ::open(p.c_str(), flags);
@@ -14,9 +19,9 @@ static bool syncPath(const std::filesystem::path &p, int flags) {
     return ok;
 }
 
-bool syncFile(const std::filesystem::path &file) { return syncPath(file, O_RDONLY); }
+bool syncFile(const std::filesystem::path &file) { return !g_durable || syncPath(file, O_RDONLY); }
 bool syncFiles(const std::vector<std::filesystem::path> &files) {
-    if (files.empty()) return true;
+    if (files.empty() || !g_durable) return true;
 #ifdef __linux__
     // One syncfs per file system; a file that is somewhere odd falls back to its own fsync.
     std::set<dev_t> done;
@@ -38,7 +43,7 @@ bool syncFiles(const std::vector<std::filesystem::path> &files) {
     for (const auto &f : files) ok = syncFile(f) && ok;
     return ok;
 }
-bool syncFolder(const std::filesystem::path &dir) { return syncPath(dir, O_RDONLY); }
+bool syncFolder(const std::filesystem::path &dir) { return !g_durable || syncPath(dir, O_RDONLY); }
 
 FileFacts fileFacts(const std::filesystem::path &path) {
     FileFacts f;

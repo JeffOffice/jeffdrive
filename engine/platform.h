@@ -8,6 +8,14 @@
 
 namespace jd {
 
+// A test switch, for the random simulation only (tests/sim). When off,
+// syncFile, syncFiles, and syncFolder do nothing and report success. The
+// simulation models a power cut by destroying the Device at chosen points,
+// never by losing unflushed disk writes, so the real flushes only cost it
+// time. On by default; nothing in the engine or the program turns it off.
+void setDurableCalls(bool on);
+bool durableCalls();
+
 // Forces a file's contents to stable storage, so a power cut after a put
 // returns cannot leave an empty object behind.
 bool syncFile(const std::filesystem::path &file);

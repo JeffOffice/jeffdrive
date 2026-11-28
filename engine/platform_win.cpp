@@ -4,9 +4,16 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
+
 namespace jd {
 
+static std::atomic<bool> g_durable{true};
+void setDurableCalls(bool on) { g_durable = on; }
+bool durableCalls() { return g_durable; }
+
 bool syncFile(const std::filesystem::path &file) {
+    if (!g_durable) return true;
     HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
