@@ -456,8 +456,12 @@ Status Device::publishInner(PublishSummary &sum) {
             blocked.push_back(rel);  // not looked into, so nothing under it counts as gone
             continue;
         }
-        size_t children = 0;
+        size_t children = 0, listed = 0;
         for (; it != end; it.increment(ec)) {
+            if (hooks.breakListing && hooks.breakListing(rel, listed++)) {
+                ec = std::make_error_code(std::errc::io_error);
+                break;
+            }
             const std::string name = it->path().filename().u8string();
             const std::string childRel = rel.empty() ? name : rel + "/" + name;
             if (ignoredName(name)) { ++sum.skipped; continue; }
@@ -547,7 +551,13 @@ Status Device::publishInner(PublishSummary &sum) {
             c.executable = facts.executable;
             puts.push_back(std::move(c));
         }
-        if (ec) { ++sum.skipped; continue; }  // the listing broke off; what was seen counts as seen
+        if (ec) {
+            // The listing broke off: names after the break were never seen, so
+            // nothing under this folder counts as gone.
+            ++sum.skipped;
+            blocked.push_back(rel);
+            continue;
+        }
         if (children == 0 && !rel.empty()) leaves.insert(rel);
     }
     }

@@ -859,3 +859,31 @@ TEST(device_pull_never_replaces_or_deletes_what_the_system_refuses_to_show) {
     CHECK_EQ(g.value.deleted, uint64_t(1));
     CHECK(readFile(b.root / "third.txt") == mine);
 }
+
+TEST(device_publish_never_journals_a_delete_under_a_folder_whose_listing_broke_off) {
+    Rig a("dev_brk_a"), b("dev_brk_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    for (int i = 0; i < 6; ++i) writeFile(a.root / "box" / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1), 300));
+    writeFile(a.root / "box/sub/deep.txt", randomBytes(20, 300));
+    writeFile(a.root / "other.txt", randomBytes(30, 300));
+    CHECK(da.publish().ok());
+    Device db(mem, b.root, b.state);
+    CHECK(db.pull().ok());
+    // The disk breaks the listing of "box" off after two names; everything not yet listed looks gone.
+    da.hooks.breakListing = [](const std::string &rel, size_t listed) { return rel == "box" && listed == 2; };
+    auto r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK(r.value.skipped >= 1);
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.deleted, uint64_t(0));
+    CHECK(readDisk(b.root).files.size() == 8);
+    // The folder lists whole again, and a delete the user really made is still journaled.
+    da.hooks.breakListing = nullptr;
+    fs::remove(a.root / "box/f5");
+    r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+}

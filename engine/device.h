@@ -92,6 +92,9 @@ public:
         std::function<bool()> failGroupSync;
         // pull(): replaces the system's answer about the room on the folder's disk.
         std::function<FreeSpace(const std::filesystem::path &)> freeSpace;
+        // publish(): true makes the listing of the folder `rel` ("" is the top) break off
+        // before its name number `listed` (counting from 0), as a failing disk does.
+        std::function<bool(const std::string &rel, size_t listed)> breakListing;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
