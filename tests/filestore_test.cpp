@@ -1,7 +1,11 @@
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <random>
 #include "check.h"
 #include "filestore.h"
@@ -441,4 +445,62 @@ TEST(filestore_restore_many_tries_every_location_of_a_piece_whose_locations_are_
     CHECK(sameContents(dir / "src", dir / "out.part"));
     CHECK(!index.isBad(e.fp, key2));   // it verified, so it is off the list
     CHECK(index.isBad(e.fp, first.packKey));
+}
+
+namespace {
+// A pool that counts the jobs submitted and not yet waited for or discarded.
+class CountingPool : public TransferPool {
+public:
+    explicit CountingPool(std::shared_ptr<TransferPool> inner) : in_(std::move(inner)) {}
+    size_t workers() const override { return in_->workers(); }
+    Ticket submit(std::function<void()> job) override {
+        const int n = ++out;
+        int p = peak.load();
+        while (n > p && !peak.compare_exchange_weak(p, n)) {}
+        return in_->submit(std::move(job));
+    }
+    void wait(Ticket t) override { in_->wait(t); --out; }
+    void discard(Ticket t) override { in_->discard(t); --out; }
+    std::atomic<int> out{0}, peak{0};
+
+private:
+    std::shared_ptr<TransferPool> in_;
+};
+}  // namespace
+
+TEST(restore_opens_pieces_on_the_workers_writes_from_one_thread_and_holds_one_window) {
+    const fs::path src = freshDir("fs-par-src"), out = freshDir("fs-par-out");
+    MemStore mem;
+    PieceIndex index;
+    std::vector<std::string> names;
+    for (int i = 0; i < 24; ++i) names.push_back("f" + std::to_string(i));
+    for (int i = 0; i < 24; ++i) writeFile(src / names[size_t(i)], randomBytes(900 + uint64_t(i), 300000));
+    std::map<std::string, Recipe> recipes;
+    {
+        FileStore w(mem, index, 64 * 1024);
+        CHECK(storeAll(w, src, names, recipes).ok());
+    }
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(mem, index, 64 * 1024, nullptr, &pool);
+    std::mutex m;
+    std::set<std::thread::id> openedOn, writtenOn;
+    size_t opened = 0;
+    FileStore::Probe probe;
+    probe.opened = [&] { std::lock_guard<std::mutex> l(m); openedOn.insert(std::this_thread::get_id()); ++opened; };
+    probe.written = [&] { std::lock_guard<std::mutex> l(m); writtenOn.insert(std::this_thread::get_id()); };
+    fsr.setProbe(probe);
+    std::vector<FileStore::RestoreJob> jobs;
+    for (const std::string &n : names) jobs.push_back({&recipes[n], out / n});
+    auto got = fsr.restoreMany(jobs);
+    for (const Status &s : got) CHECK(s.ok());
+    CHECK(opened >= names.size());
+    CHECK(openedOn.count(std::this_thread::get_id()) == 0);  // every piece was opened on a worker
+    CHECK(openedOn.size() >= 2);
+    CHECK_EQ(writtenOn.size(), size_t(1));                   // one writer
+    CHECK(writtenOn.count(std::this_thread::get_id()) == 1);
+    CHECK(pool.peak.load() <= 4);                            // at most the workers' worth of packs held
+    CHECK_EQ(pool.out.load(), 0);
+    for (const std::string &n : names) CHECK(sameContents(src / n, out / n));
+    fs::remove_all(src);
+    fs::remove_all(out);
 }

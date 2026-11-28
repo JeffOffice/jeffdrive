@@ -277,7 +277,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
     }
 
-    // Writes one piece, already in memory, to everyone who wants it.
+    // A piece after opening: its plain bytes (in `scratch` on an encrypted drive, else inside the fetched reply).
+    struct PieceOut {
+        Status st;
+        Bytes scratch;
+        const uint8_t *plain = nullptr;
+        size_t plainSize = 0;
+    };
     // This location of the piece is no good: it goes on the bad list, and a job
     // that has another location for the piece is run again.
     auto condemn = [&](const std::string &key, const Want &w, Status st) {
@@ -291,19 +297,20 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             if (another) retry[d.job] = true;
         }
     };
-    auto deliver = [&](const std::string &key, const std::pair<uint64_t, uint32_t> &loc, const Want &w, const uint8_t *data, size_t have) {
-        if (have < loc.second) return condemn(key, w, Status::error(Status::Corrupt, "piece is cut short"));
-        Bytes scratch;
-        const uint8_t *plain = nullptr;
-        size_t plainSize = 0;
-        Status opened = openPiece(crypto_, data, loc.second, w.fp, scratch, &plain, &plainSize);
-        if (!opened.ok()) return condemn(key, w, opened);
+    // One piece, opened and checked (by a worker, or by this thread when there are no workers): written to
+    // everyone who wants it. Only this thread touches the files, the index, and the statuses.
+    auto apply = [&](const std::string &key, const Want &w, PieceOut &po) {
+        if (!po.st.ok()) return condemn(key, w, po.st);
         index_.clearBad(w.fp, key);
+        // (a vector that grew may have copied `scratch`: its own data() is the safe address on an encrypted drive)
+        const uint8_t *plain = crypto_ ? po.scratch.data() : po.plain;
+        const size_t plainSize = crypto_ ? po.scratch.size() : po.plainSize;
         for (const Dest &d : w.dests) {
             if (!status[d.job].ok()) continue;
             std::fstream &f = files[d.job];
             f.seekp(std::streamoff(d.at));
             f.write(reinterpret_cast<const char *>(plain), std::streamsize(plainSize));
+            if (probe_.written) probe_.written();
             if (!f) fail(d.job, localIo("write failed: " + jobs[d.job].tmp.string()));
         }
     };
@@ -314,8 +321,12 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     };
 
     // The fetches, in the order the packs come: a whole pack, or one stretch of ranges that lie close.
-    // Workers make the requests (at most a worker's worth in memory at once); this thread checks every
-    // piece and writes it, in the same order as ever, so what lands on disk does not depend on who was quick.
+    // Workers make the requests and open and check every piece of what came back (decrypting and hashing,
+    // which is most of the work); this thread takes the finished fetches in the order they were asked for
+    // and does everything that changes state: the files (one writer), the index, the statuses. So what lands
+    // on disk does not depend on who was quick. At most `window` (the workers) fetches are asked for and not yet
+    // taken in, so memory holds at most that many packs (or ranges), each as it came and, on an encrypted
+    // drive, again opened; the raw copy is let go as soon as its pieces are open.
     struct Fetch {
         const std::string *key;
         std::map<std::pair<uint64_t, uint32_t>, Want> *pieces;
@@ -352,6 +363,41 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     };
     struct Box {
         Result<Bytes> got;
+        std::vector<PieceOut> pieces;  // one per piece of the fetch, in the order the fetch lists them
+    };
+    auto openOne = [this](const uint8_t *data, size_t have, uint32_t stored, const Fingerprint &fp) {
+        PieceOut po;
+        if (have < stored) { po.st = Status::error(Status::Corrupt, "piece is cut short"); return po; }
+        po.st = openPiece(crypto_, data, stored, fp, po.scratch, &po.plain, &po.plainSize);
+        if (probe_.opened) probe_.opened();
+        return po;
+    };
+    // Runs on a worker: the request, then every piece of the reply opened and checked.
+    auto fetchAndOpen = [this, request, openOne](const Fetch &f, Box &box) {
+        try {
+            box.got = request(f);
+            if (!box.got.ok()) return;
+            const Bytes &raw = box.got.value;
+            if (f.whole) {
+                box.pieces.reserve(f.pieces->size());
+                for (auto &pw : *f.pieces) {
+                    const uint64_t off = pw.first.first;
+                    if (off > raw.size()) { PieceOut po; po.st = Status::error(Status::Corrupt, "piece is cut short"); box.pieces.push_back(std::move(po)); continue; }
+                    box.pieces.push_back(openOne(raw.data() + off, raw.size() - size_t(off), pw.first.second, pw.second.fp));
+                }
+            } else {
+                for (auto at = f.first;; ++at) {
+                    const uint64_t rel = at->first.first - f.start;
+                    if (rel > raw.size()) { PieceOut po; po.st = Status::error(Status::Corrupt, "piece is cut short"); box.pieces.push_back(std::move(po)); }
+                    else box.pieces.push_back(openOne(raw.data() + rel, raw.size() - size_t(rel), at->first.second, at->second.fp));
+                    if (at == f.last) break;
+                }
+            }
+            if (crypto_) Bytes().swap(box.got.value);  // the opened copies are what is written; unencrypted pieces point into it
+        } catch (...) {
+            box.pieces.clear();
+            box.got.status = Status::error(Status::IoError, "a pack could not be fetched");
+        }
     };
     // Pieces not fetched because of a pause: their files wait for the next call.
     auto markPaused = [&](const Fetch &f) {
@@ -360,7 +406,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             if (!f.whole && at == f.last) break;
         }
     };
-    std::deque<std::pair<TransferPool::Ticket, std::shared_ptr<Box>>> flying;
+    std::deque<std::pair<TransferPool::Ticket, std::shared_ptr<Box>>> flying;  // never more than `window`
     size_t next = 0;
     const size_t window = pool_ ? pool_->workers() : 0;
     bool stopped = false;
@@ -369,15 +415,12 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             if (pause_ && pause_->load()) { stopped = true; break; }
             auto box = std::make_shared<Box>();
             const Fetch f = fetches[next++];
-            auto ticket = pool_->submit([box, f, request] {
-                try { box->got = request(f); }
-                catch (...) { box->got.status = Status::error(Status::IoError, "a pack could not be fetched"); }
-            });
+            auto ticket = pool_->submit([box, f, fetchAndOpen] { fetchAndOpen(f, *box); });
             flying.push_back({ticket, std::move(box)});
         }
     };
     for (size_t done = 0; done < fetches.size(); ++done) {
-        Result<Bytes> got;
+        std::shared_ptr<Box> box;
         const Fetch &f = fetches[done];
         if (pool_) {
             launch();
@@ -386,31 +429,27 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 break;
             }
             pool_->wait(flying.front().first);
-            got = std::move(flying.front().second->got);
+            box = std::move(flying.front().second);
             flying.pop_front();
         } else {
             if (pause_ && pause_->load()) {
                 for (size_t k = done; k < fetches.size(); ++k) markPaused(fetches[k]);
                 break;
             }
-            got = request(f);
+            box = std::make_shared<Box>();
+            fetchAndOpen(f, *box);
         }
+        size_t k = 0;
         if (f.whole) {
             for (auto &pw : *f.pieces) {
-                if (!got.ok()) { failAll(*f.key, pw.second, got.status); continue; }
-                const uint64_t off = pw.first.first;
-                if (off > got.value.size()) { condemn(*f.key, pw.second, Status::error(Status::Corrupt, "piece is cut short")); continue; }
-                deliver(*f.key, pw.first, pw.second, got.value.data() + off, got.value.size() - size_t(off));
+                if (!box->got.ok()) failAll(*f.key, pw.second, box->got.status);
+                else apply(*f.key, pw.second, box->pieces[k++]);
             }
             continue;
         }
         for (auto at = f.first;; ++at) {
-            if (!got.ok()) failAll(*f.key, at->second, got.status);
-            else {
-                const uint64_t rel = at->first.first - f.start;
-                if (rel > got.value.size()) condemn(*f.key, at->second, Status::error(Status::Corrupt, "piece is cut short"));
-                else deliver(*f.key, at->first, at->second, got.value.data() + rel, got.value.size() - size_t(rel));
-            }
+            if (!box->got.ok()) failAll(*f.key, at->second, box->got.status);
+            else apply(*f.key, at->second, box->pieces[k++]);
             if (at == f.last) break;
         }
     }

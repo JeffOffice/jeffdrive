@@ -2,6 +2,7 @@
 #pragma once
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <set>
 #include <vector>
 #include "cutter.h"
@@ -45,6 +46,12 @@ public:
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
     void setPause(const std::atomic<bool> *pause) { pause_ = pause; }
     size_t peakPacksHeld() const { return writer_.peakPacksHeld(); }
+    // Only for tests: called each time restoreMany() opens (decrypts and checks) a piece, from whatever thread does
+    // it, and each time it writes a piece to a file, which only the calling thread does.
+    struct Probe {
+        std::function<void()> opened, written;
+    };
+    void setProbe(Probe probe) { probe_ = std::move(probe); }
 
     // Fetches each piece by byte range, checks it against its fingerprint,
     // and writes a temporary file beside `outPath`. Only when the whole file
@@ -82,6 +89,7 @@ private:
     TransferPool *pool_;
     PackWriter writer_;
     const std::atomic<bool> *pause_ = nullptr;
+    Probe probe_;
     Cutter cutter_;
     Bytes buffer_;
     Recipe *current_ = nullptr;
