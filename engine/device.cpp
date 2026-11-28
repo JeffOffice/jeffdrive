@@ -50,13 +50,13 @@ Status io(const std::string &what) { return Status::error(Status::IoError, what)
 // skips only the names JeffDrive keeps for itself.
 bool ignoredName(const std::string &name) { return name.compare(0, 4, ".jd-") == 0; }
 
-// The names a pull gives its temporary files: ".jd-", 8 hex digits, "-", a
-// number, and for the part file under it ".jdpart" and a number. A file the
-// user named ".jd-something" is not touched.
-bool pullTempName(const std::string &name) {
+// The names a pull gives its temporary files: ".jd-", the first 8 hex digits
+// of the device's own id, "-", a number, and for the part file under it
+// ".jdpart" and a number. Another device's temporary file, a file the user
+// named ".jd-something", and any folder are not touched.
+bool pullTempName(const std::string &name, const std::string &idPrefix) {
     if (name.size() < 14 || name.compare(0, 4, ".jd-") != 0 || name[12] != '-') return false;
-    for (size_t i = 4; i < 12; ++i)
-        if (!std::isxdigit(static_cast<unsigned char>(name[i]))) return false;
+    if (name.compare(4, 8, idPrefix) != 0) return false;
     size_t i = 13;
     const size_t digits = i;
     while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
@@ -332,9 +332,11 @@ Status Device::open() {
     {
         std::vector<fs::path> leftovers;
         std::error_code lec;
+        const std::string prefix = toHex(id_).substr(0, 8);
         for (fs::recursive_directory_iterator it(folder_, lec), end; !lec && it != end; it.increment(lec))
-            if (pullTempName(it->path().filename().u8string())) leftovers.push_back(it->path());
-        for (const fs::path &l : leftovers) fs::remove_all(l, lec);
+            if (pullTempName(it->path().filename().u8string(), prefix) && fileFacts(it->path()).kind == FileFacts::File)
+                leftovers.push_back(it->path());
+        for (const fs::path &l : leftovers) fs::remove(l, lec);
     }
     // The whole drive is read again here (see refresh()).
     drive_.reset(new DriveState);

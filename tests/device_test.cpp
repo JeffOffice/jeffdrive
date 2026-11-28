@@ -887,3 +887,27 @@ TEST(device_publish_never_journals_a_delete_under_a_folder_whose_listing_broke_o
     CHECK(r.ok());
     CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
 }
+
+TEST(device_open_removes_only_its_own_temporary_files) {
+    Rig a("dev_tmp_a");
+    MemStore mem;
+    std::string mine;
+    {
+        Device d(mem, a.root, a.state);
+        writeFile(a.root / "f.txt", randomBytes(1, 100));
+        CHECK(d.publish().ok());
+        mine = toHex(d.id()).substr(0, 8);
+    }
+    // Leftovers of this device's own stopped pull, and things that only look like them.
+    writeFile(a.root / ("sub/.jd-" + mine + "-7"), randomBytes(2, 50));
+    writeFile(a.root / (".jd-" + mine + "-9.jdpart3"), randomBytes(3, 50));
+    writeFile(a.root / "sub/.jd-0badf00d-4", randomBytes(4, 50));                 // another device's
+    writeFile(a.root / ("keepers/.jd-" + mine + "-5/precious.txt"), randomBytes(5, 50));  // a FOLDER with such a name
+    Device d(mem, a.root, a.state);
+    CHECK(d.open().ok());
+    CHECK(!fs::exists(a.root / ("sub/.jd-" + mine + "-7")));
+    CHECK(!fs::exists(a.root / (".jd-" + mine + "-9.jdpart3")));
+    CHECK(fs::exists(a.root / "sub/.jd-0badf00d-4"));
+    CHECK(fs::exists(a.root / ("keepers/.jd-" + mine + "-5/precious.txt")));
+    CHECK(fs::exists(a.root / "f.txt"));
+}
