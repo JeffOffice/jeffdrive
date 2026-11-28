@@ -99,7 +99,7 @@ Bytes lockAssociated(const DriveId &id, uint32_t number, uint8_t type) {
     return ad;
 }
 
-void sealDriveKey(Bytes &out, const SecretKey &lockKey, const DriveKey &dk, uint8_t type) {
+bool sealDriveKey(Bytes &out, const SecretKey &lockKey, const DriveKey &dk, uint8_t type) {
     uint8_t nonce[kNonceBytes];
     randomBytes(nonce, sizeof nonce);
     Bytes ad = lockAssociated(dk.driveId, dk.number, type);
@@ -107,8 +107,8 @@ void sealDriveKey(Bytes &out, const SecretKey &lockKey, const DriveKey &dk, uint
     size_t at = out.size();
     out.resize(at + kSealedKeyBytes);
     unsigned long long n = 0;
-    crypto_aead_xchacha20poly1305_ietf_encrypt(out.data() + at, &n, dk.key.data(), 32, ad.data(), ad.size(), nullptr,
-                                               nonce, lockKey.data());
+    return crypto_aead_xchacha20poly1305_ietf_encrypt(out.data() + at, &n, dk.key.data(), 32, ad.data(), ad.size(),
+                                                      nullptr, nonce, lockKey.data()) == 0;
 }
 
 bool openDriveKey(const uint8_t *nonceAndSealed, const SecretKey &lockKey, const DriveId &id, uint32_t number,
@@ -129,16 +129,17 @@ Bytes passphraseLock(const DriveKey &dk, const std::string &passphrase, const Pa
     Bytes body(salt.begin(), salt.end());
     putU32(body, params.passes);
     putU64(body, params.memoryBytes);
-    if (d.ok) sealDriveKey(body, d.key, dk, LockPassphrase);
+    if (d.ok) ok = sealDriveKey(body, d.key, dk, LockPassphrase);
     Bytes lock{LockPassphrase};
     putU32(lock, uint32_t(body.size()));
     lock.insert(lock.end(), body.begin(), body.end());
     return lock;
 }
 
+// Empty if the lock could not be sealed.
 Bytes recoveryLock(const DriveKey &dk, const RecoverySecret &secret) {
     Bytes body;
-    sealDriveKey(body, lockKeyFromRecovery(secret), dk, LockRecovery);
+    if (!sealDriveKey(body, lockKeyFromRecovery(secret), dk, LockRecovery)) return {};
     Bytes lock{LockRecovery};
     putU32(lock, uint32_t(body.size()));
     lock.insert(lock.end(), body.begin(), body.end());
@@ -157,10 +158,11 @@ Bytes header(bool encrypted, const DriveId &id, uint32_t number, size_t locks, u
     return o;
 }
 
+// Empty if the tag could not be made.
 Bytes tagOf(const DriveKey &dk, const uint8_t *data, size_t n) {
     SecretKey k = subkey(dk, Purpose::KeyObject);
     Bytes t(kTagBytes);
-    crypto_auth_hmacsha256(t.data(), data, n, k.data());
+    if (crypto_auth_hmacsha256(t.data(), data, n, k.data()) != 0) return {};
     return t;
 }
 
@@ -362,6 +364,7 @@ KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &new
     Bytes o = header(true, p.driveId, p.number, count, next);
     o.insert(o.end(), body.begin(), body.end());
     Bytes t = tagOf(d.key, o.data(), o.size());
+    if (t.empty()) return fail(KeyError::Damaged, "could not sign the key object");
     o.insert(o.end(), t.begin(), t.end());
     if (o.size() > kMaxKeyObjectBytes) return fail(KeyError::Damaged, "key object too big");
     KeyResult w = writeNew(s, next, o, d);
@@ -395,10 +398,12 @@ KeyResult createEncryptedDrive(ObjectStore &s, const std::string &passphrase, co
     Bytes locks = passphraseLock(dk, passphrase, params, ok);
     if (!ok) return fail(KeyError::BadParams, "could not stretch the passphrase");
     Bytes rl = recoveryLock(dk, rs);
+    if (rl.empty()) return fail(KeyError::Damaged, "could not seal the recovery lock");
     Bytes o = header(true, dk.driveId, dk.number, 2, 1);
     o.insert(o.end(), locks.begin(), locks.end());
     o.insert(o.end(), rl.begin(), rl.end());
     Bytes t = tagOf(dk, o.data(), o.size());
+    if (t.empty()) return fail(KeyError::Damaged, "could not sign the key object");
     o.insert(o.end(), t.begin(), t.end());
     KeyResult r;
     r.drive.encrypted = true;
@@ -453,7 +458,9 @@ KeyResult changePassphrase(ObjectStore &s, OpenedDrive &d, const std::string &ne
 KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d) {
     if (!d.encrypted) return fail(KeyError::NoSuchLock, "this drive is not encrypted");
     RecoverySecret rs = newRecoverySecret();
-    KeyResult r = rewrite(s, d, LockRecovery, recoveryLock(d.key, rs));
+    Bytes lock = recoveryLock(d.key, rs);
+    if (lock.empty()) return fail(KeyError::Damaged, "could not seal the recovery lock");
+    KeyResult r = rewrite(s, d, LockRecovery, lock);
     if (r.ok()) r.recoveryText = recoveryText(rs);
     return r;
 }

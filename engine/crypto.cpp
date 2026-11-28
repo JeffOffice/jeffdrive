@@ -6,15 +6,17 @@
 #include <sodium/crypto_pwhash.h>
 #include <sodium/randombytes.h>
 #include <sodium/utils.h>
+#include <cstdlib>
 #include <cstring>
 
 namespace jd {
 
 namespace {
 
+// libsodium that cannot start must never be skipped past: nothing here works without it.
 void ensureSodium() {
     static const int ok = sodium_init();
-    (void)ok;
+    if (ok < 0) std::abort();
 }
 
 constexpr char kContext[8] = {'J', 'e', 'f', 'f', 'D', 'r', 'i', 'v'};
@@ -46,8 +48,11 @@ Bytes sealImpl(const DriveKey &k, Purpose purpose, const Bytes &plain, const Byt
     size_t head = out.size();
     out.resize(head + plain.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
     unsigned long long clen = 0;
-    crypto_aead_xchacha20poly1305_ietf_encrypt(out.data() + head, &clen, plain.data(), plain.size(), ad.data(),
-                                               ad.size(), nullptr, nonce, sk.data());
+    // These calls only fail on a broken library; there is no way to hand back an error from here, and
+    // carrying on would write an object that is not sealed, so stop.
+    if (crypto_aead_xchacha20poly1305_ietf_encrypt(out.data() + head, &clen, plain.data(), plain.size(), ad.data(),
+                                                   ad.size(), nullptr, nonce, sk.data()) != 0)
+        std::abort();
     out.resize(head + size_t(clen));
     return out;
 }
@@ -99,7 +104,7 @@ DriveKey DriveKey::copy() const {
 SecretKey subkey(const DriveKey &k, Purpose p) {
     ensureSodium();
     SecretKey out;
-    crypto_kdf_derive_from_key(out.data(), 32, uint64_t(p), kContext, k.key.data());
+    if (crypto_kdf_derive_from_key(out.data(), 32, uint64_t(p), kContext, k.key.data()) != 0) std::abort();
     return out;
 }
 
@@ -169,7 +174,7 @@ Fingerprint keyedFingerprint(const DriveKey &k, const uint8_t *data, size_t size
     static const uint8_t none = 0;
     SecretKey sk = subkey(k, Purpose::Fingerprints);
     Fingerprint f;
-    crypto_auth_hmacsha256(f.data(), data ? data : &none, size, sk.data());
+    if (crypto_auth_hmacsha256(f.data(), data ? data : &none, size, sk.data()) != 0) std::abort();
     return f;
 }
 
@@ -218,6 +223,7 @@ std::string recoveryText(const RecoverySecret &s) {
     if (bits > 0) values[n++] = uint8_t((acc << (5 - bits)) & 31);
     uint32_t check = recoveryCheck(values);
     std::string chars;
+    chars.reserve(kRecoveryChars);  // so that wiping it wipes the only copy
     for (size_t i = 0; i < kPayloadChars; ++i) chars.push_back(kAlphabet[values[i]]);
     chars.push_back(kAlphabet[check >> 5]);
     chars.push_back(kAlphabet[check & 31]);
@@ -226,11 +232,24 @@ std::string recoveryText(const RecoverySecret &s) {
         if (i && i % 4 == 0) out.push_back('-');
         out.push_back(chars[i]);
     }
+    sodium_memzero(values, sizeof values);
+    sodium_memzero(&chars[0], chars.size());
     return out;
+}
+
+namespace {
+RecoveryParse parseValues(const std::string &text, uint8_t *values, RecoverySecret &out);
 }
 
 RecoveryParse parseRecoveryText(const std::string &text, RecoverySecret &out) {
     uint8_t values[kRecoveryChars];
+    RecoveryParse r = parseValues(text, values, out);
+    sodium_memzero(values, sizeof values);
+    return r;
+}
+
+namespace {
+RecoveryParse parseValues(const std::string &text, uint8_t *values, RecoverySecret &out) {
     size_t n = 0;
     bool badChar = false;
     for (char ch : text) {
@@ -262,11 +281,12 @@ RecoveryParse parseRecoveryText(const std::string &text, RecoverySecret &out) {
     sodium_memzero(bytes, sizeof bytes);
     return RecoveryParse::Ok;
 }
+}  // namespace
 
 SecretKey lockKeyFromRecovery(const RecoverySecret &s) {
     ensureSodium();
     SecretKey out;
-    crypto_kdf_derive_from_key(out.data(), 32, 1, kRecoveryContext, s.data());
+    if (crypto_kdf_derive_from_key(out.data(), 32, 1, kRecoveryContext, s.data()) != 0) std::abort();
     return out;
 }
 

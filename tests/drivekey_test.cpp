@@ -414,3 +414,17 @@ TEST(drivekey_a_key_object_name_with_a_huge_object_costs_at_most_the_limit) {
     CHECK(openWithPassphrase(cs, "pw").ok());
     CHECK(cs.bytesGot <= 2 * (kMaxKeyObjectBytes + 1) + 1000);
 }
+
+TEST(drivekey_a_none_object_with_a_key_number_is_damaged) {
+    jdtest::MemStore s;
+    createUnencryptedDrive(s);
+    const std::string name = s.objects.begin()->first;
+    const Bytes good = s.objects[name];
+    CHECK(openUnencryptedDrive(s).ok());
+    Bytes planted = good;
+    planted[27] = 1;  // key number: the format says 0 when encryption is none
+    s.objects[name] = planted;
+    KeyResult r = openUnencryptedDrive(s);
+    CHECK(r.error == KeyError::NoKeyObject);
+    CHECK_EQ(r.drive.skipped.size(), size_t(1));
+}
