@@ -13,7 +13,7 @@ endif()
 
 include(cmake/libsodium.cmake)
 
-add_library(jdengine STATIC
+add_library(driveengine STATIC
   engine/cutter.cpp
   engine/fingerprint.cpp
   engine/filestore.cpp
@@ -23,20 +23,20 @@ add_library(jdengine STATIC
   engine/pack.cpp
   engine/pieceindex.cpp)
 if(WIN32)
-  target_sources(jdengine PRIVATE engine/platform_win.cpp)
+  target_sources(driveengine PRIVATE engine/platform_win.cpp)
 else()
-  target_sources(jdengine PRIVATE engine/platform_posix.cpp)
+  target_sources(driveengine PRIVATE engine/platform_posix.cpp)
 endif()
-target_include_directories(jdengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine)
-target_link_libraries(jdengine PUBLIC jdsodium)
+target_include_directories(driveengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+target_link_libraries(driveengine PUBLIC drivesodium)
 if(MSVC)
-  target_compile_options(jdengine PRIVATE /W4)
+  target_compile_options(driveengine PRIVATE /W4)
 else()
-  target_compile_options(jdengine PRIVATE -Wall -Wextra)
+  target_compile_options(driveengine PRIVATE -Wall -Wextra)
 endif()
 
 enable_testing()
-add_executable(jdtests
+add_executable(drivetests
   tests/main.cpp
   tests/fingerprint_test.cpp
   tests/store_test.cpp
@@ -45,12 +45,12 @@ add_executable(jdtests
   tests/filestore_test.cpp
   tests/journal_test.cpp
   tests/drivestate_test.cpp)
-target_link_libraries(jdtests PRIVATE jdengine)
-target_compile_definitions(jdtests PRIVATE
+target_link_libraries(drivetests PRIVATE driveengine)
+target_compile_definitions(drivetests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")
 if(MSVC)
-  target_compile_options(jdtests PRIVATE /W4)
+  target_compile_options(drivetests PRIVATE /W4)
 else()
-  target_compile_options(jdtests PRIVATE -Wall -Wextra)
+  target_compile_options(drivetests PRIVATE -Wall -Wextra)
 endif()
-add_test(NAME jdtests COMMAND jdtests)
+add_test(NAME drivetests COMMAND drivetests)

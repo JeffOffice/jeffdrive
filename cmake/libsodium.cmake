@@ -33,16 +33,16 @@ string(REPLACE "@SODIUM_LIBRARY_MINIMAL_DEF@" "" _vh "${_vh}")
 file(WRITE ${_gen}/version.h "${_vh}")
 
 file(GLOB_RECURSE _srcs CONFIGURE_DEPENDS ${_s}/*.c)
-add_library(jdsodium STATIC ${_srcs})
-target_include_directories(jdsodium
+add_library(drivesodium STATIC ${_srcs})
+target_include_directories(drivesodium
   PUBLIC  ${_s}/include ${CMAKE_BINARY_DIR}/libsodium-gen
   PRIVATE ${_s}/include/sodium ${_gen})
-target_compile_definitions(jdsodium PUBLIC SODIUM_STATIC)
-target_compile_definitions(jdsodium PRIVATE CONFIGURED=1)
-set_target_properties(jdsodium PROPERTIES C_VISIBILITY_PRESET default)
+target_compile_definitions(drivesodium PUBLIC SODIUM_STATIC)
+target_compile_definitions(drivesodium PRIVATE CONFIGURED=1)
+set_target_properties(drivesodium PROPERTIES C_VISIBILITY_PRESET default)
 if(NOT MSVC)
   # Optimized even in Debug builds: SHA-256 at -O0 would make every test slow.
-  target_compile_options(jdsodium PRIVATE -O2 -w)
+  target_compile_options(drivesodium PRIVATE -O2 -w)
 else()
-  target_compile_options(jdsodium PRIVATE /w)
+  target_compile_options(drivesodium PRIVATE /w)
 endif()
