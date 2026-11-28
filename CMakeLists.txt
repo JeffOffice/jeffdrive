@@ -11,6 +11,15 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# Where downloaded source tarballs are kept between builds (each is checked
+# against its pinned SHA-256 whenever it is used). With the tarballs here, a
+# build needs no network. Set JD_DEPS_CACHE in the environment to share one
+# folder between checkouts.
+if(DEFINED ENV{JD_DEPS_CACHE})
+  set(JD_DEPS_CACHE $ENV{JD_DEPS_CACHE})
+else()
+  set(JD_DEPS_CACHE ${CMAKE_CURRENT_SOURCE_DIR}/build/deps-cache)
+endif()
 include(cmake/libsodium.cmake)
 include(cmake/libcurl.cmake)
 

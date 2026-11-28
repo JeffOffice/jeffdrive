@@ -3,6 +3,7 @@
 #include <sodium/randombytes.h>
 #include <sodium/utils.h>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <set>

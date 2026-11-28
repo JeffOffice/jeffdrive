@@ -16,7 +16,7 @@ What JeffDrive's S3 client (`engine/s3store.*`) has been run against, how each o
 Garage 2.6.0 in docker on the same computer (127.0.0.1, plain http, one node, data on a RAM disk), driven by `drivebucket` through `S3Store` over libcurl:
 
 - Round trips of 12 awkward keys (spaces, `+`, `%`, `&=?#`, `~`, accents, an euro sign, an emoji, 200-byte parts): all pass, with get, range, tail, exists, and delete.
-- 5,000 keys put one by one in about 4 s; one list of all 5,000 (6 pages) in 0.1 s; a list that starts after a given key, a short limit, and a prefix inside the pile are all right.
+- 5,000 keys put one by one in about 4 s; one list of all 5,000 (5 pages) in 0.1 s; a list that starts after a given key, a short limit, and a prefix inside the pile are all right.
 - A 64 MB object: put 0.7 to 0.9 s, get 0.2 to 0.3 s, then a 4 MB range from the middle and a 1,000-byte tail match.
 - Read-after-write and list-after-write held on all 25 rounds, including overwrites and deletes.
 - Two computers on one encrypted drive plus a third that joins later end with identical folders, one conflict copy, and no file or folder name anywhere in the bucket's key names.

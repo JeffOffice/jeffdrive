@@ -11,6 +11,7 @@ set(JD_SODIUM_VERSION 1.0.22)
 FetchContent_Declare(libsodium_src
   URL https://download.libsodium.org/libsodium/releases/libsodium-${JD_SODIUM_VERSION}.tar.gz
   URL_HASH SHA256=adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349
+  DOWNLOAD_DIR ${JD_DEPS_CACHE}
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(libsodium_src)   # no CMakeLists in it: only unpacks
 
