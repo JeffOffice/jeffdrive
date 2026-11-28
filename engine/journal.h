@@ -65,7 +65,14 @@ struct Batch {
 };
 
 // A path is UTF-8, relative, parts separated by "/", with no empty part, no
-// "." or ".." part, and no control character.
+// "." or ".." part, and no control character. The same rules hold on every
+// system, so a path one computer accepts no other computer writes somewhere
+// it should not: see docs/format.md, "Paths".
+constexpr size_t kMaxPathParts = 64;
+constexpr size_t kMaxPartBytes = 255;
+// Why a path is refused (the first rule it breaks).
+enum class PathFault { None, Shape, Text, TooLong, SystemName };
+PathFault pathFault(const std::string &path);
 bool validPath(const std::string &path);
 bool validDeviceName(const std::string &name);
 

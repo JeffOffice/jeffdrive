@@ -28,7 +28,9 @@ struct PublishSummary {
     uint64_t foldersJournaled = 0;  // folder records written or removed
     uint64_t batchesWritten = 0;
     uint64_t skipped = 0;  // every name left out, whatever the reason
-    uint64_t skippedInvalidName = 0;
+    uint64_t skippedInvalidName = 0;  // every name the path rules refuse, whatever the reason
+    uint64_t skippedTooLong = 0;      // of those: too many parts, a part over 255 bytes, or a path over 4,096
+    uint64_t skippedSystemName = 0;   // of those: a character, an ending, or a device name some system refuses
     uint64_t skippedChangedWhileReading = 0;
     uint64_t adopted = 0;        // already the drive's version (a stopped pull did it): nothing journaled
     uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back

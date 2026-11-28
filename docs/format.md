@@ -96,7 +96,17 @@ for example `journal/00112233445566778899aabbccddeeff/000000000042`. The keys of
 
 ### Paths
 
-A path is UTF-8 text, at most 4,096 bytes, relative, with parts separated by `/`. No part is empty, `.`, or `..`. No character is a control character (U+0000 to U+001F, U+007F, U+0080 to U+009F). The text must be well-formed UTF-8 (no overlong forms, no surrogates, nothing above U+10FFFF). A writer and a reader both check this; a batch with a bad path is refused whole.
+A path is UTF-8 text, relative, with parts separated by `/`. The rules are the same on every system, because a path written by one computer is restored by all of them:
+
+- At most 4,096 bytes in all, at most 64 parts, and at most 255 bytes in a part.
+- No part is empty, `.`, or `..`.
+- No character is a control character (U+0000 to U+001F, U+007F, U+0080 to U+009F). The text must be well-formed UTF-8 (no overlong forms, no surrogates, nothing above U+10FFFF).
+- No part contains any of `\ : * ? " < > |`.
+- No part ends in a dot or a space.
+- No part is a reserved device name on Windows: CON, PRN, AUX, NUL, COM1 to COM9, or LPT1 to LPT9, compared without regard to case, with or without an extension (`aux`, `Aux.txt`, and `AUX.tar.gz` are all refused).
+- No part starts with `.jd-`: the engine keeps those names for its own temporary files.
+
+A writer and a reader both check this; a batch with a bad path is refused whole. A computer whose folder holds a name that breaks these rules does not publish it; it counts it and goes on.
 
 ### The batch
 

@@ -159,21 +159,50 @@ DeviceId randomDeviceId() {
     return d;
 }
 
-bool validPath(const std::string &path) {
-    if (path.empty() || path.size() > kMaxPathBytes) return false;
-    if (!utf8NoControls(path)) return false;
-    size_t start = 0;
-    for (size_t i = 0; i <= path.size(); ++i) {
-        if (i == path.size() || path[i] == '/') {
-            size_t len = i - start;
-            if (len == 0) return false;
-            if (len == 1 && path[start] == '.') return false;
-            if (len == 2 && path[start] == '.' && path[start + 1] == '.') return false;
-            start = i + 1;
-        }
+namespace {
+
+// A part that is a device name on Windows, with or without an extension.
+bool reservedDeviceName(const std::string &part) {
+    std::string stem = part.substr(0, part.find('.'));
+    if (stem.size() == 4 || stem.size() == 3) {
+        std::string up;
+        for (char c : stem) up += (c >= 'a' && c <= 'z') ? char(c - 32) : c;
+        if (up == "CON" || up == "PRN" || up == "AUX" || up == "NUL") return true;
+        if (up.size() == 4 && (up.compare(0, 3, "COM") == 0 || up.compare(0, 3, "LPT") == 0) && up[3] >= '1' &&
+            up[3] <= '9')
+            return true;
     }
-    return true;
+    return false;
 }
+
+}  // namespace
+
+PathFault pathFault(const std::string &path) {
+    if (path.empty()) return PathFault::Shape;
+    if (path.size() > kMaxPathBytes) return PathFault::TooLong;
+    if (!utf8NoControls(path)) return PathFault::Text;
+    PathFault fault = PathFault::None;
+    auto note = [&](PathFault f) {
+        if (fault == PathFault::None || f == PathFault::Shape) fault = f;
+    };
+    size_t start = 0, parts = 0;
+    for (size_t i = 0; i <= path.size(); ++i) {
+        if (i != path.size() && path[i] != '/') continue;
+        const std::string part = path.substr(start, i - start);
+        start = i + 1;
+        ++parts;
+        if (part.empty() || part == "." || part == "..") return PathFault::Shape;
+        if (part.size() > kMaxPartBytes) note(PathFault::TooLong);
+        if (part.find_first_of("\\:*?\"<>|") != std::string::npos) note(PathFault::SystemName);
+        if (part.back() == '.' || part.back() == ' ') note(PathFault::SystemName);
+        if (reservedDeviceName(part)) note(PathFault::SystemName);
+        if (part.compare(0, 4, ".jd-") == 0) note(PathFault::SystemName);
+    }
+    if (parts > kMaxPathParts) note(PathFault::TooLong);
+    return fault;
+}
+
+bool validPath(const std::string &path) { return pathFault(path) == PathFault::None; }
 
 bool validDeviceName(const std::string &name) {
     return !name.empty() && name.size() <= kMaxNameBytes && utf8NoControls(name);

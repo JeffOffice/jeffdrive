@@ -131,7 +131,7 @@ TEST(journal_bad_paths_refused_on_write_and_read) {
         CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
     }
     CHECK(validPath("a/b.txt"));
-    CHECK(validPath("..a/.b/c.."));
+    CHECK(validPath("..a/.b/c..d"));
     CHECK(validPath("caf\xC3\xA9/\xE2\x82\xAC"));
     CHECK(!validPath(std::string(kMaxPathBytes + 1, 'a')));
     // a crafted object with a bad path is refused on read: patch a valid one
@@ -148,6 +148,56 @@ TEST(journal_bad_paths_refused_on_write_and_read) {
     evil = enc;
     evil[evil.size() - 1] = 0x01;
     CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+}
+
+TEST(path_rules_are_the_same_on_every_system) {
+    // each of these would land outside the folder, or on a device, or in a
+    // stream, on some system
+    const char *bad[] = {"..\\..\\x\\evil.bat", "C:\\x", "f.txt:stream", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b",
+                         "a|b", "dir/trailing.", "dir/trailing ", "trailing./x", "space /x", "CON", "con", "dir/Prn.txt",
+                         "AUX.tar.gz", "nul", "COM1", "com9.txt", "LPT1", "lpt9.x", "x/.jd-12345678-1", ".jd-keep/a"};
+    for (const char *p : bad) {
+        CHECK(!validPath(p));
+        Batch b = sample();
+        b.changes = {folder(p)};
+        CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
+    }
+    CHECK(validPath("COM0"));
+    CHECK(validPath("COM10"));
+    CHECK(validPath("console/x"));
+    CHECK(validPath("a.b/c d/e-f_g"));
+    CHECK(validPath("jd-x/.jd/a.jd-b"));
+    // 64 parts pass, 65 do not; 255 bytes in a part pass, 256 do not
+    auto deep = [](int parts) {
+        std::string s;
+        for (int i = 0; i < parts; ++i) s += (i ? "/a" : "a");
+        return s;
+    };
+    CHECK(validPath(deep(64)));
+    CHECK(!validPath(deep(65)));
+    CHECK(validPath("d/" + std::string(255, 'x')));
+    CHECK(!validPath("d/" + std::string(256, 'x')));
+    CHECK(validPath(std::string(255, 'x') + "/" + std::string(255, 'y')));
+    // a crafted object is refused on read too
+    Batch b = sample();
+    b.changes = {folder("abcd")};
+    Bytes enc = encodeBatch(b).value;
+    std::string key = journalKey(b.device, b.sequence);
+    CHECK(decodeBatch(enc, key).ok());
+    for (char c : std::string("\\:*?\"<>|")) {
+        Bytes evil = enc;
+        evil[evil.size() - 2] = uint8_t(c);
+        CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+    }
+    Bytes evil = enc;
+    evil[evil.size() - 1] = '.';
+    CHECK_EQ(decodeBatch(evil, key).status.code, Status::Corrupt);
+    // the whole batch goes, not just the one change
+    b.changes = {folder("fine"), folder("abcd")};
+    enc = encodeBatch(b).value;
+    CHECK(decodeBatch(enc, key).ok());
+    enc[enc.size() - 1] = ' ';
+    CHECK_EQ(decodeBatch(enc, key).status.code, Status::Corrupt);
 }
 
 TEST(journal_bad_batches_refused_on_write) {

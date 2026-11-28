@@ -433,9 +433,11 @@ Status Device::publishInner(PublishSummary &sum) {
             const std::string name = it->path().filename().u8string();
             const std::string childRel = rel.empty() ? name : rel + "/" + name;
             if (ignoredName(name)) { ++sum.skipped; continue; }
-            if (!validPath(childRel)) {
+            if (const PathFault fault = pathFault(childRel); fault != PathFault::None) {
                 ++sum.skipped;
                 ++sum.skippedInvalidName;
+                if (fault == PathFault::TooLong) ++sum.skippedTooLong;
+                if (fault == PathFault::SystemName) ++sum.skippedSystemName;
                 continue;
             }
             const FileFacts facts = fileFacts(it->path());

@@ -561,6 +561,28 @@ TEST(device_skips_invalid_names_and_counts_them) {
     CHECK(r.value.skippedInvalidName >= 2);
 }
 
+#ifndef _WIN32
+TEST(device_counts_skipped_names_by_reason) {
+    Rig rig("dev_names_reason");
+    writeFile(rig.root / "good.txt", randomBytes(1, 100));
+    writeFile(rig.root / "trailing.", randomBytes(2, 100));
+    writeFile(rig.root / "aux.txt", randomBytes(3, 100));
+    writeFile(rig.root / "a*b", randomBytes(4, 100));
+    writeFile(rig.root / "line\nbreak", randomBytes(5, 100));
+    std::string deep;
+    for (int i = 0; i < 65; ++i) deep += "d/";
+    writeFile(rig.root / (deep + "f"), randomBytes(7, 100));
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state);
+    auto r = dev.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+    CHECK_EQ(r.value.skippedSystemName, uint64_t(3));  // a trailing dot, a device name, a reserved character
+    CHECK_EQ(r.value.skippedTooLong, uint64_t(1));     // the folder at 65 parts (a longer name cannot exist on disk)
+    CHECK_EQ(r.value.skippedInvalidName, uint64_t(5));  // every one of them, with the control character
+}
+#endif
+
 SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
     Rig rig("dev_speed");
     for (int i = 0; i < 20000; ++i) {
