@@ -183,10 +183,11 @@ TEST(a_probe_that_answers_403_for_a_missing_key_is_confirmed_once_with_a_list) {
     auto p = r.pcs[0].dev->poll();
     CHECK(p.ok());
     auto d = a.counts() - before;
-    // the folders of the journals, one list to confirm the first 403, and (a start looks for computers, and where
+    // the checkpoint folder (a start with nothing of its own looks for a checkpoint: none yet), the folders of the
+    // journals, one list to confirm the first 403, and (a start looks for computers, and where
     // 403 means "not there" that look checks each journal once with a list) one more for the second computer: the
     // first one's check was that confirmation
-    CHECK_EQ(d.list, uint64_t(3));
+    CHECK_EQ(d.list, uint64_t(4));
     CHECK(r.pcs[0].dev->pull().ok());
     // the meaning is remembered: nothing new costs one probe each, and no list
     before = a.counts();

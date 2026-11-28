@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
+#include "checkpoint.h"
 #include "platform.h"
 
 namespace jd {
@@ -846,6 +847,172 @@ Status Device::verifyOwnJournal(bool &same) {
     return Status::good();
 }
 
+// ---- drive checkpoints (docs/format.md, "Checkpoints")
+
+bool Device::listCheckpoints(std::vector<std::string> &names) {
+    names.clear();
+    std::string after;
+    for (int page = 0; page < 4; ++page) {  // a bucket stuffed with names cannot make this list for ever
+        auto l = store_->list(kCheckpointPrefix, after, 1000);
+        if (!l.ok()) return false;
+        for (const std::string &k : l.value) {
+            uint64_t t;
+            DeviceId w;
+            if (parseCheckpointKey(k, t, w)) names.push_back(k);
+        }
+        if (l.value.size() < 1000) break;
+        after = l.value.back();
+    }
+    std::sort(names.begin(), names.end());
+    return true;
+}
+
+bool Device::checkpointDue() const {
+    uint64_t folded = 0;
+    for (const auto &kv : readSeq_) folded += kv.second;
+    if (folded <= checkpointKnownTotal_ || folded - checkpointKnownTotal_ < options_.checkpointEveryBatches) return false;
+    return !checkpointEverWrote_ || clockMs() - checkpointLastWriteMs_ >= options_.checkpointEveryMs;
+}
+
+void Device::loadCheckpointTime() {
+    checkpointTimeLoaded_ = true;
+    std::ifstream in(state_ / "checkpoint-time");
+    long long ms = 0;
+    if (in >> ms && ms > 0) {
+        checkpointLastWriteMs_ = ms;
+        checkpointEverWrote_ = true;
+    }
+}
+
+void Device::tryCheckpoint() {
+    checkpointUsed_ = false;
+    checkpointBatchesLoaded_ = checkpointsRejected_ = 0;
+    // Only a computer with no journals of its own: a checkpoint is never trusted over what this computer has.
+    if (drive_->batchCount() != 0 || snap_.lastSequence != 0) return;
+    std::vector<std::string> names;
+    if (!listCheckpoints(names) || names.empty()) return;
+    JournalReader reader(*store_, crypto(), &probeMemory_);
+    for (size_t tried = 0; tried < kCheckpointsTried && tried < names.size(); ++tried) {
+        const std::string &key = names[names.size() - 1 - tried];
+        auto got = store_->getRange(key, 0, kMaxBatchObjectBytes + 1);
+        if (got.status.code == Status::NotFound) { ++checkpointsRejected_; continue; }
+        if (!got.ok()) return;  // the store failed: the full read will meet the same failure and say so
+        auto cp = decodeCheckpoint(got.value, key, crypto());
+        if (!cp.ok()) { ++checkpointsRejected_; continue; }
+        // The last batch it names of each computer must be in the journal, and the same: a checkpoint that
+        // is ahead of the journals (or names a batch that is not there, or differs) is not used.
+        bool agrees = true;
+        size_t end = 0;
+        for (const auto &p : cp.value.positions) {
+            end += size_t(p.second);
+            std::string damagedKey;
+            auto last = reader.readAfter(p.first, p.second - 1, 1, &damagedKey);
+            if (!last.ok() && damagedKey.empty()) return;  // the store failed
+            if (!last.ok() || last.value.size() != 1) { agrees = false; break; }
+            auto a = encodeBatch(last.value[0]), b = encodeBatch(cp.value.batches[end - 1]);
+            if (!a.ok() || !b.ok() || a.value != b.value) { agrees = false; break; }
+        }
+        if (!agrees) { ++checkpointsRejected_; continue; }
+        for (Batch &b : cp.value.batches) {
+            const DeviceId d = b.device;
+            readSeq_[d] = std::max(readSeq_[d], b.sequence);
+            writer_->observe(b.lamport);
+            if (d != id_) ++batchesReadOfOthers_;
+            noteUnsaved(b);
+            noteAnnounced(b);
+            if (d == id_) {
+                forgetAnnounced(b);
+                if (b.sequence > snap_.lastSequence) {
+                    fold(snap_, b);
+                    dirty_ = true;
+                    for (const Change &c : b.changes)
+                        if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
+                }
+            }
+            if (drive_->addBatch(std::move(b))) stateStale_ = true;
+        }
+        for (const auto &p : cp.value.positions)
+            if (p.first != id_) ++devicesFound_;
+        uint64_t total = 0;
+        for (const auto &p : cp.value.positions) total += p.second;
+        checkpointKnownTotal_ = std::max(checkpointKnownTotal_, total);
+        checkpointUsed_ = true;
+        checkpointBatchesLoaded_ = total;
+        return;
+    }
+}
+
+// Every computer's batches 1 to the last this computer has read, in order; false if one is missing (no checkpoint then).
+bool Device::collectSources(std::vector<CheckpointSource> &out) const {
+    out.clear();
+    std::map<DeviceId, std::map<uint64_t, std::shared_ptr<const Batch>>> by;
+    for (const auto &b : drive_->batches()) {
+        auto it = readSeq_.find(b->device);
+        if (it != readSeq_.end() && b->sequence <= it->second) by[b->device][b->sequence] = b;
+    }
+    for (const auto &kv : readSeq_) {
+        if (kv.second == 0) continue;
+        auto it = by.find(kv.first);
+        if (it == by.end() || it->second.size() != kv.second) return false;
+        CheckpointSource s;
+        s.device = kv.first;
+        uint64_t want = 1;
+        for (const auto &sb : it->second) {
+            if (sb.first != want++) return false;
+            s.batches.push_back(sb.second);
+        }
+        out.push_back(std::move(s));
+    }
+    return !out.empty();
+}
+
+void Device::maybeWriteCheckpoint(uint64_t &written, uint64_t &tooLarge) {
+    if (killed_ || !opened_ || !drive_ || !checkpointDue()) return;
+    // Due by this computer's own counts: one list shows whether another computer has written one since.
+    std::vector<std::string> names;
+    if (!listCheckpoints(names)) return;
+    if (!names.empty()) {
+        uint64_t t;
+        DeviceId w;
+        if (parseCheckpointKey(names.back(), t, w)) checkpointKnownTotal_ = std::max(checkpointKnownTotal_, t);
+    }
+    if (!checkpointDue()) return;
+    std::vector<CheckpointSource> sources;
+    if (!collectSources(sources)) return;
+    uint64_t total = 0;
+    for (const auto &s : sources) total += s.batches.size();
+    const std::string key = checkpointKey(total, id_);
+    bool big = false;
+    auto obj = encodeCheckpoint(sources, key, crypto(), &big, options_.checkpointMaxBytes);
+    if (!obj.ok()) {
+        if (big) {
+            ++tooLarge;
+            // Not tried again until the drive has grown by the same number of batches.
+            checkpointKnownTotal_ = std::max(checkpointKnownTotal_, total);
+        }
+        return;
+    }
+    Status s = store_->putIfAbsent(key, obj.value);
+    if (!s.ok() && s.code != Status::Exists) return;
+    if (s.ok()) ++written;
+    checkpointKnownTotal_ = std::max(checkpointKnownTotal_, total);
+    checkpointLastWriteMs_ = clockMs();
+    checkpointEverWrote_ = true;
+    {
+        const std::string t = std::to_string(checkpointLastWriteMs_);
+        writeAtomic(state_ / "checkpoint-time", Bytes(t.begin(), t.end()));
+    }
+    // Keep this computer's two newest; never touch another computer's.
+    std::vector<std::string> own;
+    for (const std::string &k : names) {
+        uint64_t t;
+        DeviceId w;
+        if (parseCheckpointKey(k, t, w) && w == id_) own.push_back(k);
+    }
+    if (std::find(own.begin(), own.end(), key) == own.end()) { own.push_back(key); std::sort(own.begin(), own.end()); }
+    for (size_t i = 0; i + 2 < own.size(); ++i) store_->remove(own[i]);
+}
+
 int64_t Device::clockMs() const { return hooks.clock ? hooks.clock() : nowMs(); }
 
 void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
@@ -914,6 +1081,7 @@ Status Device::open() {
         loadUnannounced();
         pieceIndexLoaded_ = true;
     }
+    if (!checkpointTimeLoaded_) loadCheckpointTime();
     // Only when this computer's own journal disagreed with its cache: everything is read from the bucket.
     const bool ignoredCache = cacheSuspect_;
     if (cacheSuspect_) {
@@ -934,6 +1102,10 @@ Status Device::open() {
     writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport, crypto()));
     loadCache();
     writer_->observe(drive_->maxLamport());
+    // A computer with nothing of its own to go on starts from a drive checkpoint, if there is a good one.
+    checkpointUsed_ = false;
+    checkpointBatchesLoaded_ = checkpointsRejected_ = 0;
+    if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
     if (Status st = refresh(true, true); !st.ok()) return st;
     if (auto own = damaged_.find(id_); own == damaged_.end()) {
@@ -987,6 +1159,9 @@ Status Device::open() {
     }
     openReport_.cacheFilesDamaged = cacheDamaged_;
     openReport_.cacheIgnored = ignoredCache;
+    openReport_.checkpointUsed = checkpointUsed_;
+    openReport_.checkpointBatches = checkpointBatchesLoaded_;
+    openReport_.checkpointsRejected = checkpointsRejected_;
     // A keep of a copy this device had not fetched is journaled before the snapshot
     // is saved, and the normal path drops it from the snapshot again. After a stop
     // between the two, the snapshot would claim a copy that is not on the disk, pull
@@ -1118,6 +1293,7 @@ Result<PublishSummary> Device::publish() {
         saveBadList();
         savePackIndex();
     }
+    if (st.ok()) maybeWriteCheckpoint(r.value.checkpointsWritten, r.value.checkpointsTooLarge);
     r.value.cacheRebuilt = rebuilt;
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
@@ -1176,12 +1352,38 @@ Result<VerifySummary> Device::verify() {
     opened_ = false;
     Status st = open();
     if (st.ok()) st = verifyInner(r.value);
+    if (st.ok()) st = verifyCheckpoint(r.value);
     if (!st.ok()) opened_ = false;
     saveBadList();
     savePackIndex();
     r.value.storeRequests = store_->requests - req0;
     r.status = st;
     return r;
+}
+
+Status Device::verifyCheckpoint(VerifySummary &sum) {
+    std::vector<std::string> names;
+    if (!listCheckpoints(names)) return io("cannot list the checkpoints");
+    if (names.empty()) return Status::good();
+    const std::string &key = names.back();
+    ++sum.checkpointsChecked;
+    auto got = store_->getRange(key, 0, kMaxBatchObjectBytes + 1);
+    if (got.status.code == Status::NotFound) { ++sum.checkpointMismatches; return Status::good(); }
+    if (!got.ok()) return got.status;
+    auto cp = decodeCheckpoint(got.value, key, crypto());
+    bool same = cp.ok();
+    if (same) {
+        std::map<std::pair<DeviceId, uint64_t>, const Batch *> mine;
+        for (const auto &b : drive_->batches()) mine[{b->device, b->sequence}] = b.get();
+        for (const Batch &b : cp.value.batches) {
+            auto it = mine.find({b.device, b.sequence});
+            if (it == mine.end()) { same = false; break; }  // the checkpoint is ahead of what the journals hold
+            auto x = encodeBatch(b), y = encodeBatch(*it->second);
+            if (!x.ok() || !y.ok() || x.value != y.value) { same = false; break; }
+        }
+    }
+    if (!same) ++sum.checkpointMismatches;
+    return Status::good();
 }
 
 Status Device::verifyInner(VerifySummary &sum) {
@@ -1285,6 +1487,7 @@ Result<PullSummary> Device::pull() {
     if (!st.ok()) opened_ = false;
     saveBadList();
     savePackIndex();
+    if (st.ok()) maybeWriteCheckpoint(r.value.checkpointsWritten, r.value.checkpointsTooLarge);
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;

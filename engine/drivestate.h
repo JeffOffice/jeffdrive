@@ -76,6 +76,8 @@ public:
     uint64_t maxLamport() const { return maxLamport_; }
     bool hasBatch(const DeviceId &d, uint64_t sequence) const { return applied_.count({d, sequence}) != 0; }
     size_t approxBytes() const;
+    // Every batch added, in the order added (for a checkpoint).
+    const std::vector<std::shared_ptr<const Batch>> &batches() const { return batches_; }
 
 private:
     struct Ver {

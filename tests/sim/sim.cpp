@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include "checkpoint.h"
 #include "cutter.h"
 #include "device.h"
 #include "drivestate.h"
@@ -381,6 +382,8 @@ struct Sim {
     size_t maxCopies = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
     uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
+    uint64_t nCkptRot = 0, nJoinFromCkpt = 0, nJoinCkptRejected = 0, nRejoin = 0, nCkptSeen = 0;
+    bool ckptRotEver = false;
     std::set<std::string> flippedPacks;  // packs whose index has a changed bit (never put back)
     std::set<std::string> usedNames;     // every name a file or folder of the seed has had
     std::set<std::string> plantKeys;     // the sim's unsealed batches
@@ -395,7 +398,7 @@ struct Sim {
     std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
     bool faultOn(const char *name) const { return opt.off.count(name) == 0; }
     bool anyFaultOn() const {
-        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot"})
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot"})
             if (faultOn(n)) return true;
         return false;
     }
@@ -544,6 +547,9 @@ struct Sim {
             d->opts.saveEvery = save[rnd(4)];
             d->opts.reserveBytes = 1 << 20;  // not this machine's free space
             d->opts.transfers = 1 + int(rnd(4));  // the workers of its deferred pool (see makeDevice)
+            static const uint64_t checkpointBatches[] = {4, 10, 30};  // low, so that a run of a few thousand steps writes many checkpoints
+            d->opts.checkpointEveryBatches = checkpointBatches[rnd(3)];
+            d->opts.checkpointEveryMs = rnd(2) ? 0 : 30000;  // a sim step is a second
             d->store.reset(new SimStore(mem));
             devs.push_back(std::move(d));
         }
@@ -1073,6 +1079,88 @@ struct Sim {
         ++nCacheRot;
         logDev(d, "stops, and " + std::string(files.size() == 1 ? "its one" : "some of its") + " local cache file(s) are damaged or removed");
     }
+    // A checkpoint in the bucket is damaged, removed, copied under another name, or forged: a checkpoint of
+    // the wrong kind for the drive, one with huge counts, and one that is ahead of a journal (it holds a batch
+    // that the journal does not have). Every computer that joins must skip it and read the journals, and end
+    // exactly where one that never saw a checkpoint ends (checkJoin). Nothing here is ever put back.
+    void checkpointRotStep() {
+        std::vector<std::string> keys;
+        for (const auto &kv : mem.objects)
+            if (kv.first.compare(0, 11, "checkpoint/") == 0) keys.push_back(kv.first);
+        if (keys.empty()) return;
+        const std::string key = pick(keys);
+        uint64_t total = 0;
+        DeviceId writer{};
+        if (!parseCheckpointKey(key, total, writer)) return;
+        DeviceId fake{};
+        for (auto &b : fake) b = uint8_t(g() >> 20);
+        const std::string fakeKey = checkpointKey(total + 1 + rnd(3), fake);
+        Bytes &o = mem.objects[key];
+        const unsigned how = unsigned(rnd(7));
+        ckptRotEver = true;
+        ++nCkptRot;
+        if (how == 0) {
+            o[size_t(rnd(o.size()))] ^= uint8_t(1u << rnd(8));
+            log(~0u, "a bit flips in the checkpoint " + key.substr(11, 12));
+        } else if (how == 1) {
+            o.resize(o.size() / 2);
+            log(~0u, "the checkpoint " + key.substr(11, 12) + " is cut in half");
+        } else if (how == 2) {
+            mem.objects.erase(key);
+            log(~0u, "the checkpoint " + key.substr(11, 12) + " is removed");
+        } else if (how == 3) {  // the same bytes under another name: the total no longer adds up (and on an encrypted drive the name is sealed in)
+            const Bytes copy = o;
+            mem.objects[fakeKey] = copy;
+            if (plantKeys.count(key)) plantKeys.insert(fakeKey);  // a copy of the sim's own unsealed checkpoint
+            log(~0u, "the checkpoint " + key.substr(11, 12) + " is copied to the name " + fakeKey.substr(11, 12));
+        } else if (how == 4 || how == 5 || how == 6) {
+            auto content = decodeCheckpoint(o, key, cr());
+            if (!content.ok()) return;
+            std::vector<CheckpointSource> src;
+            size_t at = 0;
+            for (const auto &p : content.value.positions) {
+                CheckpointSource cs;
+                cs.device = p.first;
+                for (uint64_t i = 0; i < p.second; ++i) cs.batches.push_back(std::make_shared<const Batch>(content.value.batches[at++]));
+                src.push_back(std::move(cs));
+            }
+            if (how == 4) {  // ahead of a journal: one more batch than the computer has written, with a folder nobody made
+                CheckpointSource &victim = src[size_t(rnd(src.size()))];
+                Batch extra = *victim.batches.back();
+                extra.sequence += 1;
+                extra.lamport += 1;
+                extra.changes.clear();
+                Change c;
+                c.kind = Change::Folder;
+                c.path = "zz forged folder " + std::to_string(rnd(1000));
+                extra.changes.push_back(c);
+                extra.packs.clear();
+                victim.batches.push_back(std::make_shared<const Batch>(std::move(extra)));
+                uint64_t t = 0;
+                for (const auto &cs : src) t += cs.batches.size();
+                const std::string k2 = checkpointKey(t, fake);
+                auto obj = encodeCheckpoint(src, k2, cr());
+                if (!obj.ok()) return;
+                mem.objects[k2] = obj.value;
+                log(~0u, "a checkpoint with a batch the journal of " + toHex(victim.device).substr(0, 8) + " does not have is forged");
+            } else if (how == 5) {  // the wrong kind for the drive
+                auto other = OwnedCrypto::make(DriveKey::generate());
+                const std::string k2 = checkpointKey(total, fake);
+                auto obj = encodeCheckpoint(src, k2, encrypted ? nullptr : other->crypto());
+                if (!obj.ok()) return;
+                mem.objects[k2] = obj.value;
+                if (encrypted) plantKeys.insert(k2);  // unsealed, with names in it: the secrecy check leaves the sim's own plants alone
+                log(~0u, std::string("a checkpoint of the wrong kind (") + (encrypted ? "plain" : "sealed") + ") is forged");
+            } else {  // counts in the millions
+                Bytes b = {'J', 'D', 'C', 'K', 'P', 'T', 0x1A, '\n', 1, 0, 0, 0};
+                const uint32_t n = 0xFFFFFFF0u - uint32_t(rnd(1000));
+                for (int i = 0; i < 4; ++i) b.push_back(uint8_t(n >> (8 * i)));
+                const std::string k2 = checkpointKey(total + 1, fake);
+                mem.objects[k2] = encrypted ? seal(*crypto->crypto()->key, Purpose::Journals, b, Bytes(k2.begin(), k2.end())) : b;
+                log(~0u, "a checkpoint with a billion computers is forged");
+            }
+        }
+    }
     // A file changes in place, keeping its size and its modification time.
     void quietEditStep(Dev &d) {
         std::vector<std::string> files;
@@ -1380,6 +1468,9 @@ struct Sim {
             // With no rot or flip ever made, every piece is good: nothing may be condemned.
             else if (!rotEver && v.value.piecesBad != 0)
                 fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " good piece(s)", 1u << d.idx);
+            // A checkpoint is the journals' own batches: with none forged or damaged, verify finds the newest the same.
+            else if (!ckptRotEver && v.value.checkpointMismatches != 0)
+                fail("verify", "", d.name + " verify found the newest checkpoint different from the journals", 1u << d.idx);
             // Never more bad pieces than the damage the sim made (each damaged piece in each pack, once per computer).
             else if (rotEver && v.value.piecesBad > everRotted.size())
                 fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " pieces, only " + std::to_string(everRotted.size()) + " were damaged", 1u << d.idx);
@@ -1446,13 +1537,13 @@ struct Sim {
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
         if (anyFaultOn()) {
-            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), and on an encrypted drive 3, 3, and 6.
-            static const char *const names[9] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot"};
-            static const uint64_t weight[9] = {8, 8, 12, 4, 2, 3, 3, 6, 25};
-            uint64_t w[9];
-            for (int k = 0; k < 9; ++k) w[k] = faultOn(names[k]) && (k < 5 || k == 8 || encrypted) ? weight[k] : 0;
+            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
+            static const char *const names[10] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot"};
+            static const uint64_t weight[10] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12};
+            uint64_t w[10];
+            for (int k = 0; k < 10; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? weight[k] : 0;
             uint64_t f = rnd(1000);
-            for (int k = 0; k < 9; ++k) {
+            for (int k = 0; k < 10; ++k) {
                 if (f < w[k]) {
                     if (k == 0) unknownStep(d);
                     else if (k == 1) listingStep(d);
@@ -1462,7 +1553,8 @@ struct Sim {
                     else if (k == 5) movedStep();
                     else if (k == 6) plainPlantStep();
                     else if (k == 7) flipStep();
-                    else cacheRotStep(d);
+                    else if (k == 8) cacheRotStep(d);
+                    else checkpointRotStep();
                     return;
                 }
                 f -= w[k];
@@ -1711,7 +1803,30 @@ struct Sim {
         std::map<std::string, Facts> after = scan(devs[0]->root);
         if (before.size() != after.size()) fail("quiet", "", "the folder changed in a quiet round");
     }
-    // A brand-new computer that joins gets the same folder and has nothing to publish.
+    // Forwards to the bucket and never shows a checkpoint: the computer that reads every journal.
+    class NoCheckpointStore : public ObjectStore {
+    public:
+        explicit NoCheckpointStore(ObjectStore &in) : in_(in) {}
+        Status put(const std::string &k, const Bytes &d) override { return in_.put(k, d); }
+        Status putIfAbsent(const std::string &k, const Bytes &d) override { return in_.putIfAbsent(k, d); }
+        Result<Bytes> get(const std::string &k) override { return in_.get(k); }
+        Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return in_.getRange(k, o, l); }
+        Result<Tail> getTail(const std::string &k, uint64_t l) override { return in_.getTail(k, l); }
+        Result<bool> exists(const std::string &k) override { return in_.exists(k); }
+        Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
+            if (p.compare(0, 11, "checkpoint/") == 0) return {};
+            return in_.list(p, a, n);
+        }
+        Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return in_.listFolders(p, n); }
+        Status remove(const std::string &k) override { return in_.remove(k); }
+
+    private:
+        ObjectStore &in_;
+    };
+    // A brand-new computer that joins gets the same folder and has nothing to publish. It starts from a
+    // checkpoint when there is a good one; a second new computer that never sees a checkpoint reads every
+    // journal, and the two must end with the same view of the drive. A third is a computer that lost its
+    // state folder: its folder is a copy of the first computer's, its state is new.
     void checkJoin() {
         Scope prof("checkJoin");
         if (skipped("join")) return;
@@ -1719,24 +1834,47 @@ struct Sim {
         std::error_code ec;
         fs::remove_all(base, ec);
         fs::create_directories(base / "folder");
+        fs::create_directories(base / "folder2");
         SimStore store(mem);
+        NoCheckpointStore hidden(mem);
         Device::Options o;
         o.displayName = "New";
         o.packTarget = 64 * 1024;
         o.reserveBytes = 1 << 20;
         o.crypto = crypto;
         o.pool = makeDeferredPool(2);
+        o.checkpointEveryBatches = ~0ull;  // a joiner never writes one
+        for (const auto &kv : mem.objects)
+            if (kv.first.compare(0, 11, "checkpoint/") == 0) ++nCkptSeen;
         {
             Device nd(store, base / "folder", base / "state", o);
             nd.hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };
             auto g = nd.pull();
             if (!g.ok()) fail("join", "", "a new computer cannot pull: " + g.status.message);
             if (g.value.failed && !rotEver) fail("join", "", "a new computer could not rebuild files");
+            if (nd.openReport().checkpointUsed) ++nJoinFromCkpt;
+            nJoinCkptRejected += nd.openReport().checkpointsRejected;
             uint64_t puts = store.puts;
             auto p = nd.publish();
             if (!p.ok()) fail("join", "", "a new computer cannot publish: " + p.status.message);
             if (store.puts != puts || p.value.batchesWritten != 0)
                 fail("join", "", "a new computer that only pulled had something to publish");
+            Device::Options o2 = o;
+            o2.pool = makeDeferredPool(2);
+            SimStore store2(hidden);
+            Device full(store2, base / "folder2", base / "state2", o2);
+            full.hooks.clock = nd.hooks.clock;
+            auto g2 = full.pull();
+            if (!g2.ok()) fail("join", "", "a new computer that reads every journal cannot pull: " + g2.status.message);
+            if (full.openReport().checkpointUsed) fail("join", "", "a computer that was shown no checkpoint used one");
+            if (!(nd.knownDriveState() == full.knownDriveState()))
+                fail("join", "", "the view of a computer that started from a checkpoint is not the view of one that read every journal");
+            for (const auto &id : realDeviceIds()) {
+                uint64_t x = 0, y = 0;
+                nd.knownSequence(id, x);
+                full.knownSequence(id, y);
+                if (x != y) fail("join", "", "a computer that started from a checkpoint has read " + std::to_string(x) + " batches of " + toHex(id).substr(0, 8) + ", one that read every journal " + std::to_string(y));
+            }
         }
         std::map<std::string, Facts> mine = scan(base / "folder"), theirs = scan(devs[0]->root);
         for (const auto &kv : theirs) {
@@ -1749,6 +1887,11 @@ struct Sim {
         for (const auto &kv : mine)
             if (!theirs.count(kv.first)) fail("join", kv.first, "only on the new computer");
         fs::remove_all(base, ec);
+    }
+    std::vector<DeviceId> realDeviceIds() {
+        std::vector<DeviceId> ids;
+        for (auto &dp : devs) ids.push_back(dp->dev ? dp->dev->id() : dp->id);
+        return ids;
     }
     void check(bool final) {
         Scope prof("check");
@@ -1835,7 +1978,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nJoinFromCkpt << " joins from a checkpoint (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);

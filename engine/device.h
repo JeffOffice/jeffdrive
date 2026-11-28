@@ -17,6 +17,7 @@
 #include "filestore.h"
 #include "drivestate.h"
 #include "journal.h"
+#include "checkpoint.h"
 #include "pieceindex.h"
 #include "platform.h"
 #include "pollschedule.h"
@@ -55,6 +56,9 @@ struct PublishSummary {
     bool cacheRebuilt = false;
     // Journal objects that are damaged: that device's later batches wait.
     std::vector<std::string> damagedJournalKeys;
+    // Drive checkpoints (docs/format.md): written now, and not written because the object would pass the limit.
+    uint64_t checkpointsWritten = 0;
+    uint64_t checkpointsTooLarge = 0;
 };
 
 // What pull() did.
@@ -80,6 +84,8 @@ struct PullSummary {
     // the next call goes on with the rest.
     bool paused = false;
     std::vector<std::string> damagedJournalKeys;  // as for publish()
+    uint64_t checkpointsWritten = 0;   // as for publish()
+    uint64_t checkpointsTooLarge = 0;
 };
 
 // What verify() did.
@@ -90,6 +96,10 @@ struct VerifySummary {
     uint64_t unrepaired = 0;      // files with a piece that has no good copy and that this computer cannot supply (edited, or gone)
     uint64_t packsRead = 0;
     uint64_t storeRequests = 0;
+    // verify() compared the newest checkpoint with this computer's own folded state: how many it found
+    // (0: none to check), and whether it differs (a mismatch, or one that does not open).
+    uint64_t checkpointsChecked = 0;
+    uint64_t checkpointMismatches = 0;
 };
 
 // What open() found of a pull that was stopped while a file was moved aside.
@@ -99,6 +109,9 @@ struct OpenReport {
     uint64_t quarantineKeptAside = 0;   // the name was taken and the file is not: kept under a visible name
     uint64_t cacheFilesDamaged = 0;     // local journal-cache files that failed their check (and were read from the bucket again)
     bool cacheIgnored = false;          // the whole local cache was left unused: this computer's journal differed from it
+    bool checkpointUsed = false;        // this computer had no journals of its own and started from a drive checkpoint
+    uint64_t checkpointBatches = 0;     // batches that checkpoint held (read in one request instead of one each)
+    uint64_t checkpointsRejected = 0;   // newest checkpoints tried and skipped (damaged, wrong kind, or not the journal)
 };
 
 // What poll() learned.
@@ -139,6 +152,13 @@ public:
         int transfers = 0;
         // The number of processor cores the rule counts; 0 asks the computer. For tests.
         unsigned cores = 0;
+        // A checkpoint is written after a publish or pull once this many batches (all computers together)
+        // have been folded since the newest checkpoint this computer knows of, and not more than once in
+        // `checkpointEveryMs` (ms of the clock below). Lowered by tests and the simulation.
+        uint64_t checkpointEveryBatches = 500;
+        int64_t checkpointEveryMs = 24ll * 3600 * 1000;
+        // A smaller object limit than the real one (128 MiB), so a test can make a checkpoint too large; 0 is the limit.
+        uint64_t checkpointMaxBytes = 0;
         // The workers themselves, when the caller supplies them (tests and the simulation give a
         // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
         std::shared_ptr<TransferPool> pool;
@@ -290,6 +310,8 @@ private:
     bool unchangedOnDisk(const std::filesystem::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked = nullptr) const;
     Status publishInner(PublishSummary &sum);
     Status verifyInner(VerifySummary &sum);
+    // The newest checkpoint against this computer's own folded state (read from the journals in full).
+    Status verifyCheckpoint(VerifySummary &sum);
     void loadBadList();
     void saveBadList();
     Status pullInner(PullSummary &sum);
@@ -325,6 +347,17 @@ private:
     // Reads packs until every piece of the recipe is known, or nothing is left to read: first the packs the
     // version's own batch announced, then the others newest first.
     Status findPieces(const FileEntry &fe);
+    // ---- drive checkpoints
+    // At a start with no journals of its own: the newest checkpoint that opens and agrees with the bucket's
+    // journals is folded in (one list, one get, and one get for each computer it names to check it).
+    void tryCheckpoint();
+    // The names of the newest checkpoints, highest last (one list, at most a few pages); false if the list failed.
+    bool listCheckpoints(std::vector<std::string> &names);
+    // True when enough batches are folded since the newest known checkpoint, and long enough since this computer's last.
+    bool checkpointDue() const;
+    void maybeWriteCheckpoint(uint64_t &written, uint64_t &tooLarge);
+    bool collectSources(std::vector<CheckpointSource> &out) const;
+    void loadCheckpointTime();
     // False in `same` if this computer's newest cached batch is not what the bucket holds under its key.
     Status verifyOwnJournal(bool &same);
 
@@ -374,6 +407,12 @@ private:
     bool stateStale_ = true;
     uint64_t tmpCounter_ = 0;
     OpenReport openReport_;
+    uint64_t checkpointKnownTotal_ = 0;   // the total of the newest checkpoint this computer loaded, wrote, or saw listed
+    int64_t checkpointLastWriteMs_ = 0;
+    bool checkpointEverWrote_ = false;
+    bool checkpointTimeLoaded_ = false;
+    bool checkpointUsed_ = false;
+    uint64_t checkpointBatchesLoaded_ = 0, checkpointsRejected_ = 0;
 };
 
 }  // namespace jd

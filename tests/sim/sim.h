@@ -54,6 +54,9 @@ struct Options {
     //   cache-rot  a computer is stopped and a file of its local journal cache or pack index is
     //              damaged or removed; it starts again at its next step and must read what it lost
     //              from the bucket
+    //   checkpoint-rot a checkpoint in the bucket is damaged, removed, copied to another name, or forged
+    //              (the wrong kind for the drive, huge counts, or ahead of a journal); every computer that
+    //              joins must skip it, and end with the view of one that reads every journal
     // Encrypted drives only:
     //   moved      a sealed batch of a computer is copied into the journal folder of another
     //              computer; no computer may apply it

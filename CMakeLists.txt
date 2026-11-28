@@ -24,6 +24,7 @@ include(cmake/libsodium.cmake)
 include(cmake/libcurl.cmake)
 
 add_library(driveengine STATIC
+  engine/checkpoint.cpp
   engine/cutter.cpp
   engine/crypto.cpp
   engine/device.cpp
@@ -80,6 +81,7 @@ add_executable(drivetests
   tests/sim_test.cpp
   tests/idle_test.cpp
   tests/startup_test.cpp
+  tests/checkpoint_test.cpp
   tests/pollschedule_test.cpp
   tests/transfer_test.cpp
   tests/sim/sim.cpp)

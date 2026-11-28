@@ -13,6 +13,9 @@
 
 namespace jdtest {
 
+// How many batches before a rig's computers write a drive checkpoint: never, unless a test lowers it.
+inline uint64_t idleCheckpointBatches = ~0ull;
+
 inline jd::Bytes idleBytes(uint64_t seed, size_t n) {
     jd::Bytes b(n);
     uint64_t x = seed * 6364136223846793005ull + 1442695040888963407ull;
@@ -62,6 +65,8 @@ struct IdleRig {
         o.reserveBytes = 1 << 20;
         o.packTarget = 64 << 10;  // many packs: a pack index rebuilt whole shows in the count
         o.displayName = "pc" + std::to_string(i);
+        o.checkpointEveryBatches = idleCheckpointBatches;
+        o.checkpointEveryMs = 0;
         return o;
     }
     // The program stops and starts again: a new Device on the same folder, state folder, and bucket.
