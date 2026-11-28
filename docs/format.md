@@ -1,6 +1,6 @@
 # JeffDrive format
 
-This note says exactly how JeffDrive lays out what it stores, so that another program can read or write the same drive. It grows as the engine is built. So far it covers cutting files into pieces, naming them, packing them into objects, and the journals and the rules for putting them together. Encryption is not written down yet.
+This note says exactly how JeffDrive lays out what it stores, so that another program can read or write the same drive. It grows as the engine is built. So far it covers cutting files into pieces, naming them, packing them into objects, and the journals and the rules for putting them together. Encryption, including sealed packs, is described in its own section.
 
 All numbers are unsigned. "Byte" means 8 bits. KB and MB here are 1,024 and 1,048,576 bytes.
 
@@ -47,7 +47,7 @@ Because the hash is shifted left one bit per byte, a byte stops affecting it aft
 
 A piece's fingerprint is the SHA-256 hash of its bytes: 32 bytes, written as 64 lowercase hexadecimal digits where a name is needed. For example, the fingerprint of the three bytes `abc` is `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`.
 
-This is the fingerprint of a drive with encryption turned off. A drive with encryption on will use a keyed fingerprint instead, described here when encryption is built.
+This is the fingerprint of a drive with encryption turned off. A drive with encryption on uses a keyed fingerprint instead (see Encryption).
 
 ## Packs
 
@@ -206,9 +206,46 @@ The **tag** is HMAC-SHA-256 with subkey 4 over every byte before it. The key to 
 
 **Changing the passphrase** writes a new object with the next sequence number (above every number in the bucket, damaged ones included), with a new passphrase lock and every other lock copied byte for byte, then deletes the older key objects. Nothing else in the bucket changes, and the drive key stays the same. If the program stops between the write and the delete, the new passphrase already works. The old passphrase stops being a danger only once the old object is gone: a reader always uses the newest object, but until the delete happens the old object still opens with the old passphrase for anyone who can read it directly. A new recovery key is made the same way, replacing the recovery lock.
 
-### Packs and journals
+### Sealed packs (version 2)
 
-In the next format step, packs and journals will be sealed with these primitives. This section does not yet describe how.
+A pack on an encrypted drive has the same three parts as a plain pack, in the same order, and is found the same way (the last 32 bytes, then the index). Only the content differs. All integers are little-endian.
+
+1. **The data area.** Each piece is sealed on its own (see "Sealed objects") with purpose 1 (pieces). The associated data is the piece's 32-byte keyed fingerprint (the fingerprint of the plain piece, see "Keyed fingerprint"), so a sealed piece opens only under the fingerprint it was made for. A sealed piece is its plain length plus 48 bytes. The sealed pieces follow one another with nothing between them.
+2. **The sealed index.** The plain index is the same list as in version 1: one 44-byte entry per piece (32-byte keyed fingerprint, 8-byte offset, 4-byte length), where the offset and length are those of the *sealed* piece in the pack. The whole list is sealed as one blob with purpose 1 (pieces; the associated data keeps it apart from a piece). The associated data is the 8 bytes `JDPACKIX` followed by the 4-byte entry count. The blob is the count times 44, plus 48 bytes.
+3. **The trailer.** 32 bytes, plain (not sealed), so that a reader finds the index with one request for the last 32 bytes. Same layout as version 1, with these meanings:
+
+| Bytes | Field |
+|---|---|
+| 0 to 7 | index offset: where the sealed index blob starts (also the size of the data area) |
+| 8 to 11 | entry count: the number of pieces, which is also the number of 44-byte entries inside the blob |
+| 12 to 15 | entry size: 44, the size of an entry *inside* the blob |
+| 16 to 19 | format version: 2 |
+| 20 to 23 | reserved: 0 |
+| 24 to 31 | magic, as in version 1 |
+
+The sealed index blob must fill exactly the bytes between the index offset and the trailer, so the distance from the index offset to the trailer equals count times 44 plus 48. A reader checks this, and that the count is at most 1,048,576, before it asks for the index, so the request size comes from a checked number. A sealed piece's length is from 49 to 4,194,352 bytes (a piece of 1 byte to 4 MB, plus 48); the piece must lie inside the data area, as in version 1.
+
+**A pack's key** is `packs/` plus the SHA-256 of the whole object as stored (the sealed bytes, trailer included), 64 lowercase hexadecimal digits. Anyone can check a pack against its name without the key. Two computers that seal the same pieces make different packs, because every seal uses a fresh random nonce; the bucket then holds both, and the piece is in two packs, which a reader already handles (see "One piece in several packs").
+
+**Writing.** As in version 1, with the fingerprint keyed and the data area counted in sealed bytes: a pack is put when its data area reaches 16 MB (16,777,216 bytes) of sealed pieces or 1,048,576 pieces.
+
+**Reading.** To open a piece a reader fetches its sealed bytes by range, opens them with purpose 1 and the keyed fingerprint as associated data, and then computes the keyed fingerprint of what came out and compares it with the fingerprint it wanted. A piece that does not open or does not match is a bad location, exactly as a plain piece that fails its hash is.
+
+**What is authenticated.** Every sealed piece (its contents, its fingerprint, the drive, the key number, and the purpose), and the index (all entries, the count, the drive, the key number, and the purpose). The trailer is not sealed; it holds no secret, and a changed trailer is caught because the index or a piece then fails to open, or the sizes do not add up. The pack as a whole is checked only by its name (the SHA-256 of its bytes), which anyone can recompute; no key is needed for that.
+
+**Refusals.** The two kinds are never mixed:
+
+- On an encrypted drive, a pack whose version is 1 is damaged and is not used.
+- On a plain drive, a pack whose version is 2 is damaged and is not used.
+- A sealed index or piece that does not open (a flipped bit, the wrong drive, the wrong fingerprint) is damaged: for an index, the whole pack is not used and the other packs still are; for a piece, that location is bad and the next location of the piece is tried.
+- A sealed index or piece made with a key number the reader does not have means the pack cannot be used by this reader. It is reported apart from damage, because a newer version of the program may hold the key.
+- Every size read from the bucket (count, index length, piece length) is checked against the limits above and the size of the object before any buffer is made.
+
+**What the storage service can still see.** It cannot read file contents, names, or folder structure, and it cannot tell whether two pieces are equal across drives (fingerprints are keyed per drive). It can see how many objects there are and when each is written, how large each pack is, and, from the byte ranges a reader asks for, where one piece ends and the next begins, so every piece length to within the 48 bytes of sealing. From the pattern of writes and reads it can guess when files change and roughly how big they are. Anyone who can write to the bucket can delete or replace objects; sealing detects a changed pack or piece but cannot prevent a deletion.
+
+### Journals
+
+In the next format step, journals will be sealed with these primitives. This section does not yet describe how.
 
 ## Putting journals together
 
