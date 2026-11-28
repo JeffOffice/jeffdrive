@@ -99,18 +99,20 @@ void PieceIndex::clear() {
     packIds_.clear();
 }
 
-Status PieceIndex::rebuild(ObjectStore &store, std::vector<std::string> *damaged) {
+Status PieceIndex::rebuild(ObjectStore &store, std::vector<std::string> *damaged, const DriveCrypto *crypto, std::vector<std::string> *unknownKey) {
     clear();
     if (damaged) damaged->clear();
+    if (unknownKey) unknownKey->clear();
     std::string after;
     for (;;) {
         auto page = store.list(kPackPrefix, after, 1000);
         if (!page.ok()) { clear(); return page.status; }
         if (page.value.empty()) break;
         for (const std::string &key : page.value) {
-            auto entries = readPackIndex(store, key);
+            auto entries = readPackIndex(store, key, crypto);
             if (entries.status.code == Status::Corrupt) {
-                if (damaged) damaged->push_back(key);
+                if (unknownKey && isUnknownKey(entries.status)) unknownKey->push_back(key);
+                else if (damaged) damaged->push_back(key);
                 continue;
             }
             if (!entries.ok()) { clear(); return entries.status; }

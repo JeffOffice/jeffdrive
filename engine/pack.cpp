@@ -28,20 +28,41 @@ uint64_t get64(const uint8_t *p) {
 
 Status corrupt(const char *what) { return Status::error(Status::Corrupt, std::string("damaged pack: ") + what); }
 
+constexpr const char *kUnknownKeyText = "damaged pack: unknown key number";
+
+// What the sealed index is bound to besides the drive and the purpose: a fixed
+// label and the number of entries it holds.
+Bytes indexAssociated(uint32_t count) {
+    static const char label[] = "JDPACKIX";
+    Bytes ad(label, label + 8);
+    put32(ad, count);
+    return ad;
+}
+Bytes fpAssociated(const Fingerprint &fp) { return Bytes(fp.begin(), fp.end()); }
+
+Status openFailure(OpenError e, const char *what) {
+    if (e == OpenError::UnknownKey) return Status::error(Status::Corrupt, kUnknownKeyText);
+    return corrupt(what);
+}
+
 }  // namespace
 
-void sealPack(Bytes &pack, const std::vector<PackEntry> &entries) {
+void sealPack(Bytes &pack, const std::vector<PackEntry> &entries, const DriveCrypto *crypto) {
     const uint64_t indexOffset = pack.size();
-    pack.reserve(pack.size() + entries.size() * kPackEntrySize + kPackTrailerSize);
+    pack.reserve(pack.size() + entries.size() * kPackEntrySize + kSealOverhead + kPackTrailerSize);
+    Bytes index;
+    index.reserve(entries.size() * kPackEntrySize);
     for (const PackEntry &e : entries) {
-        pack.insert(pack.end(), e.fp.begin(), e.fp.end());
-        put64(pack, e.offset);
-        put32(pack, e.length);
+        index.insert(index.end(), e.fp.begin(), e.fp.end());
+        put64(index, e.offset);
+        put32(index, e.length);
     }
+    if (crypto) index = seal(*crypto->key, Purpose::Pieces, index, indexAssociated(uint32_t(entries.size())));
+    pack.insert(pack.end(), index.begin(), index.end());
     put64(pack, indexOffset);
     put32(pack, uint32_t(entries.size()));
     put32(pack, uint32_t(kPackEntrySize));
-    put32(pack, kPackVersion);
+    put32(pack, crypto ? kPackVersionSealed : kPackVersion);
     put32(pack, 0);  // reserved: zero in version 1
     pack.insert(pack.end(), kMagic, kMagic + sizeof kMagic);
 }
@@ -50,40 +71,60 @@ std::string packKeyFor(const Bytes &pack) {
     return std::string(kPackPrefix) + toHex(fingerprint(pack.data(), pack.size()));
 }
 
-Status parseTrailer(const Bytes &trailer, uint64_t objectSize, PackTrailer &out) {
+Status parseTrailer(const Bytes &trailer, uint64_t objectSize, PackTrailer &out, const DriveCrypto *crypto) {
     if (objectSize < kPackTrailerSize || trailer.size() != kPackTrailerSize) return corrupt("too short");
     const uint8_t *t = trailer.data();
     if (std::memcmp(t + 24, kMagic, sizeof kMagic) != 0) return corrupt("not a pack");
     // A later version may add data and change the entry size; this reader
-    // only knows version 1 and must not guess at others.
-    if (get32(t + 16) != kPackVersion) return corrupt("unknown version");
+    // only knows versions 1 and 2 and must not guess at others. Which one is
+    // allowed depends on the drive: the two kinds are never mixed.
+    const uint32_t version = get32(t + 16);
+    if (version != kPackVersion && version != kPackVersionSealed) return corrupt("unknown version");
+    if (version == kPackVersion && crypto) return corrupt("plain pack on an encrypted drive");
+    if (version == kPackVersionSealed && !crypto) return corrupt("sealed pack on a plain drive");
     if (get32(t + 20) != 0) return corrupt("reserved field is not zero");
     if (get32(t + 12) != kPackEntrySize) return corrupt("unknown entry size");
     const uint64_t indexOffset = get64(t);
     const uint32_t count = get32(t + 8);
     const uint64_t beforeTrailer = objectSize - kPackTrailerSize;
+    const uint64_t extra = version == kPackVersionSealed ? kSealOverhead : 0;
     if (indexOffset > beforeTrailer) return corrupt("index starts outside the object");
+    const uint64_t room = beforeTrailer - indexOffset;
+    if (room < extra) return corrupt("index is too short");
     // Bound the count by what the object can hold before multiplying, so the
     // product cannot overflow and no buffer is sized from a lie.
-    if (count > kPackMaxEntries || count > (beforeTrailer - indexOffset) / kPackEntrySize)
-        return corrupt("entry count too large");
-    if (uint64_t(count) * kPackEntrySize != beforeTrailer - indexOffset) return corrupt("index size does not match count");
+    if (count > kPackMaxEntries || count > (room - extra) / kPackEntrySize) return corrupt("entry count too large");
+    if (uint64_t(count) * kPackEntrySize + extra != room) return corrupt("index size does not match count");
     out.indexOffset = indexOffset;
     out.count = count;
+    out.version = version;
+    out.indexBytes = room;
     return Status::good();
 }
 
-Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<PackEntry> &out) {
+Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<PackEntry> &out, const DriveCrypto *crypto) {
     out.clear();
-    if (index.size() != uint64_t(trailer.count) * kPackEntrySize) return corrupt("index size");
+    const bool sealed = trailer.version == kPackVersionSealed;
+    if (sealed != (crypto != nullptr)) return corrupt("pack and drive kinds differ");
+    if (index.size() != trailer.indexBytes) return corrupt("index size");
+    Bytes opened;
+    if (sealed) {
+        Opened o = open(*crypto->ring, Purpose::Pieces, index, indexAssociated(trailer.count));
+        if (!o.ok()) return openFailure(o.error, "index does not open");
+        opened = std::move(o.data);
+    }
+    const Bytes &plain = sealed ? opened : index;
+    if (plain.size() != uint64_t(trailer.count) * kPackEntrySize) return corrupt("index size");
+    const uint32_t lo = sealed ? uint32_t(kSealOverhead) + 1 : 1;
+    const uint32_t hi = uint32_t(kMaxPiece) + (sealed ? uint32_t(kSealOverhead) : 0);
     out.reserve(trailer.count);  // count is already bounded by the checks above
     for (uint32_t i = 0; i < trailer.count; ++i) {
-        const uint8_t *p = index.data() + size_t(i) * kPackEntrySize;
+        const uint8_t *p = plain.data() + size_t(i) * kPackEntrySize;
         PackEntry e;
         std::memcpy(e.fp.data(), p, 32);
         e.offset = get64(p + 32);
         e.length = get32(p + 40);
-        if (e.length == 0 || e.length > kMaxPiece) return corrupt("piece length out of range");
+        if (e.length < lo || e.length > hi) return corrupt("piece length out of range");
         // Written so that offset + length is never computed: it could wrap.
         if (e.offset > trailer.indexOffset || e.length > trailer.indexOffset - e.offset)
             return corrupt("piece lies outside the data area");
@@ -92,25 +133,48 @@ Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<Pa
     return Status::good();
 }
 
-Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::string &packKey) {
+Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::string &packKey, const DriveCrypto *crypto) {
     Result<std::vector<PackEntry>> r;
     auto tail = store.getTail(packKey, kPackTrailerSize);
     if (!tail.ok()) { r.status = tail.status; return r; }
     PackTrailer tr;
-    r.status = parseTrailer(tail.value.bytes, tail.value.objectSize, tr);
+    r.status = parseTrailer(tail.value.bytes, tail.value.objectSize, tr, crypto);
     if (!r.ok()) return r;
-    auto idx = store.getRange(packKey, tr.indexOffset, uint64_t(tr.count) * kPackEntrySize);
+    auto idx = store.getRange(packKey, tr.indexOffset, tr.indexBytes);
     if (!idx.ok()) { r.status = idx.status; return r; }
-    r.status = parseIndex(idx.value, tr, r.value);
+    r.status = parseIndex(idx.value, tr, r.value, crypto);
     if (!r.ok()) r.value.clear();
     return r;
 }
 
-Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fingerprint &fp) {
+bool isUnknownKey(const Status &st) { return st.code == Status::Corrupt && st.message == kUnknownKeyText; }
+
+Status openPiece(const DriveCrypto *crypto, const uint8_t *data, size_t stored, const Fingerprint &fp, Bytes &scratch,
+                 const uint8_t **plain, size_t *plainSize) {
+    if (!crypto) {
+        if (fingerprint(data, stored) != fp) return corrupt("piece does not match its fingerprint");
+        *plain = data;
+        *plainSize = stored;
+        return Status::good();
+    }
+    if (stored <= kSealOverhead || stored > kMaxPiece + kSealOverhead) return corrupt("piece length out of range");
+    Opened o = open(*crypto->ring, Purpose::Pieces, Bytes(data, data + stored), fpAssociated(fp));
+    if (!o.ok()) return openFailure(o.error, "piece does not open");
+    if (o.data.empty() || o.data.size() > kMaxPiece) return corrupt("piece length out of range");
+    if (keyedFingerprint(*crypto->key, o.data.data(), o.data.size()) != fp)
+        return corrupt("piece does not match its fingerprint");
+    scratch = std::move(o.data);
+    *plain = scratch.data();
+    *plainSize = scratch.size();
+    return Status::good();
+}
+
+Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fingerprint &fp, const DriveCrypto *crypto) {
     Result<Bytes> r;
-    // No piece is longer than kMaxPiece, so a bigger number is a lie, and we
-    // must not size a buffer from it.
-    if (where.length == 0 || where.length > kMaxPiece) {
+    // No piece is longer than kMaxPiece (plus the seal on an encrypted drive),
+    // so a bigger number is a lie, and we must not size a buffer from it.
+    const size_t most = kMaxPiece + (crypto ? kSealOverhead : 0);
+    if (where.length == 0 || where.length > most) {
         r.status = corrupt("piece length out of range");
         return r;
     }
@@ -120,16 +184,17 @@ Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fi
         r.status = corrupt("piece is cut short");
         return r;
     }
-    if (fingerprint(got.value.data(), got.value.size()) != fp) {
-        r.status = corrupt("piece does not match its fingerprint");
-        return r;
-    }
-    r.value = std::move(got.value);
+    const uint8_t *plain = nullptr;
+    size_t n = 0;
+    Bytes scratch;
+    r.status = openPiece(crypto, got.value.data(), got.value.size(), fp, scratch, &plain, &n);
+    if (!r.ok()) return r;
+    r.value = crypto ? std::move(scratch) : std::move(got.value);
     return r;
 }
 
-PackWriter::PackWriter(ObjectStore &store, PieceIndex &index, size_t target)
-    : store_(store), index_(index), target_(target) {}
+PackWriter::PackWriter(ObjectStore &store, PieceIndex &index, size_t target, const DriveCrypto *crypto)
+    : store_(store), index_(index), target_(target), crypto_(crypto) {}
 
 Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
     Result<Fingerprint> r;
@@ -137,14 +202,20 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
         r.status = Status::error(Status::BadArgument, "a piece must be 1 byte to 4 MB");
         return r;
     }
-    r.value = fingerprint(data, size);
+    r.value = pieceFingerprint(crypto_, data, size);
     if (index_.contains(r.value) || pending_.count(r.value)) return r;
-    if (data_.empty()) data_.reserve(target_ + kMaxPiece);
+    if (data_.empty()) data_.reserve(target_ + kMaxPiece + kSealOverhead);
     PackEntry e;
     e.fp = r.value;
     e.offset = data_.size();
-    e.length = uint32_t(size);
-    data_.insert(data_.end(), data, data + size);
+    if (crypto_) {
+        const Bytes sealed = jd::seal(*crypto_->key, Purpose::Pieces, Bytes(data, data + size), fpAssociated(e.fp));
+        e.length = uint32_t(sealed.size());
+        data_.insert(data_.end(), sealed.begin(), sealed.end());
+    } else {
+        e.length = uint32_t(size);
+        data_.insert(data_.end(), data, data + size);
+    }
     entries_.push_back(e);
     pending_.insert(e.fp);
     if (data_.size() >= target_ || entries_.size() >= kPackMaxEntries) r.status = seal();
@@ -155,7 +226,7 @@ Status PackWriter::flush() { return entries_.empty() ? Status::good() : seal(); 
 
 Status PackWriter::seal() {
     const size_t dataSize = data_.size();
-    sealPack(data_, entries_);
+    sealPack(data_, entries_, crypto_);
     const std::string key = packKeyFor(data_);
     Status st = store_.put(key, data_);
     if (!st.ok()) {

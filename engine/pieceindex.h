@@ -8,6 +8,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "drivecrypto.h"
 #include "fingerprint.h"
 #include "store.h"
 
@@ -70,7 +71,11 @@ public:
     // index by byte range. A pack that cannot be read as a pack is skipped
     // (its key goes into `damaged` when given): one bad object must not make
     // the rest of the drive unreadable. Any other error stops the rebuild.
-    Status rebuild(ObjectStore &store, std::vector<std::string> *damaged = nullptr);
+    // On an encrypted drive (`crypto` given) a pack that does not open, or is
+    // plain, is damaged too; one made with a key number the drive lacks goes
+    // into `unknownKey` instead when that is given (else into `damaged`).
+    Status rebuild(ObjectStore &store, std::vector<std::string> *damaged = nullptr,
+                   const DriveCrypto *crypto = nullptr, std::vector<std::string> *unknownKey = nullptr);
 
 private:
     struct Slot {

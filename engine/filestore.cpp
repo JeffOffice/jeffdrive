@@ -16,8 +16,8 @@ Status io(const std::string &what) { return Status::error(Status::IoError, what)
 Status localIo(const std::string &what) { return Status::error(Status::LocalIo, what); }
 }  // namespace
 
-FileStore::FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget)
-    : store_(store), index_(index), writer_(store, index, packTarget),
+FileStore::FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget, const DriveCrypto *crypto)
+    : store_(store), index_(index), crypto_(crypto), writer_(store, index, packTarget, crypto),
       cutter_([this](const uint8_t *d, size_t n) { onPiece(d, n); }), buffer_(kReadChunk) {}
 
 void FileStore::onPiece(const uint8_t *data, size_t size) {
@@ -31,7 +31,7 @@ void FileStore::onPiece(const uint8_t *data, size_t size) {
     current_->size += size;
 }
 
-Result<Recipe> cutRecipe(const fs::path &path) {
+Result<Recipe> cutRecipe(const fs::path &path, const DriveCrypto *crypto) {
     Result<Recipe> r;
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) {
@@ -44,8 +44,8 @@ Result<Recipe> cutRecipe(const fs::path &path) {
         return r;
     }
     Recipe &out = r.value;
-    Cutter cutter([&out](const uint8_t *d, size_t n) {
-        out.pieces.push_back(RecipePiece{fingerprint(d, n), uint32_t(n)});
+    Cutter cutter([&out, crypto](const uint8_t *d, size_t n) {
+        out.pieces.push_back(RecipePiece{pieceFingerprint(crypto, d, n), uint32_t(n)});
         out.size += n;
     });
     Bytes buffer(kReadChunk);
@@ -105,11 +105,11 @@ Result<Bytes> FileStore::readAnyLocation(const RecipePiece &p) {
     r.status = Status::error(Status::Corrupt, "index and recipe disagree on a piece's length");
     for (const PieceLocation &where : locs) {
         const bool wasBad = index_.isBad(p.fp, where.packKey);
-        if (where.length != p.length) {
+        if (where.length != storedLength(crypto_, p.length)) {
             index_.markBad(p.fp, where.packKey);
             continue;
         }
-        auto got = readPiece(store_, where, p.fp);
+        auto got = readPiece(store_, where, p.fp, crypto_);
         if (got.ok()) {
             if (wasBad) index_.clearBad(p.fp, where.packKey);
             return got;
@@ -254,7 +254,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                     break;
                 }
             }
-            if (where.length != p.length) {
+            if (where.length != storedLength(crypto_, p.length)) {
                 if (index_.markBad(p.fp, where.packKey) && index_.contains(p.fp)) retry[j] = true;
                 fail(j, Status::error(Status::Corrupt, "index and recipe disagree on a piece's length"));
                 break;
@@ -292,13 +292,17 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     };
     auto deliver = [&](const std::string &key, const std::pair<uint64_t, uint32_t> &loc, const Want &w, const uint8_t *data, size_t have) {
         if (have < loc.second) return condemn(key, w, Status::error(Status::Corrupt, "piece is cut short"));
-        if (fingerprint(data, loc.second) != w.fp) return condemn(key, w, Status::error(Status::Corrupt, "piece does not match its fingerprint"));
+        Bytes scratch;
+        const uint8_t *plain = nullptr;
+        size_t plainSize = 0;
+        Status opened = openPiece(crypto_, data, loc.second, w.fp, scratch, &plain, &plainSize);
+        if (!opened.ok()) return condemn(key, w, opened);
         index_.clearBad(w.fp, key);
         for (const Dest &d : w.dests) {
             if (!status[d.job].ok()) continue;
             std::fstream &f = files[d.job];
             f.seekp(std::streamoff(d.at));
-            f.write(reinterpret_cast<const char *>(data), std::streamsize(loc.second));
+            f.write(reinterpret_cast<const char *>(plain), std::streamsize(plainSize));
             if (!f) fail(d.job, localIo("write failed: " + jobs[d.job].tmp.string()));
         }
     };

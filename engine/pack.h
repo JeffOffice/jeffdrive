@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include "drivecrypto.h"
 #include "fingerprint.h"
 #include "pieceindex.h"
 #include "store.h"
@@ -21,7 +22,8 @@ namespace jd {
 constexpr size_t kPackTarget = 16 * 1024 * 1024;
 // Most pieces one pack may hold. Bounds the index a reader will accept.
 constexpr size_t kPackMaxEntries = 1u << 20;
-constexpr uint32_t kPackVersion = 1;
+constexpr uint32_t kPackVersion = 1;        // plain
+constexpr uint32_t kPackVersionSealed = 2;  // pieces and index sealed
 constexpr size_t kPackEntrySize = 44;    // 32 fingerprint + 8 offset + 4 length
 constexpr size_t kPackTrailerSize = 32;
 constexpr const char *kPackPrefix = "packs/";
@@ -36,28 +38,49 @@ struct PackEntry {
 struct PackTrailer {
     uint64_t indexOffset = 0;  // also the size of the piece-bytes area
     uint32_t count = 0;
+    uint32_t version = kPackVersion;
+    uint64_t indexBytes = 0;   // what the index occupies in the object (sealed: count * 44 + seal overhead)
 };
 
-// Appends the index and trailer to `pack`, which holds the piece bytes.
-void sealPack(Bytes &pack, const std::vector<PackEntry> &entries);
+// Appends the index and trailer to `pack`, which holds the piece bytes. With
+// `crypto` the index is sealed and the trailer says version 2.
+void sealPack(Bytes &pack, const std::vector<PackEntry> &entries, const DriveCrypto *crypto = nullptr);
 // "packs/" plus the hex SHA-256 of the whole pack.
 std::string packKeyFor(const Bytes &pack);
 
 // `trailer` is the last bytes of the object (at most kPackTrailerSize), and
 // objectSize its whole size. Nothing is trusted: every field is checked.
-Status parseTrailer(const Bytes &trailer, uint64_t objectSize, PackTrailer &out);
-// `index` is exactly the bytes the trailer says the index occupies.
-Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<PackEntry> &out);
+// A pack of the other kind (plain on an encrypted drive, or sealed on a plain
+// one) is refused as damaged.
+Status parseTrailer(const Bytes &trailer, uint64_t objectSize, PackTrailer &out, const DriveCrypto *crypto = nullptr);
+// `index` is exactly the bytes the trailer says the index occupies. Entry
+// lengths of a sealed pack are the sealed lengths.
+Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<PackEntry> &out,
+                  const DriveCrypto *crypto = nullptr);
 // Two byte-range requests: the trailer, then the index.
-Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::string &packKey);
-// One byte-range request. The bytes come back only if they hash to `fp`.
-Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fingerprint &fp);
+Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::string &packKey,
+                                             const DriveCrypto *crypto = nullptr);
+// A sealed pack made with a key number this drive does not have: the status
+// is Corrupt, and this tells it from damage. (A later version may add keys.)
+bool isUnknownKey(const Status &st);
+// What a piece of `plainLength` bytes occupies in a pack.
+inline uint32_t storedLength(const DriveCrypto *crypto, uint32_t plainLength) {
+    return crypto ? plainLength + uint32_t(kSealOverhead) : plainLength;
+}
+// Opens and checks a piece as it lies in a pack: `stored` bytes at `data`.
+// On success `*plain` points at the piece's own bytes (inside `data` for a
+// plain drive, inside `scratch` for a sealed one) and the fingerprint matched.
+Status openPiece(const DriveCrypto *crypto, const uint8_t *data, size_t stored, const Fingerprint &fp,
+                 Bytes &scratch, const uint8_t **plain, size_t *plainSize);
+// One byte-range request. The bytes come back (opened) only if they hash to `fp`.
+Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fingerprint &fp,
+                        const DriveCrypto *crypto = nullptr);
 
 // Gathers pieces into packs and puts each pack when it is full. Holds about
 // one pack in memory.
 class PackWriter {
 public:
-    PackWriter(ObjectStore &store, PieceIndex &index, size_t target = kPackTarget);
+    PackWriter(ObjectStore &store, PieceIndex &index, size_t target = kPackTarget, const DriveCrypto *crypto = nullptr);
     // Returns the piece's fingerprint. A piece already in the index or in the
     // pack being built is not stored again. The piece is findable through the
     // index only after its pack has been put (when the pack fills, or flush()).
@@ -72,6 +95,7 @@ private:
     ObjectStore &store_;
     PieceIndex &index_;
     size_t target_;
+    const DriveCrypto *crypto_;
     Bytes data_;
     std::vector<PackEntry> entries_;
     std::unordered_set<Fingerprint, FingerprintHash> pending_;

@@ -24,11 +24,13 @@ struct Recipe {
 
 // Cuts the file and fingerprints its pieces, and stores nothing, so it cannot
 // put a pack or change any index: for comparing a file with a recorded recipe.
-Result<Recipe> cutRecipe(const std::filesystem::path &path);
+Result<Recipe> cutRecipe(const std::filesystem::path &path, const DriveCrypto *crypto = nullptr);
 
 class FileStore {
 public:
-    FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget = kPackTarget);
+    // `crypto`: null for a plain drive. Otherwise pieces are fingerprinted with
+    // the drive's key and packs are sealed; the pointee must outlive the store.
+    FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget = kPackTarget, const DriveCrypto *crypto = nullptr);
 
     // Streams the file through the cutter into the pack writer; the file is
     // never held whole in memory. The pieces reach the bucket as packs fill,
@@ -71,6 +73,7 @@ private:
     void onPiece(const uint8_t *data, size_t size);
     ObjectStore &store_;
     PieceIndex &index_;
+    const DriveCrypto *crypto_;
     PackWriter writer_;
     Cutter cutter_;
     Bytes buffer_;

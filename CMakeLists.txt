@@ -48,6 +48,7 @@ add_executable(drivetests
   tests/cutter_test.cpp
   tests/pack_test.cpp
   tests/filestore_test.cpp
+  tests/sealed_pack_test.cpp
   tests/journal_test.cpp
   tests/drivestate_test.cpp
   tests/device_test.cpp
