@@ -1,7 +1,6 @@
 #include "journal.h"
 #include <algorithm>
 #include <cstring>
-#include <random>
 
 namespace jd {
 namespace {
@@ -154,9 +153,8 @@ bool deviceFromHex(const std::string &hex, DeviceId &out) {
 }
 
 DeviceId randomDeviceId() {
-    std::random_device rd;
     DeviceId d;
-    for (auto &b : d) b = uint8_t(rd());
+    randomBytes(d.data(), d.size());
     return d;
 }
 

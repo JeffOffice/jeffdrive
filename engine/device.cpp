@@ -1080,7 +1080,7 @@ Status Device::publishInner(PublishSummary &sum) {
             for (Change &c : units[at]) chunk.push_back(std::move(c));
             ++at;
         }
-        auto w = writer_->append(std::move(chunk), nowMs());
+        auto w = writer_->append(std::move(chunk), clockMs());
         if (!w.ok()) return w.status;
         fold(snap_, w.value);
         for (const Change &c : w.value.changes) {
