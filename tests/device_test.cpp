@@ -1020,6 +1020,11 @@ TEST(device_edit_on_a_system_with_no_executable_flag_keeps_the_flag) {
 }
 
 namespace {
+// A time well after any file this test has just written, for the device's clock: an entry recorded
+// within a moment of its file's change is read again once (the clock of the file system is coarse).
+int64_t soon() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() + 10000;
+}
 // What `touch -r` or a restore from a backup does: the same bytes' length and
 // the same modification time, with other contents.
 void editKeepingSizeAndTime(const fs::path &p, uint8_t fill) {
@@ -1038,6 +1043,7 @@ TEST(device_publish_sees_an_edit_that_keeps_the_size_and_time) {
     Rig a("dev_same_pub");
     MemStore mem;
     Device da(mem, a.root, a.state, smallReserve());
+    da.hooks.clock = soon;
     writeFile(a.root / "f.txt", randomBytes(1, 4000));
     writeFile(a.root / "g.txt", randomBytes(2, 4000));
     CHECK(da.publish().ok());
@@ -1100,7 +1106,7 @@ TEST(device_a_file_modified_just_before_it_was_recorded_is_read_again_until_it_a
     CHECK_EQ(r.value.filesRechecked, uint64_t(1));
     CHECK_EQ(r.value.putsJournaled, uint64_t(0));
     CHECK_EQ(r.value.storeRequests, uint64_t(0));
-    now = m + 10000;
+    now = std::max(m, fileFacts(a.root / "f.txt").changeNs / 1000000) + 10000;
     r = da.publish();  // still recorded too near the write; the new record is made well after it
     CHECK_EQ(r.value.filesRechecked, uint64_t(1));
     r = da.publish();
@@ -1130,6 +1136,7 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
         o.write(reinterpret_cast<const char *>(snap.data()), std::streamsize(snap.size()));
     }
     Device db(mem, a.root, a.state, smallReserve());
+    db.hooks.clock = soon;
     auto r = db.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.filesRechecked, uint64_t(1));  // not trusted once
@@ -1154,4 +1161,27 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
     r = dd.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+}
+
+// The file system's change time comes from a coarse clock: an edit that keeps size and
+// modification time, within one tick of the moment the entry was recorded, gets the same change time.
+TEST(device_an_entry_recorded_within_a_clock_tick_of_the_change_is_read_again) {
+    Rig a("dev_racy_ctime");
+    MemStore mem;
+    Device da(mem, a.root, a.state, smallReserve());
+    writeFile(a.root / "f.txt", randomBytes(1, 3000));
+    setModifiedTime(a.root / "f.txt", 1700000000000LL);  // old: only the change time is recent
+    const int64_t changed = fileFacts(a.root / "f.txt").changeNs / 1000000;
+    int64_t now = changed + 5;  // five milliseconds after the change
+    da.hooks.clock = [&]() { return now; };
+    auto r = da.publish();
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+    r = da.publish();
+    CHECK_EQ(r.value.filesRechecked, uint64_t(1));  // read again, found the same
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    now = changed + 10000;
+    r = da.publish();
+    CHECK_EQ(r.value.filesRechecked, uint64_t(1));  // and recorded again, well after the change
+    r = da.publish();
+    CHECK_EQ(r.value.filesRechecked, uint64_t(0));
 }

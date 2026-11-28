@@ -163,6 +163,10 @@ struct In {
 const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x03, '\n'};
 const char kSnapMagic2[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x02, '\n'};
 constexpr int64_t kRacyMs = 2000;
+// A file system stamps the change time with a coarse clock (several milliseconds, or more).
+// An edit that keeps the size and the modification time, made within one tick of the moment the
+// entry was recorded, gets the same change time and cannot be told from no edit at all.
+constexpr int64_t kRacyChangeMs = 100;
 
 bool readWhole(const fs::path &p, Bytes &out) {
     std::ifstream in(p, std::ios::binary);
@@ -393,6 +397,7 @@ void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
 bool Device::trusted(const Entry &e, const FileFacts &f) {
     if (e.recordedAtMs == 0) return false;                    // from an older snapshot, or made without a look
     if (e.recordedAtMs - f.mtimeMs < kRacyMs) return false;  // modified too near the moment of the record to tell
+    if (f.changeNs != 0 && e.recordedAtMs - f.changeNs / 1000000 < kRacyChangeMs) return false;  // changed too near the record
     return e.changeNs == f.changeNs && e.inode == f.inode;
 }
 

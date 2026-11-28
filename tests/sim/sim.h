@@ -38,6 +38,15 @@ struct Options {
     // Names of checks to leave out (for a seed that waits for a rule decision):
     // settle, same, state, history, pieces, temp, quiet, join, pull-keeps.
     std::set<std::string> skip;
+    // Names of fault steps to leave out (all are on by default; each is rare):
+    //   unknown    the system will not say what a path is, for a few network steps
+    //   listing    a folder's listing breaks off part way
+    //   quiet-edit a file is changed in place, keeping its size and modification time
+    //   rot        bytes in the data area of a stored pack change; at the next check every
+    //              computer runs verify() first. A rotted piece that no computer still holds
+    //              is allowed to stay lost (see checkRot in sim.cpp)
+    //   junk       an object in a journal folder that belongs to no computer
+    std::set<std::string> off;
 };
 
 struct RunResult {

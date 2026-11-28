@@ -225,6 +225,10 @@ struct Dev {
     int cutCount = 0;
     bool hookFired = false, diskFail = false;
     std::map<std::string, Entry> ledger;  // unpublished user versions, by path
+    // Faults of the system under this computer's program.
+    std::map<std::string, int> refused;  // paths the system will not describe, with network steps left
+    bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
+    int listBreakK = 0;
 };
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
@@ -248,6 +252,21 @@ struct Sim {
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
              nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0;
     size_t maxCopies = 0;
+    uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
+
+    // ---- the faults of the review (docs: sim.h, Options::off)
+    bool inDevice = false;  // true only while a Device call runs: the sim's own looks at the disk are never refused
+    Dev *current = nullptr;
+    std::set<std::pair<std::string, Fingerprint>> rotted;  // (pack, piece) whose bytes were changed in the bucket
+    bool rotEver = false;
+    std::set<Fingerprint> lost;  // rotted pieces no computer holds and no pack has good: allowed to stay lost
+    std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
+    bool faultOn(const char *name) const { return opt.off.count(name) == 0; }
+    bool anyFaultOn() const {
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk"})
+            if (faultOn(n)) return true;
+        return false;
+    }
 
     explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345) {}
 
@@ -370,6 +389,11 @@ struct Sim {
         d.dev->hooks.afterDiskChange = [hit](const std::string &) { return hit("afterDiskChange"); };
         d.dev->hooks.stopAfterGroupRestored = [hit]() { return hit("stopAfterGroupRestored"); };
         d.dev->hooks.stopAfterGroupDurable = [hit]() { return hit("stopAfterGroupDurable"); };
+        d.dev->hooks.breakListing = [dp](const std::string &, size_t listed) {
+            if (!dp->listBreakArmed || int(listed) != dp->listBreakK) return false;
+            dp->listBreakArmed = false;
+            return true;
+        };
         d.dev->hooks.failGroupSync = [dp]() {
             if (!dp->diskFail) return false;
             dp->diskFail = false;
@@ -415,6 +439,7 @@ struct Sim {
         auto ds0 = reader.devices();
         if (!ds0.ok()) fail("journal", "", "cannot list journals: " + ds0.status.message);
         for (const DeviceId &id : ds0.value) {
+            if (junkIds.count(id)) continue;  // made by the junk step: belongs to no computer
             auto got = reader.readAfter(id, 0);
             if (!got.ok()) fail("journal", "", "damaged journal: " + got.status.message);
             for (Batch &b : got.value) ds.addBatch(std::move(b));
@@ -427,6 +452,7 @@ struct Sim {
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
             ++nLedgerChecked;
             FileFacts f = fileFacts(d.root / it->first);
+            if (f.kind == FileFacts::Unknown) { ++it; continue; }  // never from the sim's own looks; kept for safety
             bool same = f.kind == FileFacts::File && f.size == it->second.size && f.mtimeMs == it->second.mtime &&
                         f.executable == it->second.exec;
             if (same) { ++it; continue; }
@@ -643,6 +669,7 @@ struct Sim {
         d.cutHook.clear();
         d.cutCount = 0;
         d.diskFail = false;
+        d.listBreakArmed = false;
     }
     bool faultFired(Dev &d) { return d.store->failed || d.store->cut || d.hookFired; }
 
@@ -653,6 +680,7 @@ struct Sim {
         if (!d.dev) makeDevice(d);
         d.hookFired = false;
         d.store->arm(0, false, 0);
+        for (auto it = d.refused.begin(); it != d.refused.end();) it = --it->second <= 0 ? d.refused.erase(it) : std::next(it);
         std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : "pulls";
         if (fault == Fault::Connection) {
             ++nConn;
@@ -678,7 +706,13 @@ struct Sim {
         logDev(d, what);
         bool lost = false;
         std::string failure;
+        struct InDevice {  // the faults of the system apply only to the program's own looks
+            Sim &s;
+            InDevice(Sim &sim, Dev &dev) : s(sim) { s.inDevice = true; s.current = &dev; }
+            ~InDevice() { s.inDevice = false; s.current = nullptr; }
+        };
         auto doPublish = [&]() {
+            InDevice scope(*this, d);
             auto p = d.dev->publish();
             if (p.ok()) {
                 if (p.value.skipped == 0) commitLedger(d);
@@ -687,10 +721,14 @@ struct Sim {
             } else failure = "publish: " + p.status.message;
         };
         auto doPull = [&]() {
-            auto g = d.dev->pull();
+            Result<PullSummary> g;
+            {
+                InDevice scope(*this, d);
+                g = d.dev->pull();
+            }
             if (g.ok()) {
                 nWaits += g.value.waiting;
-                if (g.value.failed) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
+                if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
             } else failure = "pull: " + g.status.message;
             checkLedger(d, "right after a pull");
         };
@@ -714,6 +752,154 @@ struct Sim {
         checkLedger(d, "after a network step");
     }
 
+    // ---- the faults of the review: one step each
+    // The system will not say what one path is, for a few network steps of one computer.
+    void unknownStep(Dev &d) {
+        std::vector<std::string> names;
+        for (const auto &kv : scan(d.root))
+            if (!isTempName(kv.first)) names.push_back(kv.first);
+        if (names.empty()) return;
+        const std::string p = pick(names);
+        d.refused[p] = 2 + int(rnd(5));
+        ++nUnknown;
+        logDev(d, "the system will not show " + p);
+        net(d, "sprg"[rnd(4)], Fault::None);
+    }
+    // The next folder listing of this computer breaks off before a name.
+    void listingStep(Dev &d) {
+        d.listBreakArmed = true;
+        d.listBreakK = int(rnd(4));
+        ++nListing;
+        logDev(d, "a folder listing will break off before name " + std::to_string(d.listBreakK));
+        net(d, "sp"[rnd(2)], Fault::None);
+        d.listBreakArmed = false;
+    }
+    // A file changes in place, keeping its size and its modification time.
+    void quietEditStep(Dev &d) {
+        std::vector<std::string> files;
+        for (const auto &kv : scan(d.root))
+            if (!kv.second.dir && kv.second.size > 0 && !isTempName(kv.first)) files.push_back(kv.first);
+        if (files.empty()) return;
+        const std::string p = pick(files);
+        const FileFacts before = fileFacts(d.root / p);
+        Bytes b = readFile(d.root / p);
+        b[size_t(rnd(b.size()))] ^= uint8_t(1 + rnd(255));
+        {
+            std::ofstream o(d.root / p, std::ios::binary | std::ios::trunc);
+            o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+            if (!o) return;
+        }
+        setModifiedTime(d.root / p, before.mtimeMs);
+        ledgerNote(d, p, b, before.executable);
+        ++nQuiet;
+        logDev(d, "changes " + p + " in place, keeping its size and time");
+    }
+    // A byte of the data area of a stored pack changes, as a failing disk or a careless tool would do.
+    void rotStep() {
+        // Mostly a piece a computer holds in a file now (so the repair has someone to come from);
+        // sometimes any pack at all (old pieces nobody needs, or the only copy of a deleted file's).
+        std::string key;
+        uint64_t at = 0;
+        bool found = false;
+        if (chance(75)) {
+            Dev &d = *devs[size_t(rnd(devs.size()))];
+            std::vector<std::string> files;
+            for (const auto &kv : scan(d.root))
+                if (!kv.second.dir && kv.second.size > 0 && !isTempName(kv.first)) files.push_back(kv.first);
+            if (!files.empty()) {
+                auto cut = cutRecipe(d.root / pick(files));
+                PieceIndex index;
+                if (cut.ok() && !cut.value.pieces.empty() && index.rebuild(mem).ok()) {
+                    PieceLocation where;
+                    if (index.find(pick(cut.value.pieces).fp, where)) {
+                        key = where.packKey;
+                        at = where.offset + rnd(where.length);
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (!found) {
+            std::vector<std::string> packs;
+            for (const auto &kv : mem.objects)
+                if (kv.first.compare(0, 6, kPackPrefix) == 0) packs.push_back(kv.first);
+            if (packs.empty()) return;
+            key = pick(packs);
+        }
+        auto idx = readPackIndex(mem, key);
+        if (!idx.ok() || idx.value.empty()) return;
+        Bytes &obj = mem.objects[key];
+        PackTrailer tr;
+        const uint64_t keep = std::min<uint64_t>(obj.size(), kPackTrailerSize);
+        if (!parseTrailer(Bytes(obj.end() - long(keep), obj.end()), obj.size(), tr).ok() || tr.indexOffset == 0) return;
+        if (!found) at = rnd(tr.indexOffset);
+        obj[size_t(at)] ^= uint8_t(1 + rnd(255));
+        for (const PackEntry &e : idx.value)
+            if (at >= e.offset && at < e.offset + e.length) rotted.insert({key, e.fp});
+        rotEver = true;
+        ++nRot;
+        log(~0u, "a stored pack rots at byte " + std::to_string(at) + ": " + key.substr(6, 12));
+    }
+    // An object in a journal folder of a computer that does not exist.
+    void junkStep() {
+        DeviceId id{};
+        for (auto &b : id) b = uint8_t(rnd(256));
+        junkIds.insert(id);
+        Bytes junk(size_t(1 + rnd(40)));
+        for (auto &b : junk) b = uint8_t(rnd(256));
+        mem.put(chance(70) ? journalKey(id, 1 + rnd(3)) : std::string(kJournalPrefix) + toHex(id) + "/notabatch", junk);
+        ++nJunk;
+        log(~0u, "junk object in the journal folder of " + toHex(id).substr(0, 8));
+    }
+    // Every computer reads the pieces its files need and stores again any that has no good copy.
+    void verifyAll() {
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            if (!d.dev) makeDevice(d);
+            d.store->arm(0, false, 0);
+            auto v = d.dev->verify();
+            if (!v.ok()) fail("verify", "", d.name + " verify failed with nothing to blame: " + v.status.message, 1u << d.idx);
+        }
+    }
+    // After every computer has checked: a rotted piece must be readable from some pack again if any
+    // computer still holds a file that has it (cut from the disk, so this does not depend on the
+    // engine's own records). A piece nobody holds is `lost`, and is allowed to stay unreadable; so are
+    // the files that need it. Returns false if a file of the drive's current state needs a lost piece,
+    // so the checks that compare whole folders are left out for this round.
+    bool checkRot() {
+        std::set<Fingerprint> wanted;
+        for (const auto &r : rotted) wanted.insert(r.second);
+        std::set<Fingerprint> held;
+        for (auto &dp : devs)
+            for (const auto &kv : scan(dp->root)) {
+                if (kv.second.dir || isTempName(kv.first)) continue;
+                auto cut = cutRecipe(dp->root / kv.first);
+                if (!cut.ok()) continue;
+                for (const RecipePiece &p : cut.value.pieces)
+                    if (wanted.count(p.fp)) held.insert(p.fp);
+            }
+        PieceIndex index;
+        if (!index.rebuild(mem).ok()) fail("rot", "", "cannot read the packs");
+        lost.clear();
+        for (auto it = rotted.begin(); it != rotted.end();) {
+            bool readable = false;
+            for (const PieceLocation &w : index.locations(it->second))
+                if (readPiece(mem, w, it->second).ok()) { readable = true; break; }
+            if (readable) { it = rotted.erase(it); continue; }
+            if (held.count(it->second))
+                fail("rot", toHex(it->second).substr(0, 12), "a rotted piece that a computer still holds was not stored again by verify()");
+            lost.insert(it->second);
+            ++it;
+        }
+        if (lost.empty()) return true;
+        DriveState ds;
+        readAll(ds);
+        for (const auto &kv : ds.state().files)
+            for (const RecipePiece &p : kv.second.recipe().pieces)
+                if (lost.count(p.fp)) return false;
+        return true;
+    }
+
     // ---- a whole step
     void doStep() {
         ++step;
@@ -733,6 +919,23 @@ struct Sim {
         for (auto &dp : devs) if (!dp->down) up.push_back(dp.get());
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
+        if (anyFaultOn()) {
+            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, and 2.
+            uint64_t f = rnd(1000);
+            const uint64_t w[5] = {faultOn("unknown") ? 8u : 0u, faultOn("listing") ? 8u : 0u, faultOn("quiet-edit") ? 12u : 0u,
+                                   faultOn("rot") ? 4u : 0u, faultOn("junk") ? 2u : 0u};
+            for (int k = 0; k < 5; ++k) {
+                if (f < w[k]) {
+                    if (k == 0) unknownStep(d);
+                    else if (k == 1) listingStep(d);
+                    else if (k == 2) quietEditStep(d);
+                    else if (k == 3) rotStep();
+                    else junkStep();
+                    return;
+                }
+                f -= w[k];
+            }
+        }
         uint64_t r = rnd(100);
         if (r < 63) { ++nUser; userStep(d); return; }
         r -= 63;
@@ -762,14 +965,18 @@ struct Sim {
     // ---- checks
     // Everything is brought back and every computer syncs until two full
     // rounds change nothing.
-    void settle() {
+    void wake() {
         for (auto &dp : devs) {
             Dev &d = *dp;
             d.down = false;
             d.offline = false;
+            d.refused.clear();
             disarm(d);
             d.hookFired = false;
         }
+    }
+    void settle() {
+        wake();
         log(~0u, "-- settle");
         int quiet = 0, rounds = 0;
         while (quiet < 2) {
@@ -791,7 +998,7 @@ struct Sim {
         nKeeps += p.value.keepsJournaled;
         auto g = d.dev->pull();
         if (!g.ok()) fail("settle", "", d.name + " pull failed with nothing to blame: " + g.status.message, 1u << d.idx);
-        if (g.value.failed) fail("pull", "", d.name + ": a pull could not rebuild files", 1u << d.idx);
+        if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild files", 1u << d.idx);
         nWaits += g.value.waiting;
         checkLedger(d, "while settling");
         return p.value.batchesWritten + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
@@ -908,6 +1115,7 @@ struct Sim {
         auto devsr = reader.devices();
         if (!devsr.ok()) fail("pieces", "", "cannot list journals");
         for (const DeviceId &id : devsr.value) {
+            if (junkIds.count(id)) continue;
             auto got = reader.readAfter(id, 0);
             if (!got.ok()) fail("pieces", "", "damaged journal: " + got.status.message);
             for (const Batch &b : got.value)
@@ -917,12 +1125,19 @@ struct Sim {
                     for (const RecipePiece &p : c.recipe.pieces) {
                         sum += p.length;
                         std::string name = toHex(p.fp);
-                        if (piecesVerified.count(name)) continue;
-                        PieceLocation where;
-                        if (!index.find(p.fp, where)) fail("pieces", c.path, "batch " + std::to_string(b.sequence) + " of " + toHex(id).substr(0, 8) + " names a piece that is in no pack");
-                        if (where.length != p.length) fail("pieces", c.path, "a piece's length differs from its recipe");
-                        auto got2 = readPiece(mem, where, p.fp);
-                        if (!got2.ok()) fail("pieces", c.path, "a piece cannot be read back: " + got2.status.message);
+                        if (piecesVerified.count(name) || lost.count(p.fp)) continue;
+                        // One piece may be in several packs (a rotted one is stored again): any location that reads back will do.
+                        const std::vector<PieceLocation> where = index.locations(p.fp);
+                        if (where.empty()) fail("pieces", c.path, "batch " + std::to_string(b.sequence) + " of " + toHex(id).substr(0, 8) + " names a piece that is in no pack");
+                        bool readable = false;
+                        std::string why;
+                        for (const PieceLocation &w : where) {
+                            if (w.length != p.length) { why = "a piece's length differs from its recipe"; continue; }
+                            auto got2 = readPiece(mem, w, p.fp);
+                            if (got2.ok()) { readable = true; break; }
+                            why = "a piece cannot be read back: " + got2.status.message;
+                        }
+                        if (!readable) fail("pieces", c.path, why);
                         piecesVerified.insert(name);
                     }
                     if (sum != c.recipe.size) fail("pieces", c.path, "the pieces of a recipe do not add up to its size");
@@ -972,7 +1187,7 @@ struct Sim {
             Device nd(store, base / "folder", base / "state", o);
             auto g = nd.pull();
             if (!g.ok()) fail("join", "", "a new computer cannot pull: " + g.status.message);
-            if (g.value.failed) fail("join", "", "a new computer could not rebuild files");
+            if (g.value.failed && !rotEver) fail("join", "", "a new computer could not rebuild files");
             uint64_t puts = store.puts;
             auto p = nd.publish();
             if (!p.ok()) fail("join", "", "a new computer cannot publish: " + p.status.message);
@@ -993,19 +1208,38 @@ struct Sim {
     }
     void check() {
         ++nChecks;
+        bool convergence = true;  // false: a current file needs a piece that is lost for good
+        if (rotEver) {
+            wake();
+            verifyAll();
+        }
         settle();
-        checkSame();
-        checkState();
+        if (rotEver) {
+            verifyAll();  // a computer that only just got the file can now give its pieces back
+            settle();
+            convergence = checkRot();
+        }
+        if (convergence) {
+            checkSame();
+            checkState();
+        }
         checkHistory();
         checkPieces();
         checkTemp();
         checkQuiet();
-        checkJoin();
+        if (convergence) checkJoin();
         log(~0u, "-- checked");
     }
 
     void run(RunResult &res) {
         setup();
+        // The system refuses to describe the paths a computer has listed, while its program runs.
+        setFactsFault([this](const fs::path &p) {
+            if (!inDevice || !current || current->refused.empty()) return false;
+            std::error_code ec;
+            const fs::path rel = fs::relative(p, current->root, ec);
+            return !ec && current->refused.count(rel.generic_string()) != 0;
+        });
         for (step = 0; step < opt.steps;) {
             doStep();
             if (opt.checkEvery && step % opt.checkEvery == 0 && step < opt.steps) check();
@@ -1047,9 +1281,11 @@ RunResult run(const Options &options) {
     sum << "seed " << o.seed << (res.ok ? " ok" : " FAILED") << ": " << res.steps << " steps, " << o.devices << " devices, "
         << sim.nChecks << " checks, " << sim.published.size() << " versions published, " << sim.nWaits << " waits, " << sim.nKeeps
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
-        << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, hash "
+        << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
+        << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, hash "
         << std::hex << (sim.traceHash & 0xffffffffULL);
     res.summary = sum.str();
+    setFactsFault(nullptr);
     setDurableCalls(durable);
     return res;
 }
