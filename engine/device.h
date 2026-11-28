@@ -134,7 +134,11 @@ public:
         // on if this disagrees with the pin made at the first open.
         std::shared_ptr<const OwnedCrypto> crypto;
         // How many packs are sent or fetched at once (1 to 16); each worker makes one request at a time.
-        int transfers = kDefaultTransfers;
+        // 0 is the rule: half this computer's cores, from one to four, and while files are cut the cutting
+        // thread counts as one of those (see cuttingWindow()). A number here is taken as it is.
+        int transfers = 0;
+        // The number of processor cores the rule counts; 0 asks the computer. For tests.
+        unsigned cores = 0;
         // The workers themselves, when the caller supplies them (tests and the simulation give a
         // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
         std::shared_ptr<TransferPool> pool;
@@ -325,7 +329,8 @@ private:
     Status verifyOwnJournal(bool &same);
 
     TransferPool *transferPool();
-    std::shared_ptr<TransferPool> pool_;
+    TransferPool *cuttingPool();  // the pool as publish() uses it: fewer packs on their way when half the cores are few
+    std::shared_ptr<TransferPool> pool_, cutPool_;
     std::atomic<bool> pause_{false};
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;

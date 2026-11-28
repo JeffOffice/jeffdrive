@@ -232,6 +232,44 @@ TEST(memory_in_flight_is_the_workers_plus_one_pack_however_many_packs) {
     }
 }
 
+TEST(the_default_worker_count_is_half_the_cores_from_one_to_four) {
+    const unsigned cores[] = {0, 1, 2, 3, 4, 5, 6, 8, 12, 64};
+    const int want[] = {1, 1, 1, 1, 2, 2, 3, 4, 4, 4};
+    for (size_t i = 0; i < 10; ++i) CHECK_EQ(defaultTransfers(cores[i]), want[i]);
+}
+
+TEST(while_the_caller_cuts_it_is_one_of_the_busy_threads_that_half_the_cores_allow) {
+    // half the cores is the budget; the cutting thread takes one of it, the packs on their way the rest
+    CHECK_EQ(cuttingWindow(4, 8), size_t(3));
+    CHECK_EQ(cuttingWindow(2, 4), size_t(1));
+    CHECK_EQ(cuttingWindow(1, 2), size_t(0));  // a budget of one: no workers, the caller sends each pack itself
+    CHECK_EQ(cuttingWindow(1, 0), size_t(0));
+    CHECK_EQ(cuttingWindow(4, 64), size_t(4));
+    CHECK_EQ(cuttingWindow(3, 6), size_t(2));
+}
+
+TEST(a_device_on_a_few_cores_keeps_cutting_and_sending_inside_half_of_them) {
+    const fs::path root = freshDir("par_cores");
+    MemStore mem;
+    SlowStore store(mem, 6);
+    makeFiles(root / "a", 60, 30000);
+    struct Row { unsigned cores; int transfers; int most; };
+    for (Row r : {Row{2, 0, 1}, Row{4, 0, 1}, Row{8, 0, 3}, Row{2, 4, 4}}) {
+        std::error_code ec;
+        fs::remove_all(root / "s", ec);
+        mem.objects.clear();
+        store.maxActive = 0;
+        Device::Options o = smallPacks(r.transfers);
+        o.cores = r.cores;
+        Device a(store, root / "a", root / "s", o);
+        auto p = a.publish();
+        CHECK(p.ok());
+        CHECK(store.maxActive.load() <= r.most);  // the last row asks for four on two cores, and gets them
+        CHECK(store.maxActive.load() >= 1);
+        if (r.most > 1) CHECK(store.maxActive.load() >= 2);
+    }
+}
+
 TEST(a_failed_upload_fails_the_publish_and_the_next_one_reuses_the_finished_packs) {
     const fs::path root = freshDir("par_fail");
     MemStore mem;

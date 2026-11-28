@@ -292,8 +292,22 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
 Device::~Device() = default;
 
 TransferPool *Device::transferPool() {
-    if (!pool_) pool_ = options_.pool ? options_.pool : makeThreadPool(options_.transfers);
+    if (!pool_) {
+        const unsigned cores = options_.cores ? options_.cores : coresHere();
+        pool_ = options_.pool ? options_.pool : makeThreadPool(options_.transfers > 0 ? options_.transfers : defaultTransfers(cores));
+    }
     return pool_.get();
+}
+
+TransferPool *Device::cuttingPool() {
+    TransferPool *all = transferPool();
+    if (options_.pool || options_.transfers > 0) return all;  // the caller's pool, or a number asked for: as it is
+    if (!cutPool_) {
+        const unsigned cores = options_.cores ? options_.cores : coresHere();
+        const size_t window = cuttingWindow(all->workers(), cores);
+        if (window > 0) cutPool_ = makeWindowView(pool_, window);
+    }
+    return cutPool_.get();  // null: the caller sends each pack itself
 }
 
 Status Device::checkPin() {
@@ -1204,7 +1218,7 @@ Status Device::verifyInner(VerifySummary &sum) {
         }
     }
     // A file with a piece that has no good copy left is read again and stored again.
-    FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
+    FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
     for (const auto &kv : snap_.files) {
         bool missing = false;
         for (const RecipePiece &p : kv.second.recipe.pieces) missing = missing || !index_.contains(p.fp);
@@ -1282,7 +1296,7 @@ Result<PullSummary> Device::pull() {
 Status Device::publishInner(PublishSummary &sum) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
-    FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
+    FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;

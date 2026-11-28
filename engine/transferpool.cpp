@@ -116,7 +116,33 @@ private:
     Ticket next_ = 1;
 };
 
+class WindowView : public TransferPool {
+public:
+    WindowView(std::shared_ptr<TransferPool> pool, size_t window) : pool_(std::move(pool)), window_(window) {}
+    size_t workers() const override { return window_; }
+    Ticket submit(std::function<void()> job) override { return pool_->submit(std::move(job)); }
+    void wait(Ticket t) override { pool_->wait(t); }
+    void discard(Ticket t) override { pool_->discard(t); }
+
+private:
+    std::shared_ptr<TransferPool> pool_;
+    const size_t window_;
+};
+
 }  // namespace
+
+unsigned coresHere() { return std::thread::hardware_concurrency(); }
+
+int defaultTransfers(unsigned cores) { return std::min(kDefaultTransfers, std::max(1, int(cores / 2))); }
+
+size_t cuttingWindow(size_t workers, unsigned cores) {
+    const size_t budget = std::max<size_t>(1, cores / 2);
+    return std::min(workers, budget - 1);
+}
+
+std::shared_ptr<TransferPool> makeWindowView(std::shared_ptr<TransferPool> pool, size_t window) {
+    return std::make_shared<WindowView>(std::move(pool), window);
+}
 
 std::shared_ptr<TransferPool> makeThreadPool(int workers) { return std::make_shared<ThreadPool>(clampWorkers(workers)); }
 std::shared_ptr<TransferPool> makeDeferredPool(int workers) { return std::make_shared<DeferredPool>(clampWorkers(workers)); }

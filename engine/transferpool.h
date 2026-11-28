@@ -31,6 +31,19 @@ constexpr int kMinTransfers = 1;
 constexpr int kMaxTransfers = 16;
 constexpr int kDefaultTransfers = 4;
 
+// The rule for syncing: never more than half the processor cores unless asked. `cores` is the number the
+// computer has (coresHere() asks; tests pass their own; 0, unknown, counts as one).
+unsigned coresHere();
+// The default number of workers: half the cores, from one to four.
+int defaultTransfers(unsigned cores);
+// While the calling thread cuts files it is one of the busy threads, so cutting and sending together stay
+// inside half the cores: at most this many packs are on their way at once (0: the caller sends each pack
+// itself, with no workers at all).
+size_t cuttingWindow(size_t workers, unsigned cores);
+// A view of `pool` that says it has only `window` workers, so a caller that keeps "workers" requests in
+// flight keeps that many. Shares the pool's threads.
+std::shared_ptr<TransferPool> makeWindowView(std::shared_ptr<TransferPool> pool, size_t window);
+
 // `workers` is kept between kMinTransfers and kMaxTransfers.
 std::shared_ptr<TransferPool> makeThreadPool(int workers);
 std::shared_ptr<TransferPool> makeDeferredPool(int workers);
