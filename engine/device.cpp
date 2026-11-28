@@ -612,7 +612,7 @@ Status Device::publishInner(PublishSummary &sum) {
     auto byPath = [](const Change &a, const Change &b) { return a.path < b.path; };
     for (auto *v : {&fileDeletes, &folderDeletes, &folders, &puts}) std::sort(v->begin(), v->end(), byPath);
 
-    // A put at a path that has conflict copies first keeps each copy (a put
+    // A put or delete at a path that has conflict copies first keeps each copy (a put
     // at the copy's path with the copy's own bytes, based on the copy's
     // version). Without that, the losing version would still be a head, and
     // being older it would take this path back from the edit that is newer.
@@ -621,34 +621,49 @@ Status Device::publishInner(PublishSummary &sum) {
     for (const Change &c : fileDeletes) changedPaths.insert(c.path);
     for (const Change &c : puts) changedPaths.insert(c.path);
     std::map<std::string, std::vector<const FileEntry *>> copiesOf;
-    if (!puts.empty())
+    if (!puts.empty() || !fileDeletes.empty())
         for (const auto &kv : drive.files)
             if (kv.second.conflictCopy) copiesOf[kv.second.conflictOf].push_back(&kv.second);
     std::set<std::string> keptNotHeld;  // copies this device has not fetched yet
     // Deletes come before the folder records and puts at the same path (a
     // file replaced by a folder), so the latest word on a path is the right one.
     std::vector<std::vector<Change>> units;
-    for (auto *v : {&fileDeletes, &folderDeletes, &folders})
+    // The keeps for the copies of `path`, to go in the same batch just before
+    // the user's put or delete of it. A delete needs them as much as a put:
+    // without them the losing version would take the main path back and the
+    // copy file would vanish, when the user meant only to remove the main file.
+    auto keepsFor = [&](const std::string &path, std::vector<Change> &unit) {
+        auto copies = copiesOf.find(path);
+        if (copies == copiesOf.end()) return;
+        for (const FileEntry *fe : copies->second) {
+            if (changedPaths.count(fe->path)) continue;  // the user's own change settles it
+            auto held = snap_.files.find(fe->path);
+            const bool have = held != snap_.files.end() && held->second.conflictCopy && held->second.version == fe->version;
+            Change k;
+            k.kind = Change::Put;
+            k.path = fe->path;
+            k.base = fe->version;
+            k.recipe = fe->recipe();
+            k.mtimeMs = have ? held->second.mtimeMs : fe->mtimeMs;
+            k.executable = have ? held->second.executable : fe->executable;
+            if (!have) keptNotHeld.insert(fe->path);
+            unit.push_back(std::move(k));
+            ++sum.keepsJournaled;
+        }
+    };
+    // Deletes come before the folder records and puts at the same path (a
+    // file replaced by a folder), so the latest word on a path is the right one.
+    for (Change &c : fileDeletes) {
+        std::vector<Change> unit;
+        keepsFor(c.path, unit);
+        unit.push_back(std::move(c));
+        units.push_back(std::move(unit));
+    }
+    for (auto *v : {&folderDeletes, &folders})
         for (Change &c : *v) units.push_back({std::move(c)});
     for (Change &c : puts) {
         std::vector<Change> unit;
-        auto copies = copiesOf.find(c.path);
-        if (copies != copiesOf.end())
-            for (const FileEntry *fe : copies->second) {
-                if (changedPaths.count(fe->path)) continue;  // the user's own change settles it
-                auto held = snap_.files.find(fe->path);
-                const bool have = held != snap_.files.end() && held->second.conflictCopy && held->second.version == fe->version;
-                Change k;
-                k.kind = Change::Put;
-                k.path = fe->path;
-                k.base = fe->version;
-                k.recipe = fe->recipe();
-                k.mtimeMs = have ? held->second.mtimeMs : fe->mtimeMs;
-                k.executable = have ? held->second.executable : fe->executable;
-                if (!have) keptNotHeld.insert(fe->path);
-                unit.push_back(std::move(k));
-                ++sum.keepsJournaled;
-            }
+        keepsFor(c.path, unit);
         unit.push_back(std::move(c));
         units.push_back(std::move(unit));
     }

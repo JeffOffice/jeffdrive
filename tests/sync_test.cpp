@@ -539,6 +539,43 @@ TEST(sync_editing_the_main_file_while_a_copy_exists_keeps_the_newest_there) {
     }
 }
 
+TEST(sync_deleting_the_main_file_while_a_copy_exists_keeps_the_copy) {
+    for (int unheld = 0; unheld < 2; ++unheld) {
+        World w(unheld ? "sync_keep_del_unheld" : "sync_keep_del");
+        Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+        writeFile(a.root / "f.txt", randomBytes(1, 1000));
+        a.sync();
+        b.sync();
+        const Bytes a1 = randomBytes(10, 1200), b1 = randomBytes(11, 1300);
+        writeFile(a.root / "f.txt", a1);
+        writeFile(b.root / "f.txt", b1);
+        a.sync();
+        b.sync();  // B's version is the copy
+        if (!unheld) a.sync();  // A holds the copy on its disk, or has not even fetched it
+        fs::remove(a.root / "f.txt");
+        auto pa = a.dev->publish();
+        CHECK(pa.ok());
+        CHECK_EQ(pa.value.deletesJournaled, uint64_t(1));
+        CHECK_EQ(pa.value.keepsJournaled, uint64_t(1));  // in the same batch as the delete
+        CHECK_EQ(pa.value.batchesWritten, uint64_t(1));
+        CHECK(a.dev->pull().ok());
+        b.sync();
+        a.sync();
+        CHECK(same(a.image(), b.image(), false, "keep after delete"));
+        CHECK(!fs::exists(a.root / "f.txt") && !fs::exists(b.root / "f.txt"));  // the main path is gone
+        auto copies = copiesIn(a.root);
+        CHECK_EQ(copies.size(), size_t(1));
+        if (copies.size() == 1) CHECK(readFile(a.root / copies[0]) == b1 && readFile(b.root / copies[0]) == b1);
+        State s = stateOf(w.mem);
+        CHECK_EQ(s.files.size(), size_t(1));  // only the copy, an ordinary file now
+        for (const auto &kv : s.files) CHECK(!kv.second.conflictCopy);
+        const size_t batches = journalObjects(w.mem);
+        b.sync();
+        a.sync();
+        CHECK_EQ(journalObjects(w.mem), batches);
+    }
+}
+
 namespace {
 
 // B has pulled nothing of A's second round yet; B also has a local edit that is not published.
