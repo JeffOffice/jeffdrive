@@ -1,0 +1,1047 @@
+#include "sim.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <sstream>
+#include "cutter.h"
+#include "device.h"
+#include "drivestate.h"
+#include "fingerprint.h"
+#include "journal.h"
+#include "memstore.h"
+#include "pack.h"
+#include "pieceindex.h"
+#include "platform.h"
+
+namespace jdsim {
+
+using namespace jd;
+namespace fs = std::filesystem;
+
+namespace {
+
+// ---------------------------------------------------------------- the bucket
+
+// Thrown from inside a request (or a test hook) to stop the program where it
+// stands, as a power cut would: nothing after that point runs.
+struct PowerCut {};
+
+// One computer's view of the shared bucket. It can make one request fail
+// (not carried out, or carried out with the answer lost) or cut the power
+// right after one.
+class SimStore : public ObjectStore {
+public:
+    explicit SimStore(ObjectStore &inner) : inner_(inner) {}
+    void arm(int failAt, bool carriedOut, int cutAfter) {
+        seen = 0;
+        failAt_ = failAt;
+        carriedOut_ = carriedOut;
+        cutAfter_ = cutAfter;
+        failed = cut = false;
+    }
+    void disarm() { failAt_ = 0; cutAfter_ = 0; }
+    int seen = 0;
+    bool failed = false, cut = false;
+    uint64_t puts = 0, removes = 0, requests = 0;
+
+    Status put(const std::string &k, const Bytes &d) override {
+        int a = before();
+        ++puts;
+        if (a == 1) return bad<Status>();
+        Status s = inner_.put(k, d);
+        if (a == 2) return bad<Status>();
+        after();
+        return s;
+    }
+    Result<Bytes> get(const std::string &k) override {
+        int a = before();
+        if (a == 1) return bad<Result<Bytes>>();
+        auto r = inner_.get(k);
+        if (a == 2) return bad<Result<Bytes>>();
+        after();
+        return r;
+    }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        int a = before();
+        if (a == 1) return bad<Result<Bytes>>();
+        auto r = inner_.getRange(k, o, l);
+        if (a == 2) return bad<Result<Bytes>>();
+        after();
+        return r;
+    }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override {
+        int a = before();
+        if (a == 1) return bad<Result<Tail>>();
+        auto r = inner_.getTail(k, l);
+        if (a == 2) return bad<Result<Tail>>();
+        after();
+        return r;
+    }
+    Result<bool> exists(const std::string &k) override {
+        int a = before();
+        if (a == 1) return bad<Result<bool>>();
+        auto r = inner_.exists(k);
+        if (a == 2) return bad<Result<bool>>();
+        after();
+        return r;
+    }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &s, size_t n) override {
+        int a = before();
+        if (a == 1) return bad<Result<std::vector<std::string>>>();
+        auto r = inner_.list(p, s, n);
+        if (a == 2) return bad<Result<std::vector<std::string>>>();
+        after();
+        return r;
+    }
+    Status remove(const std::string &k) override {
+        int a = before();
+        ++removes;
+        if (a == 1) return bad<Status>();
+        Status s = inner_.remove(k);
+        if (a == 2) return bad<Status>();
+        after();
+        return s;
+    }
+
+private:
+    // 0: go on; 1: fail without doing it; 2: do it, then report a failure.
+    int before() {
+        ++seen;
+        ++requests;
+        if (failAt_ != 0 && seen == failAt_) {
+            failed = true;
+            return carriedOut_ ? 2 : 1;
+        }
+        return 0;
+    }
+    void after() {
+        if (cutAfter_ != 0 && seen == cutAfter_) {
+            cut = true;
+            throw PowerCut();
+        }
+    }
+    static void set(Status &s) { s = Status::error(Status::IoError, "injected failure"); }
+    template <class T> static void set(T &r) { r.status = Status::error(Status::IoError, "injected failure"); }
+    template <class T> static T bad() { T t; set(t); return t; }
+    ObjectStore &inner_;
+    int failAt_ = 0, cutAfter_ = 0;
+    bool carriedOut_ = false;
+};
+
+// ---------------------------------------------------------------- helpers
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// What a file's recipe will be: its size and the pieces the cutter makes of
+// it. Two files with the same key have the same contents.
+std::string keyOf(uint64_t size, const std::vector<Fingerprint> &fps) {
+    std::string k = std::to_string(size) + ":";
+    for (const Fingerprint &f : fps) k += toHex(f).substr(0, 16) + ",";
+    return k;
+}
+std::string keyOfBytes(const Bytes &b) {
+    std::vector<Fingerprint> fps;
+    Cutter c([&](const uint8_t *d, size_t n) { fps.push_back(fingerprint(d, n)); });
+    c.feed(b.data(), b.size());
+    c.finish();
+    return keyOf(b.size(), fps);
+}
+std::string keyOfRecipe(const Recipe &r) {
+    std::vector<Fingerprint> fps;
+    for (const RecipePiece &p : r.pieces) fps.push_back(p.fp);
+    return keyOf(r.size, fps);
+}
+
+struct Facts {
+    bool dir = false;
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    bool exec = false;
+};
+std::map<std::string, Facts> scan(const fs::path &root) {
+    std::map<std::string, Facts> out;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        FileFacts f = fileFacts(it->path());
+        std::string rel = fs::relative(it->path(), root).generic_string();
+        if (f.kind == FileFacts::Folder) out[rel].dir = true;
+        else if (f.kind == FileFacts::File) out[rel] = {false, f.size, f.mtimeMs, f.executable};
+    }
+    return out;
+}
+
+bool isTempName(const std::string &rel) {
+    size_t slash = rel.rfind('/');
+    return rel.compare(slash == std::string::npos ? 0 : slash + 1, 4, ".jd-") == 0;
+}
+bool isCopyName(const std::string &rel) { return rel.find(" (changed on ") != std::string::npos; }
+bool under(const std::string &path, const std::string &dir) {
+    return path.size() > dir.size() && path.compare(0, dir.size(), dir) == 0 && path[dir.size()] == '/';
+}
+std::string parentOf(const std::string &rel) {
+    size_t s = rel.rfind('/');
+    return s == std::string::npos ? std::string() : rel.substr(0, s);
+}
+std::string leafOf(const std::string &rel) {
+    size_t s = rel.rfind('/');
+    return s == std::string::npos ? rel : rel.substr(s + 1);
+}
+std::string join(const std::string &dir, const std::string &leaf) { return dir.empty() ? leaf : dir + "/" + leaf; }
+
+// A failed check. `devices` is a bit for every computer worth showing.
+struct Fail {
+    std::string check, path, detail;
+    unsigned devices;
+};
+
+struct Entry {  // a version the user made that is not published yet
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    bool exec = false;
+    std::string key;
+};
+
+struct Dev {
+    int idx = 0;
+    std::string name;
+    fs::path root, state;
+    std::unique_ptr<SimStore> store;
+    std::unique_ptr<Device> dev;
+    Device::Options opts;
+    bool down = false;  // the power is out, the program is not running
+    int downLeft = 0;
+    bool offline = false;
+    int offlineLeft = 0;
+    // The fault planned for the next network step.
+    std::string cutHook;
+    int cutCount = 0;
+    bool hookFired = false, diskFail = false;
+    std::map<std::string, Entry> ledger;  // unpublished user versions, by path
+};
+
+const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
+                        "afterDiskChange", "stopAfterGroupRestored", "stopAfterGroupDurable"};
+
+struct Sim {
+    Options opt;
+    std::mt19937_64 g;
+    jdtest::MemStore mem;
+    std::vector<std::unique_ptr<Dev>> devs;
+    std::vector<std::string> poolDirs, leaves, folderNames;
+    std::vector<Bytes> stock;
+    uint64_t step = 0, stamps = 0;
+    uint64_t traceHash = 1469598103934665603ULL;
+    std::set<std::pair<std::string, std::string>> published;  // (path, key) of every version that finished saving
+    std::set<std::string> piecesVerified;
+    struct Line { uint64_t step; unsigned devices; std::string text; };
+    std::deque<Line> lines;
+
+    // counters, for the summary
+    uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0;
+    size_t maxCopies = 0;
+
+    explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345) {}
+
+    // ---- randomness
+    uint64_t rnd(uint64_t n) { return n ? g() % n : 0; }
+    bool chance(int percent) { return int(rnd(100)) < percent; }
+    template <class T> const T &pick(const std::vector<T> &v) { return v[size_t(rnd(v.size()))]; }
+
+    Bytes makeBytes(size_t n) {
+        Bytes b(n);
+        uint64_t s = g();
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            s += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= z >> 31;
+            std::memcpy(&b[i], &z, 8);
+        }
+        for (; i < n; ++i) b[i] = uint8_t(g() >> 20);
+        return b;
+    }
+    size_t someSize() {
+        uint64_t r = rnd(1000);
+        if (r < 60) return 0;
+        if (r < 600) return size_t(1 + rnd(4000));
+        if (r < 880) return size_t(4000 + rnd(60000));
+        if (r < 985) return size_t(60000 + rnd(400000));
+        return size_t(1000000 + rnd(3500000));  // several pieces
+    }
+    Bytes someContent() {
+        if (chance(8)) return stock[size_t(rnd(stock.size()))];
+        return makeBytes(someSize());
+    }
+    Bytes changedFrom(Bytes b) {
+        uint64_t r = rnd(100);
+        if (b.empty() || r < 25) {  // append
+            Bytes more = makeBytes(size_t(1 + (chance(10) ? rnd(120000) : rnd(3000))));
+            b.insert(b.end(), more.begin(), more.end());
+        } else if (r < 65) {  // overwrite a few bytes in the middle
+            size_t at = size_t(rnd(b.size())), n = std::min<size_t>(b.size() - at, size_t(1 + rnd(64)));
+            Bytes patch = makeBytes(n);
+            std::copy(patch.begin(), patch.end(), b.begin() + long(at));
+        } else if (r < 85) {  // insert, so that everything after it moves
+            size_t at = size_t(rnd(b.size() + 1));
+            Bytes more = makeBytes(size_t(1 + rnd(2000)));
+            b.insert(b.begin() + long(at), more.begin(), more.end());
+        } else {  // cut the end off
+            b.resize(size_t(rnd(b.size())));
+        }
+        return b;
+    }
+
+    // ---- the log
+    void log(unsigned devices, const std::string &text) {
+        lines.push_back({step, devices, text});
+        if (lines.size() > 600) lines.pop_front();
+        for (char c : text) traceHash = (traceHash ^ uint8_t(c)) * 1099511628211ULL;
+        if (opt.trace) std::printf("%llu %s\n", (unsigned long long)step, text.c_str());
+    }
+    void logDev(Dev &d, const std::string &text) { log(1u << d.idx, d.name + " " + text); }
+
+    [[noreturn]] void fail(const std::string &check, const std::string &path, const std::string &detail, unsigned devices = ~0u) {
+        throw Fail{check, path, detail, devices};
+    }
+    bool skipped(const char *check) const { return opt.skip.count(check) != 0; }
+
+    // ---- setup
+    void setup() {
+        std::error_code ec;
+        fs::remove_all(opt.dir, ec);
+        fs::create_directories(opt.dir);
+        poolDirs = {"", "d0", "d1", "d2", "d2/s0", "d3/s0"};
+        leaves = {"a.txt", "b.txt", "c", "d.dat", "e.bin", "f.txt", "g", "h.dat", ".hid", "i.tar.gz"};
+        folderNames = {"d0", "d1", "d2", "d2/s0", "d3", "d3/s0"};
+        for (size_t n : {size_t(0), size_t(1), size_t(100), size_t(3000), size_t(70000), size_t(300000)}) stock.push_back(makeBytes(n));
+        for (int i = 0; i < opt.devices; ++i) {
+            std::unique_ptr<Dev> d(new Dev);
+            d->idx = i;
+            d->name = std::string(1, char('A' + i));
+            d->root = opt.dir / d->name / "folder";
+            d->state = opt.dir / d->name / "state";
+            fs::create_directories(d->root);
+            fs::create_directories(d->state);
+            // A fixed identity: the order of versions depends on it, and a
+            // replay must settle every conflict the same way.
+            DeviceId id{};
+            std::mt19937_64 ig(opt.seed * 7919 + uint64_t(i));
+            for (auto &b : id) b = uint8_t(ig() >> 16);
+            std::string text = "JDDEVICE 1\n" + toHex(id) + "\n" + d->name + "\n";
+            std::ofstream(d->state / "device", std::ios::binary) << text;
+            static const size_t batch[] = {1, 3, 7, 50};
+            static const size_t pack[] = {16 * 1024, 64 * 1024, 1024 * 1024};
+            static const size_t save[] = {1, 2, 10, 200};
+            d->opts.displayName = d->name;
+            d->opts.changesPerBatch = batch[rnd(4)];
+            d->opts.packTarget = pack[rnd(3)];
+            d->opts.saveEvery = save[rnd(4)];
+            d->store.reset(new SimStore(mem));
+            devs.push_back(std::move(d));
+        }
+    }
+
+    void makeDevice(Dev &d) {
+        d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
+        Dev *dp = &d;
+        auto hit = [dp](const char *name) {
+            if (dp->cutHook == name && --dp->cutCount == 0) {
+                dp->hookFired = true;
+                return true;
+            }
+            return false;
+        };
+        d.dev->hooks.afterStore = [hit](const std::string &) { if (hit("afterStore")) throw PowerCut(); };
+        d.dev->hooks.beforeRename = [hit](const std::string &) { if (hit("beforeRename")) throw PowerCut(); };
+        d.dev->hooks.stopAfterBatch = [hit](size_t) { return hit("stopAfterBatch"); };
+        d.dev->hooks.stopBeforeSnapshot = [hit]() { return hit("stopBeforeSnapshot"); };
+        d.dev->hooks.afterDiskChange = [hit](const std::string &) { return hit("afterDiskChange"); };
+        d.dev->hooks.stopAfterGroupRestored = [hit]() { return hit("stopAfterGroupRestored"); };
+        d.dev->hooks.stopAfterGroupDurable = [hit]() { return hit("stopAfterGroupDurable"); };
+        d.dev->hooks.failGroupSync = [dp]() {
+            if (!dp->diskFail) return false;
+            dp->diskFail = false;
+            dp->hookFired = true;  // counts as a fault that fired
+            return true;
+        };
+    }
+
+    // ---- the ledger: what the user made that is not published yet
+    void ledgerErase(Dev &d, const std::string &path) {
+        d.ledger.erase(path);
+        for (auto it = d.ledger.begin(); it != d.ledger.end();) it = under(it->first, path) ? d.ledger.erase(it) : std::next(it);
+    }
+    void ledgerNote(Dev &d, const std::string &rel, const Bytes &bytes, bool exec) {
+        FileFacts f = fileFacts(d.root / rel);
+        d.ledger[rel] = {f.size, f.mtimeMs, exec, keyOfBytes(bytes)};
+    }
+    // The tree at `from` moved to `to`: its ledger entries move with it.
+    void ledgerMove(Dev &d, const std::string &from, const std::string &to) {
+        ledgerErase(d, to);
+        std::map<std::string, Entry> moved;
+        for (auto it = d.ledger.begin(); it != d.ledger.end();) {
+            if (it->first == from) { moved[to] = it->second; it = d.ledger.erase(it); }
+            else if (under(it->first, from)) { moved[to + it->first.substr(from.size())] = it->second; it = d.ledger.erase(it); }
+            else ++it;
+        }
+        for (auto &kv : moved) d.ledger[kv.first] = kv.second;
+    }
+    void commitLedger(Dev &d) {
+        for (const auto &kv : d.ledger) published.insert({kv.first, kv.second.key});
+        d.ledger.clear();
+    }
+    // Is this version in some journal batch in the bucket?
+    bool inJournals(const std::string &path, const std::string &key) {
+        DriveState ds;
+        readAll(ds);
+        for (const HistoryEntry &h : ds.history(path))
+            if (h.kind == Change::Put && keyOfRecipe(h.recipe) == key) return true;
+        return false;
+    }
+    void readAll(DriveState &ds) {
+        JournalReader reader(mem);
+        auto ds0 = reader.devices();
+        if (!ds0.ok()) fail("journal", "", "cannot list journals: " + ds0.status.message);
+        for (const DeviceId &id : ds0.value) {
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) fail("journal", "", "damaged journal: " + got.status.message);
+            for (Batch &b : got.value) ds.addBatch(std::move(b));
+        }
+    }
+    // After anything a pull may have touched: every version the user made
+    // and nobody has published must still be on the disk as it was, unless
+    // its bytes are safe in the bucket.
+    void checkLedger(Dev &d, const char *when) {
+        for (auto it = d.ledger.begin(); it != d.ledger.end();) {
+            FileFacts f = fileFacts(d.root / it->first);
+            bool same = f.kind == FileFacts::File && f.size == it->second.size && f.mtimeMs == it->second.mtime &&
+                        f.executable == it->second.exec;
+            if (same) { ++it; continue; }
+            if (!inJournals(it->first, it->second.key))
+                fail("pull-keeps", it->first, std::string(when) + ": " + d.name + " lost a version that was never published",
+                     1u << d.idx);
+            it = d.ledger.erase(it);  // safe in the bucket; the path holds something newer now
+        }
+    }
+
+    // ---- the user's work, in one computer's folder
+    // Makes the folders above `rel`; a file in the way becomes a folder.
+    bool ensureParents(Dev &d, const std::string &rel) {
+        std::error_code ec;
+        for (size_t at = rel.find('/'); at != std::string::npos; at = rel.find('/', at + 1)) {
+            std::string dir = rel.substr(0, at);
+            fs::path p = d.root / dir;
+            FileFacts f = fileFacts(p);
+            if (f.kind == FileFacts::File) { fs::remove(p, ec); ledgerErase(d, dir); f = FileFacts(); }
+            if (f.kind == FileFacts::Missing) fs::create_directory(p, ec);
+            else if (f.kind != FileFacts::Folder) return false;
+        }
+        return true;
+    }
+    // Clears the way at `rel` for a file: false if a folder with things in it is there.
+    bool clearTarget(Dev &d, const std::string &rel) {
+        std::error_code ec;
+        FileFacts f = fileFacts(d.root / rel);
+        if (f.kind == FileFacts::Folder) {
+            if (!fs::is_empty(d.root / rel, ec)) return false;
+            fs::remove(d.root / rel, ec);
+        }
+        return true;
+    }
+    void stamp(const fs::path &p) { setModifiedTime(p, 1700000000000LL + int64_t(++stamps) * 1000 + 123); }
+    bool writeUser(Dev &d, const std::string &rel, const Bytes &b, bool exec) {
+        std::error_code ec;
+        if (!ensureParents(d, rel) || !clearTarget(d, rel)) return false;
+        {
+            std::ofstream o(d.root / rel, std::ios::binary | std::ios::trunc);
+            if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+            if (!o) return false;
+        }
+        setExecutable(d.root / rel, exec);
+        stamp(d.root / rel);
+        ledgerNote(d, rel, b, exec);
+        return true;
+    }
+
+    std::string pathInPool() {
+        if (opt.kindSwaps && chance(6)) return pick(folderNames);  // a name that is a folder elsewhere
+        return join(pick(poolDirs), pick(leaves));
+    }
+
+    void userStep(Dev &d) {
+        std::map<std::string, Facts> now = scan(d.root);
+        std::vector<std::string> files, dirs, copies;
+        for (const auto &kv : now) {
+            if (isTempName(kv.first)) continue;
+            if (kv.second.dir) dirs.push_back(kv.first);
+            else {
+                files.push_back(kv.first);
+                if (isCopyName(kv.first)) copies.push_back(kv.first);
+            }
+        }
+        std::error_code ec;
+        uint64_t r = rnd(66);
+        auto addFile = [&]() {
+            std::string p = pathInPool();
+            Bytes b = someContent();
+            bool ex = chance(12);
+            if (writeUser(d, p, b, ex)) logDev(d, "adds " + p + " (" + std::to_string(b.size()) + " bytes)");
+            else logDev(d, "cannot add " + p);
+        };
+        if (r < 12) { addFile(); return; }
+        if (r < 28) {  // change
+            if (files.empty()) { addFile(); return; }
+            const std::string &p = pick(files);
+            Bytes b = chance(35) ? someContent() : changedFrom(readFile(d.root / p));
+            bool ex = now[p].exec;
+            if (writeUser(d, p, b, ex)) logDev(d, "changes " + p + " (" + std::to_string(b.size()) + " bytes)");
+            return;
+        }
+        if (r < 35 || (r < 41 && !files.empty() && false)) {  // rename in the same folder
+            if (files.empty()) { addFile(); return; }
+            std::string from = pick(files), to = join(parentOf(from), pick(leaves));
+            if (to == from) return;
+            FileFacts t = fileFacts(d.root / to);
+            if (t.kind == FileFacts::Folder) return;
+            fs::rename(d.root / from, d.root / to, ec);
+            if (!ec) { ledgerMove(d, from, to); logDev(d, "renames " + from + " to " + to); }
+            return;
+        }
+        if (r < 41) {  // move to another folder
+            if (files.empty()) { addFile(); return; }
+            std::string from = pick(files), dir = pick(poolDirs), to = join(dir, chance(70) ? leafOf(from) : pick(leaves));
+            if (to == from) return;
+            if (!ensureParents(d, to)) return;
+            FileFacts t = fileFacts(d.root / to);
+            if (t.kind == FileFacts::Folder) return;
+            fs::rename(d.root / from, d.root / to, ec);
+            if (!ec) { ledgerMove(d, from, to); logDev(d, "moves " + from + " to " + to); }
+            return;
+        }
+        if (r < 48) {  // delete
+            if (files.empty()) return;
+            const std::string &p = pick(files);
+            fs::remove(d.root / p, ec);
+            ledgerErase(d, p);
+            logDev(d, "deletes " + p);
+            return;
+        }
+        if (r < 51) {  // make a folder
+            std::string p = chance(60) ? join(pick(poolDirs), "e" + std::to_string(rnd(4))) : pick(folderNames);
+            if (p.empty() || !ensureParents(d, p)) return;
+            FileFacts f = fileFacts(d.root / p);
+            if (f.kind == FileFacts::Missing) { fs::create_directory(d.root / p, ec); logDev(d, "makes folder " + p); }
+            return;
+        }
+        if (r < 54) {  // remove a folder
+            if (dirs.empty()) return;
+            const std::string &p = pick(dirs);
+            bool all = chance(35);
+            if (all) { fs::remove_all(d.root / p, ec); ledgerErase(d, p); }
+            else fs::remove(d.root / p, ec);  // only if empty
+            logDev(d, std::string(all ? "removes folder tree " : "removes folder ") + p);
+            return;
+        }
+        if (r < 57) {  // copy a file
+            if (files.empty()) return;
+            std::string from = pick(files), to = pathInPool();
+            if (to == from || !ensureParents(d, to) || !clearTarget(d, to)) return;
+            fs::copy_file(d.root / from, d.root / to, fs::copy_options::overwrite_existing, ec);
+            if (ec) return;
+            bool ex = now[from].exec;
+            setExecutable(d.root / to, ex);
+            stamp(d.root / to);
+            ledgerNote(d, to, readFile(d.root / to), ex);
+            logDev(d, "copies " + from + " to " + to);
+            return;
+        }
+        if (r < 59) {  // a folder becomes a file, or a file becomes a folder
+            if (!opt.kindSwaps) return;
+            std::string name = pick(folderNames);
+            FileFacts f = fileFacts(d.root / name);
+            if (f.kind == FileFacts::Folder) {
+                fs::remove_all(d.root / name, ec);
+                ledgerErase(d, name);
+                Bytes b = someContent();
+                if (writeUser(d, name, b, false)) logDev(d, "replaces folder " + name + " by a file");
+            } else if (f.kind == FileFacts::File) {
+                fs::remove(d.root / name, ec);
+                ledgerErase(d, name);
+                fs::create_directories(d.root / name, ec);
+                for (uint64_t k = 1 + rnd(3); k > 0; --k) writeUser(d, join(name, pick(leaves)), someContent(), false);
+                logDev(d, "replaces file " + name + " by a folder");
+            }
+            return;
+        }
+        if (r < 60) {  // rename a whole folder
+            if (dirs.empty()) return;
+            std::string from = pick(dirs), to = join(parentOf(from), chance(50) ? "m" + std::to_string(rnd(3)) : leafOf(pick(folderNames)));
+            if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
+            fs::rename(d.root / from, d.root / to, ec);
+            if (!ec) { ledgerMove(d, from, to); logDev(d, "renames folder " + from + " to " + to); }
+            return;
+        }
+        if (r < 61) {  // flip the executable flag
+            if (files.empty()) return;
+            const std::string &p = pick(files);
+            bool ex = !now[p].exec;
+            setExecutable(d.root / p, ex);
+            FileFacts f = fileFacts(d.root / p);
+            if (f.executable == ex) {
+                auto it = d.ledger.find(p);
+                if (it != d.ledger.end()) it->second.exec = ex;
+                else d.ledger[p] = {f.size, f.mtimeMs, ex, keyOfBytes(readFile(d.root / p))};
+                logDev(d, std::string("sets the executable flag of ") + p + (ex ? " on" : " off"));
+            }
+            return;
+        }
+        // touching a conflict copy
+        if (copies.empty()) { addFile(); return; }
+        const std::string &p = pick(copies);
+        uint64_t k = rnd(3);
+        if (k == 0) {
+            Bytes b = changedFrom(readFile(d.root / p));
+            if (writeUser(d, p, b, now[p].exec)) logDev(d, "edits conflict copy " + p);
+        } else if (k == 1) {
+            fs::remove(d.root / p, ec);
+            ledgerErase(d, p);
+            logDev(d, "deletes conflict copy " + p);
+        } else {
+            std::string to = join(parentOf(p), pick(leaves));
+            if (to == p || fileFacts(d.root / to).kind == FileFacts::Folder) return;
+            fs::rename(d.root / p, d.root / to, ec);
+            if (!ec) { ledgerMove(d, p, to); logDev(d, "renames conflict copy " + p + " to " + to); }
+        }
+    }
+
+    // ---- the network side of a computer
+    struct Fault { enum Kind { None, Connection, Power, Disk } kind = None; };
+
+    void powerLost(Dev &d) {
+        d.dev.reset();
+        d.down = true;
+        d.downLeft = 1 + int(rnd(6));
+        ++nPowerFired;
+        logDev(d, "loses power");
+    }
+    void disarm(Dev &d) {
+        d.store->disarm();
+        d.cutHook.clear();
+        d.cutCount = 0;
+        d.diskFail = false;
+    }
+    bool faultFired(Dev &d) { return d.store->failed || d.store->cut || d.hookFired; }
+
+    // One network step of one computer: 's' sync, 'p' publish, 'g' pull.
+    // `fault` plans one fault into it.
+    void net(Dev &d, char kind, Fault::Kind fault) {
+        if (d.down || d.offline) { logDev(d, "is not running or offline: no network step"); return; }
+        if (!d.dev) makeDevice(d);
+        d.hookFired = false;
+        d.store->arm(0, false, 0);
+        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : "pulls";
+        if (fault == Fault::Connection) {
+            ++nConn;
+            int k = 1 + int(rnd(1 + rnd(40)));
+            bool carried = chance(40);
+            d.store->arm(k, carried, 0);
+            what += " (connection lost at request " + std::to_string(k) + (carried ? ", after it was carried out" : "") + ")";
+        } else if (fault == Fault::Power) {
+            ++nPower;
+            if (chance(65)) {
+                d.cutHook = kHooks[rnd(7)];
+                d.cutCount = 1 + int(rnd(d.cutHook == "afterStore" ? 12 : 4));
+                what += " (power lost at the hook " + d.cutHook + " number " + std::to_string(d.cutCount) + ")";
+            } else {
+                int k = 1 + int(rnd(1 + rnd(60)));
+                d.store->arm(0, false, k);
+                what += " (power lost after request " + std::to_string(k) + ")";
+            }
+        } else if (fault == Fault::Disk) {
+            d.diskFail = true;
+            what += " (the disk refuses a durable step)";
+        }
+        logDev(d, what);
+        bool lost = false;
+        std::string failure;
+        try {
+            if (kind == 's' || kind == 'p') {
+                auto p = d.dev->publish();
+                if (p.ok()) {
+                    if (p.value.skipped == 0) commitLedger(d);
+                    else ++nSkipped;
+                    nKeeps += p.value.keepsJournaled;
+                } else failure = "publish: " + p.status.message;
+            }
+            if (failure.empty() && (kind == 's' || kind == 'g')) {
+                auto g = d.dev->pull();
+                if (g.ok()) {
+                    nWaits += g.value.waiting;
+                    if (g.value.failed) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
+                } else failure = "pull: " + g.status.message;
+            }
+        } catch (const PowerCut &) {
+            lost = true;
+        }
+        const bool fired = faultFired(d);
+        if (fired && fault == Fault::Connection) ++nConnFired;
+        if (!lost && !failure.empty() && !fired)
+            fail("unexpected-failure", "", d.name + " " + failure, 1u << d.idx);
+        if (!lost && !failure.empty()) logDev(d, "stopped: " + failure);
+        const bool cut = lost || d.hookFired || d.store->cut;
+        disarm(d);
+        if (cut && fault == Fault::Power) powerLost(d);
+        else if (cut) powerLost(d);
+        checkLedger(d, "after a network step");
+    }
+
+    // ---- a whole step
+    void doStep() {
+        ++step;
+        // time passes for computers that are off
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            if (d.down && --d.downLeft <= 0) {
+                d.down = false;
+                logDev(d, "starts again");
+            }
+            if (d.offline && --d.offlineLeft <= 0) {
+                d.offline = false;
+                logDev(d, "is back online");
+            }
+        }
+        std::vector<Dev *> up;
+        for (auto &dp : devs) if (!dp->down) up.push_back(dp.get());
+        if (up.empty()) return;
+        Dev &d = *up[size_t(rnd(up.size()))];
+        uint64_t r = rnd(100);
+        if (r < 66) { ++nUser; userStep(d); return; }
+        r -= 66;
+        ++nSync;
+        if (r < 14) net(d, 's', Fault::None);
+        else if (r < 19) net(d, 'p', Fault::None);
+        else if (r < 24) net(d, 'g', Fault::None);
+        else if (r < 26) {
+            ++nOffline;
+            d.offline = true;
+            d.offlineLeft = 3 + int(rnd(80));
+            logDev(d, "goes offline for " + std::to_string(d.offlineLeft) + " steps");
+        } else if (r < 28) {
+            std::vector<Dev *> off;
+            for (Dev *x : up) if (x->offline) off.push_back(x);
+            if (off.empty()) return;
+            Dev &o = *off[size_t(rnd(off.size()))];
+            o.offline = false;
+            logDev(o, "comes back");
+            net(o, 's', Fault::None);
+        } else if (r < 31) net(d, "spg"[rnd(3)], Fault::Connection);
+        else if (r < 33) net(d, "spg"[rnd(3)], Fault::Power);
+        else if (r < 34) net(d, "spg"[rnd(3)], Fault::Disk);
+    }
+
+    // ---- checks
+    // Everything is brought back and every computer syncs until two full
+    // rounds change nothing.
+    void settle() {
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            d.down = false;
+            d.offline = false;
+            disarm(d);
+            d.hookFired = false;
+        }
+        log(~0u, "-- settle");
+        int quiet = 0, rounds = 0;
+        while (quiet < 2) {
+            if (++rounds > 8) {
+                if (skipped("settle")) break;
+                fail("settle", "", "still changing after 8 rounds of syncing");
+            }
+            uint64_t changed = 0;
+            for (auto &dp : devs) changed += syncClean(*dp);
+            quiet = changed ? 0 : quiet + 1;
+        }
+    }
+    uint64_t syncClean(Dev &d) {
+        if (!d.dev) makeDevice(*&d);
+        d.store->arm(0, false, 0);
+        auto p = d.dev->publish();
+        if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
+        if (p.value.skipped == 0) commitLedger(d);
+        nKeeps += p.value.keepsJournaled;
+        auto g = d.dev->pull();
+        if (!g.ok()) fail("settle", "", d.name + " pull failed with nothing to blame: " + g.status.message, 1u << d.idx);
+        if (g.value.failed) fail("pull", "", d.name + ": a pull could not rebuild files", 1u << d.idx);
+        nWaits += g.value.waiting;
+        checkLedger(d, "while settling");
+        return p.value.batchesWritten + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
+               g.value.foldersMade + g.value.foldersRemoved;
+    }
+
+    void checkSame() {
+        if (skipped("same")) return;
+        std::map<std::string, Facts> first = scan(devs[0]->root);
+        for (size_t i = 1; i < devs.size(); ++i) {
+            std::map<std::string, Facts> other = scan(devs[i]->root);
+            unsigned mask = 1u | (1u << i);
+            for (const auto &kv : first) {
+                auto o = other.find(kv.first);
+                if (o == other.end()) fail("same", kv.first, "only on " + devs[0]->name + ", missing on " + devs[i]->name, mask);
+                if (o->second.dir != kv.second.dir) fail("same", kv.first, "a folder on one and a file on the other", mask);
+                if (kv.second.dir) continue;
+                if (o->second.size != kv.second.size || readFile(devs[0]->root / kv.first) != readFile(devs[i]->root / kv.first))
+                    fail("same", kv.first, "bytes differ between " + devs[0]->name + " and " + devs[i]->name, mask);
+                if (o->second.exec != kv.second.exec)
+                    fail("same", kv.first, "executable flag differs between " + devs[0]->name + " and " + devs[i]->name, mask);
+            }
+            for (const auto &kv : other)
+                if (!first.count(kv.first)) fail("same", kv.first, "only on " + devs[i]->name + ", missing on " + devs[0]->name, mask);
+        }
+    }
+    void checkState() {
+        if (skipped("state")) return;
+        DriveState ds;
+        readAll(ds);
+        State s = ds.state();
+        std::map<std::string, Facts> disk = scan(devs[0]->root);
+        std::set<std::string> dirs;
+        size_t files = 0;
+        for (const auto &kv : disk) {
+            if (kv.second.dir) { dirs.insert(kv.first); continue; }
+            ++files;
+            auto f = s.files.find(kv.first);
+            if (f == s.files.end()) fail("state", kv.first, "the folders have this file; the drive state has not");
+            if (f->second.size != kv.second.size) fail("state", kv.first, "size differs from the drive state");
+            if (keyOfRecipe(f->second.recipe()) != keyOfBytes(readFile(devs[0]->root / kv.first)))
+                fail("state", kv.first, "contents differ from the drive state");
+            if (f->second.executable != kv.second.exec) fail("state", kv.first, "executable flag differs from the drive state");
+        }
+        for (const auto &kv : s.files)
+            if (!disk.count(kv.first)) fail("state", kv.first, "the drive state has this file; the folders have not");
+        for (const std::string &dname : s.folders)
+            if (!dirs.count(dname)) fail("state", dname, "the drive state has this folder; the folders have not");
+        for (const std::string &dname : dirs)
+            if (!s.folders.count(dname)) fail("state", dname, "the folders have this folder; the drive state has not");
+        size_t copies = 0;
+        for (const auto &kv : s.files) copies += kv.second.conflictCopy;
+        maxCopies = std::max(maxCopies, copies);
+    }
+    // Every version that finished saving is in the folders or in history.
+    void checkHistory() {
+        if (skipped("history")) return;
+        DriveState ds;
+        readAll(ds);
+        std::map<std::string, std::string> onDisk;  // path -> key, computed when asked
+        std::set<std::string> allKeys;              // the key of every put in every journal, when needed
+        for (const auto &pv : published) {
+            const std::string &path = pv.first;
+            auto f = fileFacts(devs[0]->root / path);
+            if (f.kind == FileFacts::File) {
+                auto it = onDisk.find(path);
+                if (it == onDisk.end()) it = onDisk.emplace(path, keyOfBytes(readFile(devs[0]->root / path))).first;
+                if (it->second == pv.second) continue;
+            }
+            bool found = false;
+            for (const HistoryEntry &h : ds.history(path))
+                if (h.kind == Change::Put && keyOfRecipe(h.recipe) == pv.second) { found = true; break; }
+            // A conflict copy the user touched without changing a byte is the
+            // original path's version: it is in the history of that path.
+            if (!found && isCopyName(path)) {
+                if (allKeys.empty()) {
+                    JournalReader reader(mem);
+                    for (const DeviceId &id : reader.devices().value)
+                        for (const Batch &b : reader.readAfter(id, 0).value)
+                            for (const Change &c : b.changes)
+                                if (c.kind == Change::Put) allKeys.insert(keyOfRecipe(c.recipe));
+                }
+                found = allKeys.count(pv.second) != 0;
+            }
+            if (!found) {
+                std::string h;
+                for (const HistoryEntry &e : ds.history(path))
+                    h += std::string("\n    history: ") + (e.kind == Change::Put ? "put " : e.kind == Change::Delete ? "delete " : "folder ") +
+                         "by " + e.deviceName + " clock " + std::to_string(e.lamport) + " " + keyOfRecipe(e.recipe).substr(0, 24);
+                if (std::getenv("JD_SIM_DEBUG")) {
+                    // where else is the version?
+                    JournalReader reader(mem);
+                    for (const DeviceId &id : reader.devices().value)
+                        for (const Batch &b : reader.readAfter(id, 0).value)
+                            for (const Change &c : b.changes)
+                                if (c.kind == Change::Put && keyOfRecipe(c.recipe) == pv.second)
+                                    h += "\n    elsewhere: " + b.deviceName + " batch " + std::to_string(b.sequence) + " clock " + std::to_string(b.lamport) + " put " + c.path;
+                }
+                fail("history", path, "a version that finished saving is neither in the folders nor in history (" +
+                                          pv.second.substr(0, 24) + ")" + h);
+            }
+        }
+    }
+    // Every piece named by every batch can be read and matches its fingerprint.
+    void checkPieces() {
+        if (skipped("pieces")) return;
+        PieceIndex index;
+        std::vector<std::string> damaged;
+        Status st = index.rebuild(mem, &damaged);
+        if (!st.ok()) fail("pieces", "", "cannot read the packs: " + st.message);
+        if (!damaged.empty()) fail("pieces", damaged[0], "a pack cannot be read");
+        DriveState ds;  // only to read; the batches are looked at one by one
+        JournalReader reader(mem);
+        auto devsr = reader.devices();
+        if (!devsr.ok()) fail("pieces", "", "cannot list journals");
+        for (const DeviceId &id : devsr.value) {
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) fail("pieces", "", "damaged journal: " + got.status.message);
+            for (const Batch &b : got.value)
+                for (const Change &c : b.changes) {
+                    if (c.kind != Change::Put) continue;
+                    uint64_t sum = 0;
+                    for (const RecipePiece &p : c.recipe.pieces) {
+                        sum += p.length;
+                        std::string name = toHex(p.fp);
+                        if (piecesVerified.count(name)) continue;
+                        PieceLocation where;
+                        if (!index.find(p.fp, where)) fail("pieces", c.path, "batch " + std::to_string(b.sequence) + " of " + toHex(id).substr(0, 8) + " names a piece that is in no pack");
+                        if (where.length != p.length) fail("pieces", c.path, "a piece's length differs from its recipe");
+                        auto got2 = readPiece(mem, where, p.fp);
+                        if (!got2.ok()) fail("pieces", c.path, "a piece cannot be read back: " + got2.status.message);
+                        piecesVerified.insert(name);
+                    }
+                    if (sum != c.recipe.size) fail("pieces", c.path, "the pieces of a recipe do not add up to its size");
+                }
+        }
+    }
+    void checkTemp() {
+        if (skipped("temp")) return;
+        for (auto &dp : devs)
+            for (const auto &kv : scan(dp->root))
+                if (isTempName(kv.first)) fail("temp", kv.first, "a temporary file is left on " + dp->name, 1u << dp->idx);
+    }
+    // Nothing changes, so nothing is written.
+    void checkQuiet() {
+        if (skipped("quiet")) return;
+        std::map<std::string, Facts> before = scan(devs[0]->root);
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            uint64_t puts = d.store->puts, removes = d.store->removes;
+            size_t objects = mem.objects.size();
+            auto p = d.dev->publish();
+            if (!p.ok()) fail("quiet", "", d.name + " publish failed: " + p.status.message, 1u << d.idx);
+            auto g = d.dev->pull();
+            if (!g.ok()) fail("quiet", "", d.name + " pull failed: " + g.status.message, 1u << d.idx);
+            if (d.store->puts != puts || d.store->removes != removes || mem.objects.size() != objects || p.value.batchesWritten != 0)
+                fail("quiet", "", d.name + " wrote to the bucket when nothing had changed (" +
+                                      std::to_string(d.store->puts - puts) + " puts)", 1u << d.idx);
+            if (g.value.fetched || g.value.deleted || g.value.foldersMade || g.value.foldersRemoved)
+                fail("quiet", "", d.name + " changed its folder when nothing had changed", 1u << d.idx);
+        }
+        std::map<std::string, Facts> after = scan(devs[0]->root);
+        if (before.size() != after.size()) fail("quiet", "", "the folder changed in a quiet round");
+    }
+    // A brand-new computer that joins gets the same folder and has nothing to publish.
+    void checkJoin() {
+        if (skipped("join")) return;
+        fs::path base = opt.dir / "join";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "folder");
+        SimStore store(mem);
+        Device::Options o;
+        o.displayName = "New";
+        o.packTarget = 64 * 1024;
+        {
+            Device nd(store, base / "folder", base / "state", o);
+            auto g = nd.pull();
+            if (!g.ok()) fail("join", "", "a new computer cannot pull: " + g.status.message);
+            if (g.value.failed) fail("join", "", "a new computer could not rebuild files");
+            uint64_t puts = store.puts;
+            auto p = nd.publish();
+            if (!p.ok()) fail("join", "", "a new computer cannot publish: " + p.status.message);
+            if (store.puts != puts || p.value.batchesWritten != 0)
+                fail("join", "", "a new computer that only pulled had something to publish");
+        }
+        std::map<std::string, Facts> mine = scan(base / "folder"), theirs = scan(devs[0]->root);
+        for (const auto &kv : theirs) {
+            auto o2 = mine.find(kv.first);
+            if (o2 == mine.end()) fail("join", kv.first, "missing on the new computer");
+            if (o2->second.dir != kv.second.dir) fail("join", kv.first, "folder and file mixed up on the new computer");
+            if (!kv.second.dir && (o2->second.size != kv.second.size || readFile(base / "folder" / kv.first) != readFile(devs[0]->root / kv.first)))
+                fail("join", kv.first, "bytes differ on the new computer");
+        }
+        for (const auto &kv : mine)
+            if (!theirs.count(kv.first)) fail("join", kv.first, "only on the new computer");
+        fs::remove_all(base, ec);
+    }
+    void check() {
+        ++nChecks;
+        settle();
+        checkSame();
+        checkState();
+        checkHistory();
+        checkPieces();
+        checkTemp();
+        checkQuiet();
+        checkJoin();
+        log(~0u, "-- checked");
+    }
+
+    void run(RunResult &res) {
+        setup();
+        for (step = 0; step < opt.steps;) {
+            doStep();
+            if (opt.checkEvery && step % opt.checkEvery == 0 && step < opt.steps) check();
+        }
+        check();
+        res.steps = step;
+    }
+};
+
+}  // namespace
+
+RunResult run(const Options &options) {
+    RunResult res;
+    const bool durable = durableCalls();
+    setDurableCalls(options.durable);
+    Options o = options;
+    o.devices = std::max(2, std::min(5, o.devices));
+    Sim sim(o);
+    try {
+        sim.run(res);
+    } catch (const Fail &f) {
+        res.ok = false;
+        res.steps = sim.step;
+        std::ostringstream out;
+        out << "FAILED seed=" << o.seed << " devices=" << o.devices << " step=" << sim.step << " check=" << f.check;
+        if (!f.path.empty()) out << " path=" << f.path;
+        out << "\n  " << f.detail << "\n  last 40 steps";
+        std::vector<const Sim::Line *> show;
+        for (auto it = sim.lines.rbegin(); it != sim.lines.rend() && show.size() < 40; ++it)
+            if (it->devices & f.devices) show.push_back(&*it);
+        for (auto it = show.rbegin(); it != show.rend(); ++it) out << "\n    " << (*it)->step << " " << (*it)->text;
+        res.report = out.str();
+    } catch (const std::exception &e) {
+        res.ok = false;
+        res.steps = sim.step;
+        res.report = "FAILED seed=" + std::to_string(o.seed) + " step=" + std::to_string(sim.step) + " check=exception\n  " + e.what();
+    }
+    std::ostringstream sum;
+    sum << "seed " << o.seed << (res.ok ? " ok" : " FAILED") << ": " << res.steps << " steps, " << o.devices << " devices, "
+        << sim.nChecks << " checks, " << sim.published.size() << " versions published, " << sim.nWaits << " waits, " << sim.nKeeps
+        << " keeps, max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
+        << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, hash "
+        << std::hex << (sim.traceHash & 0xffffffffULL);
+    res.summary = sum.str();
+    setDurableCalls(durable);
+    return res;
+}
+
+}  // namespace jdsim

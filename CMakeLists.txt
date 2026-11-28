@@ -47,7 +47,10 @@ add_executable(drivetests
   tests/journal_test.cpp
   tests/drivestate_test.cpp
   tests/device_test.cpp
-  tests/sync_test.cpp)
+  tests/sync_test.cpp
+  tests/sim_test.cpp
+  tests/sim/sim.cpp)
+target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(drivetests PRIVATE driveengine)
 target_compile_definitions(drivetests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")
@@ -57,3 +60,14 @@ else()
   target_compile_options(drivetests PRIVATE -Wall -Wextra)
 endif()
 add_test(NAME drivetests COMMAND drivetests)
+
+# The random simulation as a program of its own: tools/sim.sh runs it for
+# many seeds. Built by default, but not part of drivetests.
+add_executable(drivesim tests/sim/main.cpp tests/sim/sim.cpp)
+target_include_directories(drivesim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(drivesim PRIVATE driveengine)
+if(MSVC)
+  target_compile_options(drivesim PRIVATE /W4)
+else()
+  target_compile_options(drivesim PRIVATE -Wall -Wextra)
+endif()

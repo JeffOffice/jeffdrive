@@ -1,0 +1,98 @@
+#!/bin/sh
+# The million-step test: builds drivesim if needed, then runs many seeds of
+# the random simulation in parallel (at most 8 at once). One line is printed
+# for each failed seed, then "N seeds, M failed, T steps, S seconds". Exits
+# non-zero if any seed failed or timed out, or if the build failed.
+#
+# Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
+#                     [--timeout SECONDS] [--kind-swaps]
+#   --seeds    how many seeds (default 200)
+#   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
+#   --first    the first seed (default 1); seed k uses 2 + (k mod 4) computers
+#   --jobs     processes at once (default 8, at most 8)
+#   --timeout  seconds one seed may take (default 1200)
+#   --kind-swaps  also swap folders and files of the same name (see sim.h:
+#              this ends in an open rule question, so it is off by default)
+# A seed's folders are under build/sim/<seed> and are removed when it passes;
+# the output of a failed seed stays in build/sim/<seed>.log. To replay one:
+#   build/sim-bin/drivesim --seed N --steps S --devices D --trace
+# (the summary line of a failed seed names its computers and steps).
+# The simulation turns off the real fsync calls (a test switch in
+# engine/platform.h): it models a power cut by destroying the program at
+# chosen points, never by losing unflushed writes, and the flushes only cost time.
+root=$(cd "$(dirname "$0")/.." && pwd)
+seeds=200; steps=5000; first=1; jobs=8; limit=1200; swaps=""
+
+if [ "$1" = "--run-one" ]; then
+    # internal: one seed. Environment: JD_SIM_STEPS, JD_SIM_LIMIT, JD_SIM_SWAPS.
+    seed=$2
+    out="$root/build/sim"
+    dev=$((2 + seed % 4))
+    cap=""
+    if command -v systemd-run >/dev/null 2>&1; then cap="systemd-run --user --scope -q -p MemoryMax=4G"; fi
+    rm -rf "$out/$seed" "$out/$seed.code"
+    # The exit code of the program itself, not of the pipe: it goes through a file.
+    {
+        $cap timeout -k 10 "$JD_SIM_LIMIT" "$root/build/sim-bin/drivesim" --seed "$seed" --steps "$JD_SIM_STEPS" \
+            --devices "$dev" --dir "$out/$seed" $JD_SIM_SWAPS 2>&1
+        echo $? >"$out/$seed.code"
+    } | tail -c 100000 >"$out/$seed.log"
+    code=$(cat "$out/$seed.code" 2>/dev/null)
+    [ -n "$code" ] || code=1
+    rm -f "$out/$seed.code"
+    if [ "$code" -eq 0 ]; then
+        rm -rf "$out/$seed" "$out/$seed.log"
+        echo "ok" >"$out/$seed.result"
+    else
+        what=$(grep -m1 '^FAILED' "$out/$seed.log")
+        [ "$code" -eq 124 ] || [ "$code" -eq 137 ] && what="TIMEOUT after $JD_SIM_LIMIT s (exit $code), $dev computers"
+        [ -n "$what" ] || what="exit $code with no report, $dev computers"
+        echo "seed $seed: $what" >"$out/$seed.result"
+    fi
+    exit 0
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --seeds) seeds=$2; shift 2 ;;
+        --steps) steps=$2; shift 2 ;;
+        --first) first=$2; shift 2 ;;
+        --jobs) jobs=$2; shift 2 ;;
+        --timeout) limit=$2; shift 2 ;;
+        --kind-swaps) kindswaps=1; shift ;;
+        *) echo "sim.sh: unknown option $1" >&2; exit 2 ;;
+    esac
+done
+[ "$jobs" -gt 8 ] && jobs=8
+[ -n "$kindswaps" ] && swaps="--kind-swaps"
+
+start=$(date +%s)
+bin="$root/build/sim-bin"
+mkdir -p "$bin" "$root/build/sim" || exit 1
+launcher=""
+if command -v ccache >/dev/null 2>&1; then launcher="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; fi
+cap=""
+if command -v systemd-run >/dev/null 2>&1; then cap="systemd-run --user --scope -q -p MemoryMax=16G"; fi
+if [ ! -f "$bin/build.ninja" ]; then
+    cmake -S "$root" -B "$bin" -G Ninja -DCMAKE_BUILD_TYPE=Release $launcher >"$bin/configure.log" 2>&1 || { tail -n 20 "$bin/configure.log"; echo "sim: CONFIGURE FAILED"; exit 1; }
+fi
+$cap ninja -C "$bin" -j8 drivesim >"$bin/build.log" 2>&1 || { tail -n 20 "$bin/build.log"; echo "sim: BUILD FAILED"; exit 1; }
+
+rm -f "$root"/build/sim/*.result
+export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
+seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
+
+failed=0
+for f in "$root"/build/sim/*.result; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" != "ok" ]; then cat "$f"; failed=$((failed + 1)); fi
+done
+done_count=$(ls "$root"/build/sim/*.result 2>/dev/null | wc -l)
+secs=$(( $(date +%s) - start ))
+rm -f "$root"/build/sim/*.result
+if [ "$done_count" -lt "$seeds" ]; then
+    echo "sim: only $done_count of $seeds seeds reported"
+    failed=$((failed + seeds - done_count))
+fi
+echo "$seeds seeds, $failed failed, $((seeds * steps)) steps, $secs seconds"
+[ "$failed" -eq 0 ]

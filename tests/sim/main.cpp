@@ -1,0 +1,41 @@
+// drivesim: one run of the random simulation (see sim.h). Prints one summary
+// line; on a failure prints the seed, step, check, path, and the last steps,
+// and exits with 1. Usage:
+//   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
+//            [--dir PATH] [--trace] [--durable] [--kind-swaps] [--skip CHECK]...
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include "sim.h"
+
+int main(int argc, char **argv) {
+    jdsim::Options o;
+    for (int i = 1; i < argc; ++i) {
+        auto value = [&](const char *name) -> const char * {
+            if (std::strcmp(argv[i], name) != 0) return nullptr;
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "drivesim: %s needs a value\n", name);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (const char *v = value("--seed")) o.seed = std::strtoull(v, nullptr, 10);
+        else if (const char *v2 = value("--steps")) o.steps = std::strtoull(v2, nullptr, 10);
+        else if (const char *v3 = value("--devices")) o.devices = std::atoi(v3);
+        else if (const char *v4 = value("--check-every")) o.checkEvery = std::strtoull(v4, nullptr, 10);
+        else if (const char *v5 = value("--dir")) o.dir = v5;
+        else if (const char *v6 = value("--skip")) o.skip.insert(v6);
+        else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
+        else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
+        else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;
+        else {
+            std::fprintf(stderr, "drivesim: unknown option %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (o.dir.empty()) o.dir = std::filesystem::path("drivesim-out") / std::to_string(o.seed);
+    jdsim::RunResult r = jdsim::run(o);
+    if (!r.ok) std::printf("%s\n", r.report.c_str());
+    std::printf("%s\n", r.summary.c_str());
+    return r.ok ? 0 : 1;
+}
