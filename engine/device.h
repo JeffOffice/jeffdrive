@@ -50,7 +50,12 @@ struct PullSummary {
     uint64_t waiting = 0;  // paths left alone because of a local change not published yet
     uint64_t foldersMade = 0;
     uint64_t foldersRemoved = 0;
-    uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces
+    uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces, or written here
+    struct Failure {
+        std::string path;
+        std::string reason;
+    };
+    std::vector<Failure> failures;  // each failed file with why (the first 100 only)
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;

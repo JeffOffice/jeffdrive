@@ -947,7 +947,10 @@ Status Device::pullInner(PullSummary &sum) {
                 groupStatus = got[i];
                 return true;
             }
-            ++sum.failed;  // damaged or missing pieces: this file cannot be built; the others go on
+            // Damaged or missing pieces, or a folder this computer may not write: this
+            // file cannot be built, and the others go on.
+            ++sum.failed;
+            if (sum.failures.size() < 100) sum.failures.push_back({work[i].path, got[i].message});
         }
         std::vector<fs::path> toSync;
         std::vector<Pending> synced;

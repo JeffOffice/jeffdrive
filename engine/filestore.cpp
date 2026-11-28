@@ -13,6 +13,7 @@ namespace {
 constexpr size_t kReadChunk = 1024 * 1024;
 
 Status io(const std::string &what) { return Status::error(Status::IoError, what); }
+Status localIo(const std::string &what) { return Status::error(Status::LocalIo, what); }
 }  // namespace
 
 FileStore::FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget)
@@ -168,10 +169,10 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
         if (!status[j].ok()) continue;
         if (jobs[j].tmp.has_parent_path()) {
             fs::create_directories(jobs[j].tmp.parent_path(), ec);
-            if (ec) { fail(j, io("cannot create folder: " + ec.message())); continue; }
+            if (ec) { fail(j, localIo("cannot create folder: " + ec.message())); continue; }
         }
         files[j].open(jobs[j].tmp, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!files[j]) { fail(j, io("cannot create " + jobs[j].tmp.string())); continue; }
+        if (!files[j]) { fail(j, localIo("cannot create " + jobs[j].tmp.string())); continue; }
         for (auto &l : locs) {
             Want &w = wanted[l.first.packKey][{l.first.offset, l.first.length}];
             w.fp = recipe.pieces[size_t(&l - locs.data())].fp;
@@ -194,7 +195,7 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
             std::fstream &f = files[d.job];
             f.seekp(std::streamoff(d.at));
             f.write(reinterpret_cast<const char *>(data), std::streamsize(loc.second));
-            if (!f) fail(d.job, io("write failed: " + jobs[d.job].tmp.string()));
+            if (!f) fail(d.job, localIo("write failed: " + jobs[d.job].tmp.string()));
         }
     };
     auto failAll = [&](const Want &w, const Status &st) {
@@ -243,7 +244,7 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
     for (size_t j = 0; j < jobs.size(); ++j) {
         if (files[j].is_open()) {
             files[j].flush();
-            if (!files[j]) fail(j, io("write failed: " + jobs[j].tmp.string()));
+            if (!files[j]) fail(j, localIo("write failed: " + jobs[j].tmp.string()));
             files[j].close();
         }
         if (!status[j].ok()) fs::remove(jobs[j].tmp, ec);

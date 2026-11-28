@@ -911,3 +911,33 @@ TEST(device_open_removes_only_its_own_temporary_files) {
     CHECK(fs::exists(a.root / ("keepers/.jd-" + mine + "-5/precious.txt")));
     CHECK(fs::exists(a.root / "f.txt"));
 }
+
+TEST(device_pull_goes_on_past_a_folder_it_may_not_write) {
+    Rig a("dev_ro_a"), b("dev_ro_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "ro/inside.txt", randomBytes(1, 400));
+    writeFile(a.root / "ok1.txt", randomBytes(2, 400));
+    writeFile(a.root / "ok2.txt", randomBytes(3, 400));
+    CHECK(da.publish().ok());
+    fs::create_directories(b.root / "ro");
+    fs::permissions(b.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);  // this user may not add to it
+    Device db(mem, b.root, b.state);
+    auto g = db.pull();
+    CHECK(g.ok());
+    if (!g.ok()) std::printf("  pull: %s\n", g.status.message.c_str());
+    CHECK_EQ(g.value.fetched, uint64_t(2));
+    CHECK_EQ(g.value.failed, uint64_t(1));
+    CHECK_EQ(g.value.failures.size(), size_t(1));
+    if (g.value.failures.size() == 1) CHECK(g.value.failures[0].path == "ro/inside.txt" && !g.value.failures[0].reason.empty());
+    CHECK(fs::exists(b.root / "ok1.txt") && fs::exists(b.root / "ok2.txt"));
+    // Once the folder can be written, the next pull brings the file.
+    fs::permissions(b.root / "ro", fs::perms::owner_all);
+    g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.fetched, uint64_t(1));
+    CHECK(fs::exists(b.root / "ro/inside.txt"));
+    // nothing left behind but the files
+    for (auto it = fs::recursive_directory_iterator(b.root); it != fs::recursive_directory_iterator(); ++it)
+        CHECK(it->path().filename().string().compare(0, 4, ".jd-") != 0);
+}
