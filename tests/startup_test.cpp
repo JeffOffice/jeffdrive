@@ -97,10 +97,8 @@ TEST(a_pull_after_new_packs_lists_no_packs_and_reads_only_the_announced_ones) {
     CHECK_EQ(g.value.fetched, uint64_t(50));
     const auto d = a.counts() - c0;
     CHECK_EQ(d.list, uint64_t(1));  // only the journal folders
-    // folders, the batch and two misses, two reads of each new pack, one range for each of the fifty files
-    // (or fewer: neighbors in a pack are one request)
-    CHECK(d.total() <= 1 + 3 + 2 * added + 50);
-    CHECK(d.total() >= 1 + 3 + 2 * added);
+    // folders, the batch and two misses, and each new pack once, whole (its index comes from the same bytes)
+    CHECK_EQ(d.total(), 1 + 3 + added);
 }
 
 TEST(a_poll_never_reads_a_pack) {

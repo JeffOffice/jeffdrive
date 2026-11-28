@@ -24,6 +24,8 @@ struct FingerprintHash {
     }
 };
 
+struct PackEntry;
+
 struct PieceLocation {
     std::string packKey;
     uint64_t offset = 0;
@@ -77,6 +79,10 @@ public:
     // other failure is returned and the pack stays unread. `unknownKey` is set when a sealed pack needs a key
     // number the drive lacks.
     Status addPack(ObjectStore &store, const std::string &packKey, const DriveCrypto *crypto = nullptr, bool *damaged = nullptr);
+    // The same, for a pack whose index came from somewhere else (the bytes of a whole-pack request): an empty
+    // list notes the pack as unreadable, as addPack() does. markUnreadable(): the pack is missing or damaged.
+    void addPackEntries(const std::string &packKey, const std::vector<PackEntry> &entries);
+    void markUnreadable(const std::string &packKey);
     // Called with a pack's key right after this program has put it.
     std::function<void(const std::string &packKey)> onPackWritten;
     void packWritten(const std::string &packKey) const { if (onPackWritten) onPackWritten(packKey); }

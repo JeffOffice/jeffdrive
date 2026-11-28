@@ -72,6 +72,9 @@ Status parseIndex(const Bytes &index, const PackTrailer &trailer, std::vector<Pa
 // Two byte-range requests: the trailer, then the index.
 Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::string &packKey,
                                              const DriveCrypto *crypto = nullptr);
+// The index of a pack whose bytes are all in hand: the trailer is read from its last 32 bytes and the index
+// from where the trailer says it is, with the same checks as readPackIndex() (no request is made).
+Result<std::vector<PackEntry>> parseWholePackIndex(const Bytes &whole, const DriveCrypto *crypto = nullptr);
 // A sealed pack made with a key number this drive does not have: the status
 // is Corrupt, and this tells it from damage. (A later version may add keys.)
 bool isUnknownKey(const Status &st);

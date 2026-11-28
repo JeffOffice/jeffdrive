@@ -600,7 +600,7 @@ Status Device::readPendingPack(const std::string &key) {
     return index_.addPack(*store_, key, crypto());
 }
 
-Status Device::findPieces(const FileEntry &fe) {
+Status Device::findPieces(const FileEntry &fe, std::set<std::string> *deferred) {
     auto missing = [&]() {
         for (const RecipePiece &p : fe.recipe().pieces)
             if (!index_.knows(p.fp)) return true;
@@ -610,8 +610,10 @@ Status Device::findPieces(const FileEntry &fe) {
     for (const Fingerprint &n : fe.batch->packs) {
         const std::string key = packKeyOfName(n);
         if (!pendingSet_.count(key)) continue;
+        if (deferred) { deferred->insert(key); continue; }
         if (Status st = readPendingPack(key); !st.ok()) return st;
     }
+    if (deferred && !deferred->empty()) return Status::good();  // (the caller gives each file its own set)
     while (missing() && !pendingPacks_.empty()) {
         const std::string key = pendingPacks_.back();
         pendingPacks_.pop_back();
@@ -2087,6 +2089,7 @@ Status Device::pullInner(PullSummary &sum) {
         fs::path dest, tmp;
     };
     std::vector<Pending> group;
+    std::set<std::string> groupHints;  // announced packs the files of the group are to find their pieces in
     const size_t groupMax = std::max<size_t>(1, options_.saveEvery);
     Status groupStatus;
     bool groupKilled = false;
@@ -2121,7 +2124,34 @@ Status Device::pullInner(PullSummary &sum) {
         };
         std::vector<FileStore::RestoreJob> jobs;
         for (const Pending &w : work) jobs.push_back({&w.fe->recipe(), w.tmp});
-        std::vector<Status> got = fstore.restoreMany(jobs);
+        std::set<std::string> hints;
+        hints.swap(groupHints);
+        std::vector<Status> got = fstore.restoreMany(jobs, hints);
+        if (!hints.empty()) {
+            // A piece in none of the packs read whole (an old piece, stored in the pack of an earlier batch):
+            // look for it as a pull does without the hint, packs read the usual way, and try those files again.
+            std::vector<size_t> lost;
+            for (size_t i = 0; i < got.size(); ++i)
+                if (got[i].code == Status::NotFound) lost.push_back(i);
+            std::vector<FileStore::RestoreJob> again2;
+            std::vector<size_t> which;
+            for (size_t i : lost) {
+                if (Status st = findPieces(*work[i].fe); !st.ok()) {
+                    dropAll();
+                    groupStatus = st;
+                    return true;
+                }
+                bool all = true;
+                for (const RecipePiece &p : work[i].fe->recipe().pieces) all = all && index_.contains(p.fp);
+                if (!all) continue;
+                again2.push_back(jobs[i]);
+                which.push_back(i);
+            }
+            if (!again2.empty()) {
+                std::vector<Status> second = fstore.restoreMany(again2);
+                for (size_t k = 0; k < which.size(); ++k) got[which[k]] = second[k];
+            }
+        }
         // A piece that failed its check may have been stored again by another computer, in a pack this
         // one has not listed yet: look once more at the packs, and try the failed files again.
         if (!retriedAfterFailure) {
@@ -2290,6 +2320,24 @@ Status Device::pullInner(PullSummary &sum) {
             }
         return false;
     };
+    // Which batches have the larger part of their data wanted by this pull: their announced packs are fetched
+    // whole, with no separate read of an index (restoreMany() takes the index from the pack itself). The batch's
+    // own size is the sizes of its files, the wanted part the sizes of those of them that this pull restores.
+    std::map<const Batch *, uint64_t> wantedBytes;
+    for (const auto &kv : drive.files) {
+        auto have = snap_.files.find(kv.first);
+        if (have == snap_.files.end() || have->second.version != kv.second.version)
+            wantedBytes[kv.second.batch.get()] += kv.second.recipe().size;
+    }
+    std::map<const Batch *, bool> wholeBatch;
+    auto wholeLikely = [&](const Batch *b) {
+        auto it = wholeBatch.find(b);
+        if (it != wholeBatch.end()) return it->second;
+        uint64_t total = 0;
+        for (const Change &c : b->changes)
+            if (c.kind == Change::Put) total += c.recipe.size;
+        return wholeBatch[b] = !b->packs.empty() && total != 0 && wantedBytes[b] * kWholePackShare >= total;
+    };
     for (const auto &kv : drive.files) {
         if (pause_.load()) {  // between files: what is finished is in place, and the group below is run
             sum.paused = true;
@@ -2327,10 +2375,11 @@ Status Device::pullInner(PullSummary &sum) {
         }
         // The packs the batches announced, read as the files need them; the list of packs/ only when a
         // piece is in none of them (a batch that did not announce its pack, or an announcing journal gone).
-        if (Status st = findPieces(fe); !st.ok()) return finish(st, false);
+        std::set<std::string> mine;
+        if (Status st = findPieces(fe, wholeLikely(fe.batch.get()) ? &mine : nullptr); !st.ok()) return finish(st, false);
         bool inIndex = true;
         for (const RecipePiece &p : fe.recipe().pieces) inIndex = inIndex && index_.contains(p.fp);
-        if (!inIndex && !indexRefreshed) {
+        if (!inIndex && mine.empty() && !indexRefreshed) {
             if (Status st = index_.addNewPacks(*store_, nullptr, crypto()); !st.ok()) return finish(st, false);
             pendingPacks_.clear();
             pendingSet_.clear();
@@ -2340,6 +2389,7 @@ Status Device::pullInner(PullSummary &sum) {
             waiting.insert(path);
             continue;
         }
+        groupHints.insert(mine.begin(), mine.end());
         group.push_back({path, &fe, dest, dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_))});
         if (group.size() >= groupMax && runGroup()) return finish(groupStatus, groupKilled);
     }

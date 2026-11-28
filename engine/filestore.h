@@ -12,6 +12,9 @@
 
 namespace jd {
 
+// A pack is fetched whole when what is wanted of it times this is at least its size (at least half).
+constexpr size_t kWholePackShare = 2;
+
 struct RecipePiece {
     Fingerprint fp;
     uint32_t length = 0;
@@ -67,18 +70,22 @@ public:
         std::filesystem::path tmp;
     };
     // Rebuilds several files at once with few requests. The pieces wanted are
-    // grouped by pack. A pack from which more than a third of its size is
-    // wanted comes whole in one request; otherwise ranges are fetched, those
-    // within 64 KB of each other as one request. One pack (or one range, never
-    // more than a pack) is in memory at a time, and every piece is checked
-    // against its fingerprint before it is written. Each file is written to its
+    // grouped by pack. A pack of which at least half its size is wanted comes
+    // whole in one request; otherwise ranges are fetched, those within 256 KB
+    // of each other as one request. A pack whose index is not known is never
+    // asked for its trailer or index when it is fetched whole: the caller names
+    // such packs in `wholeFirst` (the pieces the index lacks are expected there),
+    // and each comes as one request whose bytes give the index and the pieces
+    // both; a piece found in none of them fails its file with NotFound. One
+    // pack (or one range, never more than a pack) is held per worker, and every
+    // piece is checked against its fingerprint before it is written. Each file is written to its
     // `tmp` name and is NOT synced and NOT renamed: the caller makes the group
     // durable with syncFiles() and then moves each into place. A job that
     // fails is removed and has its own status; the others go on.
-    std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs);
+    std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst = {});
 
 private:
-    std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, std::vector<bool> &retry);
+    std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst, std::vector<bool> &retry);
     Result<Bytes> readAnyLocation(const RecipePiece &p);
     // (piece, pack) pairs on the bad list that one restoreMany() has already looked at once more.
     std::set<std::pair<Fingerprint, std::string>> triedBad_;

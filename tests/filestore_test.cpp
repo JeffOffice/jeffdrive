@@ -364,19 +364,106 @@ TEST(filestore_restore_many_uses_ranges_when_little_is_wanted_and_merges_close_o
     auto st = r.restore({"f0", "f1", "f2", "f20"});
     for (const Status &s : st) CHECK(s.ok());
     CHECK_EQ(r.counted.gets, 0);
-    CHECK_EQ(r.counted.ranges, 2);  // f0 to f2 touch: one request; f20 is far off: another
+    CHECK_EQ(r.counted.ranges, 1);  // f0 to f2 touch, and f20 lies 170 KB on (under 256 KB): one request for all
+    CHECK_EQ(r.counted.tails, 0);   // the index is known: no trailer or index is read
     for (const char *n : {"f0", "f1", "f2", "f20"}) CHECK(sameContents(r.src / n, r.out / n));
 }
 
-TEST(filestore_restore_many_gets_the_whole_pack_when_over_a_third_is_wanted) {
-    ManyRig r;
-    std::vector<std::string> all(r.names.begin(), r.names.end());
-    auto st = r.restore(all);
-    for (const Status &s : st) CHECK(s.ok());
-    CHECK_EQ(r.counted.gets, 0);
-    CHECK_EQ(r.counted.ranges, 1);  // the whole pack, asked as one range that is never longer than a pack may be
-    CHECK(r.counted.biggestRangeAsked <= kMaxPackObjectBytes + 1);
-    for (const std::string &n : all) CHECK(sameContents(r.src / n, r.out / n));
+namespace {
+// One pack of three 40 KB files with fillers between them (150 KB and 300 KB), then two of 7 and 8 MB (one pack, 15.6 MB).
+struct GapRig {
+    fs::path src = freshDir("fs-gap-src"), out = freshDir("fs-gap-out");
+    MemStore mem;
+    CountingStore counted{mem};
+    PieceIndex index;
+    FileStore fsr{counted, index};
+    std::map<std::string, Recipe> recipes;
+    GapRig() {
+        const std::vector<std::pair<std::string, size_t>> files = {
+            {"a", 40000}, {"gap1", 150000}, {"c", 40000}, {"gap2", 300000}, {"e", 40000}, {"rest1", 7000000}, {"rest2", 8000000}};
+        std::vector<std::string> names;
+        uint64_t seed = 9100;
+        for (const auto &f : files) {
+            writeFile(src / f.first, randomBytes(seed++, f.second));
+            names.push_back(f.first);
+        }
+        CHECK(storeAll(fsr, src, names, recipes).ok());
+        counted.gets = counted.ranges = counted.tails = 0;
+        counted.bytesGot = 0;
+    }
+    ~GapRig() {
+        fs::remove_all(src);
+        fs::remove_all(out);
+    }
+    std::vector<Status> restore(const std::vector<std::string> &which) {
+        std::vector<FileStore::RestoreJob> jobs;
+        for (const std::string &n : which) jobs.push_back({&recipes[n], out / n});
+        return fsr.restoreMany(jobs);
+    }
+};
+}  // namespace
+
+TEST(filestore_restore_many_merges_ranges_under_256_kb_apart_and_not_further) {
+    GapRig r;
+    for (const Status &s : r.restore({"a", "c"})) CHECK(s.ok());
+    CHECK_EQ(r.counted.ranges, 1);  // a and c are 150 KB apart: one request, not two
+    CHECK(r.counted.bytesGot < 400000);  // and only those bytes, not the pack
+    CHECK_EQ(r.counted.tails, 0);
+    CHECK(sameContents(r.src / "a", r.out / "a") && sameContents(r.src / "c", r.out / "c"));
+    r.counted.ranges = 0;
+    r.counted.bytesGot = 0;
+    for (const Status &s : r.restore({"c", "e"})) CHECK(s.ok());
+    // c and e are 300 KB apart: two ranges, and two requests would cost more than the bytes between them: the pack
+    CHECK_EQ(r.counted.ranges, 1);
+    CHECK(r.counted.bytesGot > 15000000);
+    CHECK(sameContents(r.src / "e", r.out / "e"));
+}
+
+TEST(filestore_restore_many_gets_ranges_for_under_half_and_the_whole_pack_for_half_or_more) {
+    GapRig r;
+    for (const Status &s : r.restore({"a", "gap1", "c"})) CHECK(s.ok());  // 230 KB of 15.6 MB
+    CHECK_EQ(r.counted.ranges, 1);
+    CHECK(r.counted.bytesGot < 400000);
+    r.counted.ranges = 0;
+    r.counted.bytesGot = 0;
+    for (const Status &s : r.restore({"rest1"})) CHECK(s.ok());  // 45%: more than a third, under a half
+    CHECK_EQ(r.counted.ranges, 1);
+    CHECK(r.counted.bytesGot < 8000000);
+    r.counted.ranges = 0;
+    r.counted.bytesGot = 0;
+    for (const Status &s : r.restore({"rest1", "rest2"})) CHECK(s.ok());  // 96%
+    CHECK_EQ(r.counted.ranges, 1);
+    CHECK(r.counted.bytesGot > 15000000);  // the whole pack came
+    CHECK_EQ(r.counted.tails, 0);
+}
+
+// Wanting three small files far apart in a small pack: three requests would cost more than the bytes between them
+// (under 8 MB each).
+TEST(filestore_restore_many_gets_a_small_pack_whole_rather_than_in_many_ranges) {
+    fs::path src = freshDir("fs-worth-src"), out = freshDir("fs-worth-out");
+    MemStore mem;
+    CountingStore counted{mem};
+    PieceIndex index;
+    FileStore fsr{counted, index};
+    std::vector<std::string> names;
+    std::map<std::string, Recipe> recipes;
+    for (int i = 0; i < 5; ++i) {
+        names.push_back("w" + std::to_string(i));
+        writeFile(src / names.back(), randomBytes(9300 + uint64_t(i), 100000));
+        names.push_back("x" + std::to_string(i));
+        writeFile(src / names.back(), randomBytes(9400 + uint64_t(i), 500000));
+    }
+    CHECK(storeAll(fsr, src, names, recipes).ok());
+    counted.gets = counted.ranges = counted.tails = 0;
+    counted.bytesGot = 0;
+    std::vector<FileStore::RestoreJob> jobs;
+    for (const char *n : {"w0", "w2", "w4"}) jobs.push_back({&recipes[n], out / n});  // 3 ranges, 300 KB of 3.1 MB
+    for (const Status &s : fsr.restoreMany(jobs)) CHECK(s.ok());
+    CHECK_EQ(counted.ranges, 1);
+    CHECK(counted.bytesGot > 3000000);
+    for (const char *n : {"w0", "w2", "w4"}) CHECK(sameContents(src / n, out / n));
+    fs::remove_all(src);
+    fs::remove_all(out);
 }
 
 TEST(filestore_restore_many_checks_every_piece_and_fails_only_the_damaged_file) {

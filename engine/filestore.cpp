@@ -5,6 +5,8 @@
 #include <fstream>
 #include <map>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include "platform.h"
 
 namespace jd {
@@ -175,8 +177,10 @@ Status FileStore::restoreFile(const Recipe &recipe, const fs::path &outPath) {
 }
 
 namespace {
-constexpr uint64_t kRangeGap = 64 * 1024;  // ranges this close are fetched as one
-constexpr size_t kWholePackShare = 3;      // whole pack when wanted * 3 > its size
+constexpr uint64_t kRangeGap = 256 * 1024;  // ranges this close are fetched as one
+// What one request is worth in bytes: about what a hosted service moves while a request waits (0.25 s at 40 MB/s is
+// 10 MB). A pack wanted in several ranges, whose unwanted bytes are fewer than this for each range, comes whole.
+constexpr uint64_t kRangeWorth = 8 * 1024 * 1024;
 
 struct Dest {
     size_t job;
@@ -186,12 +190,17 @@ struct Want {
     Fingerprint fp;
     std::vector<Dest> dests;
 };
+// A piece no known pack holds yet, wanted from the packs that are to be fetched whole and read for their index.
+struct LateWant {
+    Want want;
+    uint32_t stored = 0;  // its length as a pack holds it
+};
 }  // namespace
 
 // A piece that fails to verify goes on the bad list and the job is run again
 // with the next location, if the piece has one. Each pass adds at least one
 // location to the list, so this ends.
-std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) {
+std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst) {
     triedBad_.clear();
     std::vector<Status> status(jobs.size());
     std::vector<size_t> todo(jobs.size());
@@ -200,7 +209,7 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
         std::vector<RestoreJob> sub;
         for (size_t i : todo) sub.push_back(jobs[i]);
         std::vector<bool> retry;
-        std::vector<Status> got = restoreManyPass(sub, retry);
+        std::vector<Status> got = restoreManyPass(sub, wholeFirst, retry);
         std::vector<size_t> next;
         for (size_t k = 0; k < todo.size(); ++k) {
             status[todo[k]] = got[k];
@@ -211,10 +220,16 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
     return status;
 }
 
-std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jobs, std::vector<bool> &retry) {
+std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst, std::vector<bool> &retry) {
     retry.assign(jobs.size(), false);
     std::vector<Status> status(jobs.size());
     std::vector<std::fstream> files(jobs.size());
+    // Packs named for a whole fetch whose index is not known: each is read once, for its index and its pieces.
+    std::vector<std::string> discoverKeys;
+    for (const std::string &k : wholeFirst)
+        if (!index_.hasPack(k)) discoverKeys.push_back(k);
+    std::unordered_map<Fingerprint, LateWant, FingerprintHash> unresolved;
+    std::unordered_set<Fingerprint, FingerprintHash> resolved;
     // pack -> (offset, length) -> who wants that piece
     std::map<std::string, std::map<std::pair<uint64_t, uint32_t>, Want>> wanted;
     auto fail = [&](size_t j, Status st) {
@@ -233,6 +248,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         if (!status[j].ok()) continue;
         uint64_t at = 0;
         std::vector<std::pair<PieceLocation, Dest>> locs;
+        std::vector<std::pair<size_t, Dest>> lates;  // (piece number, where) of pieces to be found in a discovered pack
         for (const RecipePiece &p : recipe.pieces) {
             PieceLocation where;
             if (!index_.find(p.fp, where)) {
@@ -240,6 +256,11 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 // pack that has healed (written again under its own name).
                 const std::vector<PieceLocation> any = index_.locations(p.fp);
                 if (any.empty()) {
+                    if (!discoverKeys.empty()) {
+                        lates.push_back({size_t(&p - recipe.pieces.data()), Dest{j, at}});
+                        at += p.length;
+                        continue;
+                    }
                     fail(j, Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index"));
                     break;
                 }
@@ -275,7 +296,15 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             w.fp = recipe.pieces[size_t(&l - locs.data())].fp;
             w.dests.push_back(l.second);
         }
+        for (const auto &late : lates) {
+            const RecipePiece &p = recipe.pieces[late.first];
+            LateWant &lw = unresolved[p.fp];
+            lw.want.fp = p.fp;
+            lw.stored = storedLength(crypto_, p.length);
+            lw.want.dests.push_back(late.second);
+        }
     }
+    if (unresolved.empty()) discoverKeys.clear();
 
     // A piece after opening: its plain bytes (in `scratch` on an encrypted drive, else inside the fetched reply).
     struct PieceOut {
@@ -333,6 +362,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         bool whole;
         std::map<std::pair<uint64_t, uint32_t>, Want>::iterator first, last;  // the pieces a range stretch covers
         uint64_t start, end;
+        bool discover = false;  // a whole pack whose index is not known: `pieces` is not used
     };
     std::vector<Fetch> fetches;
     for (auto &pk : wanted) {
@@ -341,11 +371,12 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         uint64_t total = 0;
         for (auto &pw : pieces) total += pw.first.second;
         const uint64_t size = index_.packSizeEstimate(key);
-        if (size != 0 && total * kWholePackShare > size) {
+        if (size != 0 && total * kWholePackShare >= size) {
             fetches.push_back({&key, &pieces, true, pieces.begin(), pieces.end(), 0, 0});
             continue;
         }
         // Ranges, merged when they touch or lie within kRangeGap.
+        const size_t first = fetches.size();
         auto it = pieces.begin();
         while (it != pieces.end()) {
             auto last = it;
@@ -357,13 +388,24 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             fetches.push_back({&key, &pieces, false, it, last, start, end});
             it = std::next(last);
         }
+        // So many ranges that the bytes between them cost less than the requests: the whole pack, once.
+        const uint64_t ranges = fetches.size() - first;
+        if (size != 0 && ranges > 1 && size - std::min(size, total) <= ranges * kRangeWorth) {
+            fetches.erase(fetches.begin() + std::ptrdiff_t(first), fetches.end());
+            fetches.push_back({&key, &pieces, true, pieces.begin(), pieces.end(), 0, 0});
+        }
     }
+    for (const std::string &k : discoverKeys) fetches.push_back({&k, nullptr, true, {}, {}, 0, 0, true});
     auto request = [this](const Fetch &f) {
         return f.whole ? readWholePack(store_, *f.key) : store_.getRange(*f.key, f.start, f.end - f.start);
     };
     struct Box {
         Result<Bytes> got;
         std::vector<PieceOut> pieces;  // one per piece of the fetch, in the order the fetch lists them
+        // A discovered pack: its index, and the pieces of it that are wanted, opened.
+        Status indexStatus;
+        std::vector<PackEntry> entries;
+        std::vector<std::pair<Fingerprint, PieceOut>> found;
     };
     auto openOne = [this](const uint8_t *data, size_t have, uint32_t stored, const Fingerprint &fp) {
         PieceOut po;
@@ -373,12 +415,25 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         return po;
     };
     // Runs on a worker: the request, then every piece of the reply opened and checked.
-    auto fetchAndOpen = [this, request, openOne](const Fetch &f, Box &box) {
+    auto fetchAndOpen = [this, request, openOne, &unresolved](const Fetch &f, Box &box) {
         try {
             box.got = request(f);
             if (!box.got.ok()) return;
             const Bytes &raw = box.got.value;
-            if (f.whole) {
+            if (f.discover) {
+                auto idx = parseWholePackIndex(raw, crypto_);
+                box.indexStatus = idx.status;
+                if (idx.ok()) {
+                    box.entries = std::move(idx.value);
+                    std::unordered_set<Fingerprint, FingerprintHash> opened;  // a pack listing a piece again costs nothing more
+                    for (const PackEntry &e : box.entries) {
+                        auto w = unresolved.find(e.fp);
+                        if (w == unresolved.end() || w->second.stored != e.length || !opened.insert(e.fp).second) continue;
+                        box.found.push_back({e.fp, openOne(raw.data() + e.offset, raw.size() - size_t(e.offset), e.length, e.fp)});
+                    }
+                }
+                if (crypto_) Bytes().swap(box.got.value);
+            } else if (f.whole) {
                 box.pieces.reserve(f.pieces->size());
                 for (auto &pw : *f.pieces) {
                     const uint64_t off = pw.first.first;
@@ -401,11 +456,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     };
     // Pieces not fetched because of a pause: their files wait for the next call.
     auto markPaused = [&](const Fetch &f) {
+        if (f.discover) return;  // its files are failed below, with the pieces it would have found
         for (auto at = f.first; at != f.pieces->end(); ++at) {
             for (const Dest &d : at->second.dests) fail(d.job, Status::error(Status::Paused, "paused"));
             if (!f.whole && at == f.last) break;
         }
     };
+    Status discoverError;  // a pack that could not be fetched (not for being missing or damaged)
     std::deque<std::pair<TransferPool::Ticket, std::shared_ptr<Box>>> flying;  // never more than `window`
     size_t next = 0;
     const size_t window = pool_ ? pool_->workers() : 0;
@@ -433,6 +490,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             flying.pop_front();
         } else {
             if (pause_ && pause_->load()) {
+                stopped = true;
                 for (size_t k = done; k < fetches.size(); ++k) markPaused(fetches[k]);
                 break;
             }
@@ -440,6 +498,25 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             fetchAndOpen(f, *box);
         }
         size_t k = 0;
+        if (f.discover) {
+            const std::string &key = *f.key;
+            if (!box->got.ok()) {
+                if (box->got.status.code == Status::NotFound || box->got.status.code == Status::Corrupt) index_.markUnreadable(key);
+                else if (discoverError.ok()) discoverError = box->got.status;
+                continue;
+            }
+            if (!box->indexStatus.ok()) {
+                index_.markUnreadable(key);
+                continue;
+            }
+            index_.addPackEntries(key, box->entries);
+            for (auto &fo : box->found) {
+                if (resolved.count(fo.first)) continue;
+                apply(key, unresolved[fo.first].want, fo.second);
+                if (fo.second.st.ok()) resolved.insert(fo.first);
+            }
+            continue;
+        }
         if (f.whole) {
             for (auto &pw : *f.pieces) {
                 if (!box->got.ok()) failAll(*f.key, pw.second, box->got.status);
@@ -454,6 +531,14 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
     }
     for (auto &f : flying) pool_->discard(f.first);
+    // Pieces no discovered pack held: their files fail (a stop before the packs were read is a pause).
+    for (auto &kv : unresolved) {
+        if (resolved.count(kv.first)) continue;
+        Status st = stopped ? Status::error(Status::Paused, "paused")
+                            : !discoverError.ok() ? discoverError
+                                                  : Status::error(Status::NotFound, "piece " + toHex(kv.first) + " is not in the index");
+        for (const Dest &d : kv.second.want.dests) fail(d.job, st);
+    }
 
     for (size_t j = 0; j < jobs.size(); ++j) {
         if (files[j].is_open()) {

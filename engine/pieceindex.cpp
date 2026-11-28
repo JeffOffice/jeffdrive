@@ -129,9 +129,18 @@ Status PieceIndex::addPack(ObjectStore &store, const std::string &key, const Dri
         return Status::good();
     }
     if (!entries.ok()) return entries.status;
-    if (entries.value.empty()) { unreadable_.insert(key); changed_ = true; }
-    for (const PackEntry &e : entries.value) add(e.fp, key, e.offset, e.length);
+    addPackEntries(key, entries.value);
     return Status::good();
+}
+
+void PieceIndex::addPackEntries(const std::string &key, const std::vector<PackEntry> &entries) {
+    if (entries.empty()) markUnreadable(key);
+    for (const PackEntry &e : entries) add(e.fp, key, e.offset, e.length);
+}
+
+void PieceIndex::markUnreadable(const std::string &key) {
+    unreadable_.insert(key);
+    changed_ = true;
 }
 
 namespace {

@@ -347,7 +347,10 @@ private:
     Status readPendingPack(const std::string &key);
     // Reads packs until every piece of the recipe is known, or nothing is left to read: first the packs the
     // version's own batch announced, then the others newest first.
-    Status findPieces(const FileEntry &fe);
+    // `deferred` (when given): the announced packs of the version's batch are not read; they are put in it
+    // instead, for restoreMany() to fetch whole and take the index from the same bytes, and the other packs
+    // are not read either (what the batch's packs lack is looked for if the restore does not find it).
+    Status findPieces(const FileEntry &fe, std::set<std::string> *deferred = nullptr);
     // ---- drive checkpoints
     // At a start with no journals of its own: the newest checkpoint that opens and agrees with the bucket's
     // journals is folded in (one list, one get, and one get for each computer it names to check it).

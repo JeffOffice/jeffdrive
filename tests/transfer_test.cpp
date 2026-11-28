@@ -376,6 +376,114 @@ TEST(a_paused_pull_installs_what_it_finished_and_resumes) {
     CHECK(sameTree(root / "a", root / "b"));
 }
 
+// ---- how many requests a pull makes
+
+namespace {
+size_t packObjects(MemStore &mem) {
+    size_t n = 0;
+    for (const auto &kv : mem.objects) n += kv.first.compare(0, 6, "packs/") == 0;
+    return n;
+}
+uint64_t packBytes(MemStore &mem) {
+    uint64_t n = 0;
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) n += kv.second.size();
+    return n;
+}
+// Requests made for packs, as the keys asked count them.
+int packRequests(jdtest::CountingStore &c) {
+    int n = 0;
+    for (const auto &kv : c.asked) n += kv.first.compare(0, 6, "packs/") == 0 ? kv.second : 0;
+    return n;
+}
+// One pack of `count` files of 100 KB, published by one device and pulled by another.
+struct BigPackRig {
+    fs::path root;
+    MemStore mem;
+    Device::Options opts = smallPacks(2);
+    explicit BigPackRig(const std::string &name, int count = 40) : root(freshDir(name)) {
+        opts.packTarget = kPackTarget;
+        opts.saveEvery = 1000;
+        makeFiles(root / "a", count, 100000);
+        Device a(mem, root / "a", root / "sa", opts);
+        CHECK(a.publish().ok());
+        CHECK_EQ(packObjects(mem), size_t(1));
+        fs::create_directories(root / "b");
+    }
+    // Another publish: `n` new files with the bytes of files 0 to n-1 (no new piece, so no new pack).
+    void copies(int n) {
+        for (int i = 0; i < n; ++i)
+            writeFile(root / "a" / "extra" / ("c" + std::to_string(i)), randomBytes(1000 + uint64_t(i), 100000));
+        Device a(mem, root / "a", root / "sa", opts);
+        CHECK(a.publish().ok());
+        CHECK_EQ(packObjects(mem), size_t(1));
+    }
+};
+}  // namespace
+
+TEST(a_full_pull_of_many_small_files_asks_for_each_pack_once_and_reads_no_pack_index) {
+    const fs::path root = freshDir("req_many");
+    MemStore mem;
+    makeFiles(root / "a", 60, 30000);
+    Device::Options o = smallPacks(4);
+    o.saveEvery = 1000;  // one group: a pack is not asked for again by the next group
+    Device a(mem, root / "a", root / "sa", o);
+    CHECK(a.publish().ok());
+    const size_t packs = packObjects(mem);
+    CHECK(packs >= 15);
+    jdtest::CountingStore cs(mem);
+    fs::create_directories(root / "b");
+    Device b(cs, root / "b", root / "sb", o);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(60));
+    CHECK(sameTree(root / "a", root / "b"));
+    CHECK_EQ(cs.tails.load(), 0);
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) CHECK_EQ(cs.asked[kv.first], 1);
+    CHECK_EQ(packRequests(cs), int(packs));
+    CHECK_EQ(r.value.storeRequests, uint64_t(packs) + 4);  // and the journal: its folders, the batch, and misses
+    CHECK(cs.bytesGot < packBytes(mem) + 100000);          // each pack once, nothing twice
+}
+
+TEST(one_small_file_out_of_a_big_pack_is_a_range_not_the_whole_pack) {
+    BigPackRig rig("req_one");
+    {
+        Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts);
+        CHECK(b.pull().ok());
+    }
+    rig.copies(1);
+    fs::remove(rig.root / "sb" / "cache" / "packs");  // this device no longer knows the pack's index
+    jdtest::CountingStore cs(rig.mem);
+    Device b(cs, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(1));
+    CHECK_EQ(cs.tails.load(), 1);                   // the pack's trailer, then its index, then the piece
+    CHECK_EQ(packRequests(cs), 3);
+    CHECK(cs.bytesGot < packBytes(rig.mem) / 4);  // never the whole pack
+    CHECK(sameTree(rig.root / "a", rig.root / "b"));
+}
+
+TEST(a_pack_whose_index_is_known_is_not_asked_for_its_index_again) {
+    BigPackRig rig("req_known");
+    jdtest::CountingStore cs(rig.mem);
+    Device b(cs, rig.root / "b", rig.root / "sb", rig.opts);
+    CHECK(b.pull().ok());
+    CHECK_EQ(packRequests(cs), 1);  // first pull: the whole pack, index and pieces from the same bytes
+    CHECK_EQ(cs.tails.load(), 0);
+    rig.copies(1);
+    const uint64_t before = cs.bytesGot;
+    cs.asked.clear();
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(1));
+    CHECK_EQ(cs.tails.load(), 0);   // the index is known from the first pull
+    CHECK_EQ(packRequests(cs), 1);  // one range for the piece, nothing else of the pack
+    CHECK(cs.bytesGot - before < packBytes(rig.mem) / 4);
+    CHECK(sameTree(rig.root / "a", rig.root / "b"));
+}
+
 // ---- the stores the workers share
 
 TEST(a_folder_store_takes_requests_from_four_threads_at_once) {

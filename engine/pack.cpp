@@ -175,6 +175,20 @@ Result<std::vector<PackEntry>> readPackIndex(ObjectStore &store, const std::stri
     return r;
 }
 
+Result<std::vector<PackEntry>> parseWholePackIndex(const Bytes &whole, const DriveCrypto *crypto) {
+    Result<std::vector<PackEntry>> r;
+    if (whole.size() < kPackTrailerSize) { r.status = corrupt("too short"); return r; }
+    const Bytes trailerBytes(whole.end() - std::ptrdiff_t(kPackTrailerSize), whole.end());
+    PackTrailer tr;
+    r.status = parseTrailer(trailerBytes, whole.size(), tr, crypto);
+    if (!r.ok()) return r;
+    // parseTrailer has checked that the index lies inside the object, before the trailer.
+    const Bytes idx(whole.begin() + std::ptrdiff_t(tr.indexOffset), whole.begin() + std::ptrdiff_t(tr.indexOffset + tr.indexBytes));
+    r.status = parseIndex(idx, tr, r.value, crypto);
+    if (!r.ok()) r.value.clear();
+    return r;
+}
+
 bool isUnknownKey(const Status &st) { return st.code == Status::Corrupt && st.message == kUnknownKeyText; }
 
 Status openPiece(const DriveCrypto *crypto, const uint8_t *data, size_t stored, const Fingerprint &fp, Bytes &scratch,
