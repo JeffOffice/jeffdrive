@@ -308,12 +308,17 @@ Status Device::open() {
     damaged_.clear();
     JournalReader reader(*store_);
     uint64_t nextSequence = 0;  // 0: right after the snapshot
+    std::set<std::string> keeps;  // copies kept by batches folded here: the disk may not hold them
     for (;;) {
         std::string damagedKey;
         auto got = reader.readAfter(id_, snap_.lastSequence, 256, &damagedKey);
         for (const Batch &b : got.value) {
             fold(snap_, b);
             dirty_ = true;
+            for (const Change &c : b.changes)
+                if (c.kind == Change::Put && !c.base.none() && c.base.device != id_ &&
+                    c.path.find(" (changed on ") != std::string::npos)
+                    keeps.insert(c.path);
         }
         if (!got.ok()) {
             if (damagedKey.empty()) return got.status;
@@ -327,6 +332,16 @@ Status Device::open() {
         if (got.value.empty()) break;
     }
     if (nextSequence == 0) nextSequence = snap_.lastSequence + 1;
+    // A keep of a copy this device had not fetched is journaled before the snapshot
+    // is saved, and the normal path drops it from the snapshot again. After a stop
+    // between the two, the snapshot would claim a copy that is not on the disk, pull
+    // would skip it, and the next publish would journal its delete. Drop such entries.
+    for (const std::string &path : keeps) {
+        auto it = snap_.files.find(path);
+        if (it != snap_.files.end() && it->second.version.device == id_ &&
+            fileFacts(folder_ / fs::u8path(path)).kind == FileFacts::Missing)
+            snap_.files.erase(it);
+    }
     writer_.reset(new JournalWriter(*store_, id_, name_, nextSequence, snap_.lamport));
     // Temporary files of a pull that was stopped.
     {

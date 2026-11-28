@@ -629,6 +629,38 @@ TEST(sync_editing_the_main_file_while_a_copy_exists_keeps_the_newest_there) {
     }
 }
 
+TEST(sync_a_stop_after_journaling_a_keep_of_a_copy_not_fetched_loses_nothing) {
+    World w("sync_keep_stop");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    a.sync();
+    b.sync();
+    const Bytes a1 = randomBytes(10, 1200), b1 = randomBytes(11, 1300), a2 = randomBytes(12, 1400);
+    writeFile(a.root / "f.txt", a1);
+    writeFile(b.root / "f.txt", b1);
+    a.sync();
+    b.sync();  // B's version is the copy; A has not fetched it
+    writeFile(a.root / "f.txt", a2);
+    // A journals the edit and the keep of B's copy, and is killed before it saves its snapshot.
+    a.dev->hooks.stopAfterBatch = [](size_t) { return true; };
+    auto killed = a.dev->publish();
+    CHECK(!killed.ok());
+    a.restart();
+    auto p = a.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));  // the copy is not on A's disk, and that is not a delete
+    a.sync();
+    b.sync();
+    a.sync();
+    CHECK(same(a.image(), b.image(), false, "keep stop"));
+    auto copies = copiesIn(a.root);
+    CHECK_EQ(copies.size(), size_t(1));
+    if (copies.size() == 1) CHECK(readFile(a.root / copies[0]) == b1 && readFile(b.root / copies[0]) == b1);
+    CHECK(readFile(a.root / "f.txt") == a2 && readFile(b.root / "f.txt") == a2);
+    State st = stateOf(w.mem);
+    CHECK_EQ(st.files.size(), size_t(2));
+}
+
 TEST(sync_deleting_the_main_file_while_a_copy_exists_keeps_the_copy) {
     for (int unheld = 0; unheld < 2; ++unheld) {
         World w(unheld ? "sync_keep_del_unheld" : "sync_keep_del");
