@@ -49,7 +49,10 @@ struct Change {
 constexpr uint32_t kJournalVersion = 1;
 constexpr size_t kMaxPathBytes = 4096;
 constexpr size_t kMaxNameBytes = 256;
-constexpr size_t kMaxChangesPerBatch = 1000000;
+// What a reader accepts, and what a writer writes: callers split a longer
+// list of changes across batches, so no batch is ever near the limit.
+constexpr size_t kMaxChangesPerBatch = 100000;
+constexpr size_t kChangesPerWrittenBatch = 10000;
 
 struct Batch {
     uint32_t version = kJournalVersion;

@@ -109,7 +109,7 @@ All integers are little-endian and unsigned unless said to be signed. A string i
 | clock | 8 | at least 1 |
 | wall-clock time | 8 | signed, milliseconds since 1970-01-01 UTC |
 | device display name | string | 1 to 256 bytes, UTF-8, no control characters |
-| change count | 4 | at most 1,000,000 |
+| change count | 4 | at most 100,000 (a writer writes at most 10,000 and splits longer lists across batches) |
 | the changes | | one after another |
 
 A change starts with a 1-byte kind and the path as a string, then:

@@ -351,3 +351,24 @@ TEST(journal_random_corruption_is_survived) {
     CHECK(decodeBatch(big, key).status.code == Status::Corrupt);
     CHECK(gBiggestAlloc <= big.size() * 4 + 1024);
 }
+
+TEST(journal_batch_size_limits) {
+    Batch b;
+    b.device = dev(1);
+    b.deviceName = "A";
+    b.sequence = 1;
+    b.lamport = 1;
+    for (size_t i = 0; i < kMaxChangesPerBatch; ++i) {
+        Change c;
+        c.kind = Change::Folder;
+        c.path = "d" + std::to_string(i);
+        b.changes.push_back(c);
+    }
+    CHECK_EQ(kMaxChangesPerBatch, size_t(100000));
+    CHECK(kChangesPerWrittenBatch < kMaxChangesPerBatch);
+    Result<Bytes> r = encodeBatch(b);
+    CHECK(r.ok());
+    if (r.ok()) CHECK_EQ(decodeBatch(r.value, journalKey(b.device, 1)).value.changes.size(), kMaxChangesPerBatch);
+    b.changes.push_back(b.changes.back());
+    CHECK(!encodeBatch(b).ok());
+}
