@@ -382,6 +382,7 @@ struct Sim {
     size_t maxCopies = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
     uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
+    std::vector<std::string> tempForged;  // forged just before a join, taken away after it
     std::set<std::string> forgedCkpt;  // checkpoints the sim made that no computer may start from
     uint64_t nCkptRot = 0, nJoinFromCkpt = 0, nJoinCkptRejected = 0, nRejoin = 0, nCkptSeen = 0;
     bool ckptRotEver = false;
@@ -1084,21 +1085,25 @@ struct Sim {
     // the wrong kind for the drive, one with huge counts, and one that is ahead of a journal (it holds a batch
     // that the journal does not have). Every computer that joins must skip it and read the journals, and end
     // exactly where one that never saw a checkpoint ends (checkJoin). Nothing here is ever put back.
-    void checkpointRotStep() {
+    // `atJoin`: made just before a computer joins, to be the newest name in the bucket (the first one tried) and
+    // taken away again after it: a forged copy of the newest real checkpoint under another writer, one that is
+    // ahead of a journal by up to 30 batches, one of the wrong kind, or one with huge counts.
+    void checkpointRotStep(bool atJoin = false) {
         std::vector<std::string> keys;
         for (const auto &kv : mem.objects)
-            if (kv.first.compare(0, 11, "checkpoint/") == 0) keys.push_back(kv.first);
+            if (kv.first.compare(0, 11, "checkpoint/") == 0 && !(atJoin && forgedCkpt.count(kv.first))) keys.push_back(kv.first);
         if (keys.empty()) return;
-        const std::string key = pick(keys);
+        const std::string key = atJoin ? keys.back() : pick(keys);
         uint64_t total = 0;
         DeviceId writer{};
         if (!parseCheckpointKey(key, total, writer)) return;
         DeviceId fake{};
-        for (auto &b : fake) b = uint8_t(g() >> 20);
-        const bool sameTotal = chance(40);  // another writer's name, or a total that does not add up
+        for (auto &b : fake) b = atJoin ? uint8_t(0xFF) : uint8_t(g() >> 20);
+        const bool sameTotal = atJoin || chance(40);  // another writer's name, or a total that does not add up
         const std::string fakeKey = checkpointKey(sameTotal ? total : total + 1 + rnd(3), fake);
         Bytes &o = mem.objects[key];
-        const unsigned how = unsigned(rnd(7));
+        const unsigned how = atJoin ? unsigned(3 + rnd(4)) : unsigned(rnd(7));
+        auto made = [&](const std::string &k) { forgedCkpt.insert(k); if (atJoin) tempForged.push_back(k); };
         ckptRotEver = true;
         ++nCkptRot;
         if (how == 0) {
@@ -1116,6 +1121,7 @@ struct Sim {
             const Bytes copy = o;
             mem.objects[fakeKey] = copy;
             if (plantKeys.count(key)) plantKeys.insert(fakeKey);  // a copy of the sim's own unsealed checkpoint
+            if (atJoin) tempForged.push_back(fakeKey);
             if (forgedCkpt.count(key) || encrypted || !sameTotal) forgedCkpt.insert(fakeKey);  // a plain drive's copy of a good one under another writer is the same bytes
             log(~0u, "the checkpoint " + key.substr(11, 12) + " is copied to the name " + fakeKey.substr(11, 12));
         } else if (how == 4 || how == 5 || how == 6) {
@@ -1131,23 +1137,25 @@ struct Sim {
             }
             if (how == 4) {  // ahead of a journal: one more batch than the computer has written, with a folder nobody made
                 CheckpointSource &victim = src[size_t(rnd(src.size()))];
-                Batch extra = *victim.batches.back();
-                extra.sequence += 1;
-                extra.lamport += 1;
-                extra.changes.clear();
-                Change c;
-                c.kind = Change::Folder;
-                c.path = "zz forged folder " + std::to_string(rnd(1000));
-                extra.changes.push_back(c);
-                extra.packs.clear();
-                victim.batches.push_back(std::make_shared<const Batch>(std::move(extra)));
+                for (uint64_t k = atJoin ? 1 + rnd(30) : 1; k > 0; --k) {
+                    Batch extra = *victim.batches.back();
+                    extra.sequence += 1;
+                    extra.lamport += 1;
+                    extra.changes.clear();
+                    Change c;
+                    c.kind = Change::Folder;
+                    c.path = "zz forged folder " + std::to_string(rnd(1000));
+                    extra.changes.push_back(c);
+                    extra.packs.clear();
+                    victim.batches.push_back(std::make_shared<const Batch>(std::move(extra)));
+                }
                 uint64_t t = 0;
                 for (const auto &cs : src) t += cs.batches.size();
                 const std::string k2 = checkpointKey(t, fake);
                 auto obj = encodeCheckpoint(src, k2, cr());
                 if (!obj.ok()) return;
                 mem.objects[k2] = obj.value;
-                forgedCkpt.insert(k2);
+                made(k2);
                 log(~0u, "a checkpoint with a batch the journal of " + toHex(victim.device).substr(0, 8) + " does not have is forged");
             } else if (how == 5) {  // the wrong kind for the drive
                 auto other = OwnedCrypto::make(DriveKey::generate());
@@ -1155,7 +1163,7 @@ struct Sim {
                 auto obj = encodeCheckpoint(src, k2, encrypted ? nullptr : other->crypto());
                 if (!obj.ok()) return;
                 mem.objects[k2] = obj.value;
-                forgedCkpt.insert(k2);
+                made(k2);
                 if (encrypted) plantKeys.insert(k2);  // unsealed, with names in it: the secrecy check leaves the sim's own plants alone
                 log(~0u, std::string("a checkpoint of the wrong kind (") + (encrypted ? "plain" : "sealed") + ") is forged");
             } else {  // counts in the millions
@@ -1164,7 +1172,7 @@ struct Sim {
                 for (int i = 0; i < 4; ++i) b.push_back(uint8_t(n >> (8 * i)));
                 const std::string k2 = checkpointKey(total + 1, fake);
                 mem.objects[k2] = encrypted ? seal(*crypto->crypto()->key, Purpose::Journals, b, checkpointAssociated(k2)) : b;
-                forgedCkpt.insert(k2);
+                made(k2);
                 log(~0u, "a checkpoint with a billion computers is forged");
             }
         }
@@ -1854,6 +1862,7 @@ struct Sim {
         o.checkpointEveryBatches = ~0ull;  // a joiner never writes one
         for (const auto &kv : mem.objects)
             if (kv.first.compare(0, 11, "checkpoint/") == 0) ++nCkptSeen;
+        if (faultOn("checkpoint-rot") && chance(75)) checkpointRotStep(true);
         {
             Device nd(store, base / "folder", base / "state", o);
             nd.hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };
@@ -1910,6 +1919,11 @@ struct Sim {
         for (const auto &kv : mine)
             if (!theirs.count(kv.first)) fail("join", kv.first, "only on the new computer");
         fs::remove_all(base, ec);
+        for (const std::string &k : tempForged) {
+            mem.objects.erase(k);
+            forgedCkpt.erase(k);
+        }
+        tempForged.clear();
     }
     std::vector<DeviceId> realDeviceIds() {
         std::vector<DeviceId> ids;
