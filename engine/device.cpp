@@ -336,6 +336,7 @@ Status Device::open() {
     if (fi == f.end()) return Status::error(Status::BadArgument, "the state folder is inside the synced folder");
     if (Status st = loadIdentity(); !st.ok()) return st;
     if (!pieceIndexLoaded_) {
+        loadBadList();
         // Pieces a stopped program stored are found again, not uploaded twice.
         if (Status st = index_.rebuild(*store_); !st.ok()) return st;
         pieceIndexLoaded_ = true;
@@ -451,6 +452,7 @@ Result<PublishSummary> Device::publish() {
     // After any failure the next call starts again from the disk and the
     // journal: a request that failed may still have done its work.
     if (!st.ok()) opened_ = false;
+    saveBadList();
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
@@ -469,6 +471,101 @@ Result<SyncSummary> Device::sync() {
     return r;
 }
 
+Result<VerifySummary> Device::verify() {
+    Result<VerifySummary> r;
+    const uint64_t req0 = store_->requests;
+    Status st = opened_ ? Status::good() : open();
+    if (st.ok()) st = verifyInner(r.value);
+    if (!st.ok()) opened_ = false;
+    saveBadList();
+    r.value.storeRequests = store_->requests - req0;
+    r.status = st;
+    return r;
+}
+
+Status Device::verifyInner(VerifySummary &sum) {
+    // Look at the bucket as it is now, not as it was at open().
+    if (Status st = index_.rebuild(*store_); !st.ok()) return st;
+    // The pieces this device's files need, grouped by the pack that should hold them.
+    struct Want {
+        Fingerprint fp;
+        uint64_t offset;
+        uint32_t length;
+    };
+    std::map<std::string, std::vector<Want>> byPack;
+    std::unordered_set<Fingerprint, FingerprintHash> seen;
+    for (const auto &kv : snap_.files)
+        for (const RecipePiece &p : kv.second.recipe.pieces) {
+            if (!seen.insert(p.fp).second) continue;
+            for (const PieceLocation &l : index_.locations(p.fp))
+                if (!index_.isBad(p.fp, l.packKey)) byPack[l.packKey].push_back({p.fp, l.offset, l.length});
+        }
+    for (const auto &pk : byPack) {  // one whole pack in memory at a time
+        auto got = store_->get(pk.first);
+        ++sum.packsRead;
+        if (!got.ok() && got.status.code != Status::NotFound) return got.status;
+        for (const Want &w : pk.second) {
+            ++sum.piecesChecked;
+            const bool good = got.ok() && w.offset <= got.value.size() && w.length <= got.value.size() - w.offset &&
+                              fingerprint(got.value.data() + w.offset, w.length) == w.fp;
+            if (!good && index_.markBad(w.fp, pk.first)) ++sum.piecesBad;
+        }
+    }
+    // A file with a piece that has no good copy left is read again and stored again.
+    FileStore fstore(*store_, index_, options_.packTarget);
+    for (const auto &kv : snap_.files) {
+        bool missing = false;
+        for (const RecipePiece &p : kv.second.recipe.pieces) missing = missing || !index_.contains(p.fp);
+        if (!missing) continue;
+        const fs::path file = folder_ / fs::u8path(kv.first);
+        const FileFacts facts = fileFacts(file);
+        if (!unchangedOnDisk(file, facts, kv.second)) { ++sum.unrepaired; continue; }  // edited since: publish's business
+        Result<Recipe> stored = fstore.storeFile(file);
+        if (!stored.ok()) {
+            if (stored.status.code == Status::IoError && !fs::is_regular_file(file)) { ++sum.unrepaired; continue; }
+            return stored.status;
+        }
+        if (!sameRecipe(stored.value, kv.second.recipe)) { ++sum.unrepaired; continue; }  // changed while it was read
+        ++sum.filesRestored;
+    }
+    return fstore.flush();
+}
+
+// The bad list lives in the state folder: what is wrong is in the bucket, so a
+// restart must not forget it.
+void Device::loadBadList() {
+    std::set<std::pair<std::string, Fingerprint>> bad;
+    Bytes raw;
+    if (readWhole(state_ / "badpieces", raw)) {
+        std::string text(raw.begin(), raw.end());
+        size_t at = 0;
+        while (at < text.size()) {
+            size_t end = text.find('\n', at);
+            if (end == std::string::npos) end = text.size();
+            const std::string line = text.substr(at, end - at);
+            at = end + 1;
+            const size_t sp = line.find(' ');
+            if (sp == std::string::npos || line.size() != sp + 1 + 64) continue;
+            Fingerprint fp;
+            bool ok = true;
+            for (size_t i = 0; i < 32 && ok; ++i) {
+                auto nib = [&](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : (ok = false, 0); };
+                fp[i] = uint8_t(nib(line[sp + 1 + 2 * i]) * 16 + nib(line[sp + 2 + 2 * i]));
+            }
+            if (ok) bad.insert({line.substr(0, sp), fp});
+        }
+    }
+    index_.setBadList(std::move(bad));
+    index_.badSaved();
+}
+
+void Device::saveBadList() {
+    if (!index_.badChanged()) return;
+    std::string text;
+    for (const auto &b : index_.badList()) text += b.first + " " + toHex(b.second) + "\n";
+    if (writeAtomic(state_ / "badpieces", Bytes(text.begin(), text.end())).ok()) index_.badSaved();
+}
+
 Result<PullSummary> Device::pull() {
     Result<PullSummary> r;
     const uint64_t req0 = store_->requests, got0 = store_->bytesGot;
@@ -477,6 +574,7 @@ Result<PullSummary> Device::pull() {
     if (st.ok() && !justOpened) st = refresh();
     if (st.ok()) st = pullInner(r.value);
     if (!st.ok()) opened_ = false;
+    saveBadList();
     r.value.storeRequests = store_->requests - req0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;

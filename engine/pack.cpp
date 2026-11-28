@@ -162,7 +162,7 @@ Status PackWriter::seal() {
         data_.resize(dataSize);  // keep the pieces; a later flush retries
         return st;
     }
-    for (const PackEntry &e : entries_) index_.add(e.fp, key, e.offset, e.length);
+    for (const PackEntry &e : entries_) index_.add(e.fp, key, e.offset, e.length, true);
     ++packsPut_;
     data_.clear();
     entries_.clear();

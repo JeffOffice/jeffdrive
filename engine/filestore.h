@@ -63,6 +63,8 @@ public:
     std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs);
 
 private:
+    std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, std::vector<bool> &retry);
+    Result<Bytes> readAnyLocation(const RecipePiece &p);
     void onPiece(const uint8_t *data, size_t size);
     ObjectStore &store_;
     PieceIndex &index_;

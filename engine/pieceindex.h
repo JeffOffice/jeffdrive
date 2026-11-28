@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,17 +30,40 @@ struct PieceLocation {
 
 class PieceIndex {
 public:
-    bool contains(const Fingerprint &f) const { return pieces_.count(f) != 0; }
+    // True if some location of the piece is not on the bad list.
+    bool contains(const Fingerprint &f) const;
+    // The first location that is not on the bad list.
     bool find(const Fingerprint &f, PieceLocation &out) const;
-    // The first location recorded for a fingerprint wins: two packs holding
-    // the same piece (two computers raced) are both correct.
-    void add(const Fingerprint &f, const std::string &packKey, uint64_t offset, uint32_t length);
+    // Every location of a piece, good ones first. One piece may be in several
+    // packs (two computers raced, or a pack was written again after the first
+    // one rotted), and a reader may use any location whose bytes verify.
+    std::vector<PieceLocation> locations(const Fingerprint &f) const;
+    // Records a location. A second location of a piece is kept, not dropped:
+    // the first one may be a lie or may rot. `justWritten`: this very program
+    // has just put the pack with these bytes, so the location is good again
+    // even if it was on the bad list (a pack written again under the same name).
+    void add(const Fingerprint &f, const std::string &packKey, uint64_t offset, uint32_t length, bool justWritten = false);
     size_t size() const { return pieces_.size(); }
     size_t packCount() const { return packKeys_.size(); }
+
+    // The bad list: (pack, piece) pairs whose bytes did not verify when read.
+    // It outlives clear() and rebuild(), because the lie or the rot is in the
+    // bucket, not in this program's memory; the device keeps it in its state
+    // folder. A piece whose every location is bad counts as not stored.
+    // True if the location was not on the list before.
+    bool markBad(const Fingerprint &f, const std::string &packKey);
+    void clearBad(const Fingerprint &f, const std::string &packKey);
+    bool isBad(const Fingerprint &f, const std::string &packKey) const { return bad_.count({packKey, f}) != 0; }
+    const std::set<std::pair<std::string, Fingerprint>> &badList() const { return bad_; }
+    void setBadList(std::set<std::pair<std::string, Fingerprint>> bad) { bad_ = std::move(bad); }
+    bool badChanged() const { return badChanged_; }
+    void badSaved() { badChanged_ = false; }
+
     // About how big a pack object is, from the pieces recorded for it (the end
     // of the furthest piece plus its index and trailer). Only a guess for
     // choosing between one whole-pack request and several ranges; 0 if unknown.
     uint64_t packSizeEstimate(const std::string &packKey) const;
+    // Forgets every location (not the bad list).
     void clear();
 
     // Forgets everything, then lists packs/ and reads each pack's trailer and
@@ -54,7 +78,13 @@ private:
         uint32_t pack;  // position in packKeys_
         uint32_t length;
     };
+    PieceLocation locationOf(const Slot &s) const;
+    // Almost every piece has one location: that one lives in the map itself,
+    // and the rare further ones in `more_`.
     std::unordered_map<Fingerprint, Slot, FingerprintHash> pieces_;
+    std::unordered_map<Fingerprint, std::vector<Slot>, FingerprintHash> more_;
+    std::set<std::pair<std::string, Fingerprint>> bad_;
+    bool badChanged_ = false;
     std::vector<std::string> packKeys_;
     std::unordered_map<std::string, uint32_t> packIds_;
     struct PackFacts {

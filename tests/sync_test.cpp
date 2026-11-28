@@ -1046,3 +1046,107 @@ SLOW_TEST(sync_speed_pull_5000_small_files_from_nothing) {
     std::printf("  speed: a device pulled 5000 small files from nothing in %.2f s (%llu requests; Release build only means anything)\n",
                 secs, (unsigned long long)p.storeRequests);
 }
+
+// ---- a pack that lies or rots: the file's bytes must get back into the bucket
+
+namespace {
+size_t packCount(MemStore &mem) {
+    size_t n = 0;
+    for (const auto &kv : mem.objects) n += kv.first.compare(0, 6, "packs/") == 0;
+    return n;
+}
+}  // namespace
+
+// A pack whose index claims a fingerprint over garbage must not make publish skip the upload for good.
+TEST(sync_a_pack_that_lies_about_a_piece_is_repaired_by_verify) {
+    World w("sync_lying_pack");
+    const std::string content = "the user's precious file contents";
+    const Fingerprint fp = fingerprint(reinterpret_cast<const uint8_t *>(content.data()), content.size());
+    Bytes pack(content.size(), 'X');  // garbage where the piece should be
+    PackEntry e;
+    e.fp = fp;
+    e.offset = 0;
+    e.length = uint32_t(content.size());
+    sealPack(pack, {e});
+    w.mem.put(std::string(kPackPrefix) + std::string(64, '0'), pack);  // the name is not checked
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "doc.txt", Bytes(content.begin(), content.end()));
+    CHECK(a.dev->publish().ok());
+    const size_t journals = journalObjects(w.mem);
+    auto g = b.dev->pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.failed, uint64_t(1));
+    CHECK(!fs::exists(b.root / "doc.txt"));
+    CHECK_EQ(journalObjects(w.mem), journals);  // a failed pull journals nothing
+    // The computer that has the file finds out when it checks, and uploads the piece again.
+    auto v = a.dev->verify();
+    CHECK(v.ok());
+    CHECK_EQ(v.value.piecesBad, uint64_t(1));
+    CHECK_EQ(v.value.filesRestored, uint64_t(1));
+    CHECK_EQ(journalObjects(w.mem), journals);  // the recipe is the same: nothing to journal
+    b.restart();  // the bad list is kept on disk
+    auto g2 = b.dev->pull();
+    CHECK(g2.ok());
+    CHECK_EQ(g2.value.failed, uint64_t(0));
+    CHECK(fs::exists(b.root / "doc.txt"));
+    CHECK(readFile(b.root / "doc.txt") == Bytes(content.begin(), content.end()));
+}
+
+// Plain decay: a byte of a stored pack changes after the file was published.
+TEST(sync_a_rotted_pack_is_repaired_from_a_computer_that_has_the_file) {
+    World w("sync_rotted_pack");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes data = randomBytes(77, 300000);
+    writeFile(a.root / "big.bin", data);
+    writeFile(a.root / "small.txt", Bytes{'h', 'i'});
+    CHECK(a.dev->publish().ok());
+    const size_t journals = journalObjects(w.mem);
+    CHECK_EQ(packCount(w.mem), size_t(1));
+    for (auto &kv : w.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) kv.second[100] ^= 0x55;  // inside the first piece
+    auto g = b.dev->pull();
+    CHECK(g.ok());
+    CHECK(g.value.failed >= 1);
+    CHECK(!g.value.failures.empty());
+    CHECK(fs::exists(b.state / "badpieces"));
+    // Asking again without a repair fails the same way, and costs the bucket nothing new.
+    CHECK(b.dev->pull().value.failed >= 1);
+    CHECK_EQ(journalObjects(w.mem), journals);
+    auto s = a.dev->sync();  // sync does not check pieces by itself
+    CHECK(s.ok());
+    CHECK_EQ(packCount(w.mem), size_t(1));
+    auto v = a.dev->verify();
+    CHECK(v.ok());
+    CHECK(v.value.piecesBad >= 1);
+    CHECK_EQ(v.value.filesRestored, uint64_t(1));
+    CHECK_EQ(packCount(w.mem), size_t(2));  // the piece went up again, in a new pack
+    CHECK_EQ(journalObjects(w.mem), journals);
+    // Checking again finds a healthy drive and uploads nothing.
+    auto v2 = a.dev->verify();
+    CHECK(v2.ok());
+    CHECK_EQ(v2.value.filesRestored, uint64_t(0));
+    CHECK_EQ(packCount(w.mem), size_t(2));
+    auto g2 = b.dev->pull();
+    CHECK(g2.ok());
+    CHECK_EQ(g2.value.failed, uint64_t(0));
+    CHECK(readFile(b.root / "big.bin") == data);
+    CHECK(readFile(b.root / "small.txt") == (Bytes{'h', 'i'}));
+}
+
+// A file that changed on the disk since is left to publish; verify never journals or guesses.
+TEST(sync_verify_leaves_a_changed_file_to_publish) {
+    World w("sync_verify_changed");
+    Node a(w.base, "A", w.mem);
+    writeFile(a.root / "f.bin", randomBytes(5, 50000));
+    CHECK(a.dev->publish().ok());
+    for (auto &kv : w.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) kv.second[10] ^= 1;
+    writeFile(a.root / "f.bin", randomBytes(6, 50000));  // edited, not published yet
+    const size_t journals = journalObjects(w.mem);
+    auto v = a.dev->verify();
+    CHECK(v.ok());
+    CHECK_EQ(v.value.filesRestored, uint64_t(0));
+    CHECK_EQ(v.value.unrepaired, uint64_t(1));
+    CHECK_EQ(journalObjects(w.mem), journals);
+    CHECK(readFile(a.root / "f.bin") == randomBytes(6, 50000));
+}

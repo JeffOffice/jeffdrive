@@ -79,7 +79,9 @@ A pack is one object that holds many pieces, so that a hundred thousand small fi
 - For every entry, the length is from 1 to 4,194,304, and the piece lies inside the data area: the offset is not past the index offset, and the length is not more than the distance from the offset to the index offset. (Compute it that way, not as offset plus length, which can wrap around in 64 bits.)
 - A piece read from the pack is used only if the SHA-256 of its bytes equals its fingerprint.
 
-A reader that finds any of these wrong treats the pack as damaged and does not use it. It may still use the other packs. A later version of this format may add per-piece data to each entry (a larger entry size) and will change the version number to say so.
+A reader that finds any of these wrong treats the pack as damaged and does not use it. It may still use the other packs.
+
+**One piece in several packs.** The same fingerprint may appear in more than one pack: two computers may have stored the same piece at once, and a writer stores a piece again when every pack that claims it has failed the check above. A reader may use any location whose bytes match the fingerprint, and should keep every location it learns of rather than only the first, because an index entry is only a claim and the bytes under it may be wrong or may have decayed. A reader that finds a location whose bytes do not match notes it as bad, and does not rely on it for that piece again; a writer treats a piece whose every location is bad as not stored. A later version of this format may add per-piece data to each entry (a larger entry size) and will change the version number to say so.
 
 
 ## Journals

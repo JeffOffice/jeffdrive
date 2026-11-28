@@ -91,6 +91,39 @@ Result<Recipe> FileStore::storeFile(const fs::path &path) {
     return r;
 }
 
+// Tries each location of a piece, good ones first. A location whose bytes do
+// not verify (or whose pack is gone) goes on the bad list, and the next is
+// tried; one that was on the list and verifies now comes off it. A failing
+// store is not the pack's fault and marks nothing.
+Result<Bytes> FileStore::readAnyLocation(const RecipePiece &p) {
+    Result<Bytes> r;
+    const std::vector<PieceLocation> locs = index_.locations(p.fp);
+    if (locs.empty()) {
+        r.status = Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index");
+        return r;
+    }
+    r.status = Status::error(Status::Corrupt, "index and recipe disagree on a piece's length");
+    for (const PieceLocation &where : locs) {
+        const bool wasBad = index_.isBad(p.fp, where.packKey);
+        if (where.length != p.length) {
+            index_.markBad(p.fp, where.packKey);
+            continue;
+        }
+        auto got = readPiece(store_, where, p.fp);
+        if (got.ok()) {
+            if (wasBad) index_.clearBad(p.fp, where.packKey);
+            return got;
+        }
+        r.status = got.status;
+        if (got.status.code != Status::Corrupt && got.status.code != Status::NotFound) {
+            r.value.clear();
+            return r;
+        }
+        index_.markBad(p.fp, where.packKey);
+    }
+    return r;
+}
+
 Status FileStore::restoreFile(const Recipe &recipe, const fs::path &outPath) {
     // Check the recipe before touching the disk. Its numbers are summed
     // without overflow, and no buffer is sized from any of them.
@@ -115,16 +148,7 @@ Status FileStore::restoreFile(const Recipe &recipe, const fs::path &outPath) {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return io("cannot create " + tmp.string());
         for (const RecipePiece &p : recipe.pieces) {
-            PieceLocation where;
-            if (!index_.find(p.fp, where)) {
-                result = Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index");
-                break;
-            }
-            if (where.length != p.length) {
-                result = Status::error(Status::Corrupt, "index and recipe disagree on a piece's length");
-                break;
-            }
-            auto bytes = readPiece(store_, where, p.fp);
+            auto bytes = readAnyLocation(p);
             if (!bytes.ok()) {
                 result = bytes.status;
                 break;
@@ -163,7 +187,30 @@ struct Want {
 };
 }  // namespace
 
+// A piece that fails to verify goes on the bad list and the job is run again
+// with the next location, if the piece has one. Each pass adds at least one
+// location to the list, so this ends.
 std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) {
+    std::vector<Status> status(jobs.size());
+    std::vector<size_t> todo(jobs.size());
+    for (size_t i = 0; i < todo.size(); ++i) todo[i] = i;
+    while (!todo.empty()) {
+        std::vector<RestoreJob> sub;
+        for (size_t i : todo) sub.push_back(jobs[i]);
+        std::vector<bool> retry;
+        std::vector<Status> got = restoreManyPass(sub, retry);
+        std::vector<size_t> next;
+        for (size_t k = 0; k < todo.size(); ++k) {
+            status[todo[k]] = got[k];
+            if (!got[k].ok() && retry[k]) next.push_back(todo[k]);
+        }
+        todo = std::move(next);
+    }
+    return status;
+}
+
+std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jobs, std::vector<bool> &retry) {
+    retry.assign(jobs.size(), false);
     std::vector<Status> status(jobs.size());
     std::vector<std::fstream> files(jobs.size());
     // pack -> (offset, length) -> who wants that piece
@@ -187,10 +234,16 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
         for (const RecipePiece &p : recipe.pieces) {
             PieceLocation where;
             if (!index_.find(p.fp, where)) {
-                fail(j, Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index"));
-                break;
+                // Every location is on the bad list: one more look, which clears the mark if the pack has healed.
+                const std::vector<PieceLocation> any = index_.locations(p.fp);
+                if (any.empty()) {
+                    fail(j, Status::error(Status::NotFound, "piece " + toHex(p.fp) + " is not in the index"));
+                    break;
+                }
+                where = any.front();
             }
             if (where.length != p.length) {
+                if (index_.markBad(p.fp, where.packKey) && index_.contains(p.fp)) retry[j] = true;
                 fail(j, Status::error(Status::Corrupt, "index and recipe disagree on a piece's length"));
                 break;
             }
@@ -212,15 +265,19 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
     }
 
     // Writes one piece, already in memory, to everyone who wants it.
-    auto deliver = [&](const std::pair<uint64_t, uint32_t> &loc, const Want &w, const uint8_t *data, size_t have) {
-        if (have < loc.second) {
-            for (const Dest &d : w.dests) fail(d.job, Status::error(Status::Corrupt, "piece is cut short"));
-            return;
+    // This location of the piece is no good: it goes on the bad list, and a job
+    // that has another location for the piece is run again.
+    auto condemn = [&](const std::string &key, const Want &w, Status st) {
+        const bool fresh = index_.markBad(w.fp, key);
+        for (const Dest &d : w.dests) {
+            fail(d.job, st);
+            if (fresh && index_.contains(w.fp)) retry[d.job] = true;
         }
-        if (fingerprint(data, loc.second) != w.fp) {
-            for (const Dest &d : w.dests) fail(d.job, Status::error(Status::Corrupt, "piece does not match its fingerprint"));
-            return;
-        }
+    };
+    auto deliver = [&](const std::string &key, const std::pair<uint64_t, uint32_t> &loc, const Want &w, const uint8_t *data, size_t have) {
+        if (have < loc.second) return condemn(key, w, Status::error(Status::Corrupt, "piece is cut short"));
+        if (fingerprint(data, loc.second) != w.fp) return condemn(key, w, Status::error(Status::Corrupt, "piece does not match its fingerprint"));
+        index_.clearBad(w.fp, key);
         for (const Dest &d : w.dests) {
             if (!status[d.job].ok()) continue;
             std::fstream &f = files[d.job];
@@ -229,7 +286,9 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
             if (!f) fail(d.job, localIo("write failed: " + jobs[d.job].tmp.string()));
         }
     };
-    auto failAll = [&](const Want &w, const Status &st) {
+    // The request itself failed: a missing pack is the pack's fault, anything else is not.
+    auto failAll = [&](const std::string &key, const Want &w, const Status &st) {
+        if (st.code == Status::NotFound) return condemn(key, w, st);
         for (const Dest &d : w.dests) fail(d.job, st);
     };
 
@@ -242,10 +301,10 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
         if (size != 0 && total * kWholePackShare > size) {
             auto got = store_.get(key);
             for (auto &pw : pieces) {
-                if (!got.ok()) { failAll(pw.second, got.status); continue; }
+                if (!got.ok()) { failAll(key, pw.second, got.status); continue; }
                 const uint64_t off = pw.first.first;
-                if (off > got.value.size()) { failAll(pw.second, Status::error(Status::Corrupt, "piece is cut short")); continue; }
-                deliver(pw.first, pw.second, got.value.data() + off, got.value.size() - size_t(off));
+                if (off > got.value.size()) { condemn(key, pw.second, Status::error(Status::Corrupt, "piece is cut short")); continue; }
+                deliver(key, pw.first, pw.second, got.value.data() + off, got.value.size() - size_t(off));
             }
             continue;
         }
@@ -260,11 +319,11 @@ std::vector<Status> FileStore::restoreMany(const std::vector<RestoreJob> &jobs) 
             }
             auto got = store_.getRange(key, start, end - start);
             for (auto at = it;; ++at) {
-                if (!got.ok()) failAll(at->second, got.status);
+                if (!got.ok()) failAll(key, at->second, got.status);
                 else {
                     const uint64_t rel = at->first.first - start;
-                    if (rel > got.value.size()) failAll(at->second, Status::error(Status::Corrupt, "piece is cut short"));
-                    else deliver(at->first, at->second, got.value.data() + rel, got.value.size() - size_t(rel));
+                    if (rel > got.value.size()) condemn(key, at->second, Status::error(Status::Corrupt, "piece is cut short"));
+                    else deliver(key, at->first, at->second, got.value.data() + rel, got.value.size() - size_t(rel));
                 }
                 if (at == last) break;
             }

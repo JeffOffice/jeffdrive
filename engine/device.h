@@ -64,6 +64,16 @@ struct PullSummary {
     std::vector<std::string> damagedJournalKeys;  // as for publish()
 };
 
+// What verify() did.
+struct VerifySummary {
+    uint64_t piecesChecked = 0;   // pieces its files need, each read from the store and compared
+    uint64_t piecesBad = 0;       // locations found damaged or missing, now on the bad list
+    uint64_t filesRestored = 0;   // files cut again and stored again because a piece had no good copy
+    uint64_t unrepaired = 0;      // files with a piece that has no good copy and that this computer cannot supply (edited, or gone)
+    uint64_t packsRead = 0;
+    uint64_t storeRequests = 0;
+};
+
 struct SyncSummary {
     PublishSummary published;
     PullSummary pulled;
@@ -128,6 +138,14 @@ public:
     Result<PullSummary> pull();
     // publish(), then pull().
     Result<SyncSummary> sync();
+    // Reads every piece the files of this device's snapshot need, whole packs
+    // one at a time, and notes each location that fails its fingerprint (or
+    // whose pack is gone) on the bad list. A file with a piece that then has no
+    // good location is cut again from the disk, even if its size and time are
+    // unchanged, and stored again, so the piece is in the bucket once more.
+    // Journals nothing: the recipe is the same. Not part of sync(): it reads a
+    // lot, so it is for a "check the drive" command and the simulation.
+    Result<VerifySummary> verify();
 
     const DeviceId &id() const { return id_; }
     const std::string &name() const { return name_; }
@@ -176,6 +194,9 @@ private:
     // gives the recorded recipe. `rechecked` is counted up if the file was read.
     bool unchangedOnDisk(const std::filesystem::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked = nullptr) const;
     Status publishInner(PublishSummary &sum);
+    Status verifyInner(VerifySummary &sum);
+    void loadBadList();
+    void saveBadList();
     Status pullInner(PullSummary &sum);
     // Reads the batches of every device not read yet into the DriveState.
     // The DriveState lives in memory and is rebuilt from the whole journals
