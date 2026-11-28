@@ -38,6 +38,11 @@ struct Options {
     // Names of checks to leave out (for a seed that waits for a rule decision):
     // settle, same, state, history, pieces, temp, quiet, join, pull-keeps.
     std::set<std::string> skip;
+    // Whether the drive is encrypted. Auto: the seed decides (about half are). Every computer of
+    // a seed shares one key made from the seed. Encrypted seeds also run the faults moved,
+    // plain-plant, and flip, and a check that no object of the bucket holds a file or computer name.
+    enum class Crypt { Auto, Plain, Encrypted };
+    Crypt crypt = Crypt::Auto;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps
     //   listing    a folder's listing breaks off part way
@@ -46,6 +51,13 @@ struct Options {
     //              computer runs verify() first. A rotted piece that no computer still holds
     //              is allowed to stay lost (see checkRot in sim.cpp)
     //   junk       an object in a journal folder that belongs to no computer
+    // Encrypted drives only:
+    //   moved      a sealed batch of a computer is copied into the journal folder of another
+    //              computer; no computer may apply it
+    //   plain-plant an unsealed, well-formed batch that deletes a real current file is put in a
+    //              journal folder; no computer may apply it
+    //   flip       one bit changes in a sealed journal batch (put back at the next check) or in
+    //              a sealed pack's index (handled like rot)
     std::set<std::string> off;
 };
 

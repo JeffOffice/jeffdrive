@@ -2,7 +2,8 @@
 // line; on a failure prints the seed, step, check, path, and the last steps,
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
-//            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk]...
+//            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip]...
+//            [--encrypted | --plain]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,8 @@ int main(int argc, char **argv) {
         else if (const char *v5 = value("--dir")) o.dir = v5;
         else if (const char *v6 = value("--skip")) o.skip.insert(v6);
         else if (const char *v7 = value("--no-fault")) o.off.insert(v7);
+        else if (!std::strcmp(argv[i], "--encrypted")) o.crypt = jdsim::Options::Crypt::Encrypted;
+        else if (!std::strcmp(argv[i], "--plain")) o.crypt = jdsim::Options::Crypt::Plain;
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
         else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
         else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;  // the default; kept for old scripts

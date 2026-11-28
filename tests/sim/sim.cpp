@@ -7,7 +7,10 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <sodium/randombytes.h>
 #include <sstream>
+#include <string_view>
+#include <thread>
 #include "cutter.h"
 #include "device.h"
 #include "drivestate.h"
@@ -24,6 +27,54 @@ using namespace jd;
 namespace fs = std::filesystem;
 
 namespace {
+
+// ---------------------------------------------------------------- repeatable randomness
+
+// The engine's nonces, key numbers, and new computer ids come from libsodium's randombytes.
+// While a run is going they come from a stream made from the seed instead, so the same seed seals
+// the same bytes. Outside a run the system's random source is used again.
+struct DetRandom {
+    bool active = false;
+    uint64_t state = 0;
+    std::random_device rd;
+    uint64_t next() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+};
+DetRandom gDet;
+const char *detName() { return "jeffdrive-sim"; }
+uint32_t detRandom() {
+    uint32_t v;
+    randombytes_buf(&v, sizeof v);
+    return v;
+}
+void detStir() {}
+uint32_t detUniform(const uint32_t upper) {
+    if (upper < 2) return 0;
+    const uint32_t min = uint32_t(-upper) % upper;
+    uint32_t r;
+    do r = detRandom(); while (r < min);
+    return r % upper;
+}
+void detBuf(void *const buf, const size_t size) {
+    uint8_t *out = static_cast<uint8_t *>(buf);
+    for (size_t i = 0; i < size;) {
+        uint64_t v = gDet.active ? gDet.next() : (uint64_t(gDet.rd()) << 32) ^ gDet.rd();
+        for (int k = 0; k < 8 && i < size; ++k, ++i) out[i] = uint8_t(v >> (8 * k));
+    }
+}
+int detClose() { return 0; }
+randombytes_implementation gDetImpl = {detName, detRandom, detStir, detUniform, detBuf, detClose};
+
+// The pretend clock: far in the future, so that no file ever counts as "changed just now"
+// (the engine trusts an unchanged size, time, change time, and identity), and one second a step.
+constexpr int64_t kClockBase = 4102488000000LL;  // 2100-01-01 12:00 UTC
+
+// The crypto of the run going on, for the fingerprints the sim makes itself.
+const DriveCrypto *gCrypto = nullptr;
 
 // ---------------------------------------------------------------- the bucket
 
@@ -133,6 +184,36 @@ private:
     bool carriedOut_ = false;
 };
 
+// What the bucket would hold without the sim's own damage: the sim reads the journals through this,
+// so a flipped batch (until it is put back) still reads as it was written.
+class TruthStore : public ObjectStore {
+public:
+    explicit TruthStore(jdtest::MemStore &m) : m_(m) {}
+    std::map<std::string, Bytes> over;
+    Status put(const std::string &k, const Bytes &d) override { return m_.put(k, d); }
+    Result<Bytes> get(const std::string &k) override { return getRange(k, 0, UINT64_MAX); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        auto it = over.find(k);
+        if (it == over.end()) return m_.getRange(k, o, l);
+        jdtest::MemStore tmp;
+        tmp.objects[k] = it->second;
+        return tmp.getRange(k, o, l);
+    }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override {
+        auto it = over.find(k);
+        if (it == over.end()) return m_.getTail(k, l);
+        jdtest::MemStore tmp;
+        tmp.objects[k] = it->second;
+        return tmp.getTail(k, l);
+    }
+    Result<bool> exists(const std::string &k) override { return m_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &s, size_t n) override { return m_.list(p, s, n); }
+    Status remove(const std::string &k) override { return m_.remove(k); }
+
+private:
+    jdtest::MemStore &m_;
+};
+
 // ---------------------------------------------------------------- helpers
 
 Bytes readFile(const fs::path &p) {
@@ -149,7 +230,7 @@ std::string keyOf(uint64_t size, const std::vector<Fingerprint> &fps) {
 }
 std::string keyOfBytes(const Bytes &b) {
     std::vector<Fingerprint> fps;
-    Cutter c([&](const uint8_t *d, size_t n) { fps.push_back(fingerprint(d, n)); });
+    Cutter c([&](const uint8_t *d, size_t n) { fps.push_back(pieceFingerprint(gCrypto, d, n)); });
     c.feed(b.data(), b.size());
     c.finish();
     return keyOf(b.size(), fps);
@@ -239,6 +320,10 @@ struct Sim {
     Options opt;
     std::mt19937_64 g;
     jdtest::MemStore mem;
+    TruthStore truth;
+    std::shared_ptr<const OwnedCrypto> crypto;  // null on a plain drive
+    bool encrypted = false;
+    const DriveCrypto *cr() const { return crypto ? crypto->crypto() : nullptr; }
     std::vector<std::unique_ptr<Dev>> devs;
     std::vector<std::string> poolDirs, leaves, folderNames;
     std::vector<Bytes> stock;
@@ -254,6 +339,10 @@ struct Sim {
              nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0;
     size_t maxCopies = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
+    uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0;
+    std::set<std::string> flippedPacks;  // packs whose index has a changed bit (never put back)
+    std::set<std::string> usedNames;     // every name a file or folder of the seed has had
+    std::set<std::string> plantKeys;     // the sim's unsealed batches
 
     // ---- the faults of the review (docs: sim.h, Options::off)
     bool inDevice = false;  // true only while a Device call runs: the sim's own looks at the disk are never refused
@@ -264,12 +353,12 @@ struct Sim {
     std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
     bool faultOn(const char *name) const { return opt.off.count(name) == 0; }
     bool anyFaultOn() const {
-        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk"})
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip"})
             if (faultOn(n)) return true;
         return false;
     }
 
-    explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345) {}
+    explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345), truth(mem) {}
 
     // ---- randomness
     uint64_t rnd(uint64_t n) { return n ? g() % n : 0; }
@@ -337,18 +426,55 @@ struct Sim {
     bool skipped(const char *check) const { return opt.skip.count(check) != 0; }
 
     // ---- setup
+    // On an encrypted drive every name is long enough to be looked for in the bucket.
+    std::string nm(const std::string &path) const {
+        if (!encrypted || path.empty()) return path;
+        std::string out;
+        for (size_t at = 0;;) {
+            const size_t e = path.find('/', at);
+            if (!out.empty()) out += "/";
+            out += "private-" + path.substr(at, e == std::string::npos ? e : e - at);
+            if (e == std::string::npos) break;
+            at = e + 1;
+        }
+        return out;
+    }
     void setup() {
+        {
+            uint64_t z = opt.seed * 0x9E3779B97F4A7C15ULL + 0x1234567ULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= z >> 31;
+            encrypted = opt.crypt == Options::Crypt::Encrypted || (opt.crypt == Options::Crypt::Auto && (z & 1));
+            if (encrypted) {
+                DriveKey k;
+                std::mt19937_64 kg(z);
+                for (size_t i = 0; i < 32; ++i) k.key.data()[i] = uint8_t(kg() >> 16);
+                for (auto &b : k.driveId) b = uint8_t(kg() >> 16);
+                crypto = OwnedCrypto::make(k);
+            }
+            gCrypto = cr();
+        }
         std::error_code ec;
         fs::remove_all(opt.dir, ec);
         fs::create_directories(opt.dir);
-        poolDirs = {"", "d0", "d1", "d2", "d2/s0", "d3/s0"};
+        poolDirs = {"", nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3/s0")};
         leaves = {"a.txt", "b.txt", "c", "d.dat", "e.bin", "f.txt", "g", "h.dat", ".hid", "i.tar.gz"};
-        folderNames = {"d0", "d1", "d2", "d2/s0", "d3", "d3/s0"};
+        for (std::string &l : leaves) l = nm(l);
+        folderNames = {nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3"), nm("d3/s0")};
+        for (const auto &v : {poolDirs, leaves, folderNames})
+            for (const std::string &p : v)
+                for (size_t at = 0; at < p.size();) {
+                    size_t e = p.find('/', at);
+                    if (e == std::string::npos) e = p.size();
+                    usedNames.insert(p.substr(at, e - at));
+                    at = e + 1;
+                }
         for (size_t n : {size_t(0), size_t(1), size_t(100), size_t(3000), size_t(70000), size_t(300000)}) stock.push_back(makeBytes(n));
         for (int i = 0; i < opt.devices; ++i) {
             std::unique_ptr<Dev> d(new Dev);
             d->idx = i;
-            d->name = std::string(1, char('A' + i));
+            d->name = encrypted ? std::string("Machine-") + char('A' + i) : std::string(1, char('A' + i));
             d->root = opt.dir / d->name / "folder";
             d->state = opt.dir / d->name / "state";
             fs::create_directories(d->root);
@@ -360,10 +486,16 @@ struct Sim {
             for (auto &b : id) b = uint8_t(ig() >> 16);
             std::string text = "JDDEVICE 1\n" + toHex(id) + "\n" + d->name + "\n";
             std::ofstream(d->state / "device", std::ios::binary) << text;
+            if (crypto) {  // the pin of an encrypted drive, so the state folder is not taken for a plain one
+                DeviceId drive;
+                for (size_t k = 0; k < drive.size(); ++k) drive[k] = crypto->driveId()[k];
+                std::ofstream(d->state / "pin", std::ios::binary) << "JDPIN 1\nencrypted " << toHex(drive) << "\n";
+            }
             static const size_t batch[] = {1, 3, 7, 50};
             static const size_t pack[] = {16 * 1024, 64 * 1024, 1024 * 1024};
             static const size_t save[] = {1, 2, 10, 200};
             d->opts.displayName = d->name;
+            d->opts.crypto = crypto;
             d->opts.changesPerBatch = batch[rnd(4)];
             d->opts.packTarget = pack[rnd(3)];
             d->opts.saveEvery = save[rnd(4)];
@@ -395,6 +527,7 @@ struct Sim {
             dp->listBreakArmed = false;
             return true;
         };
+        d.dev->hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };
         d.dev->hooks.failGroupSync = [dp]() {
             if (!dp->diskFail) return false;
             dp->diskFail = false;
@@ -436,7 +569,7 @@ struct Sim {
         // A conflict copy the user only touched (a flag toggled back, a time set) is the version of
         // the path it is a copy of: its bytes are in some put of the journals, under another path.
         if (isCopyName(path)) {
-            JournalReader reader(mem);
+            JournalReader reader(truth, cr());
             for (const DeviceId &id : reader.devices().value) {
                 if (junkIds.count(id)) continue;
                 for (const Batch &b : reader.readAfter(id, 0).value)
@@ -447,7 +580,7 @@ struct Sim {
         return false;
     }
     void readAll(DriveState &ds) {
-        JournalReader reader(mem);
+        JournalReader reader(truth, cr());
         auto ds0 = reader.devices();
         if (!ds0.ok()) fail("journal", "", "cannot list journals: " + ds0.status.message);
         for (const DeviceId &id : ds0.value) {
@@ -460,6 +593,10 @@ struct Sim {
     // After anything a pull may have touched: every version the user made
     // and nobody has published must still be on the disk as it was, unless
     // its bytes are safe in the bucket.
+    // The id a computer works under now (it takes a new one if its own journal is found damaged).
+    void syncId(Dev &d) {
+        if (d.dev && d.dev->id() != DeviceId{}) d.id = d.dev->id();
+    }
     void checkLedger(Dev &d, const char *when) {
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
             ++nLedgerChecked;
@@ -581,7 +718,7 @@ struct Sim {
             return;
         }
         if (r < 51) {  // make a folder
-            std::string p = chance(60) ? join(pick(poolDirs), "e" + std::to_string(rnd(4))) : pick(folderNames);
+            std::string p = chance(60) ? join(pick(poolDirs), nm("e" + std::to_string(rnd(4)))) : pick(folderNames);
             if (p.empty() || !ensureParents(d, p)) return;
             FileFacts f = fileFacts(d.root / p);
             if (f.kind == FileFacts::Missing) { fs::create_directory(d.root / p, ec); logDev(d, "makes folder " + p); }
@@ -629,7 +766,7 @@ struct Sim {
         }
         if (r < 60) {  // rename a whole folder
             if (dirs.empty()) return;
-            std::string from = pick(dirs), to = join(parentOf(from), chance(50) ? "m" + std::to_string(rnd(3)) : leafOf(pick(folderNames)));
+            std::string from = pick(dirs), to = join(parentOf(from), chance(50) ? nm("m" + std::to_string(rnd(3))) : leafOf(pick(folderNames)));
             if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
             fs::rename(d.root / from, d.root / to, ec);
             if (!ec) { ledgerMove(d, from, to); logDev(d, "renames folder " + from + " to " + to); }
@@ -727,15 +864,18 @@ struct Sim {
         };
         auto doPublish = [&]() {
             uint64_t seqBefore = 0;
+            const DeviceId idBefore = d.id;  // the id the computer had when this step began (a computer takes a new one if its own journal is damaged)
             {
-                JournalReader reader(mem);
-                auto top = reader.highestSequence(d.id);
+                JournalReader reader(truth, cr());
+                auto top = reader.highestSequence(idBefore);
                 if (top.ok()) seqBefore = top.value;
             }
             InDevice scope(*this, d);
             auto p = d.dev->publish();
             if (p.ok()) {
-                checkDeletes(d, seqBefore);
+                // A computer whose own journal was damaged takes a new id: its new journal starts at 1.
+                syncId(d);
+                checkDeletes(d, d.id == idBefore ? seqBefore : 0, d.id);
                 if (p.value.skipped == 0) commitLedger(d);
                 else ++nSkipped;
                 nKeeps += p.value.keepsJournaled;
@@ -747,6 +887,7 @@ struct Sim {
                 InDevice scope(*this, d);
                 g = d.dev->pull();
             }
+            syncId(d);
             if (g.ok()) {
                 nWaits += g.value.waiting;
                 if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
@@ -775,9 +916,9 @@ struct Sim {
 
     // A delete this computer's publish has just journaled for a file must be for a file that is gone.
     // A listing that broke off, or a path the system would not describe, must never read as a delete.
-    void checkDeletes(Dev &d, uint64_t after) {
-        JournalReader reader(mem);
-        auto got = reader.readAfter(d.id, after);
+    void checkDeletes(Dev &d, uint64_t after, const DeviceId &id) {
+        JournalReader reader(truth, cr());
+        auto got = reader.readAfter(id, after);
         for (const Batch &b : got.value)
             for (const Change &c : b.changes)
                 if (c.kind == Change::Delete && !c.base.none() && fileFacts(d.root / c.path).kind == FileFacts::File)
@@ -822,6 +963,11 @@ struct Sim {
             if (!o) return;
         }
         setModifiedTime(d.root / p, before.mtimeMs);
+        // With the pretend clock nothing counts as changed just now, so the change time must differ.
+        for (int tries = 0; before.changeNs != 0 && fileFacts(d.root / p).changeNs == before.changeNs && tries < 500; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            setModifiedTime(d.root / p, before.mtimeMs);
+        }
         ledgerNote(d, p, b, before.executable);
         ++nQuiet;
         logDev(d, "changes " + p + " in place, keeping its size and time");
@@ -839,9 +985,9 @@ struct Sim {
             for (const auto &kv : scan(d.root))
                 if (!kv.second.dir && kv.second.size > 0 && !isTempName(kv.first)) files.push_back(kv.first);
             if (!files.empty()) {
-                auto cut = cutRecipe(d.root / pick(files));
+                auto cut = cutRecipe(d.root / pick(files), cr());
                 PieceIndex index;
-                if (cut.ok() && !cut.value.pieces.empty() && index.rebuild(mem).ok()) {
+                if (cut.ok() && !cut.value.pieces.empty() && index.rebuild(mem, nullptr, cr()).ok()) {
                     PieceLocation where;
                     if (index.find(pick(cut.value.pieces).fp, where)) {
                         key = where.packKey;
@@ -858,12 +1004,12 @@ struct Sim {
             if (packs.empty()) return;
             key = pick(packs);
         }
-        auto idx = readPackIndex(mem, key);
+        auto idx = readPackIndex(mem, key, cr());
         if (!idx.ok() || idx.value.empty()) return;
         Bytes &obj = mem.objects[key];
         PackTrailer tr;
         const uint64_t keep = std::min<uint64_t>(obj.size(), kPackTrailerSize);
-        if (!parseTrailer(Bytes(obj.end() - long(keep), obj.end()), obj.size(), tr).ok() || tr.indexOffset == 0) return;
+        if (!parseTrailer(Bytes(obj.end() - long(keep), obj.end()), obj.size(), tr, cr()).ok() || tr.indexOffset == 0) return;
         if (!found) at = rnd(tr.indexOffset);
         obj[size_t(at)] ^= uint8_t(1 + rnd(255));
         for (const PackEntry &e : idx.value)
@@ -883,6 +1029,174 @@ struct Sim {
         ++nJunk;
         log(~0u, "junk object in the journal folder of " + toHex(id).substr(0, 8));
     }
+    // ---- the faults of an encrypted drive
+    DeviceId freshJunkId() {
+        DeviceId id{};
+        for (auto &b : id) b = uint8_t(rnd(256));
+        junkIds.insert(id);
+        return id;
+    }
+    // A journal object of a real computer that nothing has damaged yet.
+    std::vector<std::string> realJournalKeys() {
+        std::vector<std::string> keys;
+        for (const auto &kv : mem.objects) {
+            DeviceId id;
+            uint64_t seq;
+            if (kv.first.compare(0, std::strlen(kJournalPrefix), kJournalPrefix) == 0 && parseJournalKey(kv.first, id, seq) &&
+                !junkIds.count(id) && !truth.over.count(kv.first))
+                keys.push_back(kv.first);
+        }
+        return keys;
+    }
+    // Journal bits that were flipped are put back (the next check, or a probe, wants every computer to be able to read).
+    void healFlips() {
+        for (const auto &kv : truth.over) mem.objects[kv.first] = kv.second;
+        if (!truth.over.empty()) log(~0u, "the flipped journal batches are put back");
+        truth.over.clear();
+    }
+    // Everything brought back and settled; false if a file of the drive needs a piece that is lost for good.
+    bool converge() {
+        bool convergence = true;
+        if (rotEver) {
+            wake();
+            verifyAll();
+        }
+        settle();
+        if (rotEver) {
+            verifyAll();  // a computer that only just got the file can now give its pieces back
+            settle();
+            convergence = checkRot();
+        }
+        return convergence;
+    }
+    // An object was planted in a journal folder: no reader may take it for a batch, and after every
+    // computer has had its turn the drive must be what the sim knows it to be, with nothing deleted.
+    void probe(const std::string &key, const Bytes &bytes, const std::string &deleted, bool before) {
+        DeviceId id;
+        uint64_t seq;
+        parseJournalKey(key, id, seq);
+        if (decodeBatch(bytes, key, cr()).ok()) fail("planted", key, "a planted or moved batch was accepted as a batch");
+        {
+            JournalReader reader(mem, cr());
+            auto got = reader.readAfter(id, 0);
+            if (!got.value.empty()) fail("planted", key, "a journal reader returned a planted or moved batch");
+        }
+        const bool after = converge();
+        if (!before || !after) return;
+        if (!deleted.empty())
+            for (auto &dp : devs)
+                if (fileFacts(dp->root / deleted).kind != FileFacts::File)
+                    fail("planted", deleted, "a file was deleted by a planted batch on " + dp->name, 1u << dp->idx);
+        checkSame();
+        checkState();
+    }
+    // A sealed batch of a real computer, copied into the journal folder of another computer.
+    void movedStep() {
+        healFlips();
+        const bool before = converge();
+        std::vector<std::string> keys = realJournalKeys();
+        if (keys.empty()) return;
+        const std::string from = pick(keys);
+        const DeviceId id = freshJunkId();
+        const std::string to = journalKey(id, 1);
+        const Bytes b = mem.objects[from];
+        mem.put(to, b);
+        ++nMoved;
+        log(~0u, "a sealed batch " + from.substr(from.size() - 12) + " of " + from.substr(8, 8) + " is copied to the folder of " + toHex(id).substr(0, 8));
+        probe(to, b, "", before);
+    }
+    // An unsealed batch that deletes a real current file.
+    void plainPlantStep() {
+        healFlips();
+        const bool before = converge();
+        DriveState ds;
+        readAll(ds);
+        State st = ds.state();
+        std::vector<std::string> cand;
+        for (const auto &kv : st.files)
+            if (!kv.second.conflictCopy) cand.push_back(kv.first);
+        if (cand.empty()) return;
+        const std::string path = pick(cand);
+        Batch b;
+        b.device = freshJunkId();
+        b.deviceName = "Planter";
+        b.sequence = 1;
+        b.lamport = ds.maxLamport() + 1;
+        b.timeMs = kClockBase;
+        Change c;
+        c.kind = Change::Delete;
+        c.path = path;
+        c.base = st.files[path].version;
+        b.changes.push_back(c);
+        auto enc = encodeBatch(b);
+        if (!enc.ok()) fail("plain-plant", path, "the sim could not encode its batch: " + enc.status.message);
+        const std::string key = journalKey(b.device, 1);
+        mem.put(key, enc.value);
+        plantKeys.insert(key);
+        ++nPlain;
+        log(~0u, "an unsealed batch deleting " + path + " is planted in the folder of " + toHex(b.device).substr(0, 8));
+        probe(key, enc.value, path, before);
+    }
+    // One bit changes in a sealed journal batch (put back at the next check) or in a sealed pack's index.
+    void flipStep() {
+        if (chance(70)) {
+            std::vector<std::string> keys = realJournalKeys();
+            if (keys.empty()) return;
+            const std::string key = pick(keys);
+            truth.over[key] = mem.objects[key];
+            Bytes &o = mem.objects[key];
+            o[size_t(rnd(o.size()))] ^= uint8_t(1u << rnd(8));
+            if (decodeBatch(o, key, cr()).ok()) fail("flip", key, "a journal batch with a changed bit was accepted");
+            ++nFlipJournal;
+            log(~0u, "a bit flips in the sealed batch " + key.substr(key.size() - 12) + " of " + key.substr(8, 8));
+            return;
+        }
+        std::vector<std::string> packs;
+        for (const auto &kv : mem.objects)
+            if (kv.first.compare(0, 6, kPackPrefix) == 0 && !flippedPacks.count(kv.first)) packs.push_back(kv.first);
+        if (packs.empty()) return;
+        const std::string key = pick(packs);
+        auto idx = readPackIndex(mem, key, cr());
+        if (!idx.ok() || idx.value.empty()) return;
+        Bytes &obj = mem.objects[key];
+        PackTrailer tr;
+        const uint64_t keep = std::min<uint64_t>(obj.size(), kPackTrailerSize);
+        if (!parseTrailer(Bytes(obj.end() - long(keep), obj.end()), obj.size(), tr, cr()).ok() || tr.indexBytes == 0) return;
+        const uint64_t at = tr.indexOffset + rnd(tr.indexBytes);
+        obj[size_t(at)] ^= uint8_t(1u << rnd(8));
+        if (readPackIndex(mem, key, cr()).ok()) fail("flip", key, "a pack index with a changed bit was accepted");
+        for (const PackEntry &e : idx.value) rotted.insert({key, e.fp});
+        flippedPacks.insert(key);
+        rotEver = true;
+        ++nFlipPack;
+        log(~0u, "a bit flips in the sealed index of the pack " + key.substr(6, 12));
+    }
+    // No object of the bucket, in its name or its bytes, holds a name the seed has used.
+    void checkSecrecy() {
+        if (!encrypted) return;
+        ++nSecrecy;
+        std::set<std::string> names = usedNames;
+        for (auto &dp : devs) {
+            names.insert(dp->name);
+            for (const auto &kv : scan(dp->root))
+                for (size_t at = 0; at < kv.first.size();) {
+                    size_t e = kv.first.find('/', at);
+                    if (e == std::string::npos) e = kv.first.size();
+                    names.insert(kv.first.substr(at, e - at));
+                    at = e + 1;
+                }
+        }
+        for (auto it = names.begin(); it != names.end();) it = it->size() < 6 ? names.erase(it) : std::next(it);
+        for (const auto &kv : mem.objects) {
+            if (plantKeys.count(kv.first)) continue;  // the sim's own unsealed batch
+            const std::string_view bytes(reinterpret_cast<const char *>(kv.second.data()), kv.second.size());
+            for (const std::string &n : names) {
+                if (kv.first.find(n) != std::string::npos) fail("secrecy", kv.first, "the name of an object holds \"" + n + "\"");
+                if (bytes.find(n) != std::string_view::npos) fail("secrecy", kv.first, "an object holds the name \"" + n + "\"");
+            }
+        }
+    }
+
     // Every computer reads the pieces its files need and stores again any that has no good copy.
     void verifyAll() {
         for (auto &dp : devs) {
@@ -905,18 +1219,18 @@ struct Sim {
         for (auto &dp : devs)
             for (const auto &kv : scan(dp->root)) {
                 if (kv.second.dir || isTempName(kv.first)) continue;
-                auto cut = cutRecipe(dp->root / kv.first);
+                auto cut = cutRecipe(dp->root / kv.first, cr());
                 if (!cut.ok()) continue;
                 for (const RecipePiece &p : cut.value.pieces)
                     if (wanted.count(p.fp)) held.insert(p.fp);
             }
         PieceIndex index;
-        if (!index.rebuild(mem).ok()) fail("rot", "", "cannot read the packs");
+        if (!index.rebuild(mem, nullptr, cr()).ok()) fail("rot", "", "cannot read the packs");
         lost.clear();
         for (auto it = rotted.begin(); it != rotted.end();) {
             bool readable = false;
             for (const PieceLocation &w : index.locations(it->second))
-                if (readPiece(mem, w, it->second).ok()) { readable = true; break; }
+                if (readPiece(mem, w, it->second, cr()).ok()) { readable = true; break; }
             if (readable) { it = rotted.erase(it); continue; }
             if (held.count(it->second))
                 fail("rot", toHex(it->second).substr(0, 12), "a rotted piece that a computer still holds was not stored again by verify()");
@@ -952,17 +1266,22 @@ struct Sim {
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
         if (anyFaultOn()) {
-            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, and 2.
+            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, and on an encrypted drive 3, 3, and 6.
+            static const char *const names[8] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip"};
+            static const uint64_t weight[8] = {8, 8, 12, 4, 2, 3, 3, 6};
+            uint64_t w[8];
+            for (int k = 0; k < 8; ++k) w[k] = faultOn(names[k]) && (k < 5 || encrypted) ? weight[k] : 0;
             uint64_t f = rnd(1000);
-            const uint64_t w[5] = {faultOn("unknown") ? 8u : 0u, faultOn("listing") ? 8u : 0u, faultOn("quiet-edit") ? 12u : 0u,
-                                   faultOn("rot") ? 4u : 0u, faultOn("junk") ? 2u : 0u};
-            for (int k = 0; k < 5; ++k) {
+            for (int k = 0; k < 8; ++k) {
                 if (f < w[k]) {
                     if (k == 0) unknownStep(d);
                     else if (k == 1) listingStep(d);
                     else if (k == 2) quietEditStep(d);
                     else if (k == 3) rotStep();
-                    else junkStep();
+                    else if (k == 4) junkStep();
+                    else if (k == 5) movedStep();
+                    else if (k == 6) plainPlantStep();
+                    else flipStep();
                     return;
                 }
                 f -= w[k];
@@ -1029,6 +1348,7 @@ struct Sim {
         if (p.value.skipped == 0) commitLedger(d);
         nKeeps += p.value.keepsJournaled;
         auto g = d.dev->pull();
+        syncId(d);
         if (!g.ok()) fail("settle", "", d.name + " pull failed with nothing to blame: " + g.status.message, 1u << d.idx);
         if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild files", 1u << d.idx);
         nWaits += g.value.waiting;
@@ -1107,7 +1427,7 @@ struct Sim {
             // original path's version: it is in the history of that path.
             if (!found && isCopyName(path)) {
                 if (allKeys.empty()) {
-                    JournalReader reader(mem);
+                    JournalReader reader(truth, cr());
                     for (const DeviceId &id : reader.devices().value)
                         for (const Batch &b : reader.readAfter(id, 0).value)
                             for (const Change &c : b.changes)
@@ -1122,7 +1442,7 @@ struct Sim {
                          "by " + e.deviceName + " clock " + std::to_string(e.lamport) + " " + keyOfRecipe(e.recipe).substr(0, 24);
                 if (std::getenv("JD_SIM_DEBUG")) {
                     // where else is the version?
-                    JournalReader reader(mem);
+                    JournalReader reader(truth, cr());
                     for (const DeviceId &id : reader.devices().value)
                         for (const Batch &b : reader.readAfter(id, 0).value)
                             for (const Change &c : b.changes)
@@ -1139,11 +1459,12 @@ struct Sim {
         if (skipped("pieces")) return;
         PieceIndex index;
         std::vector<std::string> damaged;
-        Status st = index.rebuild(mem, &damaged);
+        Status st = index.rebuild(mem, &damaged, cr());
         if (!st.ok()) fail("pieces", "", "cannot read the packs: " + st.message);
-        if (!damaged.empty()) fail("pieces", damaged[0], "a pack cannot be read");
+        for (const std::string &dk : damaged)
+            if (!flippedPacks.count(dk)) fail("pieces", dk, "a pack cannot be read");
         DriveState ds;  // only to read; the batches are looked at one by one
-        JournalReader reader(mem);
+        JournalReader reader(truth, cr());
         auto devsr = reader.devices();
         if (!devsr.ok()) fail("pieces", "", "cannot list journals");
         for (const DeviceId &id : devsr.value) {
@@ -1164,8 +1485,8 @@ struct Sim {
                         bool readable = false;
                         std::string why;
                         for (const PieceLocation &w : where) {
-                            if (w.length != p.length) { why = "a piece's length differs from its recipe"; continue; }
-                            auto got2 = readPiece(mem, w, p.fp);
+                            if (w.length != p.length + (cr() ? uint32_t(kSealOverhead) : 0u)) { why = "a piece's length differs from its recipe"; continue; }
+                            auto got2 = readPiece(mem, w, p.fp, cr());
                             if (got2.ok()) { readable = true; break; }
                             why = "a piece cannot be read back: " + got2.status.message;
                         }
@@ -1215,8 +1536,10 @@ struct Sim {
         o.displayName = "New";
         o.packTarget = 64 * 1024;
         o.reserveBytes = 1 << 20;
+        o.crypto = crypto;
         {
             Device nd(store, base / "folder", base / "state", o);
+            nd.hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };
             auto g = nd.pull();
             if (!g.ok()) fail("join", "", "a new computer cannot pull: " + g.status.message);
             if (g.value.failed && !rotEver) fail("join", "", "a new computer could not rebuild files");
@@ -1240,17 +1563,8 @@ struct Sim {
     }
     void check() {
         ++nChecks;
-        bool convergence = true;  // false: a current file needs a piece that is lost for good
-        if (rotEver) {
-            wake();
-            verifyAll();
-        }
-        settle();
-        if (rotEver) {
-            verifyAll();  // a computer that only just got the file can now give its pieces back
-            settle();
-            convergence = checkRot();
-        }
+        healFlips();
+        const bool convergence = converge();  // false: a current file needs a piece that is lost for good
         if (convergence) {
             checkSame();
             checkState();
@@ -1260,7 +1574,19 @@ struct Sim {
         checkTemp();
         checkQuiet();
         if (convergence) checkJoin();
+        checkSecrecy();
         log(~0u, "-- checked");
+    }
+
+    // A hash of every object of the bucket: the same seed must leave the same bytes.
+    uint64_t bucketHash() const {
+        uint64_t h = 1469598103934665603ULL;
+        auto eat = [&](uint8_t c) { h = (h ^ c) * 1099511628211ULL; };
+        for (const auto &kv : mem.objects) {
+            for (char c : kv.first) eat(uint8_t(c));
+            for (uint8_t c : kv.second) eat(c);
+        }
+        return h;
     }
 
     void run(RunResult &res) {
@@ -1289,6 +1615,9 @@ RunResult run(const Options &options) {
     setDurableCalls(options.durable);
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
+    randombytes_set_implementation(&gDetImpl);
+    gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
+    gDet.active = true;
     Sim sim(o);
     try {
         sim.run(res);
@@ -1310,14 +1639,17 @@ RunResult run(const Options &options) {
         res.report = "FAILED seed=" + std::to_string(o.seed) + " step=" + std::to_string(sim.step) + " check=exception\n  " + e.what();
     }
     std::ostringstream sum;
-    sum << "seed " << o.seed << (res.ok ? " ok" : " FAILED") << ": " << res.steps << " steps, " << o.devices << " devices, "
+    sum << "seed " << o.seed << (res.ok ? " ok" : " FAILED") << ": " << (sim.encrypted ? "encrypted, " : "plain, ") << res.steps << " steps, " << o.devices << " devices, "
         << sim.nChecks << " checks, " << sim.published.size() << " versions published, " << sim.nWaits << " waits, " << sim.nKeeps
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
-        << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, hash "
-        << std::hex << (sim.traceHash & 0xffffffffULL);
+        << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nSecrecy
+        << " secrecy checks, hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
+    gDet.active = false;
+    gCrypto = nullptr;
     setDurableCalls(durable);
     return res;
 }

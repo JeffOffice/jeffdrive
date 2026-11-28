@@ -5,12 +5,21 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--no-kind-swaps]
+#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain]
+#                     [--no-fault NAME]... | --replay-check [--steps N] [--first N]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
 #   --first    the first seed (default 1); seed k uses 2 + (k mod 4) computers
 #   --jobs     processes at once (default 8, at most 8)
 #   --timeout  seconds one seed may take (default 1200)
+#   --encrypted / --plain  force every seed to one kind (default: the seed decides, about half each)
+#   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, and on
+#              encrypted drives moved, plain-plant, flip); may be given several times
+#   --replay-check  runs 4 seeds (first, first+1, ...; the first and third forced encrypted, the
+#              others plain; 2000 steps unless --steps) twice in a row and compares the two summary
+#              lines, which include a hash of every step and of every byte of the bucket. Prints
+#              "replay: N of 4 seeds identical" and exits non-zero if any differ (the two lines
+#              are shown). Passing runs replay exactly; see docs of the sim for what could differ.
 #   --no-kind-swaps  leave out the swaps of a folder and a file of the same name
 #              (they are on by default; see sim.h)
 # A seed's folders are under build/sim/<seed> and are removed when it passes;
@@ -21,7 +30,7 @@
 # engine/platform.h): it models a power cut by destroying the program at
 # chosen points, never by losing unflushed writes, and the flushes only cost time.
 root=$(cd "$(dirname "$0")/.." && pwd)
-seeds=200; steps=5000; first=1; jobs=8; limit=1200; swaps=""
+seeds=200; steps=5000; first=1; jobs=8; limit=1200; swaps=""; crypt=""; nofault=""; replay=""; stepsgiven=""
 
 if [ "$1" = "--run-one" ]; then
     # internal: one seed. Environment: JD_SIM_STEPS, JD_SIM_LIMIT, JD_SIM_SWAPS.
@@ -34,7 +43,7 @@ if [ "$1" = "--run-one" ]; then
     # The exit code of the program itself, not of the pipe: it goes through a file.
     {
         $cap timeout -k 10 "$JD_SIM_LIMIT" "$root/build/sim-bin/drivesim" --seed "$seed" --steps "$JD_SIM_STEPS" \
-            --devices "$dev" --dir "$out/$seed" $JD_SIM_SWAPS 2>&1
+            --devices "$dev" --dir "$out/$seed" $JD_SIM_SWAPS $JD_SIM_ARGS 2>&1
         echo $? >"$out/$seed.code"
     } | tail -c 100000 >"$out/$seed.log"
     code=$(cat "$out/$seed.code" 2>/dev/null)
@@ -55,11 +64,15 @@ fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --seeds) seeds=$2; shift 2 ;;
-        --steps) steps=$2; shift 2 ;;
+        --steps) steps=$2; stepsgiven=1; shift 2 ;;
         --first) first=$2; shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
         --timeout) limit=$2; shift 2 ;;
         --no-kind-swaps) kindswaps=1; shift ;;
+        --encrypted) crypt="--encrypted"; shift ;;
+        --plain) crypt="--plain"; shift ;;
+        --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
+        --replay-check) replay=1; shift ;;
         --kind-swaps) shift ;;
         *) echo "sim.sh: unknown option $1" >&2; exit 2 ;;
     esac
@@ -79,7 +92,31 @@ if [ ! -f "$bin/build.ninja" ]; then
 fi
 $cap ninja -C "$bin" -j8 drivesim >"$bin/build.log" 2>&1 || { tail -n 20 "$bin/build.log"; echo "sim: BUILD FAILED"; exit 1; }
 
+if [ -n "$replay" ]; then
+    [ -n "$stepsgiven" ] || steps=2000
+    same=0
+    dir="$root/build/sim/replay"
+    rm -rf "$dir"; mkdir -p "$dir"
+    for k in 0 1 2 3; do
+        seed=$((first + k))
+        mode="--plain"; [ $((k % 2)) -eq 0 ] && mode="--encrypted"
+        for pass in 1 2; do
+            ( "$bin/drivesim" --seed "$seed" --steps "$steps" --devices $((2 + seed % 4)) $mode $nofault \
+                  --dir "$dir/run-$seed-$pass" 2>&1 | tail -n 1 >"$dir/$seed.$pass.txt"; rm -rf "$dir/run-$seed-$pass" ) &
+        done
+    done
+    wait
+    for k in 0 1 2 3; do
+        seed=$((first + k))
+        if [ -s "$dir/$seed.1.txt" ] && cmp -s "$dir/$seed.1.txt" "$dir/$seed.2.txt"; then same=$((same + 1))
+        else echo "seed $seed differs:"; cat "$dir/$seed.1.txt" "$dir/$seed.2.txt"; fi
+    done
+    echo "replay: $same of 4 seeds identical ($steps steps)"
+    [ "$same" -eq 4 ]
+    exit $?
+fi
 rm -f "$root"/build/sim/*.result
+export JD_SIM_ARGS="$crypt $nofault"
 export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
 seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
 
