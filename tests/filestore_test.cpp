@@ -555,20 +555,71 @@ private:
 };
 }  // namespace
 
-TEST(restore_opens_pieces_on_the_workers_writes_from_one_thread_and_holds_one_window) {
-    const fs::path src = freshDir("fs-par-src"), out = freshDir("fs-par-out");
+namespace {
+// A store that notes how many requests are in it at once.
+class ActiveStore : public ObjectStore {
+public:
+    explicit ActiveStore(ObjectStore &inner) : inner_(inner) {}
+    std::atomic<int> active{0}, maxActive{0};
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { Enter in(*this); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { Enter in(*this); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { Enter in(*this); return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    struct Enter {
+        explicit Enter(ActiveStore &s) : s_(s) {
+            const int now = ++s_.active;
+            int seen = s_.maxActive;
+            while (seen < now && !s_.maxActive.compare_exchange_weak(seen, now)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        ~Enter() { --s_.active; }
+        ActiveStore &s_;
+    };
+    ObjectStore &inner_;
+};
+
+struct ParRig {
+    fs::path src, out;
     MemStore mem;
     PieceIndex index;
     std::vector<std::string> names;
-    for (int i = 0; i < 24; ++i) names.push_back("f" + std::to_string(i));
-    for (int i = 0; i < 24; ++i) writeFile(src / names[size_t(i)], randomBytes(900 + uint64_t(i), 300000));
     std::map<std::string, Recipe> recipes;
-    {
+    explicit ParRig(const std::string &tag) : src(freshDir(("fs-par-src" + tag).c_str())), out(freshDir(("fs-par-out" + tag).c_str())) {
+        for (int i = 0; i < 24; ++i) names.push_back("f" + std::to_string(i));
+        for (int i = 0; i < 24; ++i) writeFile(src / names[size_t(i)], randomBytes(900 + uint64_t(i), 300000));
         FileStore w(mem, index, 64 * 1024);
         CHECK(storeAll(w, src, names, recipes).ok());
     }
+    std::vector<FileStore::RestoreJob> jobs() {
+        std::vector<FileStore::RestoreJob> j;
+        for (const std::string &n : names) j.push_back({&recipes[n], out / n});
+        return j;
+    }
+    bool same() {
+        for (const std::string &n : names)
+            if (!sameContents(src / n, out / n)) return false;
+        return true;
+    }
+    ~ParRig() {
+        std::error_code ec;
+        fs::remove_all(src, ec);
+        fs::remove_all(out, ec);
+    }
+};
+}  // namespace
+
+TEST(restore_opens_and_writes_pieces_on_the_workers_and_holds_the_workers_worth_of_replies) {
+    ParRig rig("1");
+    ActiveStore store(rig.mem);
     CountingPool pool(makeThreadPool(4));
-    FileStore fsr(mem, index, 64 * 1024, nullptr, &pool);
+    FileStore fsr(store, rig.index, 64 * 1024, nullptr, &pool);
     std::mutex m;
     std::set<std::thread::id> openedOn, writtenOn;
     size_t opened = 0;
@@ -576,18 +627,36 @@ TEST(restore_opens_pieces_on_the_workers_writes_from_one_thread_and_holds_one_wi
     probe.opened = [&] { std::lock_guard<std::mutex> l(m); openedOn.insert(std::this_thread::get_id()); ++opened; };
     probe.written = [&] { std::lock_guard<std::mutex> l(m); writtenOn.insert(std::this_thread::get_id()); };
     fsr.setProbe(probe);
-    std::vector<FileStore::RestoreJob> jobs;
-    for (const std::string &n : names) jobs.push_back({&recipes[n], out / n});
-    auto got = fsr.restoreMany(jobs);
+    auto got = fsr.restoreMany(rig.jobs());
     for (const Status &s : got) CHECK(s.ok());
-    CHECK(opened >= names.size());
-    CHECK(openedOn.count(std::this_thread::get_id()) == 0);  // every piece was opened on a worker
+    CHECK(opened >= rig.names.size());
+    CHECK(openedOn.count(std::this_thread::get_id()) == 0);   // every piece was opened on a worker
     CHECK(openedOn.size() >= 2);
-    CHECK_EQ(writtenOn.size(), size_t(1));                   // one writer
-    CHECK(writtenOn.count(std::this_thread::get_id()) == 1);
-    CHECK(pool.peak.load() <= 4);                            // at most the workers' worth of packs held
+    CHECK(writtenOn.count(std::this_thread::get_id()) == 0);  // and written there: the caller only takes the fetches in
+    CHECK(writtenOn.size() >= 2);
+    CHECK(store.maxActive.load() <= 4);                       // at most the workers' worth of replies held
     CHECK_EQ(pool.out.load(), 0);
-    for (const std::string &n : names) CHECK(sameContents(src / n, out / n));
-    fs::remove_all(src);
-    fs::remove_all(out);
+    CHECK(rig.same());
+}
+
+TEST(two_workers_write_into_files_at_the_same_moment) {
+    ParRig rig("2");
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, &pool);
+    std::atomic<int> inside{0}, most{0};
+    std::atomic<bool> first{true};
+    FileStore::Probe probe;
+    probe.written = [&] {
+        const int now = ++inside;
+        int seen = most;
+        while (seen < now && !most.compare_exchange_weak(seen, now)) {}
+        if (first.exchange(false)) {  // the first writer waits (a few seconds at most) for a second one to come
+            for (int i = 0; i < 3000 && inside.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        --inside;
+    };
+    fsr.setProbe(probe);
+    for (const Status &s : fsr.restoreMany(rig.jobs())) CHECK(s.ok());
+    CHECK(most.load() >= 2);
+    CHECK(rig.same());
 }

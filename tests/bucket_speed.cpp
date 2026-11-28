@@ -33,6 +33,21 @@ std::string loadAvg() {
     return a + " " + b + " " + c;
 }
 
+// Counts the new connections the libcurl client had to open (a reused one counts none).
+std::atomic<uint64_t> gConnections{0};
+class CountingClient : public HttpClient {
+public:
+    explicit CountingClient(std::unique_ptr<HttpClient> inner) : inner_(std::move(inner)) {}
+    HttpResult perform(const HttpRequest &request) override {
+        HttpResult r = inner_->perform(request);
+        gConnections += r.connections;
+        return r;
+    }
+
+private:
+    std::unique_ptr<HttpClient> inner_;
+};
+
 double cpuSeconds() {
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
@@ -76,7 +91,7 @@ std::unique_ptr<S3Store> open(const Target &t, const std::string &prefix, std::s
     s.secretKey = SecretText(t.secret);
     S3Options o;
     o.maxGetBytes = uint64_t(4) << 30;
-    auto r = S3Store::open(std::move(s), makeCurlClient(std::move(limits)), std::move(o));
+    auto r = S3Store::open(std::move(s), std::make_unique<CountingClient>(makeCurlClient(std::move(limits))), std::move(o));
     if (!r.ok()) { std::printf("cannot open the store: %s\n", r.status.message.c_str()); std::exit(2); }
     return std::move(r.value);
 }
@@ -108,15 +123,46 @@ public:
     }
     Status put(const std::string &k, const Bytes &d) override { note(k); return inner_.put(k, d); }
     Status putIfAbsent(const std::string &k, const Bytes &d) override { note(k); return inner_.putIfAbsent(k, d); }
-    Result<Bytes> get(const std::string &k) override { note(k); return inner_.get(k); }
-    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { note(k); return inner_.getRange(k, o, l); }
-    Result<Tail> getTail(const std::string &k, uint64_t l) override { note(k, true); return inner_.getTail(k, l); }
+    Result<Bytes> get(const std::string &k) override { Flight f(*this, k); note(k); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { Flight f(*this, k); note(k); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { Flight f(*this, k); note(k, true); return inner_.getTail(k, l); }
     Result<bool> exists(const std::string &k) override { note(k); return inner_.exists(k); }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { note("", false, true); return inner_.list(p, a, n); }
     Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { note("", false, true); return inner_.listFolders(p, n); }
     Status remove(const std::string &k) override { note(k); return inner_.remove(k); }
 
+    // Seconds spent with 0, 1, 2, ... pack reads in flight (from the start of the request's wait to its answer)
+    // since the last call.
+    struct FlightTimes {
+        std::vector<double> seconds = std::vector<double>(33, 0.0);
+    };
+    FlightTimes takeFlight() {
+        std::lock_guard<std::mutex> lock(m_);
+        account();
+        FlightTimes f;
+        f.seconds = hist_;
+        std::fill(hist_.begin(), hist_.end(), 0.0);
+        return f;
+    }
+
 private:
+    // Counts one pack read as in flight for the life of the object.
+    struct Flight {
+        Flight(DelayedStore &s, const std::string &k) : s_(s), on_(k.compare(0, 6, "packs/") == 0) { if (on_) s_.move(+1); }
+        ~Flight() { if (on_) s_.move(-1); }
+        DelayedStore &s_;
+        bool on_;
+    };
+    void account() {
+        const auto now = Clock::now();
+        hist_[std::min<size_t>(level_, hist_.size() - 1)] += std::chrono::duration<double>(now - last_).count();
+        last_ = now;
+    }
+    void move(int d) {
+        std::lock_guard<std::mutex> lock(m_);
+        account();
+        level_ += d;
+    }
     void note(const std::string &k, bool tail = false, bool list = false) {
         if (ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms_));
         std::lock_guard<std::mutex> lock(m_);
@@ -131,6 +177,9 @@ private:
     std::mutex m_;
     Counts counts_;
     std::set<std::string> packsSeen_;
+    size_t level_ = 0;
+    Clock::time_point last_ = Clock::now();
+    std::vector<double> hist_ = std::vector<double>(33, 0.0);
 };
 
 // The parallel line: `workers` threads each take the next part of the object, as a part of a parts upload
@@ -330,6 +379,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) 
                     rawPutPar > 0 ? 100.0 * mbs / rawPutPar : 0.0, rawPut > 0 ? 100.0 * mbs / rawPut : 0.0, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
     }
     fs::create_directories(base / "b");
+    const uint64_t connBeforePull = gConnections.load();
+    delayed.takeFlight();
     resetPeak();
     cpu0 = cpuSeconds();
     t0 = Clock::now();
@@ -346,6 +397,16 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) 
                     (unsigned long long)pubCounts.journal, (unsigned long long)pubCounts.packs, (unsigned long long)pubCounts.distinctPacks,
                     (unsigned long long)pullCounts.journal, (unsigned long long)pullCounts.packs, (unsigned long long)pullCounts.distinctPacks,
                     (unsigned long long)pullCounts.tails, (unsigned long long)pullCounts.lists, (unsigned long long)pullCounts.other);
+        {
+            const auto &tm = r.value.times;
+            const auto fl = delayed.takeFlight();
+            const double rest = secs - tm.restore - tm.groupSync - tm.rename - tm.save;
+            std::printf("  pull time: %.1f s = restore %.1f (this thread waiting for the workers %.1f) + group sync %.1f + rename %.1f + snapshot saves %.1f + setup and journal %.1f; %llu groups; workers' own time: writing %.1f s, fsync %.1f s (all four together); %.0f MB downloaded\n",
+                        secs, tm.restore, tm.wait, tm.groupSync, tm.rename, tm.save, rest, (unsigned long long)tm.groups, tm.write, tm.sync, double(r.value.bytesDownloaded) / 1048576.0);
+            std::printf("  pull pack reads in flight (seconds with n in flight):");
+            for (size_t n = 0; n < fl.seconds.size() && n <= size_t(lineWorkers); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(lineWorkers) ? "," : "");
+            std::printf("; new connections %llu\n", (unsigned long long)(gConnections.load() - connBeforePull));
+        }
         if (r.value.fetched != uint64_t(tree.files)) { std::printf("  FAIL: fetched %llu of %d files\n", (unsigned long long)r.value.fetched, tree.files); ++bad; }
     }
     if (!sameTree(base / "a", base / "b")) { std::printf("  FAIL: the pulled folder differs\n"); ++bad; }

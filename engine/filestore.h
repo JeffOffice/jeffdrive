@@ -49,12 +49,19 @@ public:
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
     void setPause(const std::atomic<bool> *pause) { pause_ = pause; }
     size_t peakPacksHeld() const { return writer_.peakPacksHeld(); }
-    // Only for tests: called each time restoreMany() opens (decrypts and checks) a piece, from whatever thread does
-    // it, and each time it writes a piece to a file, which only the calling thread does.
+    // Only for tests: called each time restoreMany() opens (decrypts and checks) a piece, and each time it writes a
+    // piece to a file, from whatever thread does it (a worker; the calling thread when there are none).
     struct Probe {
         std::function<void()> opened, written;
     };
     void setProbe(Probe probe) { probe_ = std::move(probe); }
+    // Over all calls of restoreMany(): seconds the calling thread waited for the oldest fetch, seconds the workers
+    // together spent writing pieces into files and making files durable, and the fetches taken in.
+    struct Stats {
+        double wait = 0, write = 0, sync = 0;
+        uint64_t fetches = 0;
+    };
+    const Stats &stats() const { return stats_; }
 
     // Fetches each piece by byte range, checks it against its fingerprint,
     // and writes a temporary file beside `outPath`. Only when the whole file
@@ -78,9 +85,11 @@ public:
     // and each comes as one request whose bytes give the index and the pieces
     // both; a piece found in none of them fails its file with NotFound. One
     // pack (or one range, never more than a pack) is held per worker, and every
-    // piece is checked against its fingerprint before it is written. Each file is written to its
-    // `tmp` name and is NOT synced and NOT renamed: the caller makes the group
-    // durable with syncFiles() and then moves each into place. A job that
+    // piece is checked against its fingerprint before it is written, by the worker that fetched it (each file under
+    // its own lock; the calling thread only takes the fetches in, for the index and the statuses). Each file is
+    // written to its `tmp` name and is NOT renamed. A file of 4 MB or more is made durable (fsync) as it is written
+    // (every 64 MB and when whole); the others are NOT synced: the caller makes the group durable with syncFiles()
+    // and then moves each into place. A job that
     // fails is removed and has its own status; the others go on.
     std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst = {});
 
@@ -97,6 +106,7 @@ private:
     PackWriter writer_;
     const std::atomic<bool> *pause_ = nullptr;
     Probe probe_;
+    Stats stats_;
     Cutter cutter_;
     Bytes buffer_;
     Recipe *current_ = nullptr;

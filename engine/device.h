@@ -80,6 +80,14 @@ struct PullSummary {
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
+    // Where the pull's seconds went (for the speed tool): groups of files run; the calling thread's time in
+    // restoreMany() and, inside it, waiting for the oldest fetch; the workers' time together (not wall time)
+    // writing pieces into files and making big files durable; then the one sync for each group, moving files into place and saving the snapshot.
+    // Setup (folders, journal, index) is what remains.
+    struct Times {
+        uint64_t groups = 0;
+        double restore = 0, wait = 0, write = 0, sync = 0, groupSync = 0, rename = 0, save = 0;
+    } times;
     // Stopped at a safe point by requestPause(): every file finished so far is in place and saved;
     // the next call goes on with the rest.
     bool paused = false;

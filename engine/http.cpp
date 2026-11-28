@@ -175,6 +175,9 @@ public:
         }
         long status = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        long opened = 0;
+        curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &opened);
+        out.connections = uint32_t(opened);
         curl_slist_free_all(hs);
         // A handle that failed is not kept (its connection may be half dead); one that got an answer is,
         // with its open connection, for the next request of whoever asks next.

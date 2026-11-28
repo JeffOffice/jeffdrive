@@ -1917,11 +1917,16 @@ Status Device::pullInner(PullSummary &sum) {
     size_t sinceSave = 0;
     auto diskPath = [&](const std::string &rel) { return folder_ / fs::u8path(rel); };
     auto stopped = [&](const std::string &path) { return hooks.afterDiskChange && hooks.afterDiskChange(path); };
+    using Clock = std::chrono::steady_clock;
+    auto secondsSince = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
     auto applied = [&]() -> Status {
         dirty_ = true;
         if (++sinceSave >= options_.saveEvery) {
             sinceSave = 0;
-            if (Status st = saveSnapshot(); !st.ok()) return st;
+            const auto from = Clock::now();
+            Status st = saveSnapshot();
+            sum.times.save += secondsSince(from);
+            if (!st.ok()) return st;
             dirty_ = false;
         }
         return Status::good();
@@ -2126,6 +2131,9 @@ Status Device::pullInner(PullSummary &sum) {
         for (const Pending &w : work) jobs.push_back({&w.fe->recipe(), w.tmp});
         std::set<std::string> hints;
         hints.swap(groupHints);
+        const auto restoreFrom = Clock::now();
+        const FileStore::Stats before = fstore.stats();
+        ++sum.times.groups;
         std::vector<Status> got = fstore.restoreMany(jobs, hints);
         if (!hints.empty()) {
             // A piece in none of the packs read whole (an old piece, stored in the pack of an earlier batch):
@@ -2173,6 +2181,10 @@ Status Device::pullInner(PullSummary &sum) {
                 for (size_t k = 0; k < again.size(); ++k) got[again[k]] = second[k];
             }
         }
+        sum.times.restore += secondsSince(restoreFrom);
+        sum.times.wait += fstore.stats().wait - before.wait;
+        sum.times.write += fstore.stats().write - before.write;
+        sum.times.sync += fstore.stats().sync - before.sync;
         std::vector<Pending> ready;
         for (size_t i = 0; i < work.size(); ++i) {
             if (got[i].ok()) { ready.push_back(work[i]); continue; }
@@ -2208,7 +2220,10 @@ Status Device::pullInner(PullSummary &sum) {
             groupKilled = true;
             return true;
         }
+        // (restoreMany() already made the big files durable as they were written)
+        const auto syncFrom = Clock::now();
         const bool durable = !synced.empty() && !(hooks.failGroupSync && hooks.failGroupSync()) && syncFiles(toSync);
+        sum.times.groupSync += secondsSince(syncFrom);
         if (!synced.empty() && !durable) {
             // Nothing is renamed: a file not known to be on stable storage must not take a name.
             for (const Pending &w : synced) fs::remove(w.tmp, ec);
@@ -2220,6 +2235,8 @@ Status Device::pullInner(PullSummary &sum) {
             groupKilled = true;
             return true;
         }
+        const auto renameFrom = Clock::now();
+        const double saved0 = sum.times.save;
         std::set<fs::path> parentsToSync;
         size_t renamed = 0;
         for (const Pending &w : synced) {
@@ -2318,6 +2335,7 @@ Status Device::pullInner(PullSummary &sum) {
                 groupStatus = s2;
                 return true;
             }
+        sum.times.rename += secondsSince(renameFrom) - (sum.times.save - saved0);
         return false;
     };
     // Which batches have the larger part of their data wanted by this pull: their announced packs are fetched

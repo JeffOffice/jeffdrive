@@ -58,6 +58,7 @@ struct HttpResult {
     HttpError error = HttpError::None;
     std::string message;  // short, fixed wording; never carries a header, a URL, or a key
     bool tlsHandshake = false;  // with TlsFailed: the secure handshake was refused (not a certificate that failed the check)
+    uint32_t connections = 0;   // new connections this request had to open (0: a kept one was reused); for counting
     HttpResponse response;
 };
 
