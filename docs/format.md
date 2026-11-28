@@ -243,9 +243,22 @@ The sealed index blob must fill exactly the bytes between the index offset and t
 
 **What the storage service can still see.** It cannot read file contents, names, or folder structure, and it cannot tell whether two pieces are equal across drives (fingerprints are keyed per drive). It can see how many objects there are and when each is written, how large each pack is, and, from the byte ranges a reader asks for, where one piece ends and the next begins, so every piece length to within the 48 bytes of sealing. From the pattern of writes and reads it can guess when files change and roughly how big they are. Anyone who can write to the bucket can delete or replace objects; sealing detects a changed pack or piece but cannot prevent a deletion.
 
-### Journals
+### Sealed journals
 
-In the next format step, journals will be sealed with these primitives. This section does not yet describe how.
+On an encrypted drive each batch object is one sealed blob (see "Sealed objects"; purpose `Journals`, subkey 2) whose plain content is exactly the batch described under "The batch". The **associated data** is the object's full bucket key as text, `journal/<device id, 32 hex digits>/<12-digit sequence>`, so a batch copied to another name, another device's folder, or another sequence number does not open. A reader still checks that the device id and sequence inside the opened batch equal the ones in the name.
+
+A reader refuses (the batch is *damaged*, with the same effect as any damaged batch: it stops that one device's journal and the batches after it wait; other devices go on) when:
+
+- the drive is encrypted and the object is not sealed (a plain batch planted in the journal, whose changes are never applied);
+- the drive is plain and the object is sealed;
+- the object does not open (a flipped bit, another drive's key, a changed name);
+- the key number in the object is not one the reader has. This is damage too, but it is reported apart ("unknown key"), because a newer version of the program may hold that key.
+
+Sizes are checked against the limits of the batch format before any buffer is made from a number in the bytes.
+
+**What the storage service can still see.** The device ids and sequence numbers (they are in the keys), how many batches each device has and when each was written, and the size of each batch to within the 48 bytes of sealing, which tells roughly how many changes it holds. It cannot see paths, file names, device display names, recipes, or modification times.
+
+**The pin.** A computer's own protection against a downgrade is not part of the bucket format. At its first open a device writes a small file, `pin`, in its state folder with the drive id (or just "plain") and whether the drive is encrypted. At every later open it compares that with what it was handed, and refuses to open, before it reads or writes anything in the bucket or the folder, if the pin says encrypted and it is given no keys or the keys of another drive, or if the pin says plain and it is given keys. A state folder made before pins existed is taken to be a plain drive. For the same reason, a secret never opens a key object that says "encryption: none" (that is a distinct "not encrypted" answer); a plain drive is opened only by an explicit call.
 
 ## Putting journals together
 
