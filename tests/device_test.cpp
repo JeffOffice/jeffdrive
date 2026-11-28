@@ -187,6 +187,14 @@ void buildTree(const fs::path &root, uint64_t seed, int files, size_t bigFile) {
     fs::create_directories(root / "empty/inner");
 }
 
+// Pull tests do not depend on how much room this machine's disk has: the reserve is small
+// except in the tests that are about it.
+Device::Options smallReserve() {
+    Device::Options o;
+    o.reserveBytes = 1 << 20;
+    return o;
+}
+
 struct Rig {
     fs::path base, root, state, scratch;
     explicit Rig(const std::string &name) {
@@ -209,7 +217,7 @@ TEST(device_first_publish_lists_the_tree_and_restores_every_file) {
     Rig rig("dev_first");
     buildTree(rig.root, 11, 300, 20u << 20);
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     auto r = dev.publish();
     CHECK(r.ok());
     if (!r.ok()) std::printf("  publish: %s\n", r.status.message.c_str());
@@ -232,7 +240,7 @@ TEST(device_second_publish_with_nothing_changed_makes_no_request) {
     buildTree(rig.root, 12, 200, 0);
     MemStore mem;
     CountingStore counting(mem);
-    Device dev(counting, rig.root, rig.state);
+    Device dev(counting, rig.root, rig.state, smallReserve());
     CHECK(dev.publish().ok());
     const int before = counting.total();
     const size_t objects = mem.objects.size();
@@ -244,7 +252,7 @@ TEST(device_second_publish_with_nothing_changed_makes_no_request) {
     CHECK_EQ(r.value.putsJournaled + r.value.deletesJournaled + r.value.batchesWritten + r.value.filesStored,
              uint64_t(0));
     // a restarted program does need to look at the bucket once (its pieces, its journal), but writes nothing
-    Device again(counting, rig.root, rig.state);
+    Device again(counting, rig.root, rig.state, smallReserve());
     auto r2 = again.publish();
     CHECK(r2.ok());
     CHECK(again.id() == dev.id());
@@ -257,18 +265,18 @@ TEST(device_a_lost_snapshot_is_rebuilt_from_the_journal) {
     buildTree(rig.root, 13, 60, 0);
     MemStore mem;
     {
-        Device dev(mem, rig.root, rig.state);
+        Device dev(mem, rig.root, rig.state, smallReserve());
         CHECK(dev.publish().ok());
     }
     fs::remove(rig.state / "snapshot");
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     auto r = dev.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.filesStored, uint64_t(0));
     CHECK_EQ(r.value.batchesWritten, uint64_t(0));
     // a damaged one too
     { std::ofstream o(rig.state / "snapshot", std::ios::binary | std::ios::trunc); o << "JDSNAP junk"; }
-    Device dev2(mem, rig.root, rig.state);
+    Device dev2(mem, rig.root, rig.state, smallReserve());
     r = dev2.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.batchesWritten, uint64_t(0));
@@ -278,7 +286,7 @@ TEST(device_a_lost_snapshot_is_rebuilt_from_the_journal) {
 TEST(device_state_folder_inside_the_folder_is_refused) {
     Rig rig("dev_stateinside");
     MemStore mem;
-    Device dev(mem, rig.root, rig.root / "state");
+    Device dev(mem, rig.root, rig.root / "state", smallReserve());
     CHECK(!dev.publish().ok());
 }
 
@@ -286,7 +294,7 @@ TEST(device_follows_edit_delete_rename_new_folder_and_touch) {
     Rig rig("dev_changes");
     buildTree(rig.root, 14, 80, 0);
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     CHECK(dev.publish().ok());
     // touched but unchanged: the time moves, nothing is journaled, nothing is uploaded
     fs::path some = rig.root / "f1.txt";
@@ -303,7 +311,7 @@ TEST(device_follows_edit_delete_rename_new_folder_and_touch) {
     // and the new time is remembered: the next round does not read it again
     r = dev.publish();
     CHECK_EQ(r.value.filesStored, uint64_t(0));
-    Device restarted(mem, rig.root, rig.state);
+    Device restarted(mem, rig.root, rig.state, smallReserve());
     r = restarted.publish();
     CHECK_EQ(r.value.filesStored, uint64_t(0));
     // edit, delete, rename, new empty folder
@@ -335,7 +343,7 @@ void aloneOverRandomRounds(int files, int rounds) {
     Rig rig("dev_rounds");
     buildTree(rig.root, 15, files, 0);
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     CHECK(dev.publish().ok());
     std::mt19937_64 g(424242);
     int renames = 0;
@@ -369,7 +377,7 @@ void aloneOverRandomRounds(int files, int rounds) {
         if (!r.ok()) { std::printf("  round %d: %s\n", round, r.status.message.c_str()); break; }
         checkDrive(mem, rig.root, rig.scratch);
         checkJournal(mem, dev.id());
-        if (round % 10 == 9) { Device again(mem, rig.root, rig.state); CHECK(again.publish().ok()); }
+        if (round % 10 == 9) { Device again(mem, rig.root, rig.state, smallReserve()); CHECK(again.publish().ok()); }
     }
     State s = stateOf(mem);
     for (auto &kv : s.files) CHECK(!kv.second.conflictCopy);
@@ -402,7 +410,7 @@ struct StopRig {
     Rig rig;
     MemStore mem;
     FailingStore failing{mem};
-    Device::Options options;
+    Device::Options options = smallReserve();
     explicit StopRig(const std::string &name, int files = 14) : rig(name) {
         options.changesPerBatch = 4;     // several batches in a round
         options.packTarget = 40 * 1024;  // and several packs
@@ -493,7 +501,7 @@ TEST(device_a_file_that_changes_while_it_is_read_waits_for_the_next_round) {
     writeFile(rig.root / "steady.txt", randomBytes(1, 500));
     writeFile(rig.root / "moving.txt", randomBytes(2, 500));
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     int hits = 0;
     dev.hooks.afterStore = [&](const std::string &path) {
         if (path != "moving.txt") return;
@@ -544,7 +552,7 @@ TEST(device_skips_invalid_names_and_counts_them) {
     }
 #endif
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     auto r = dev.publish();
     CHECK(r.ok());
 #ifndef _WIN32
@@ -575,7 +583,7 @@ TEST(device_counts_skipped_names_by_reason) {
     for (int i = 0; i < 65; ++i) deep += "d/";
     writeFile(rig.root / (deep + "f"), randomBytes(7, 100));
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     auto r = dev.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.putsJournaled, uint64_t(1));
@@ -592,7 +600,7 @@ TEST(device_one_damaged_journal_object_does_not_stop_the_others) {
     const std::string junkKey = "journal/00000000000000000000000000000001/000000000001";
     mem.put(junkKey, Bytes{'j', 'u', 'n', 'k'});
     writeFile(a.root / "one.txt", randomBytes(1, 500));
-    Device da(mem, a.root, a.state), db(mem, b.root, b.state);
+    Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
     auto p = da.publish();
     CHECK(p.ok());
     if (!p.ok()) std::printf("  publish: %s\n", p.status.message.c_str());
@@ -616,14 +624,14 @@ TEST(device_one_damaged_journal_object_does_not_stop_the_others) {
 TEST(device_a_damaged_batch_in_the_middle_makes_the_later_ones_wait) {
     Rig a("dev_damaged_mid_a"), b("dev_damaged_mid_b");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     for (int i = 1; i <= 3; ++i) {
         writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i), 300));
         CHECK(da.publish().ok());
     }
     const std::string key2 = journalKey(da.id(), 2);
     mem.objects[key2] = Bytes{1, 2, 3, 4};
-    Device db(mem, b.root, b.state);
+    Device db(mem, b.root, b.state, smallReserve());
     auto g = db.pull();
     CHECK(g.ok());
     CHECK_EQ(g.value.fetched, uint64_t(1));  // batch 1 only: 3 waits behind the damaged 2
@@ -637,13 +645,13 @@ TEST(device_its_own_damaged_batch_is_not_written_over) {
     MemStore mem;
     DeviceId id;
     {
-        Device da(mem, a.root, a.state);
+        Device da(mem, a.root, a.state, smallReserve());
         writeFile(a.root / "f1", randomBytes(1, 300));
         CHECK(da.publish().ok());
         id = da.id();
     }
     mem.objects[journalKey(id, 2)] = Bytes{9, 9};
-    Device again(mem, a.root, a.state);
+    Device again(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "f2", randomBytes(2, 300));
     auto p = again.publish();
     CHECK(p.ok());
@@ -667,7 +675,7 @@ FreeSpace fakeSpace(uint64_t available, uint64_t total) {
 TEST(device_pull_checks_the_disk_has_room) {
     Rig a("dev_room_a"), b("dev_room_b");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "a.bin", randomBytes(1, 100000));
     writeFile(a.root / "b.bin", randomBytes(2, 100000));
     writeFile(a.root / "c.bin", randomBytes(3, 100000));
@@ -726,7 +734,7 @@ TEST(device_pull_refuses_a_file_that_repeats_one_piece_past_the_room) {
     // claims a file of 200 MB
     Rig a("dev_bomb_a"), v("dev_bomb_v");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "small.bin", Bytes(200000, 'z'));
     CHECK(da.publish().ok());
     JournalReader jr(mem);
@@ -773,7 +781,7 @@ SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
         o << "file number " << i;
     }
     MemStore mem;
-    Device dev(mem, rig.root, rig.state);
+    Device dev(mem, rig.root, rig.state, smallReserve());
     auto t0 = std::chrono::steady_clock::now();
     auto r = dev.publish();
     auto t1 = std::chrono::steady_clock::now();
@@ -816,7 +824,7 @@ struct FactsFault {
 TEST(device_publish_never_journals_a_delete_for_what_the_system_refuses_to_show) {
     Rig a("dev_unk_pub");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "keep.txt", randomBytes(1, 500));
     writeFile(a.root / "dir/inner/deep.txt", randomBytes(2, 500));
     writeFile(a.root / "dir/side.txt", randomBytes(3, 500));
@@ -840,11 +848,11 @@ TEST(device_publish_never_journals_a_delete_for_what_the_system_refuses_to_show)
 TEST(device_pull_never_replaces_or_deletes_what_the_system_refuses_to_show) {
     Rig a("dev_unk_a"), b("dev_unk_b");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "gone.txt", randomBytes(1, 500));
     writeFile(a.root / "new.txt", randomBytes(2, 500));
     CHECK(da.publish().ok());
-    Device db(mem, b.root, b.state);
+    Device db(mem, b.root, b.state, smallReserve());
     CHECK(db.pull().ok());
     // The first computer changes one file and deletes the other.
     writeFile(a.root / "new.txt", randomBytes(3, 600));
@@ -880,12 +888,12 @@ TEST(device_pull_never_replaces_or_deletes_what_the_system_refuses_to_show) {
 TEST(device_publish_never_journals_a_delete_under_a_folder_whose_listing_broke_off) {
     Rig a("dev_brk_a"), b("dev_brk_b");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     for (int i = 0; i < 6; ++i) writeFile(a.root / "box" / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1), 300));
     writeFile(a.root / "box/sub/deep.txt", randomBytes(20, 300));
     writeFile(a.root / "other.txt", randomBytes(30, 300));
     CHECK(da.publish().ok());
-    Device db(mem, b.root, b.state);
+    Device db(mem, b.root, b.state, smallReserve());
     CHECK(db.pull().ok());
     // The disk breaks the listing of "box" off after two names; everything not yet listed looks gone.
     da.hooks.breakListing = [](const std::string &rel, size_t listed) { return rel == "box" && listed == 2; };
@@ -910,7 +918,7 @@ TEST(device_open_removes_only_its_own_temporary_files) {
     MemStore mem;
     std::string mine;
     {
-        Device d(mem, a.root, a.state);
+        Device d(mem, a.root, a.state, smallReserve());
         writeFile(a.root / "f.txt", randomBytes(1, 100));
         CHECK(d.publish().ok());
         mine = toHex(d.id()).substr(0, 8);
@@ -920,7 +928,7 @@ TEST(device_open_removes_only_its_own_temporary_files) {
     writeFile(a.root / (".jd-" + mine + "-9.jdpart3"), randomBytes(3, 50));
     writeFile(a.root / "sub/.jd-0badf00d-4", randomBytes(4, 50));                 // another device's
     writeFile(a.root / ("keepers/.jd-" + mine + "-5/precious.txt"), randomBytes(5, 50));  // a FOLDER with such a name
-    Device d(mem, a.root, a.state);
+    Device d(mem, a.root, a.state, smallReserve());
     CHECK(d.open().ok());
     CHECK(!fs::exists(a.root / ("sub/.jd-" + mine + "-7")));
     CHECK(!fs::exists(a.root / (".jd-" + mine + "-9.jdpart3")));
@@ -932,14 +940,14 @@ TEST(device_open_removes_only_its_own_temporary_files) {
 TEST(device_pull_goes_on_past_a_folder_it_may_not_write) {
     Rig a("dev_ro_a"), b("dev_ro_b");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "ro/inside.txt", randomBytes(1, 400));
     writeFile(a.root / "ok1.txt", randomBytes(2, 400));
     writeFile(a.root / "ok2.txt", randomBytes(3, 400));
     CHECK(da.publish().ok());
     fs::create_directories(b.root / "ro");
     fs::permissions(b.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);  // this user may not add to it
-    Device db(mem, b.root, b.state);
+    Device db(mem, b.root, b.state, smallReserve());
     auto g = db.pull();
     CHECK(g.ok());
     if (!g.ok()) std::printf("  pull: %s\n", g.status.message.c_str());
@@ -975,7 +983,7 @@ bool driveExecutable(MemStore &mem, const std::string &path) {
 TEST(device_edit_on_a_system_with_no_executable_flag_keeps_the_flag) {
     Rig a("dev_noexec_a"), b("dev_noexec_b");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "run.sh", randomBytes(1, 300));
     setExecutable(a.root / "run.sh", true);
     writeFile(a.root / "run.sh", randomBytes(1, 300));  // (writeFile may clear it: set it again)
@@ -985,7 +993,7 @@ TEST(device_edit_on_a_system_with_no_executable_flag_keeps_the_flag) {
     CHECK(driveExecutable(mem, "run.sh"));
     {
         NoExecutableFlag none;  // the second computer has no such flag (as on Windows)
-        Device db(mem, b.root, b.state);
+        Device db(mem, b.root, b.state, smallReserve());
         CHECK(db.pull().ok());
         CHECK(fs::exists(b.root / "run.sh"));
         // an unchanged file stays unchanged
@@ -1027,7 +1035,7 @@ void editKeepingSizeAndTime(const fs::path &p, uint8_t fill) {
 TEST(device_publish_sees_an_edit_that_keeps_the_size_and_time) {
     Rig a("dev_same_pub");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "f.txt", randomBytes(1, 4000));
     writeFile(a.root / "g.txt", randomBytes(2, 4000));
     CHECK(da.publish().ok());
@@ -1048,7 +1056,7 @@ TEST(device_pull_waits_for_an_edit_that_keeps_the_size_and_time) {
     for (int deleting = 0; deleting < 2; ++deleting) {
         Rig a(deleting ? "dev_same_pull_del_a" : "dev_same_pull_a"), b(deleting ? "dev_same_pull_del_b" : "dev_same_pull_b");
         MemStore mem;
-        Device da(mem, a.root, a.state), db(mem, b.root, b.state);
+        Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
         writeFile(a.root / "f.txt", randomBytes(1, 4000));
         CHECK(da.publish().ok());
         CHECK(db.pull().ok());
@@ -1078,7 +1086,7 @@ TEST(device_pull_waits_for_an_edit_that_keeps_the_size_and_time) {
 TEST(device_a_file_modified_just_before_it_was_recorded_is_read_again_until_it_ages) {
     Rig a("dev_racy");
     MemStore mem;
-    Device da(mem, a.root, a.state);
+    Device da(mem, a.root, a.state, smallReserve());
     writeFile(a.root / "f.txt", randomBytes(1, 3000));
     const int64_t m = fileFacts(a.root / "f.txt").mtimeMs;
     int64_t now = m + 500;  // half a second after the file was written
@@ -1102,7 +1110,7 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
     Rig a("dev_oldsnap");
     MemStore mem;
     {
-        Device da(mem, a.root, a.state);
+        Device da(mem, a.root, a.state, smallReserve());
         writeFile(a.root / "f.txt", randomBytes(1, 3000));
         CHECK(da.publish().ok());
     }
@@ -1119,7 +1127,7 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
         std::ofstream o(a.state / "snapshot", std::ios::binary | std::ios::trunc);
         o.write(reinterpret_cast<const char *>(snap.data()), std::streamsize(snap.size()));
     }
-    Device db(mem, a.root, a.state);
+    Device db(mem, a.root, a.state, smallReserve());
     auto r = db.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.filesRechecked, uint64_t(1));  // not trusted once
@@ -1128,7 +1136,7 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
     CHECK_EQ(r.value.filesRechecked, uint64_t(0));
     // a file edited meanwhile, size and time kept, is caught on that first use
     {
-        Device dc(mem, a.root, a.state);
+        Device dc(mem, a.root, a.state, smallReserve());
         CHECK(dc.publish().ok());
     }
     Bytes again = readFile(a.state / "snapshot");
@@ -1140,7 +1148,7 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
         o.write(reinterpret_cast<const char *>(snap.data()), std::streamsize(snap.size()));
     }
     editKeepingSizeAndTime(a.root / "f.txt", 'K');
-    Device dd(mem, a.root, a.state);
+    Device dd(mem, a.root, a.state, smallReserve());
     r = dd.publish();
     CHECK(r.ok());
     CHECK_EQ(r.value.putsJournaled, uint64_t(1));

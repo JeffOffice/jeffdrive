@@ -143,6 +143,7 @@ struct Node {
     Node(const fs::path &base, const std::string &name, ObjectStore &s, Device::Options o = Device::Options())
         : root(base / name / "folder"), state(base / name / "state"), store(&s), options(std::move(o)) {
         options.displayName = name;
+        if (options.reserveBytes == 0) options.reserveBytes = 1 << 20;  // not this machine's free space
         fs::create_directories(root);
         restart();
     }

@@ -347,6 +347,7 @@ struct Sim {
             d->opts.changesPerBatch = batch[rnd(4)];
             d->opts.packTarget = pack[rnd(3)];
             d->opts.saveEvery = save[rnd(4)];
+            d->opts.reserveBytes = 1 << 20;  // not this machine's free space
             d->store.reset(new SimStore(mem));
             devs.push_back(std::move(d));
         }
@@ -966,6 +967,7 @@ struct Sim {
         Device::Options o;
         o.displayName = "New";
         o.packTarget = 64 * 1024;
+        o.reserveBytes = 1 << 20;
         {
             Device nd(store, base / "folder", base / "state", o);
             auto g = nd.pull();
