@@ -208,6 +208,8 @@ public:
         sequence = it->second;
         return true;
     }
+    // The state of the drive as of the batches this computer has read (empty before the first open). For tests.
+    State knownDriveState() { return drive_ ? currentState() : State(); }
     const OpenReport &openReport() const { return openReport_; }
     const DeviceId &id() const { return id_; }
     const std::string &name() const { return name_; }

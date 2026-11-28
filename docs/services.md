@@ -69,7 +69,7 @@ The test `startup_and_catch_up_requests_on_a_long_drive` (`tools/check.sh --slow
 | c. A new computer joins | before | 2 | 2,820 | 562,784 |
 | | after | 1 | 2,019 | 553,348 |
 
-After a restart the one LIST is the journal folders (to hear of a new computer) and the three GETs are each computer's next batch, answered "not there". A pull never lists `packs/` now: it reads the two ranges (trailer and index) of each announced pack, 10 of the 18 requests in (b), and the rest fetch the 50 files, whose bytes are almost all of what is read. A new computer reads every batch once (2,000 GETs, the same as before) but only the 8 packs that the files in the folder need, not all 400, and makes no list of packs. A restarted computer keeps the batches it has read in its state folder: for this drive 228 KB in 16 or fewer files per computer, plus 13 KB of pack index.
+After a restart the one LIST is the journal folders (to hear of a new computer) and the three GETs are each computer's next batch, answered "not there". A pull never lists `packs/` now: it reads the two ranges (trailer and index) of each announced pack, 10 of the 18 requests in (b), and the rest fetch the 50 files, whose bytes are almost all of what is read. A new computer reads every batch once (2,000 GETs, the same as before) but only the 8 or so packs that the files in the folder need, not all 400, and makes no list of packs. A computer keeps the batches it has read in its state folder: for this drive 228 KB for all three computers' journals (at most 16 files for each), and 13 KB of pack index and list.
 
 ### Inputs: prices
 

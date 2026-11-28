@@ -367,7 +367,10 @@ void twoDevices(const Config &c, S3Store &s) {
 // request counts of every step must be equal (the S3 client adds no request of its own, and a real service
 // answers the probes the way the counting model says).
 struct PollingRun {
-    std::vector<jdtest::RequestCounts> steps;  // idle poll, poll after a change, pull after it, search that finds a computer, pull after it
+    // idle poll, poll after a change, pull after it, search that finds a computer, pull after it, a restart with
+    // nothing new, a pull after 50 files in new packs
+    std::vector<jdtest::RequestCounts> steps;
+    size_t packsAdded = 0;
     bool ok = false;
 };
 
@@ -398,6 +401,21 @@ PollingRun pollingRun(ObjectStore &bucket, const fs::path &base) {
     good &= step([&] { auto p = a.dev->poll(true); return p.ok() && p.value.newDevices == 1 && p.value.somethingNew; });
     good &= step([&] { auto g = a.dev->pull(); return g.ok() && g.value.fetched == 1; });
     good &= fs::exists(a.root / "four.txt");
+    // the program on A stops and starts again on the same folders: it reads its state folder, not the bucket's history
+    a.dev.reset();
+    a.dev.reset(new Device(*a.store, a.root, a.state, a.options));
+    good &= step([&] { auto g = a.dev->pull(); return g.ok() && g.value.fetched == 0; });
+    // B stores fifty small files, which fill five packs, and A catches up
+    auto countPacks = [&] {
+        auto l = bucket.list("packs/", "", 100000);
+        return l.ok() ? l.value.size() : size_t(0);
+    };
+    const size_t packsBefore = countPacks();
+    for (int i = 0; i < 50; ++i) writeFile(b.root / "fifty" / ("f" + std::to_string(i)), pattern(300 + uint64_t(i), 6600));
+    good &= b.dev->publish().ok();
+    run.packsAdded = countPacks() - packsBefore;
+    good &= step([&] { auto g = a.dev->pull(); return g.ok() && g.value.fetched == 50; });
+    good &= fs::exists(a.root / "fifty" / "f49");
     run.ok = good;
     return run;
 }
@@ -409,16 +427,29 @@ void polling(const Config &c) {
     PollingRun real = pollingRun(*s, fs::path(c.tmp) / "polling-s3"), model = pollingRun(mem, fs::path(c.tmp) / "polling-mem");
     CHECK(real.ok);
     CHECK(model.ok);
-    CHECK_EQ(real.steps.size(), size_t(5));
-    CHECK_EQ(model.steps.size(), size_t(5));
-    static const char *names[] = {"idle poll", "poll after a change", "pull after it", "search finding a computer", "pull after it"};
+    CHECK_EQ(real.steps.size(), size_t(7));
+    CHECK_EQ(model.steps.size(), size_t(7));
+    CHECK_EQ(real.packsAdded, size_t(5));
+    CHECK_EQ(model.packsAdded, real.packsAdded);
+    static const char *names[] = {"idle poll", "poll after a change", "pull after it", "search finding a computer", "pull after it",
+                                  "restart, nothing new", "pull after 5 new packs"};
     for (size_t i = 0; i < real.steps.size() && i < model.steps.size(); ++i) {
         std::printf("  %-26s %s\n", names[i], real.steps[i].text().c_str());
         CHECK(real.steps[i].list == model.steps[i].list && real.steps[i].get == model.steps[i].get &&
               real.steps[i].range == model.steps[i].range && real.steps[i].head == model.steps[i].head &&
               real.steps[i].put == model.steps[i].put && real.steps[i].del == model.steps[i].del);
+        CHECK_EQ(real.steps[i].bytesIn, model.steps[i].bytesIn);
     }
-    if (real.steps.size() == 5) {
+    if (real.steps.size() == 7) {
+        // a restart: the journal folders once and each computer's next batch (A's own, B's, and C's), nothing read
+        CHECK_EQ(real.steps[5].list, uint64_t(1));
+        CHECK_EQ(real.steps[5].total(), uint64_t(4));
+        CHECK_EQ(real.steps[5].bytesIn, uint64_t(0));
+        // a catch-up never lists packs/: one list (the journal folders), the new batch and the probes, the two reads
+        // of each new pack, and one request for each file at most
+        CHECK_EQ(real.steps[6].list, uint64_t(1));
+        CHECK(real.steps[6].total() >= 4 + 2 * real.packsAdded);
+        CHECK(real.steps[6].total() <= 4 + 2 * real.packsAdded + 50);
         CHECK_EQ(real.steps[0].list, uint64_t(0));   // nothing new: one probe for the one other computer, no list
         CHECK_EQ(real.steps[0].total(), uint64_t(1));
         CHECK_EQ(real.steps[1].list, uint64_t(0));   // a change: the batch, and the probe after it

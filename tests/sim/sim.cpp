@@ -348,6 +348,7 @@ struct Dev {
     // Faults of the system under this computer's program.
     std::map<std::string, int> refused;  // paths the system will not describe, with network steps left
     bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
+    bool checkKnown = false;             // the program has started again: its next successful pull is checked against the bucket
     int listBreakK = 0;
 };
 
@@ -852,11 +853,30 @@ struct Sim {
         }
     }
 
+    // What a computer that started again (from a power cut, or with its cache damaged) believes the drive holds must be
+    // exactly what the batches it says it has read hold, as the bucket has them: nothing in its local cache may alter a batch.
+    void checkKnownState(Dev &d) {
+        d.checkKnown = false;
+        JournalReader reader(truth, cr());
+        auto all = reader.devices();
+        DriveState expected;
+        for (const DeviceId &other : all.value) {
+            uint64_t seq;
+            if (!d.dev->knownSequence(other, seq) || seq == 0) continue;
+            auto got = reader.readAfter(other, 0, size_t(seq));
+            if (got.value.size() < seq) return;  // a batch of the bucket has since rotted: its cached copy is the better one
+            for (Batch &b : got.value) expected.addBatch(std::move(b));
+        }
+        if (!(expected.state() == d.dev->knownDriveState()))
+            fail("cache-state", "", d.name + " holds a different state of the drive than the batches it has read", 1u << d.idx);
+    }
+
     // ---- the network side of a computer
     struct Fault { enum Kind { None, Connection, Power, Disk } kind = None; };
 
     void powerLost(Dev &d) {
         d.dev.reset();
+        d.checkKnown = true;
         d.down = true;
         d.downLeft = 1 + int(rnd(6));
         ++nPowerFired;
@@ -960,6 +980,7 @@ struct Sim {
                 if (!pollFailed && pull) g = d.dev->pull();
             }
             syncId(d);
+            if (g.ok() && d.checkKnown && d.dev) checkKnownState(d);
             if (g.ok()) {
                 nWaits += g.value.waiting;
                 if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
@@ -1030,7 +1051,8 @@ struct Sim {
         if (files.empty()) return;
         std::sort(files.begin(), files.end());
         d.dev.reset();
-        const int how = int(rnd(5));
+        d.checkKnown = true;
+        const int how = int(rnd(6));  // mostly flipped bytes: a file that still reads is the case a checksum is for
         for (size_t n = chance(25) ? files.size() : 1, i = 0; i < n; ++i) {
             const fs::path f = n == 1 ? pick(files) : files[i];
             Bytes b = readFile(f);
@@ -1038,7 +1060,7 @@ struct Sim {
             else if (how == 1) fs::resize_file(f, b.size() / 2, ec);
             else if (how == 2) fs::resize_file(f, 0, ec);
             else {
-                for (int k = 0, flips = 1 + int(rnd(3)); k < flips; ++k) b[size_t(rnd(b.size()))] ^= uint8_t(1 + rnd(255));
+                for (int k = 0, flips = 1 + int(rnd(6)); k < flips; ++k) b[size_t(rnd(b.size()))] ^= uint8_t(1 + rnd(255));
                 std::ofstream o(f, std::ios::binary | std::ios::trunc);
                 o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
             }
@@ -1419,9 +1441,9 @@ struct Sim {
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
         if (anyFaultOn()) {
-            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, and on an encrypted drive 3, 3, and 6.
+            // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), and on an encrypted drive 3, 3, and 6.
             static const char *const names[9] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot"};
-            static const uint64_t weight[9] = {8, 8, 12, 4, 2, 3, 3, 6, 10};
+            static const uint64_t weight[9] = {8, 8, 12, 4, 2, 3, 3, 6, 25};
             uint64_t w[9];
             for (int k = 0; k < 9; ++k) w[k] = faultOn(names[k]) && (k < 5 || k == 8 || encrypted) ? weight[k] : 0;
             uint64_t f = rnd(1000);
