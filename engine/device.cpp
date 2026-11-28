@@ -124,7 +124,11 @@ struct In {
     }
 };
 
-const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x02, '\n'};  // 2: copy flag and known folders
+// 2: copy flag and known folders. 3: and per file its change time, identity,
+// and when it was recorded. A 2 still loads: its files are not trusted once.
+const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x03, '\n'};
+const char kSnapMagic2[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x02, '\n'};
+constexpr int64_t kRacyMs = 2000;
 
 bool readWhole(const fs::path &p, Bytes &out) {
     std::ifstream in(p, std::ios::binary);
@@ -196,7 +200,9 @@ Status Device::loadIdentity() {
 void Device::loadSnapshot() {
     snap_ = Snapshot();
     Bytes raw;
-    if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8 || std::memcmp(raw.data(), kSnapMagic, 8) != 0) return;
+    if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8) return;
+    const bool v3 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
+    if (!v3 && std::memcmp(raw.data(), kSnapMagic2, 8) != 0) return;
     In in{raw, 8};
     Snapshot s;
     s.lastSequence = in.u64();
@@ -224,6 +230,11 @@ void Device::loadSnapshot() {
             in.at += 32;
             p.length = in.u32();
             e.recipe.pieces.push_back(p);
+        }
+        if (v3 && !in.bad) {
+            e.changeNs = int64_t(in.u64());
+            e.inode = in.u64();
+            e.recordedAtMs = int64_t(in.u64());
         }
         s.files.emplace(std::move(path), std::move(e));
     }
@@ -254,12 +265,39 @@ Status Device::saveSnapshot() const {
             o.insert(o.end(), p.fp.begin(), p.fp.end());
             put32(o, p.length);
         }
+        put64(o, uint64_t(e.changeNs));
+        put64(o, e.inode);
+        put64(o, uint64_t(e.recordedAtMs));
     }
     put64(o, snap_.folders.size());
     for (const std::string &f : snap_.folders) putStr(o, f);
     put64(o, snap_.dirs.size());
     for (const std::string &f : snap_.dirs) putStr(o, f);
     return writeAtomic(state_ / "snapshot", o);
+}
+
+int64_t Device::clockMs() const { return hooks.clock ? hooks.clock() : nowMs(); }
+
+void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
+    e.changeNs = f.changeNs;
+    e.inode = f.inode;
+    e.recordedAtMs = atMs;
+}
+
+bool Device::trusted(const Entry &e, const FileFacts &f) {
+    if (e.recordedAtMs == 0) return false;                    // from an older snapshot, or made without a look
+    if (e.recordedAtMs - f.mtimeMs < kRacyMs) return false;  // modified too near the moment of the record to tell
+    return e.changeNs == f.changeNs && e.inode == f.inode;
+}
+
+bool Device::unchangedOnDisk(const fs::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked) const {
+    if (f.kind != FileFacts::File || f.size != e.recipe.size || f.mtimeMs != e.mtimeMs ||
+        (hasExecutableFlag() && f.executable != e.executable))
+        return false;
+    if (trusted(e, f)) return true;
+    if (rechecked) ++*rechecked;
+    Result<Recipe> cut = cutRecipe(file);
+    return cut.ok() && sameRecipe(cut.value, e.recipe);
 }
 
 // What the device's own batch said, as the snapshot sees it.
@@ -453,6 +491,7 @@ Status Device::publishInner(PublishSummary &sum) {
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;
+    std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
 
     // What the drive held when this device last read it. A file that differs
     // from the snapshot but is exactly the drive's current version of its
@@ -521,9 +560,30 @@ Status Device::publishInner(PublishSummary &sum) {
                               : known != snap_.files.end() ? known->second.executable
                               : onDrive != known0.files.end() ? onDrive->second.executable
                                                               : false;
+            const int64_t looked = clockMs();
             if (known != snap_.files.end() && known->second.recipe.size == facts.size &&
-                known->second.mtimeMs == facts.mtimeMs && known->second.executable == exec)
-                continue;  // same size and time: taken to be the same file
+                known->second.mtimeMs == facts.mtimeMs && known->second.executable == exec) {
+                // Same size and time. That is taken to be the same file only if the file's
+                // change time and identity agree too and it was not modified within a couple
+                // of seconds of the record; otherwise it is read again, for comparison only.
+                if (trusted(known->second, facts)) continue;
+                ++sum.filesRechecked;
+                Result<Recipe> cut = cutRecipe(it->path());
+                if (!cut.ok()) { ++sum.skipped; continue; }  // not readable now; try again next round
+                if (sameRecipe(cut.value, known->second.recipe)) {
+                    const FileFacts after = fileFacts(it->path());
+                    if (after.kind != FileFacts::File || after.size != facts.size || after.mtimeMs != facts.mtimeMs ||
+                        after.changeNs != facts.changeNs || after.inode != facts.inode) {
+                        ++sum.skipped;  // it moved while we read; the next round takes it
+                        ++sum.skippedChangedWhileReading;
+                        continue;
+                    }
+                    stamp(known->second, after, looked);
+                    dirty_ = true;
+                    continue;
+                }
+                // It differs: stored below like any change.
+            }
             {
                 std::ifstream probe(it->path(), std::ios::binary);
                 if (!probe) { ++sum.skipped; continue; }  // not readable now; try again next round
@@ -540,7 +600,7 @@ Status Device::publishInner(PublishSummary &sum) {
             // consistent file: if it moved while we read, the next round takes it.
             const FileFacts again = fileFacts(it->path());
             if (again.kind != FileFacts::File || again.size != facts.size || again.mtimeMs != facts.mtimeMs ||
-                stored.value.size != facts.size) {
+                again.changeNs != facts.changeNs || again.inode != facts.inode || stored.value.size != facts.size) {
                 ++sum.skipped;
                 ++sum.skippedChangedWhileReading;
                 continue;
@@ -555,6 +615,7 @@ Status Device::publishInner(PublishSummary &sum) {
                 e.version = drive->second.version;
                 e.recipe = std::move(stored.value);
                 e.conflictCopy = drive->second.conflictCopy;
+                stamp(e, again, looked);
                 snap_.files[childRel] = std::move(e);
                 dirty_ = true;
                 ++sum.adopted;
@@ -563,6 +624,7 @@ Status Device::publishInner(PublishSummary &sum) {
             if (known != snap_.files.end() && sameRecipe(known->second.recipe, stored.value) &&
                 known->second.executable == exec) {
                 known->second.mtimeMs = facts.mtimeMs;  // touched, not changed
+                stamp(known->second, again, looked);
                 dirty_ = true;
                 continue;
             }
@@ -573,6 +635,7 @@ Status Device::publishInner(PublishSummary &sum) {
             c.recipe = std::move(stored.value);
             c.mtimeMs = facts.mtimeMs;
             c.executable = exec;
+            putFacts[childRel] = {again, looked};
             puts.push_back(std::move(c));
         }
         if (ec) {
@@ -753,8 +816,12 @@ Status Device::publishInner(PublishSummary &sum) {
         auto w = writer_->append(std::move(chunk), nowMs());
         if (!w.ok()) return w.status;
         fold(snap_, w.value);
-        for (const Change &c : w.value.changes)
-            if (c.kind == Change::Put && keptNotHeld.count(c.path)) snap_.files.erase(c.path);  // not on the disk
+        for (const Change &c : w.value.changes) {
+            if (c.kind != Change::Put) continue;
+            if (keptNotHeld.count(c.path)) { snap_.files.erase(c.path); continue; }  // not on the disk
+            auto pf = putFacts.find(c.path);
+            if (pf != putFacts.end()) stamp(snap_.files[c.path], pf->second.first, pf->second.second);
+        }
         dirty_ = true;
         drive_->addBatch(w.value);
         stateStale_ = true;
@@ -777,12 +844,6 @@ Status Device::publishInner(PublishSummary &sum) {
 
 
 namespace {
-
-// True if the file on disk is exactly what the snapshot says was last synced.
-bool sameAsRecorded(const FileFacts &f, uint64_t size, int64_t mtimeMs, bool executable) {
-    return f.kind == FileFacts::File && f.size == size && f.mtimeMs == mtimeMs &&
-           (!hasExecutableFlag() || f.executable == executable);
-}
 
 bool emptyFolder(const fs::path &p) {
     std::error_code ec;
@@ -842,7 +903,7 @@ Status Device::pullInner(PullSummary &sum) {
             dirty_ = true;
             continue;
         }
-        if (!sameAsRecorded(f, it->second.recipe.size, it->second.mtimeMs, it->second.executable)) {
+        if (!unchangedOnDisk(diskPath(path), f, it->second, &sum.rechecked)) {
             waiting.insert(path);
             continue;
         }
@@ -1016,7 +1077,7 @@ Status Device::pullInner(PullSummary &sum) {
             auto h = snap_.files.find(path);
             const FileFacts f = fileFacts(w.dest);
             const bool safe = h == snap_.files.end() ? f.kind == FileFacts::Missing
-                                                     : sameAsRecorded(f, h->second.recipe.size, h->second.mtimeMs, h->second.executable);
+                                                     : unchangedOnDisk(w.dest, f, h->second, &sum.rechecked);
             if (!safe) {
                 waiting.insert(path);
                 fs::remove(w.tmp, ec);
@@ -1041,6 +1102,7 @@ Status Device::pullInner(PullSummary &sum) {
             e.version = fe.version;
             e.recipe = fe.recipe();
             e.conflictCopy = fe.conflictCopy;
+            stamp(e, now, clockMs());
             snap_.files[path] = std::move(e);
             ++sum.fetched;
             ++renamed;
@@ -1068,7 +1130,7 @@ Status Device::pullInner(PullSummary &sum) {
         auto safe = [&](const FileFacts &f) {
             auto h = snap_.files.find(path);
             if (h == snap_.files.end()) return f.kind == FileFacts::Missing;
-            return sameAsRecorded(f, h->second.recipe.size, h->second.mtimeMs, h->second.executable);
+            return unchangedOnDisk(dest, f, h->second, &sum.rechecked);
         };
         FileFacts f = fileFacts(dest);
         if (!safe(f)) {

@@ -6,6 +6,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <thread>
 #include "check.h"
 #include "device.h"
 #include "drivestate.h"
@@ -779,13 +780,29 @@ SLOW_TEST(device_speed_unchanged_tree_of_20000_files) {
     CHECK(r.ok());
     CHECK_EQ(r.value.putsJournaled, uint64_t(20000));
     CHECK_EQ(r.value.batchesWritten, uint64_t(2));  // 10,000 changes at most in a batch
+    // Right after the first: every file was written moments before it was recorded, so each is read again.
     r = dev.publish();
     auto t2 = std::chrono::steady_clock::now();
     CHECK(r.ok());
     CHECK_EQ(r.value.filesScanned, uint64_t(20000));
     CHECK_EQ(r.value.storeRequests, uint64_t(0));
-    std::printf("  speed: first publish of 20000 small files %.2f s; unchanged-tree publish %.3f s (Release build only means anything)\n",
-                std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    // A few seconds later: that second look made fresh records, now well after the writes.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    auto t3 = std::chrono::steady_clock::now();
+    r = dev.publish();
+    auto t4 = std::chrono::steady_clock::now();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.storeRequests, uint64_t(0));
+    r = dev.publish();
+    auto t5 = std::chrono::steady_clock::now();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.filesRechecked, uint64_t(0));
+    CHECK_EQ(r.value.storeRequests, uint64_t(0));
+    std::printf("  speed: first publish of 20000 small files %.2f s; unchanged-tree publish right after %.3f s, "
+                "3 s later %.3f s, then %.3f s (Release build only means anything)\n",
+                std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count(),
+                std::chrono::duration<double>(t4 - t3).count(), std::chrono::duration<double>(t5 - t4).count());
 }
 
 namespace {
@@ -990,4 +1007,141 @@ TEST(device_edit_on_a_system_with_no_executable_flag_keeps_the_flag) {
     CHECK(da.pull().ok());
     CHECK_EQ(readFile(a.root / "run.sh").size(), size_t(350));
     CHECK(fileFacts(a.root / "run.sh").executable);
+}
+
+namespace {
+// What `touch -r` or a restore from a backup does: the same bytes' length and
+// the same modification time, with other contents.
+void editKeepingSizeAndTime(const fs::path &p, uint8_t fill) {
+    const FileFacts before = fileFacts(p);
+    Bytes b = readFile(p);
+    for (uint8_t &x : b) x = fill;
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    setModifiedTime(p, before.mtimeMs);
+}
+}  // namespace
+
+TEST(device_publish_sees_an_edit_that_keeps_the_size_and_time) {
+    Rig a("dev_same_pub");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "f.txt", randomBytes(1, 4000));
+    writeFile(a.root / "g.txt", randomBytes(2, 4000));
+    CHECK(da.publish().ok());
+    editKeepingSizeAndTime(a.root / "f.txt", 'Z');
+    auto r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+    CHECK_EQ(r.value.filesStored, uint64_t(1));
+    CHECK_EQ(r.value.filesRechecked, uint64_t(1));  // only the file whose change time moved was read again
+    State s = stateOf(mem);
+    CHECK(s.files["f.txt"].recipe().pieces[0].fp == fingerprint(readFile(a.root / "f.txt").data(), 4000));
+    // and the next round has nothing to do
+    r = da.publish();
+    CHECK_EQ(r.value.putsJournaled + r.value.filesRechecked, uint64_t(0));
+}
+
+TEST(device_pull_waits_for_an_edit_that_keeps_the_size_and_time) {
+    for (int deleting = 0; deleting < 2; ++deleting) {
+        Rig a(deleting ? "dev_same_pull_del_a" : "dev_same_pull_a"), b(deleting ? "dev_same_pull_del_b" : "dev_same_pull_b");
+        MemStore mem;
+        Device da(mem, a.root, a.state), db(mem, b.root, b.state);
+        writeFile(a.root / "f.txt", randomBytes(1, 4000));
+        CHECK(da.publish().ok());
+        CHECK(db.pull().ok());
+        // B's user restores an older copy: other bytes, same size and time. Meanwhile A changes the file.
+        editKeepingSizeAndTime(b.root / "f.txt", 'Q');
+        const Bytes mine = readFile(b.root / "f.txt");
+        if (deleting) fs::remove(a.root / "f.txt");
+        else writeFile(a.root / "f.txt", randomBytes(2, 4100));
+        CHECK(da.publish().ok());
+        auto g = db.pull();
+        CHECK(g.ok());
+        CHECK_EQ(g.value.waiting, uint64_t(1));
+        CHECK_EQ(g.value.fetched + g.value.deleted, uint64_t(0));
+        CHECK_EQ(g.value.rechecked, uint64_t(1));
+        CHECK(readFile(b.root / "f.txt") == mine);
+        // B publishes it as its own change; the drive's rules settle it and nothing is lost
+        CHECK(db.publish().ok());
+        CHECK(da.pull().ok());
+        CHECK(db.pull().ok());
+        bool found = false;
+        for (auto it = fs::recursive_directory_iterator(b.root); it != fs::recursive_directory_iterator(); ++it)
+            if (it->is_regular_file() && readFile(it->path()) == mine) found = true;
+        CHECK(found);
+    }
+}
+
+TEST(device_a_file_modified_just_before_it_was_recorded_is_read_again_until_it_ages) {
+    Rig a("dev_racy");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "f.txt", randomBytes(1, 3000));
+    const int64_t m = fileFacts(a.root / "f.txt").mtimeMs;
+    int64_t now = m + 500;  // half a second after the file was written
+    da.hooks.clock = [&]() { return now; };
+    auto r = da.publish();
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
+    r = da.publish();  // the record is racy: the file is read again, and found the same
+    CHECK(r.ok());
+    CHECK_EQ(r.value.filesRechecked, uint64_t(1));
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    CHECK_EQ(r.value.storeRequests, uint64_t(0));
+    now = m + 10000;
+    r = da.publish();  // still recorded too near the write; the new record is made well after it
+    CHECK_EQ(r.value.filesRechecked, uint64_t(1));
+    r = da.publish();
+    CHECK_EQ(r.value.filesRechecked, uint64_t(0));
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+}
+
+TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
+    Rig a("dev_oldsnap");
+    MemStore mem;
+    {
+        Device da(mem, a.root, a.state);
+        writeFile(a.root / "f.txt", randomBytes(1, 3000));
+        CHECK(da.publish().ok());
+    }
+    // Rewrite the snapshot as the previous version wrote it: version byte 2, and no extra fields per file.
+    Bytes snap = readFile(a.state / "snapshot");
+    CHECK(snap.size() > 32);
+    CHECK(snap[6] == 3);
+    bool tailZero = snap.size() > 16;
+    for (size_t i = snap.size() - 16; tailZero && i < snap.size(); ++i) tailZero = snap[i] == 0;  // no folders recorded
+    CHECK(tailZero);
+    snap.erase(snap.end() - 16 - 24, snap.end() - 16);
+    snap[6] = 2;
+    {
+        std::ofstream o(a.state / "snapshot", std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(snap.data()), std::streamsize(snap.size()));
+    }
+    Device db(mem, a.root, a.state);
+    auto r = db.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.filesRechecked, uint64_t(1));  // not trusted once
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    r = db.publish();
+    CHECK_EQ(r.value.filesRechecked, uint64_t(0));
+    // a file edited meanwhile, size and time kept, is caught on that first use
+    {
+        Device dc(mem, a.root, a.state);
+        CHECK(dc.publish().ok());
+    }
+    Bytes again = readFile(a.state / "snapshot");
+    snap = again;
+    snap.erase(snap.end() - 16 - 24, snap.end() - 16);
+    snap[6] = 2;
+    {
+        std::ofstream o(a.state / "snapshot", std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(snap.data()), std::streamsize(snap.size()));
+    }
+    editKeepingSizeAndTime(a.root / "f.txt", 'K');
+    Device dd(mem, a.root, a.state);
+    r = dd.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));
 }

@@ -31,6 +31,37 @@ void FileStore::onPiece(const uint8_t *data, size_t size) {
     current_->size += size;
 }
 
+Result<Recipe> cutRecipe(const fs::path &path) {
+    Result<Recipe> r;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) {
+        r.status = io("not a readable file: " + path.string());
+        return r;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        r.status = io("cannot open " + path.string());
+        return r;
+    }
+    Recipe &out = r.value;
+    Cutter cutter([&out](const uint8_t *d, size_t n) {
+        out.pieces.push_back(RecipePiece{fingerprint(d, n), uint32_t(n)});
+        out.size += n;
+    });
+    Bytes buffer(kReadChunk);
+    while (in) {
+        in.read(reinterpret_cast<char *>(buffer.data()), std::streamsize(buffer.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0) cutter.feed(buffer.data(), size_t(got));
+    }
+    cutter.finish();
+    if (in.bad()) {
+        r.status = io("read failed: " + path.string());
+        r.value = Recipe();
+    }
+    return r;
+}
+
 Result<Recipe> FileStore::storeFile(const fs::path &path) {
     Result<Recipe> r;
     std::error_code ec;

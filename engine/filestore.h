@@ -21,6 +21,10 @@ struct Recipe {
     std::vector<RecipePiece> pieces;
 };
 
+// Cuts the file and fingerprints its pieces, and stores nothing, so it cannot
+// put a pack or change any index: for comparing a file with a recorded recipe.
+Result<Recipe> cutRecipe(const std::filesystem::path &path);
+
 class FileStore {
 public:
     FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget = kPackTarget);

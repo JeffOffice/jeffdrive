@@ -25,6 +25,7 @@ namespace jd {
 struct PublishSummary {
     uint64_t filesScanned = 0;
     uint64_t filesStored = 0;  // read through the cutter (new or changed on disk)
+    uint64_t filesRechecked = 0;  // read again only to compare with the record (nothing uploaded)
     uint64_t putsJournaled = 0;
     uint64_t deletesJournaled = 0;
     uint64_t foldersJournaled = 0;  // folder records written or removed
@@ -56,6 +57,7 @@ struct PullSummary {
         std::string reason;
     };
     std::vector<Failure> failures;  // each failed file with why (the first 100 only)
+    uint64_t rechecked = 0;  // files read again only to compare with the record, before replacing or deleting them
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
@@ -100,6 +102,8 @@ public:
         // publish(): true makes the listing of the folder `rel` ("" is the top) break off
         // before its name number `listed` (counting from 0), as a failing disk does.
         std::function<bool(const std::string &rel, size_t listed)> breakListing;
+        // Replaces the time of day that entries of the snapshot are stamped with (ms since 1970).
+        std::function<int64_t()> clock;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
@@ -133,6 +137,14 @@ private:
     struct Entry {
         int64_t mtimeMs = 0;
         bool executable = false;
+        // What the system said when this entry was made, and when. Size and
+        // modification time alone can be kept by an edit (touch -r, a restore
+        // from a backup, a same-size save within one clock tick), so a file is
+        // taken to be unchanged only if these agree too (see trusted()). An
+        // entry from an older snapshot has recordedAtMs 0: never trusted once.
+        int64_t changeNs = 0;
+        uint64_t inode = 0;
+        int64_t recordedAtMs = 0;
         VersionId version;
         Recipe recipe;
         bool conflictCopy = false;  // a copy of `version`; unchanged, it is never journaled
@@ -153,6 +165,16 @@ private:
     void loadSnapshot();
     Status saveSnapshot() const;
     static void fold(Snapshot &s, const Batch &b);
+    int64_t clockMs() const;
+    static void stamp(Entry &e, const FileFacts &f, int64_t atMs);
+    // True if the facts of a file agree with the entry and are not racy: the
+    // file was last modified well before the entry was made, and its change
+    // time and identity are the same.
+    static bool trusted(const Entry &e, const FileFacts &f);
+    // True if the file on disk is exactly what the entry says: size, time, and
+    // flag agree and, when the facts are not trusted, a fresh cut of the file
+    // gives the recorded recipe. `rechecked` is counted up if the file was read.
+    bool unchangedOnDisk(const std::filesystem::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked = nullptr) const;
     Status publishInner(PublishSummary &sum);
     Status pullInner(PullSummary &sum);
     // Reads the batches of every device not read yet into the DriveState.
