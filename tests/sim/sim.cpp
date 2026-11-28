@@ -109,6 +109,15 @@ public:
         after();
         return s;
     }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override {
+        int a = before();
+        ++puts;
+        if (a == 1) return bad<Status>();
+        Status s = inner_.putIfAbsent(k, d);
+        if (a == 2) return bad<Status>();
+        after();
+        return s;
+    }
     Result<Bytes> get(const std::string &k) override {
         int a = before();
         if (a == 1) return bad<Result<Bytes>>();
@@ -191,6 +200,7 @@ public:
     explicit TruthStore(jdtest::MemStore &m) : m_(m) {}
     std::map<std::string, Bytes> over;
     Status put(const std::string &k, const Bytes &d) override { return m_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return m_.putIfAbsent(k, d); }
     Result<Bytes> get(const std::string &k) override { return getRange(k, 0, UINT64_MAX); }
     Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         auto it = over.find(k);

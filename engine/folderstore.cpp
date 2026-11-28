@@ -50,7 +50,11 @@ bool FolderStore::keyIsValid(const std::string &key) {
 
 fs::path FolderStore::pathFor(const std::string &key) const { return root_ / fs::path(key); }
 
-Status FolderStore::put(const std::string &key, const Bytes &data) {
+Status FolderStore::put(const std::string &key, const Bytes &data) { return store(key, data, false); }
+
+Status FolderStore::putIfAbsent(const std::string &key, const Bytes &data) { return store(key, data, true); }
+
+Status FolderStore::store(const std::string &key, const Bytes &data, bool noReplace) {
     if (!keyIsValid(key)) return badKey();
     std::error_code ec;
     fs::path tmpDir = root_ / kTempDir;
@@ -80,6 +84,30 @@ Status FolderStore::put(const std::string &key, const Bytes &data) {
     }
     // Rename replaces an existing object in one step; a reader sees the old
     // object or the new one, and a killed program leaves only the temp file.
+    if (noReplace) {
+        // The check and the move are one step of the system; where it has no
+        // such step (the Windows build, for now) a plain rename would replace
+        // silently, so the check comes first and only the gap is wider.
+        MoveResult m = renameNoReplace(tmp, dest);
+        if (m == MoveResult::NotSupported) {
+            std::error_code ec3;
+            if (fs::is_regular_file(dest, ec3)) m = MoveResult::Exists;
+            else {
+                fs::rename(tmp, dest, ec);
+                m = ec ? MoveResult::Failed : MoveResult::Moved;
+            }
+        }
+        if (m == MoveResult::Exists) {
+            fs::remove(tmp, ec);
+            return Status::error(Status::Exists, "object exists");
+        }
+        if (m == MoveResult::Failed) {
+            fs::remove(tmp, ec);
+            return ioError("rename failed");
+        }
+        syncFolder(dest.parent_path());
+        return Status::good();
+    }
     fs::rename(tmp, dest, ec);
     if (ec) {
         std::error_code ec2;

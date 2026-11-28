@@ -16,7 +16,10 @@ struct Status {
     // crafted data). BadArgument: the caller asked for something impossible.
     // DriveMismatch: this computer's pin says the drive is not the kind (or the one) it is handed now.
     // LocalIo: this computer's own disk refused one file (a folder it may not write, a full disk); the store is fine.
-    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo, DriveMismatch };
+    // Exists: putIfAbsent found an object under the key and left it alone.
+    // AccessRefused: the service understood the request and said no (wrong keys, no permission).
+    // Unavailable: the service or the network did not answer usefully after the allowed retries.
+    enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo, DriveMismatch, Exists, AccessRefused, Unavailable };
     Code code = Ok;
     std::string message;
     bool ok() const { return code == Ok; }
@@ -44,6 +47,11 @@ public:
     // Stores the object whole, replacing any object under the key: a reader
     // sees the old bytes or the new bytes, never a mixture.
     virtual Status put(const std::string &key, const Bytes &data) = 0;
+    // Stores the object only if nothing is under the key: the check and the
+    // store are one step of the service (S3's "If-None-Match: *"), so two
+    // writers cannot both succeed. Status::Exists means an object was there
+    // and was left as it was.
+    virtual Status putIfAbsent(const std::string &key, const Bytes &data) = 0;
     virtual Result<Bytes> get(const std::string &key) = 0;
     // Up to `length` bytes from `offset`. A range that runs past the end is
     // cut at the end; an offset at or past the end gives zero bytes. Only a

@@ -2,6 +2,7 @@
 #include <fstream>
 #include "check.h"
 #include "folderstore.h"
+#include "memstore.h"
 
 using namespace jd;
 namespace fs = std::filesystem;
@@ -155,4 +156,37 @@ TEST(store_ignores_killed_put) {
     // a later put still works with the leftovers present
     CHECK(s.put("other", bytes("fine")).ok());
     CHECK_EQ(s.list("", "", 100).value.size(), size_t(2));
+}
+
+namespace {
+void putIfAbsentRules(ObjectStore &s) {
+    CHECK(s.putIfAbsent("j/1", bytes("first")).ok());
+    Status again = s.putIfAbsent("j/1", bytes("second"));
+    CHECK(again.code == Status::Exists);
+    CHECK_EQ(str(s.get("j/1").value), std::string("first"));  // the object was left alone
+    CHECK(s.put("j/1", bytes("third")).ok());                 // an ordinary put still replaces
+    CHECK_EQ(str(s.get("j/1").value), std::string("third"));
+    CHECK(s.putIfAbsent("j/1", bytes("x")).code == Status::Exists);
+    CHECK(s.putIfAbsent("j/empty", Bytes()).ok());
+    CHECK(s.putIfAbsent("j/empty", bytes("x")).code == Status::Exists);
+    CHECK(s.remove("j/1").ok());
+    CHECK(s.putIfAbsent("j/1", bytes("again")).ok());          // after a delete the key is free
+    CHECK_EQ(str(s.get("j/1").value), std::string("again"));
+}
+}  // namespace
+
+TEST(store_put_if_absent_folder) {
+    fs::path root = freshDir("pia");
+    FolderStore s(root);
+    putIfAbsentRules(s);
+    CHECK(s.putIfAbsent("../x", bytes("y")).code == Status::InvalidKey);
+    // a refused put leaves no temp file behind
+    size_t temps = 0;
+    for (auto &e : fs::directory_iterator(root / FolderStore::kTempDir)) { (void)e; ++temps; }
+    CHECK_EQ(temps, size_t(0));
+}
+
+TEST(store_put_if_absent_memory) {
+    jdtest::MemStore s;
+    putIfAbsentRules(s);
 }

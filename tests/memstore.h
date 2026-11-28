@@ -13,6 +13,11 @@ public:
         objects[key] = data;
         return jd::Status::good();
     }
+    jd::Status putIfAbsent(const std::string &key, const jd::Bytes &data) override {
+        if (objects.count(key)) return jd::Status::error(jd::Status::Exists, "object exists");
+        objects[key] = data;
+        return jd::Status::good();
+    }
     jd::Result<jd::Bytes> get(const std::string &key) override { return getRange(key, 0, UINT64_MAX); }
     jd::Result<jd::Bytes> getRange(const std::string &key, uint64_t offset, uint64_t length) override {
         jd::Result<jd::Bytes> r;
@@ -66,6 +71,7 @@ public:
     uint64_t biggestRangeAsked = 0;  // the largest length any range request asked for
     uint64_t bytesGot = 0;           // bytes that came back from get, getRange, and getTail
     jd::Status put(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.put(k, d); }
+    jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override { ++puts; return inner_.putIfAbsent(k, d); }
     jd::Result<jd::Bytes> get(const std::string &k) override {
         ++gets;
         auto r = inner_.get(k);
@@ -105,6 +111,9 @@ public:
     int seen = 0;       // requests since arm()
     bool failed = false;  // the failure happened
     jd::Status put(const std::string &k, const jd::Bytes &d) override { return hit() ? bad<jd::Status>() : inner_.put(k, d); }
+    jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override {
+        return hit() ? bad<jd::Status>() : inner_.putIfAbsent(k, d);
+    }
     jd::Result<jd::Bytes> get(const std::string &k) override { return hit() ? bad<jd::Result<jd::Bytes>>() : inner_.get(k); }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         return hit() ? bad<jd::Result<jd::Bytes>>() : inner_.getRange(k, o, l);

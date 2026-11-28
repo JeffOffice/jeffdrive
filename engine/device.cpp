@@ -16,6 +16,11 @@ public:
     explicit Counted(ObjectStore &inner) : inner_(inner) {}
     uint64_t requests = 0, bytesPut = 0, bytesGot = 0;
     Status put(const std::string &k, const Bytes &d) override { ++requests; bytesPut += d.size(); return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override {
+        ++requests;
+        bytesPut += d.size();
+        return inner_.putIfAbsent(k, d);
+    }
     Result<Bytes> get(const std::string &k) override { ++requests; return got(inner_.get(k)); }
     Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
         ++requests;
@@ -1400,7 +1405,8 @@ Status Device::pullInner(PullSummary &sum) {
         std::vector<Pending> ready;
         for (size_t i = 0; i < work.size(); ++i) {
             if (got[i].ok()) { ready.push_back(work[i]); continue; }
-            if (got[i].code == Status::IoError) {
+            if (got[i].code == Status::IoError || got[i].code == Status::Unavailable ||
+                got[i].code == Status::AccessRefused) {
                 dropAll();
                 groupStatus = got[i];
                 return true;

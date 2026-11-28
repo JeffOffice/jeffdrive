@@ -18,6 +18,7 @@ public:
     static constexpr const char *kTempDir = ".jdtmp";
 
     Status put(const std::string &key, const Bytes &data) override;
+    Status putIfAbsent(const std::string &key, const Bytes &data) override;
     Result<Bytes> get(const std::string &key) override;
     Result<Bytes> getRange(const std::string &key, uint64_t offset, uint64_t length) override;
     Result<Tail> getTail(const std::string &key, uint64_t length) override;
@@ -27,6 +28,7 @@ public:
     Status remove(const std::string &key) override;
 
 private:
+    Status store(const std::string &key, const Bytes &data, bool noReplace);
     std::filesystem::path pathFor(const std::string &key) const;
     std::filesystem::path root_;
 };

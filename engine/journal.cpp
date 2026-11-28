@@ -393,10 +393,10 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs)
     if (!bytes.ok()) { r.status = bytes.status; return r; }
     const std::string key = journalKey(device_, b.sequence);
     if (crypto_) bytes.value = seal(*crypto_->key, Purpose::Journals, bytes.value, Bytes(key.begin(), key.end()));
-    auto there = store_.exists(key);
-    if (!there.ok()) { r.status = there.status; return r; }
-    if (there.value) { r.status = bad("journal object already exists: " + key); return r; }
-    Status s = store_.put(key, bytes.value);
+    // One step that refuses to replace: another writer holding this sequence
+    // is never overwritten, however the two requests would have interleaved.
+    Status s = store_.putIfAbsent(key, bytes.value);
+    if (s.code == Status::Exists) { r.status = bad("journal object already exists: " + key); return r; }
     if (!s.ok()) { r.status = s; return r; }
     ++next_;
     lamportSeen_ = b.lamport;
