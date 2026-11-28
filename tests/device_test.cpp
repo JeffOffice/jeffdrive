@@ -941,3 +941,53 @@ TEST(device_pull_goes_on_past_a_folder_it_may_not_write) {
     for (auto it = fs::recursive_directory_iterator(b.root); it != fs::recursive_directory_iterator(); ++it)
         CHECK(it->path().filename().string().compare(0, 4, ".jd-") != 0);
 }
+
+namespace {
+struct NoExecutableFlag {
+    NoExecutableFlag() { setNoExecutableFlag(true); }
+    ~NoExecutableFlag() { setNoExecutableFlag(false); }
+};
+bool driveExecutable(MemStore &mem, const std::string &path) {
+    State s = stateOf(mem);
+    auto it = s.files.find(path);
+    CHECK(it != s.files.end());
+    return it != s.files.end() && it->second.executable;
+}
+}  // namespace
+
+TEST(device_edit_on_a_system_with_no_executable_flag_keeps_the_flag) {
+    Rig a("dev_noexec_a"), b("dev_noexec_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state);
+    writeFile(a.root / "run.sh", randomBytes(1, 300));
+    setExecutable(a.root / "run.sh", true);
+    writeFile(a.root / "run.sh", randomBytes(1, 300));  // (writeFile may clear it: set it again)
+    setExecutable(a.root / "run.sh", true);
+    fs::last_write_time(a.root / "run.sh", fs::file_time_type::clock::now() - std::chrono::hours(5));
+    CHECK(da.publish().ok());
+    CHECK(driveExecutable(mem, "run.sh"));
+    {
+        NoExecutableFlag none;  // the second computer has no such flag (as on Windows)
+        Device db(mem, b.root, b.state);
+        CHECK(db.pull().ok());
+        CHECK(fs::exists(b.root / "run.sh"));
+        // an unchanged file stays unchanged
+        auto p = db.publish();
+        CHECK(p.ok());
+        CHECK_EQ(p.value.putsJournaled, uint64_t(0));
+        // an edit there
+        writeFile(b.root / "run.sh", randomBytes(2, 350));
+        p = db.publish();
+        CHECK(p.ok());
+        CHECK_EQ(p.value.putsJournaled, uint64_t(1));
+        // and a new file at a path nobody had stays a plain file
+        writeFile(b.root / "plain.txt", randomBytes(3, 50));
+        CHECK(db.publish().ok());
+    }
+    CHECK(driveExecutable(mem, "run.sh"));
+    CHECK(!driveExecutable(mem, "plain.txt"));
+    // The first computer, which has the flag, gets the edit and still has an executable file.
+    CHECK(da.pull().ok());
+    CHECK_EQ(readFile(a.root / "run.sh").size(), size_t(350));
+    CHECK(fileFacts(a.root / "run.sh").executable);
+}

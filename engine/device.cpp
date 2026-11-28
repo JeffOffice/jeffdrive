@@ -499,8 +499,15 @@ Status Device::publishInner(PublishSummary &sum) {
             ++sum.filesScanned;
             seenFiles.insert(childRel);
             auto known = snap_.files.find(childRel);
+            auto onDrive = known0.files.find(childRel);
+            // A system with no executable flag reports false for every file. An edit there
+            // must not clear the flag for everyone, so the flag already recorded is carried on.
+            const bool exec = hasExecutableFlag() ? facts.executable
+                              : known != snap_.files.end() ? known->second.executable
+                              : onDrive != known0.files.end() ? onDrive->second.executable
+                                                              : false;
             if (known != snap_.files.end() && known->second.recipe.size == facts.size &&
-                known->second.mtimeMs == facts.mtimeMs && known->second.executable == facts.executable)
+                known->second.mtimeMs == facts.mtimeMs && known->second.executable == exec)
                 continue;  // same size and time: taken to be the same file
             {
                 std::ifstream probe(it->path(), std::ios::binary);
@@ -523,13 +530,13 @@ Status Device::publishInner(PublishSummary &sum) {
                 ++sum.skippedChangedWhileReading;
                 continue;
             }
-            auto drive = known0.files.find(childRel);
+            auto drive = onDrive;
             if (drive != known0.files.end() && sameRecipe(drive->second.recipe(), stored.value) &&
-                drive->second.executable == facts.executable &&
+                drive->second.executable == exec &&
                 !(known != snap_.files.end() && known->second.version == drive->second.version)) {
                 Entry e;
                 e.mtimeMs = facts.mtimeMs;
-                e.executable = facts.executable;
+                e.executable = exec;
                 e.version = drive->second.version;
                 e.recipe = std::move(stored.value);
                 e.conflictCopy = drive->second.conflictCopy;
@@ -539,7 +546,7 @@ Status Device::publishInner(PublishSummary &sum) {
                 continue;
             }
             if (known != snap_.files.end() && sameRecipe(known->second.recipe, stored.value) &&
-                known->second.executable == facts.executable) {
+                known->second.executable == exec) {
                 known->second.mtimeMs = facts.mtimeMs;  // touched, not changed
                 dirty_ = true;
                 continue;
@@ -550,7 +557,7 @@ Status Device::publishInner(PublishSummary &sum) {
             if (known != snap_.files.end()) c.base = known->second.version;
             c.recipe = std::move(stored.value);
             c.mtimeMs = facts.mtimeMs;
-            c.executable = facts.executable;
+            c.executable = exec;
             puts.push_back(std::move(c));
         }
         if (ec) {
@@ -758,7 +765,8 @@ namespace {
 
 // True if the file on disk is exactly what the snapshot says was last synced.
 bool sameAsRecorded(const FileFacts &f, uint64_t size, int64_t mtimeMs, bool executable) {
-    return f.kind == FileFacts::File && f.size == size && f.mtimeMs == mtimeMs && f.executable == executable;
+    return f.kind == FileFacts::File && f.size == size && f.mtimeMs == mtimeMs &&
+           (!hasExecutableFlag() || f.executable == executable);
 }
 
 bool emptyFolder(const fs::path &p) {
@@ -1014,7 +1022,7 @@ Status Device::pullInner(PullSummary &sum) {
             const FileFacts now = fileFacts(w.dest);
             Entry e;
             e.mtimeMs = now.mtimeMs;
-            e.executable = now.executable;
+            e.executable = hasExecutableFlag() ? now.executable : fe.executable;
             e.version = fe.version;
             e.recipe = fe.recipe();
             e.conflictCopy = fe.conflictCopy;
@@ -1054,7 +1062,8 @@ Status Device::pullInner(PullSummary &sum) {
         }
         // The same bytes under a new version (a copy that was kept): only the record changes.
         if (have != snap_.files.end() && sameRecipe(have->second.recipe, fe.recipe()) &&
-            have->second.executable == fe.executable) {
+            (have->second.executable == fe.executable || !hasExecutableFlag())) {
+            have->second.executable = fe.executable;
             have->second.version = fe.version;
             have->second.conflictCopy = fe.conflictCopy;
             ++sum.adopted;
