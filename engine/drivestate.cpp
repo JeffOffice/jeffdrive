@@ -265,18 +265,65 @@ State DriveState::assemble() const {
     // Copies are named in the order of their keys, so a name that two want
     // goes to the same one everywhere.
     std::sort(copies.begin(), copies.end(), [](const Copy &a, const Copy &b) { return a.key < b.key; });
+    // The conflict name for a file at `path`, before any " 2" is added.
+    auto copyName = [&](const std::string &path, const Batch &b, std::string &ext) {
+        std::string stem;
+        splitExtension(path, stem, ext);
+        return stem + " (changed on " + safeName(b.deviceName) + ", " + dateOf(b.timeMs) + ")";
+    };
     for (const Copy &c : copies) {
         const std::string &orig = paths_[vers_[c.ver].path].path;
-        const Batch &b = batchOf(c.ver);
-        std::string stem, ext;
-        splitExtension(orig, stem, ext);
-        std::string name = stem + " (changed on " + safeName(b.deviceName) + ", " + dateOf(b.timeMs) + ")";
+        std::string ext;
+        std::string name = copyName(orig, batchOf(c.ver), ext);
         std::string candidate = name + ext;
         for (int n = 2; s.files.count(candidate); ++n) candidate = name + " " + std::to_string(n) + ext;
         FileEntry e = entry(c.ver, candidate);
         e.conflictCopy = true;
         e.conflictOf = orig;
         s.files.emplace(candidate, std::move(e));
+    }
+    // A name cannot be a file and a folder. A file (or copy) with another
+    // entry under its name loses the name to the folder and moves aside as a
+    // copy. Only entries count, not folder records, so every computer agrees.
+    // The moved ones are named in the order of their versions, after
+    // everything else; a name is taken if it is a file or has entries under it.
+    std::vector<Copy> shadowed;
+    for (const auto &kv : s.files) {
+        std::string dir = kv.first;
+        for (size_t slash = dir.rfind('/'); slash != std::string::npos; slash = dir.rfind('/')) {
+            dir.resize(slash);
+            auto it = s.files.find(dir);
+            if (it != s.files.end()) shadowed.push_back({keyOf(byId_.at(it->second.version)), byId_.at(it->second.version)});
+        }
+    }
+    if (!shadowed.empty()) {
+        std::sort(shadowed.begin(), shadowed.end(), [](const Copy &a, const Copy &b) { return a.key < b.key; });
+        shadowed.erase(std::unique(shadowed.begin(), shadowed.end(), [](const Copy &a, const Copy &b) { return a.ver == b.ver; }), shadowed.end());
+        std::vector<FileEntry> moved;
+        for (const Copy &c : shadowed) {
+            for (auto it = s.files.begin(); it != s.files.end(); ++it)
+                if (it->second.version == idOf(c.ver)) {
+                    moved.push_back(std::move(it->second));
+                    s.files.erase(it);
+                    break;
+                }
+        }
+        auto taken = [&](const std::string &name) {
+            if (s.files.count(name)) return true;
+            auto it = s.files.lower_bound(name + "/");
+            return it != s.files.end() && it->first.compare(0, name.size() + 1, name + "/") == 0;
+        };
+        for (FileEntry &e : moved) {
+            const std::string at = e.path;
+            std::string ext;
+            std::string name = copyName(at, *e.batch, ext);
+            std::string candidate = name + ext;
+            for (int n = 2; taken(candidate); ++n) candidate = name + " " + std::to_string(n) + ext;
+            if (!e.conflictCopy) e.conflictOf = at;
+            e.conflictCopy = true;
+            e.path = candidate;
+            s.files.emplace(candidate, std::move(e));
+        }
     }
     for (const auto &kv : s.files) {
         std::string dir = kv.first;
@@ -288,6 +335,11 @@ State DriveState::assemble() const {
     // An explicit folder record makes its parents exist too.
     for (const PathRec &p : paths_) {
         if (!p.folderRecord) continue;
+        // A record is ignored while a file holds its name or one above it.
+        bool blocked = s.files.count(p.path) != 0;
+        for (size_t at = p.path.find('/'); !blocked && at != std::string::npos; at = p.path.find('/', at + 1))
+            blocked = s.files.count(p.path.substr(0, at)) != 0;
+        if (blocked) continue;
         std::string dir = p.path;
         for (;;) {
             if (!s.folders.insert(dir).second) break;

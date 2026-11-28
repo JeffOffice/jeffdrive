@@ -506,6 +506,96 @@ TEST(sync_editing_or_deleting_a_conflict_copy_settles_it) {
     }
 }
 
+namespace {
+// A and B both have d3/x. A removes the folder and saves a FILE named d3;
+// B adds d3/y. `aFirst` says whose change reaches the drive first.
+struct Swap {
+    World w;
+    Node a, b;
+    Bytes aBytes = randomBytes(20, 900), yBytes = randomBytes(21, 400);
+    explicit Swap(const std::string &name, bool aFirst) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
+        writeFile(a.root / "d3/x", randomBytes(1, 300));
+        a.sync();
+        b.sync();
+        fs::remove_all(a.root / "d3");
+        writeFile(a.root / "d3", aBytes);
+        writeFile(b.root / "d3/y", yBytes);
+        if (aFirst) {
+            a.sync();
+            b.sync();
+        } else {
+            b.sync();
+            a.sync();
+        }
+        for (int i = 0; i < 3; ++i) {
+            a.sync();
+            b.sync();
+        }
+    }
+    std::string copy() {
+        auto c = copiesIn(a.root);
+        CHECK_EQ(c.size(), size_t(1));
+        return c.empty() ? std::string() : c[0];
+    }
+};
+}  // namespace
+
+TEST(sync_a_file_and_a_folder_made_at_one_name_on_two_computers_end_the_same) {
+    for (int aFirst = 0; aFirst < 2; ++aFirst) {
+        Swap c(aFirst ? "sync_swap_a_first" : "sync_swap_b_first", aFirst != 0);
+        CHECK(same(c.a.image(), c.b.image(), false, "swap"));
+        CHECK(fs::is_directory(c.a.root / "d3") && fs::is_directory(c.b.root / "d3"));
+        CHECK(readFile(c.a.root / "d3/y") == c.yBytes && readFile(c.b.root / "d3/y") == c.yBytes);
+        CHECK(!fs::exists(c.a.root / "d3/x") && !fs::exists(c.b.root / "d3/x"));
+        const std::string name = c.copy();
+        CHECK(name.size() > 11 && name.compare(0, 18, "d3 (changed on A, ") == 0);
+        CHECK(readFile(c.a.root / name) == c.aBytes && readFile(c.b.root / name) == c.aBytes);
+        CHECK_EQ(c.a.image().files.size(), size_t(2));
+        checkStateIsFolder(c.w.mem, c.a.root, "swap");
+        // quiet: the untouched copy is never journaled
+        const size_t batches = journalObjects(c.w.mem);
+        c.a.restart();
+        c.a.sync();
+        c.b.sync();
+        CHECK_EQ(journalObjects(c.w.mem), batches);
+    }
+}
+
+TEST(sync_a_shadow_copy_can_be_edited_or_deleted_and_the_file_never_comes_back) {
+    for (int del = 0; del < 2; ++del) {
+        Swap c(del ? "sync_swap_delete" : "sync_swap_edit", true);
+        const std::string name = c.copy();
+        const Bytes edited = randomBytes(77, 555);
+        if (del) fs::remove(c.b.root / name);
+        else writeFile(c.b.root / name, edited);
+        c.b.sync();
+        c.a.sync();
+        c.b.sync();
+        // what is under d3 goes away: the file must not take the name back
+        fs::remove(c.a.root / "d3/y");
+        c.a.sync();
+        c.b.sync();
+        c.a.sync();
+        CHECK(same(c.a.image(), c.b.image(), false, "settled swap"));
+        CHECK(!fs::is_regular_file(c.a.root / "d3"));
+        CHECK_EQ(fs::exists(c.a.root / name) ? 1 : 0, del ? 0 : 1);
+        if (!del) CHECK(readFile(c.a.root / name) == edited);
+        checkStateIsFolder(c.w.mem, c.a.root, "settled swap");
+    }
+}
+
+TEST(sync_a_shadowed_file_comes_back_when_the_folder_under_it_empties) {
+    Swap c("sync_swap_back", true);
+    const std::string name = c.copy();
+    fs::remove(c.b.root / "d3/y");
+    c.b.sync();
+    c.a.sync();
+    c.b.sync();
+    CHECK(same(c.a.image(), c.b.image(), false, "back"));
+    CHECK(readFile(c.a.root / "d3") == c.aBytes);
+    CHECK(!fs::exists(c.a.root / name));
+}
+
 TEST(sync_editing_the_main_file_while_a_copy_exists_keeps_the_newest_there) {
     for (int unheld = 0; unheld < 2; ++unheld) {
         World w(unheld ? "sync_keep_unheld" : "sync_keep");
@@ -872,9 +962,10 @@ void threeDevicesOverRandomRounds(int totalRounds) {
         if (!found) ++missing;
     }
     CHECK_EQ(missing, size_t(0));
-    // The run must have met the cases it is for: a put at a path that has a copy, and a pull that had to wait.
+    // The run must have met the case it is for: a put at a path that has a copy. (It used to need a pull that
+    // had to wait too, but the waits came only from a file and a folder at one name, which the state now settles;
+    // waiting for an unpublished local change is tested above.)
     CHECK(keeps >= 1);
-    CHECK(waitingSeen >= 1);
     size_t copies = copiesIn(nodes[0]->root).size();
     std::printf("  %zu published versions checked, %zu conflict copies at the end, %llu copies kept, %llu waits, %zu batches\n",
                 published.size(), copies, (unsigned long long)keeps, (unsigned long long)waitingSeen, journalObjects(w.mem));

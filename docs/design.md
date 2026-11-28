@@ -31,6 +31,7 @@ These were not asked one by one. Any of them can be overruled.
 5. **The bucket's access keys and the passphrase** are kept in the computer's own password store (the Windows Credential Manager, the macOS Keychain, the Linux Secret Service), never in a plain settings file.
 6. **More than one drive** can be set up on a computer (for example "Home" and "Work"), each with its own folder and its own bucket or its own area of a bucket.
 7. **JeffDrive has its own repository,** apart from the JeffOffice apps, so that a change here builds and tests only JeffDrive, and its version number and releases are its own. It is written in C++ like the apps. The engine (`engine/`) has no window and needs nothing from JeffOffice; the app's window (`app/`, step 4) uses Qt and takes the family's look, translations, and updater from the JeffOffice repository at a pinned version.
+8. **A name that is a file on one computer and a folder on another:** the folder keeps the name and the file moves beside it as `Notes (changed on Laptop, 2026-11-27)`, on every computer, so nothing is lost and all computers agree.
 
 ## What version 1 does
 

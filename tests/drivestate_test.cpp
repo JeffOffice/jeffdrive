@@ -301,6 +301,117 @@ void checkEveryOrder(std::vector<Batch> bs, const std::function<void(const State
 }
 }  // namespace
 
+namespace {
+// The example of the rule: A removes folder d3 and saves a file d3, while B
+// adds d3/y. Batches 1 and 2 are A's, batch 3 is B's.
+std::vector<Batch> swapExample() {
+    return {batch(1, 1, 1, kT0, {put("d3/x", 1)}),
+            batch(1, 2, 2, kT0, {del("d3/x", vid(1, 1)), put("d3", 7)}),
+            batch(2, 1, 3, kT0 + 2 * kHour, {put("d3/y", 4)}, "B")};
+}
+const char *kShadowCopy = "d3 (changed on A, 2023-11-14)";
+}  // namespace
+
+TEST(state_a_file_with_files_under_its_name_moves_aside_as_a_copy) {
+    checkEveryOrder(swapExample(), [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK(hasContent(file(s, "d3/y"), 4));
+        const FileEntry *c = file(s, kShadowCopy);
+        CHECK(c != nullptr);
+        if (c) {
+            CHECK(c->conflictCopy);
+            CHECK_EQ(c->conflictOf, "d3");
+            CHECK(c->version == vid(1, 2, 1));
+            CHECK(hasContent(c, 7));
+        }
+        CHECK(file(s, "d3") == nullptr);
+        CHECK(s.folders.count("d3") == 1);
+    });
+}
+
+TEST(state_shadowing_works_at_every_level) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("a", 1)}), batch(2, 1, 2, kT0, {put("a/b", 2)}, "B"),
+                             batch(3, 1, 3, kT0, {put("a/b/c.txt", 3)}, "C")};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(3));
+        CHECK(hasContent(file(s, "a/b/c.txt"), 3));
+        CHECK(hasContent(file(s, "a (changed on A, 2023-11-14)"), 1));
+        CHECK(hasContent(file(s, "a/b (changed on B, 2023-11-14)"), 2));
+        CHECK(s.folders.count("a") == 1 && s.folders.count("a/b") == 1);
+    });
+}
+
+TEST(state_an_empty_folder_record_does_not_shadow_a_file) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}), batch(2, 1, 2, kT0, {folder("f")}),
+                             batch(2, 2, 3, kT0, {folder("f/g/h")})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f"), 1) && !file(s, "f")->conflictCopy);
+        CHECK(s.folders.empty());  // the records are ignored while the file is there
+    });
+}
+
+TEST(state_a_shadowed_file_comes_back_when_what_is_under_it_goes) {
+    std::vector<Batch> bs = swapExample();
+    bs.push_back(batch(2, 2, 4, kT0 + 3 * kHour, {del("d3/y", vid(2, 1))}, "B"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "d3"), 7) && !file(s, "d3")->conflictCopy);
+        CHECK(s.folders.empty());
+    });
+}
+
+TEST(state_settling_a_shadow_copy_by_edit_delete_or_rename) {
+    const VersionId copyVer = vid(1, 2, 1);
+    {  // an edit keeps the copy at its name; the file at d3 is superseded for good
+        std::vector<Batch> bs = swapExample();
+        bs.push_back(batch(2, 2, 4, kT0, {put(kShadowCopy, 9, copyVer)}, "B"));
+        checkEveryOrder(bs, [&](const State &s) {
+            CHECK_EQ(s.files.size(), size_t(2));
+            CHECK(hasContent(file(s, kShadowCopy), 9) && !file(s, kShadowCopy)->conflictCopy);
+            CHECK(hasContent(file(s, "d3/y"), 4));
+            CHECK(file(s, "d3") == nullptr);
+        });
+        // and when d3/y goes away later, d3 does not come back
+        bs.push_back(batch(2, 3, 5, kT0, {del("d3/y", vid(2, 1))}, "B"));
+        State s = build(bs);
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(file(s, "d3") == nullptr && file(s, kShadowCopy) != nullptr);
+    }
+    {  // a delete of the copy
+        std::vector<Batch> bs = swapExample();
+        bs.push_back(batch(2, 2, 4, kT0, {del(kShadowCopy, copyVer)}, "B"));
+        bs.push_back(batch(2, 3, 5, kT0, {del("d3/y", vid(2, 1))}, "B"));
+        checkEveryOrder(bs, [](const State &s) { CHECK(s.files.empty() && s.folders.empty()); });
+    }
+    {  // a rename is a delete of the copy and a put elsewhere
+        std::vector<Batch> bs = swapExample();
+        bs.push_back(batch(2, 2, 4, kT0, {del(kShadowCopy, copyVer), put("moved", 7, copyVer)}, "B"));
+        checkEveryOrder(bs, [](const State &s) {
+            CHECK_EQ(s.files.size(), size_t(2));
+            CHECK(hasContent(file(s, "moved"), 7));
+            CHECK(file(s, "d3") == nullptr && file(s, kShadowCopy) == nullptr);
+        });
+    }
+}
+
+TEST(state_a_shadowed_file_that_had_a_conflict_copy_and_names_that_are_taken) {
+    // Two heads at d3 (A and C) and B's d3/y: both versions leave the name, as
+    // copies with their own device names. A file already at A's copy name makes
+    // the shadow copy take " 2".
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("d3", 7)}), batch(3, 1, 2, kT0, {put("d3", 8)}, "C"),
+                             batch(2, 1, 3, kT0, {put("d3/y", 4)}, "B"),
+                             batch(4, 1, 4, kT0, {put(kShadowCopy, 5)}, "D")};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(4));
+        CHECK(file(s, "d3") == nullptr);
+        CHECK(hasContent(file(s, kShadowCopy), 5));
+        CHECK(hasContent(file(s, "d3 (changed on A, 2023-11-14) 2"), 7));
+        CHECK(hasContent(file(s, "d3 (changed on C, 2023-11-14)"), 8));
+        CHECK(hasContent(file(s, "d3/y"), 4));
+    });
+}
+
 TEST(state_twins_then_one_edited_leave_no_copy) {
     // A and B make the same edit from one base; A keeps the name. A then
     // edits again. B's twin is content the path already had and moved on from.
@@ -447,6 +558,9 @@ Simulation simulate(uint64_t seed, int devices, int steps, int pathCount) {
     for (int i = 0; i < pathCount; ++i) {
         std::string dir = "d" + std::to_string(i % 7) + "/";
         pool.push_back(i % 3 == 0 ? "f" + std::to_string(i) : dir + "f" + std::to_string(i) + (i % 2 ? ".txt" : ""));
+        // paths under another path's name, so some files get shadowed
+        if (i % 10 == 4) pool.push_back("f" + std::to_string(i - i % 3) + "/in");
+        if (i % 10 == 6) pool.push_back(dir + "f" + std::to_string(i - 1) + ".txt/in/deep");
     }
     int64_t clock = kT0;
     for (int step = 0; step < steps; ++step) {
@@ -499,6 +613,9 @@ TEST(state_same_batches_same_state_whatever_the_order) {
     State ref = build(all);
     size_t conflicts = copies(ref);
     CHECK(conflicts >= 30);  // the test would mean little without conflicts
+    size_t shadowCopies = 0;  // copies of a file whose name is a folder in the state
+    for (auto &kv : ref.files) shadowCopies += kv.second.conflictCopy && ref.folders.count(kv.second.conflictOf);
+    CHECK(shadowCopies >= 5);
     CHECK(ref.files.size() > 50);
     std::printf("  simulation: %zu batches, %zu changes, %zu files, %zu conflict copies, %zu folders\n", all.size(),
                 changeCount, ref.files.size(), conflicts, ref.folders.size());
