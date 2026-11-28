@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -591,10 +593,11 @@ struct ParRig {
     PieceIndex index;
     std::vector<std::string> names;
     std::map<std::string, Recipe> recipes;
-    explicit ParRig(const std::string &tag) : src(freshDir(("fs-par-src" + tag).c_str())), out(freshDir(("fs-par-out" + tag).c_str())) {
-        for (int i = 0; i < 24; ++i) names.push_back("f" + std::to_string(i));
-        for (int i = 0; i < 24; ++i) writeFile(src / names[size_t(i)], randomBytes(900 + uint64_t(i), 300000));
-        FileStore w(mem, index, 64 * 1024);
+    explicit ParRig(const std::string &tag, int count = 24, size_t size = 300000, size_t packTarget = 64 * 1024)
+        : src(freshDir(("fs-par-src" + tag).c_str())), out(freshDir(("fs-par-out" + tag).c_str())) {
+        for (int i = 0; i < count; ++i) names.push_back("f" + std::to_string(i));
+        for (int i = 0; i < count; ++i) writeFile(src / names[size_t(i)], randomBytes(900 + uint64_t(i), size));
+        FileStore w(mem, index, packTarget);
         CHECK(storeAll(w, src, names, recipes).ok());
     }
     std::vector<FileStore::RestoreJob> jobs() {
@@ -659,4 +662,218 @@ TEST(two_workers_write_into_files_at_the_same_moment) {
     for (const Status &s : fsr.restoreMany(rig.jobs())) CHECK(s.ok());
     CHECK(most.load() >= 2);
     CHECK(rig.same());
+}
+
+namespace {
+// A store that counts the requests for each key and how many are inside it at once. With `limit` set, a request
+// waits (up to 3 s) until that many are inside it, unless too few requests are left to ever fill it: a pool that
+// lets its window run dry makes the wait run out, which is counted.
+class WindowStore : public ObjectStore {
+public:
+    WindowStore(ObjectStore &inner, size_t limit, size_t total, int delayMs) : inner_(inner), limit_(limit), total_(total), delayMs_(delayMs) {}
+    std::atomic<int> maxActive{0}, timeouts{0};
+    std::map<std::string, int> asked;
+    std::vector<int> atStart;  // how many were inside when each request began
+    std::vector<std::pair<std::chrono::steady_clock::time_point, int>> events;  // (time, inside) at each start and end
+    std::atomic<uint64_t> bytes{0};
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { Enter in(*this, k); auto r = inner_.get(k); bytes += r.value.size(); return r; }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        Enter in(*this, k);
+        auto r = inner_.getRange(k, o, l);
+        bytes += r.value.size();
+        return r;
+    }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { Enter in(*this, k); return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+    size_t requests() { std::lock_guard<std::mutex> l(m_); return started_; }
+
+private:
+    struct Enter {
+        Enter(WindowStore &s, const std::string &key) : s_(s) {
+            std::unique_lock<std::mutex> lock(s_.m_);
+            ++s_.asked[key];
+            ++s_.started_;
+            const int now = ++s_.active;
+            if (now > s_.maxActive) s_.maxActive = now;
+            s_.cv_.notify_all();
+            if (s_.limit_ > 0) {
+                auto full = [&] { return size_t(s_.active) >= s_.limit_ || s_.started_ + (s_.limit_ - size_t(s_.active)) > s_.total_; };
+                if (!s_.cv_.wait_for(lock, std::chrono::seconds(3), full)) ++s_.timeouts;
+            }
+            s_.atStart.push_back(s_.active);
+            s_.events.push_back({std::chrono::steady_clock::now(), s_.active});
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(s_.delayMs_));
+        }
+        ~Enter() {
+            std::lock_guard<std::mutex> lock(s_.m_);
+            --s_.active;
+            s_.events.push_back({std::chrono::steady_clock::now(), s_.active});
+            s_.cv_.notify_all();
+        }
+        WindowStore &s_;
+    };
+    ObjectStore &inner_;
+    const size_t limit_, total_;
+    const int delayMs_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::atomic<int> active{0};
+    size_t started_ = 0;
+};
+
+size_t packsIn(MemStore &mem) {
+    size_t n = 0;
+    for (const auto &kv : mem.objects) n += kv.first.compare(0, 6, "packs/") == 0;
+    return n;
+}
+uint64_t packBytesIn(MemStore &mem) {
+    uint64_t n = 0;
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) n += kv.second.size();
+    return n;
+}
+}  // namespace
+
+TEST(restore_stream_asks_for_each_pack_once_and_hands_files_over_in_groups) {
+    ParRig rig("s1", 40, 1500000, 400 * 1024);
+    const size_t packs = packsIn(rig.mem);
+    std::printf("  %zu packs\n", packs);
+    CHECK(packs >= 20);
+    WindowStore store(rig.mem, 0, 0, 0);
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(store, rig.index, 64 * 1024, nullptr, &pool);
+    FileStore::RestoreOptions o;
+    o.groupSize = 3;
+    std::vector<std::vector<size_t>> groups;
+    std::set<size_t> seen;
+    auto got = fsr.restoreStream(rig.jobs(), {}, o, [&](const std::vector<size_t> &part) {
+        for (size_t j : part) {
+            CHECK(seen.insert(j).second);  // a file is handed over once
+            CHECK(sameContents(rig.src / rig.names[j], rig.out / rig.names[j]));  // finished and closed when it is handed over
+        }
+        groups.push_back(part);
+        return true;
+    });
+    for (const Status &s : got) CHECK(s.ok());
+    CHECK_EQ(seen.size(), rig.names.size());
+    CHECK(groups.size() >= 8);
+    CHECK(rig.same());
+    CHECK_EQ(store.asked.size(), packs);
+    for (const auto &kv : store.asked) CHECK_EQ(kv.second, 1);  // nothing fetched twice
+    CHECK_EQ(store.requests(), packs);
+    CHECK(store.bytes.load() <= packBytesIn(rig.mem) + packBytesIn(rig.mem) / 50);
+    // the control: files restored three at a time, as a pull did before, ask for a pack that two groups share twice
+    WindowStore control(rig.mem, 0, 0, 0);
+    FileStore old(control, rig.index, 64 * 1024, nullptr, &pool);
+    for (size_t at = 0; at < rig.names.size(); at += 3) {
+        std::vector<FileStore::RestoreJob> part;
+        const auto all = rig.jobs();
+        for (size_t k = at; k < std::min(at + 3, all.size()); ++k) part.push_back({all[k].recipe, rig.out / ("again_" + rig.names[k])});
+        for (const Status &s : old.restoreMany(part)) CHECK(s.ok());
+    }
+    CHECK(control.requests() > packs);
+}
+
+TEST(restore_stream_keeps_every_connection_busy_through_the_hand_overs) {
+    // A shared machine can stall a whole run (a disk busy with other programs): the best of three counts.
+    auto attempt = [&]() -> bool {
+        ParRig rig("s2", 60, 1500000, 400 * 1024);
+        const size_t packs = packsIn(rig.mem);
+        WindowStore store(rig.mem, 0, packs, 25);
+        auto fetch = makeThreadPool(8), process = makeThreadPool(2);
+        FileStore fsr(store, rig.index, 64 * 1024, nullptr, fetch.get());
+        FileStore::RestoreOptions o;
+        o.pool = fetch.get();
+        o.process = process.get();
+        o.connections = 8;
+        o.groupSize = 5;
+        size_t groups = 0;
+        auto got = fsr.restoreStream(rig.jobs(), {}, o, [&](const std::vector<size_t> &) {
+            ++groups;
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));  // the caller syncs, renames, and saves
+            return true;
+        });
+        for (const Status &s : got) CHECK(s.ok());
+        CHECK(rig.same());
+        CHECK(groups >= 10);
+        CHECK_EQ(store.maxActive.load(), 8);
+        // In the steady middle (from the 8th request to the 8th from the end) the number in flight is the limit for
+        // nearly all of the time: a thread turning round between two requests costs microseconds, a window that runs dry
+        // during a hand-over costs the hand-over.
+        auto ev = store.events;
+        std::sort(ev.begin(), ev.end());
+        const auto from = ev[2 * 8].first, to = ev[ev.size() - 2 * 8].first;
+        double full = 0, all = 0;
+        for (size_t i = 0; i + 1 < ev.size(); ++i) {
+            if (ev[i].first < from || ev[i + 1].first > to) continue;
+            const double d = std::chrono::duration<double>(ev[i + 1].first - ev[i].first).count();
+            all += d;
+            if (ev[i].second >= 8) full += d;
+        }
+        std::printf("  window full %.0f%% of the steady middle (%.2f s, %zu hand-overs)\n", 100.0 * full / all, all, groups);
+        CHECK(all > 0.2);
+        CHECK_EQ(fsr.stats().peakFetching, uint64_t(8));
+        return full >= 0.8 * all;
+    };
+    bool full = false;
+    for (int tries = 0; tries < 3 && !full; ++tries) full = attempt();
+    CHECK(full);
+}
+
+TEST(restore_stream_busy_threads_stay_in_budget_while_more_fetches_are_in_flight) {
+    for (int mode = 0; mode < 2; ++mode) {  // 0: a process pool of two, 1: the fetch threads themselves, two at a time
+        ParRig rig("s3" + std::to_string(mode), 40, 1500000, 400 * 1024);
+        WindowStore store(rig.mem, 0, 0, 6);
+        auto fetch = makeThreadPool(8), process = makeThreadPool(2);
+        FileStore fsr(store, rig.index, 64 * 1024, nullptr, fetch.get());
+        std::atomic<int> busy{0}, mostBusy{0};
+        FileStore::Probe probe;
+        probe.opened = [&] {
+            const int now = ++busy;
+            int seen = mostBusy;
+            while (seen < now && !mostBusy.compare_exchange_weak(seen, now)) {}
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            --busy;
+        };
+        fsr.setProbe(probe);
+        FileStore::RestoreOptions o;
+        o.pool = fetch.get();
+        o.process = mode == 0 ? process.get() : nullptr;
+        o.connections = 8;
+        o.busy = 2;
+        for (const Status &s : fsr.restoreStream(rig.jobs(), {}, o, nullptr)) CHECK(s.ok());
+        CHECK(rig.same());
+        CHECK(mostBusy.load() <= 2);
+        CHECK(mostBusy.load() >= 1);
+        CHECK(store.maxActive.load() > 2);                  // more requests in flight than threads busy
+        CHECK(fsr.stats().peakBusy <= 2);
+        CHECK(fsr.stats().peakFetching > 2);
+        CHECK(fsr.stats().peakHeld <= 10);                  // connections + 2 replies
+    }
+}
+
+TEST(restore_stream_holds_back_files_it_may_not_open_and_makes_them_in_a_later_pass) {
+    for (size_t cap : {size_t(3), kMaxOpenFiles}) {
+        ParRig rig("s4", 40, 1500000, 400 * 1024);
+        WindowStore store(rig.mem, 0, 0, 0);
+        CountingPool pool(makeThreadPool(4));
+        FileStore fsr(store, rig.index, 64 * 1024, nullptr, &pool);
+        auto jobs = rig.jobs();
+        std::mt19937 g(5);  // the files in an order unlike the packs': every pack serves several files
+        std::shuffle(jobs.begin(), jobs.end(), g);
+        FileStore::RestoreOptions o;
+        o.maxOpen = cap;
+        for (const Status &s : fsr.restoreStream(jobs, {}, o, nullptr)) CHECK(s.ok());
+        CHECK(rig.same());
+        CHECK(fsr.stats().peakOpen <= cap);
+        std::printf("  cap %zu: peak open %llu\n", cap, (unsigned long long)fsr.stats().peakOpen);
+        if (cap == 3) CHECK(fsr.stats().peakOpen >= 1);
+        else CHECK(fsr.stats().peakOpen > 3);  // the cap, not the data, kept it small
+    }
 }

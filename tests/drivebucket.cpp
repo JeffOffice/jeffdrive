@@ -715,10 +715,10 @@ int runTest(int argc, char **argv) {
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a run that is stopped still shows how far it got
     if (argc >= 2 && std::string(argv[1]) == "--test") return runTest(argc, argv);
-    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 1024] [--request-delay-ms N]   what the engine moves, against the line
+    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 1024] [--request-delay-ms N] [--fetch-connections N]   what the engine moves, against the line
     // drivebucket --limit-check [--rate 2097152] [--seconds 20]       a speed limit, held both ways
     bool speed = false, limit = false, clean = false, count = false, mistakes = false, lag = false;
-    int workers = 0, mb = 2048, rawMb = 1024, seconds = 20, delayMs = 0;
+    int workers = 0, mb = 2048, rawMb = 1024, seconds = 20, delayMs = 0, fetchConns = 0;
     unsigned long long rate = 2097152;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -732,6 +732,7 @@ int main(int argc, char **argv) {
         else if (a == "--workers") workers = int(next(0));
         else if (a == "--mb") mb = int(next(2048));
         else if (a == "--raw-mb") rawMb = int(next(1024));
+        else if (a == "--fetch-connections") fetchConns = int(next(0));
         else if (a == "--request-delay-ms") delayMs = int(next(0));
         else if (a == "--rate") rate = (unsigned long long)next(2097152);
         else if (a == "--seconds") seconds = int(next(20));
@@ -762,7 +763,7 @@ int main(int argc, char **argv) {
         t.endpoint = c.endpoint; t.region = c.region; t.bucket = c.bucket; t.access = c.access; t.secret = c.secret;
         t.tmp = c.tmp; t.pathStyle = c.pathStyle; t.insecure = c.insecure;
         fs::create_directories(c.tmp);
-        return speed ? jdspeed::runSpeed(t, workers, mb, rawMb, delayMs) : jdspeed::runLimitCheck(t, rate, seconds);
+        return speed ? jdspeed::runSpeed(t, workers, mb, rawMb, delayMs, fetchConns) : jdspeed::runLimitCheck(t, rate, seconds);
     }
     uint8_t rnd[6];
     randombytes_buf(rnd, sizeof rnd);

@@ -1,6 +1,7 @@
 // Storing a file as pieces in packs, and putting it back together.
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <set>
@@ -9,11 +10,16 @@
 #include "pack.h"
 #include "pieceindex.h"
 #include "store.h"
+#include "transferpool.h"
 
 namespace jd {
 
 // A pack is fetched whole when what is wanted of it times this is at least its size (at least half).
 constexpr size_t kWholePackShare = 2;
+
+// The most files a restore holds open and unfinished at once (the planner prefers packs that complete the open
+// ones; a piece that would open one more is held back, and its file is tried again in a later pass).
+constexpr size_t kMaxOpenFiles = 64;
 
 struct RecipePiece {
     Fingerprint fp;
@@ -60,6 +66,9 @@ public:
     struct Stats {
         double wait = 0, write = 0, sync = 0;
         uint64_t fetches = 0;
+        // Largest over all calls: requests at once, replies held at once (fetched, not yet written), threads
+        // opening, checking, and writing at once, and files open and unfinished at once.
+        uint64_t peakFetching = 0, peakHeld = 0, peakBusy = 0, peakOpen = 0;
     };
     const Stats &stats() const { return stats_; }
 
@@ -76,25 +85,54 @@ public:
         const Recipe *recipe = nullptr;
         std::filesystem::path tmp;
     };
+    // A pack to be fetched whole and read for its index, because no index of it is known: `rank` is the number
+    // of the first job that wants pieces of it, which orders the fetches so that files complete steadily.
+    struct Hint {
+        std::string key;
+        size_t rank = 0;
+    };
+    // Limits of one restoreStream(). `pool` null is the store's own pool. `connections` is how many fetches run
+    // at once (0: the pool's workers); at most connections + 2 replies are in memory (being fetched or waiting to be written). `busy` is
+    // how many threads may be opening, checking, and writing at once (0: `connections`): a thread waiting for its
+    // reply is not one of them, so the connections may outnumber the busy threads. `maxOpen` caps files open and
+    // unfinished; `groupSize` is how many finished files go to the caller at a time.
+    struct RestoreOptions {
+        TransferPool *pool = nullptr;
+        // The threads that open, check, and write replies, so the fetch threads can ask again at once (null: the
+        // fetch thread does it itself, at most `busy` at a time). Never the pool that makes the fetches.
+        TransferPool *process = nullptr;
+        size_t connections = 0;
+        size_t busy = 0;
+        size_t maxOpen = kMaxOpenFiles;
+        size_t groupSize = 200;
+    };
+    // Called on the calling thread with the jobs (numbers in the vector given) that are finished: every piece
+    // verified and written, the file closed and made durable if big. The caller may sync, move them into place,
+    // and save while the fetches go on. False: stop; what is not delivered gets Status::Paused.
+    using ReadyFn = std::function<bool(const std::vector<size_t> &)>;
     // Rebuilds several files at once with few requests. The pieces wanted are
     // grouped by pack. A pack of which at least half its size is wanted comes
     // whole in one request; otherwise ranges are fetched, those within 256 KB
     // of each other as one request. A pack whose index is not known is never
     // asked for its trailer or index when it is fetched whole: the caller names
-    // such packs in `wholeFirst` (the pieces the index lacks are expected there),
-    // and each comes as one request whose bytes give the index and the pieces
-    // both; a piece found in none of them fails its file with NotFound. One
-    // pack (or one range, never more than a pack) is held per worker, and every
-    // piece is checked against its fingerprint before it is written, by the worker that fetched it (each file under
-    // its own lock; the calling thread only takes the fetches in, for the index and the statuses). Each file is
-    // written to its `tmp` name and is NOT renamed. A file of 4 MB or more is made durable (fsync) as it is written
-    // (every 64 MB and when whole); the others are NOT synced: the caller makes the group durable with syncFiles()
-    // and then moves each into place. A job that
-    // fails is removed and has its own status; the others go on.
-    std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst = {});
+    // such packs in `hints`, and each comes as one request whose bytes give the index and the pieces
+    // both; a piece found in none of them fails its file with NotFound. Each pack (or range stretch) is
+    // asked for once in a call. The fetches are made in the order of the first file that wants them, so files
+    // finish steadily; a fetch is held back while it would open more than `maxOpen` unfinished files. Every
+    // piece is checked against its fingerprint before it is written, by the thread that fetched it (each file
+    // under its own lock; the calling thread only takes the fetches in, for the index and the statuses).
+    // Each file is written to its `tmp` name and is NOT renamed. A file of 4 MB or more is made durable (fsync)
+    // as it is written (every 64 MB and when whole); the others are NOT synced: the caller makes them durable
+    // with syncFiles() and then moves each into place. A job that fails is removed and has its own status;
+    // the others go on.
+    std::vector<Status> restoreStream(const std::vector<RestoreJob> &jobs, const std::vector<Hint> &hints, const RestoreOptions &options,
+                                      const ReadyFn &onReady);
+    // The same with the store's own pool and no hand-over: every file is finished when this returns.
+    std::vector<Status> restoreMany(const std::vector<RestoreJob> &jobs, const std::vector<Hint> &hints = {});
 
 private:
-    std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, const std::set<std::string> &wholeFirst, std::vector<bool> &retry);
+    std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, const std::vector<Hint> &hints, const RestoreOptions &options,
+                                        const ReadyFn &onReady, std::vector<bool> &retry, bool &aborted);
     Result<Bytes> readAnyLocation(const RecipePiece &p);
     // (piece, pack) pairs on the bad list that one restoreMany() has already looked at once more.
     std::set<std::pair<Fingerprint, std::string>> triedBad_;

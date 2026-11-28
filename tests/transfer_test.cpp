@@ -112,6 +112,7 @@ Device::Options smallPacks(int transfers) {
     Device::Options o;
     o.packTarget = 64 * 1024;
     o.transfers = transfers;
+    o.fetchConnections = transfers;  // one fetch for each worker, as the tests below count
     o.saveEvery = 4;
     o.reserveBytes = 1 << 20;
     return o;
@@ -510,4 +511,90 @@ TEST(a_folder_store_takes_requests_from_four_threads_at_once) {
     bool whole = false;
     for (int t = 0; t < 4; ++t) whole = whole || shared.value == randomBytes(uint64_t(t), 7000);
     CHECK(whole);
+}
+
+namespace {
+// A store that runs `onPackRead` once, at the `n`th read of a pack.
+class TripStore : public ObjectStore {
+public:
+    explicit TripStore(ObjectStore &inner) : inner_(inner) {}
+    int n = 0;
+    std::function<void()> onPackRead;
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { trip(k); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { trip(k); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t m) override { return inner_.list(p, a, m); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t m) override { return inner_.listFolders(p, m); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    void trip(const std::string &k) {
+        if (k.compare(0, 6, "packs/") != 0) return;
+        std::lock_guard<std::mutex> lock(m_);
+        if (++n == target && onPackRead) onPackRead();
+    }
+    ObjectStore &inner_;
+    std::mutex m_;
+
+public:
+    int target = 0;
+};
+
+size_t filesOnDisk(const fs::path &root) {
+    size_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file() && it->path().filename().string().compare(0, 4, ".jd-") != 0) ++n;
+    return n;
+}
+}  // namespace
+
+// A pull stopped in each phase (while fetching, after a file is finished but before its group is renamed, in the
+// middle of the renames, and before the last snapshot) goes on from where it was: a file already in place is not
+// fetched again, no pack is asked for twice, and the tree comes out right.
+TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again) {
+    const char *phase[] = {"mid-fetch", "finished-not-renamed", "mid-rename", "before-snapshot"};
+    for (int ph = 0; ph < 4; ++ph) {
+        const fs::path root = freshDir(std::string("stopphase") + std::to_string(ph));
+        MemStore mem;
+        makeFiles(root / "a", 40, 30000);
+        Device::Options o = smallPacks(3);
+        o.saveEvery = 6;
+        Device a(mem, root / "a", root / "sa", o);
+        CHECK(a.publish().ok());
+        fs::create_directories(root / "b");
+        TripStore trip(mem);
+        size_t total = 40, inPlace = 0;
+        {
+            Device b(trip, root / "b", root / "sb", o);
+            int groupsRestored = 0, renamed = 0;
+            if (ph == 0) {
+                trip.target = 10;
+                trip.onPackRead = [&] { b.requestPause(); };
+            } else if (ph == 1) {
+                b.hooks.stopAfterGroupRestored = [&] { return ++groupsRestored == 3; };
+            } else if (ph == 2) {
+                b.hooks.afterDiskChange = [&](const std::string &p) { return fs::is_regular_file(root / "b" / p) && ++renamed == 14; };
+            } else {
+                b.hooks.stopBeforeSnapshot = [] { return true; };
+            }
+            auto r = b.pull();
+            if (ph == 0) CHECK(r.ok() && r.value.paused);
+            else CHECK(!r.ok());
+            inPlace = filesOnDisk(root / "b");
+            std::printf("  stopped %s with %zu of %zu files in place\n", phase[ph], inPlace, total);
+            CHECK(inPlace > 0 && (ph == 3 || inPlace < total));
+        }
+        jdtest::CountingStore cs(mem);
+        Device b2(cs, root / "b", root / "sb", o);
+        auto r = b2.pull();
+        CHECK(r.ok());
+        CHECK(r.value.fetched + inPlace <= total);  // nothing in place is fetched again
+        for (const auto &kv : cs.asked) CHECK(kv.second <= 1);
+        CHECK(b2.publish().ok());  // adopts what the stopped run left unrecorded
+        CHECK(b2.pull().ok());
+        CHECK(sameTree(root / "a", root / "b"));
+    }
 }

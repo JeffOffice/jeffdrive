@@ -300,6 +300,27 @@ TransferPool *Device::transferPool() {
     return pool_.get();
 }
 
+FileStore::RestoreOptions Device::fetchSettings() {
+    TransferPool *base = transferPool();
+    FileStore::RestoreOptions o;
+    const size_t workers = options_.transfers > 0 ? size_t(options_.transfers) : base->workers();
+    size_t connections = options_.fetchConnections > 0 ? size_t(options_.fetchConnections) : std::min<size_t>(8, 2 * workers);
+    connections = std::min<size_t>(kMaxTransfers, std::max<size_t>(1, connections));
+    o.busy = std::min(workers, connections);
+    if (options_.pool || connections <= base->workers()) {
+        o.pool = base;
+        o.connections = std::min(connections, base->workers());
+        o.busy = std::min(o.busy, o.connections);
+    } else {
+        if (!fetchPool_) fetchPool_ = makeThreadPool(int(connections));
+        o.pool = fetchPool_.get();
+        o.process = base;
+        o.connections = std::min(connections, fetchPool_->workers());
+    }
+    o.groupSize = std::max<size_t>(1, options_.saveEvery);
+    return o;
+}
+
 TransferPool *Device::cuttingPool() {
     TransferPool *all = transferPool();
     if (options_.pool || options_.transfers > 0) return all;  // the caller's pool, or a number asked for: as it is
@@ -2086,6 +2107,7 @@ Status Device::pullInner(PullSummary &sum) {
     // what makes thousands of small files fast.
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
     fstore.setPause(&pause_);
+    const FileStore::RestoreOptions streamOptions = fetchSettings();
     bool indexRefreshed = false;
     bool retriedAfterFailure = false;
     struct Pending {
@@ -2093,117 +2115,26 @@ Status Device::pullInner(PullSummary &sum) {
         const FileEntry *fe;
         fs::path dest, tmp;
     };
-    std::vector<Pending> group;
-    std::set<std::string> groupHints;  // announced packs the files of the group are to find their pieces in
-    const size_t groupMax = std::max<size_t>(1, options_.saveEvery);
+    // Every file this pull restores, in order, and the announced packs they find their pieces in (with the
+    // number of the first file that names each). One restore covers them all; its finished files come back in
+    // groups (as many as one snapshot save covers) while the fetches go on: each group is made durable by ONE
+    // call, then each file is checked once more and renamed, then the snapshot is saved. Durable before the
+    // rename is what keeps a power cut from leaving an empty file that publish would journal as the user's
+    // edit; doing it once per group instead of once per file is what makes thousands of small files fast.
+    std::vector<Pending> everything;
+    std::vector<std::pair<std::string, size_t>> hintAt;
+    std::set<std::string> hintSeen;
+    std::vector<Pending> work;  // the files that fit on the disk
     Status groupStatus;
     bool groupKilled = false;
-    // Runs the pending group. True: the pull must end now, with groupStatus.
-    auto runGroup = [&]() -> bool {
-        if (group.empty()) return false;
-        std::vector<Pending> all;
-        all.swap(group);
+    double callbackSeconds = 0;
+    // A group of finished files (numbers in `work`): durable, then renamed, then saved. True: the pull must end now, with groupStatus.
+    auto runGroup = [&](const std::vector<size_t> &part) -> bool {
+        if (part.empty()) return false;
         std::error_code ec;
-        // Is there room? A small journal object can describe a huge file (one
-        // stored piece repeated), so the sizes a pull is about to write are
-        // checked against the disk first; what does not fit waits.
-        std::vector<Pending> work;
-        {
-            const FreeSpace space = hooks.freeSpace ? hooks.freeSpace(folder_) : freeSpace(folder_);
-            uint64_t room = space.available;
-            const uint64_t reserve =
-                options_.reserveBytes ? options_.reserveBytes : std::max<uint64_t>(uint64_t(1) << 30, space.total / 20);
-            for (const Pending &w : all) {
-                const uint64_t need = w.fe->recipe().size;
-                if (space.known && (room < reserve || need > room - reserve)) {
-                    ++sum.noRoom;
-                    continue;
-                }
-                room -= std::min(room, need);
-                work.push_back(w);
-            }
-        }
-        if (work.empty()) return false;
-        auto dropAll = [&]() {
-            for (const Pending &w : work) fs::remove(w.tmp, ec);
-        };
-        std::vector<FileStore::RestoreJob> jobs;
-        for (const Pending &w : work) jobs.push_back({&w.fe->recipe(), w.tmp});
-        std::set<std::string> hints;
-        hints.swap(groupHints);
-        const auto restoreFrom = Clock::now();
-        const FileStore::Stats before = fstore.stats();
         ++sum.times.groups;
-        std::vector<Status> got = fstore.restoreMany(jobs, hints);
-        if (!hints.empty()) {
-            // A piece in none of the packs read whole (an old piece, stored in the pack of an earlier batch):
-            // look for it as a pull does without the hint, packs read the usual way, and try those files again.
-            std::vector<size_t> lost;
-            for (size_t i = 0; i < got.size(); ++i)
-                if (got[i].code == Status::NotFound) lost.push_back(i);
-            std::vector<FileStore::RestoreJob> again2;
-            std::vector<size_t> which;
-            for (size_t i : lost) {
-                if (Status st = findPieces(*work[i].fe); !st.ok()) {
-                    dropAll();
-                    groupStatus = st;
-                    return true;
-                }
-                bool all = true;
-                for (const RecipePiece &p : work[i].fe->recipe().pieces) all = all && index_.contains(p.fp);
-                if (!all) continue;
-                again2.push_back(jobs[i]);
-                which.push_back(i);
-            }
-            if (!again2.empty()) {
-                std::vector<Status> second = fstore.restoreMany(again2);
-                for (size_t k = 0; k < which.size(); ++k) got[which[k]] = second[k];
-            }
-        }
-        // A piece that failed its check may have been stored again by another computer, in a pack this
-        // one has not listed yet: look once more at the packs, and try the failed files again.
-        if (!retriedAfterFailure) {
-            std::vector<size_t> again;
-            for (size_t i = 0; i < got.size(); ++i)
-                if (got[i].code == Status::Corrupt || got[i].code == Status::NotFound) again.push_back(i);
-            if (!again.empty()) {
-                retriedAfterFailure = true;
-                if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) {
-                    dropAll();
-                    groupStatus = st;
-                    return true;
-                }
-                pendingPacks_.clear();
-                pendingSet_.clear();
-                std::vector<FileStore::RestoreJob> retry;
-                for (size_t i : again) retry.push_back(jobs[i]);
-                std::vector<Status> second = fstore.restoreMany(retry);
-                for (size_t k = 0; k < again.size(); ++k) got[again[k]] = second[k];
-            }
-        }
-        sum.times.restore += secondsSince(restoreFrom);
-        sum.times.wait += fstore.stats().wait - before.wait;
-        sum.times.write += fstore.stats().write - before.write;
-        sum.times.sync += fstore.stats().sync - before.sync;
         std::vector<Pending> ready;
-        for (size_t i = 0; i < work.size(); ++i) {
-            if (got[i].ok()) { ready.push_back(work[i]); continue; }
-            if (got[i].code == Status::Paused) {  // not fetched: the next call does it
-                fs::remove(work[i].tmp, ec);
-                sum.paused = true;
-                continue;
-            }
-            if (got[i].code == Status::IoError || got[i].code == Status::Unavailable ||
-                got[i].code == Status::AccessRefused) {
-                dropAll();
-                groupStatus = got[i];
-                return true;
-            }
-            // Damaged or missing pieces, or a folder this computer may not write: this
-            // file cannot be built, and the others go on.
-            ++sum.failed;
-            if (sum.failures.size() < 100) sum.failures.push_back({work[i].path, got[i].message});
-        }
+        for (size_t i : part) ready.push_back(work[i]);
         std::vector<fs::path> toSync;
         std::vector<Pending> synced;
         for (const Pending &w : ready) {
@@ -2407,11 +2338,135 @@ Status Device::pullInner(PullSummary &sum) {
             waiting.insert(path);
             continue;
         }
-        groupHints.insert(mine.begin(), mine.end());
-        group.push_back({path, &fe, dest, dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_))});
-        if (group.size() >= groupMax && runGroup()) return finish(groupStatus, groupKilled);
+        for (const std::string &k : mine)
+            if (hintSeen.insert(k).second) hintAt.push_back({k, everything.size()});
+        everything.push_back({path, &fe, dest, dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_))});
     }
-    if (runGroup()) return finish(groupStatus, groupKilled);
+
+    // Is there room? A small journal object can describe a huge file (one stored piece repeated), so the sizes a
+    // pull is about to write are checked against the disk first; what does not fit waits.
+    std::vector<size_t> rankOf(everything.size() + 1, 0);
+    if (!everything.empty() && !sum.paused) {
+        const FreeSpace space = hooks.freeSpace ? hooks.freeSpace(folder_) : freeSpace(folder_);
+        uint64_t room = space.available;
+        const uint64_t reserve = options_.reserveBytes ? options_.reserveBytes : std::max<uint64_t>(uint64_t(1) << 30, space.total / 20);
+        for (size_t i = 0; i < everything.size(); ++i) {
+            rankOf[i] = work.size();
+            const uint64_t need = everything[i].fe->recipe().size;
+            if (space.known && (room < reserve || need > room - reserve)) {
+                ++sum.noRoom;
+                continue;
+            }
+            room -= std::min(room, need);
+            work.push_back(everything[i]);
+        }
+    }
+    std::vector<FileStore::Hint> hints;
+    for (const auto &h : hintAt) hints.push_back({h.first, rankOf[h.second]});
+    auto dropAll = [&]() {
+        std::error_code ec;
+        for (const Pending &w : work) fs::remove(w.tmp, ec);
+    };
+    // One restore of the files `which` (numbers in `work`), the finished ones going to runGroup() as they come.
+    bool ended = false;
+    auto restoreSome = [&](const std::vector<size_t> &which, const std::vector<FileStore::Hint> &with) {
+        std::vector<FileStore::RestoreJob> jobs;
+        for (size_t i : which) jobs.push_back({&work[i].fe->recipe(), work[i].tmp});
+        const auto restoreFrom = Clock::now();
+        const double called0 = callbackSeconds;
+        const FileStore::Stats before = fstore.stats();
+        std::vector<Status> got = fstore.restoreStream(jobs, with, streamOptions, [&](const std::vector<size_t> &part) {
+            std::vector<size_t> numbers;
+            for (size_t k : part) numbers.push_back(which[k]);
+            const auto from = Clock::now();
+            const bool end = runGroup(numbers);
+            callbackSeconds += secondsSince(from);
+            if (end) ended = true;
+            return !end;
+        });
+        sum.times.restore += secondsSince(restoreFrom) - (callbackSeconds - called0);
+        sum.times.wait += fstore.stats().wait - before.wait;
+        sum.times.write += fstore.stats().write - before.write;
+        sum.times.sync += fstore.stats().sync - before.sync;
+        return got;
+    };
+    std::vector<size_t> all(work.size());
+    for (size_t i = 0; i < all.size(); ++i) all[i] = i;
+    std::vector<Status> got = restoreSome(all, hints);
+    if (ended) {
+        if (!groupKilled) dropAll();
+        return finish(groupStatus, groupKilled);
+    }
+    if (!hints.empty()) {
+        // A piece in none of the packs read whole (an old piece, stored in the pack of an earlier batch):
+        // look for it as a pull does without the hint, packs read the usual way, and try those files again.
+        std::vector<size_t> which;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i].code != Status::NotFound) continue;
+            if (Status st = findPieces(*work[i].fe); !st.ok()) {
+                dropAll();
+                groupStatus = st;
+                return finish(groupStatus, false);
+            }
+            bool every = true;
+            for (const RecipePiece &p : work[i].fe->recipe().pieces) every = every && index_.contains(p.fp);
+            if (every) which.push_back(i);
+        }
+        if (!which.empty()) {
+            std::vector<Status> second = restoreSome(which, {});
+            for (size_t k = 0; k < which.size(); ++k) got[which[k]] = second[k];
+            if (ended) {
+                if (!groupKilled) dropAll();
+                return finish(groupStatus, groupKilled);
+            }
+        }
+    }
+    // A piece that failed its check may have been stored again by another computer, in a pack this
+    // one has not listed yet: look once more at the packs, and try the failed files again.
+    if (!retriedAfterFailure) {
+        std::vector<size_t> again;
+        for (size_t i = 0; i < got.size(); ++i)
+            if (got[i].code == Status::Corrupt || got[i].code == Status::NotFound) again.push_back(i);
+        if (!again.empty()) {
+            retriedAfterFailure = true;
+            if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) {
+                dropAll();
+                groupStatus = st;
+                return finish(groupStatus, false);
+            }
+            pendingPacks_.clear();
+            pendingSet_.clear();
+            std::vector<Status> second = restoreSome(again, {});
+            for (size_t k = 0; k < again.size(); ++k) got[again[k]] = second[k];
+            if (ended) {
+                if (!groupKilled) dropAll();
+                return finish(groupStatus, groupKilled);
+            }
+        }
+    }
+    for (size_t i = 0; i < work.size(); ++i) {
+        if (got[i].ok()) continue;  // finished, and handed to runGroup()
+        std::error_code ec;
+        if (got[i].code == Status::Paused) {  // not fetched: the next call does it
+            fs::remove(work[i].tmp, ec);
+            sum.paused = true;
+            continue;
+        }
+        if (got[i].code == Status::IoError || got[i].code == Status::Unavailable || got[i].code == Status::AccessRefused) {
+            dropAll();
+            groupStatus = got[i];
+            return finish(groupStatus, false);
+        }
+        // Damaged or missing pieces, or a folder this computer may not write: this
+        // file cannot be built, and the others go on.
+        ++sum.failed;
+        if (sum.failures.size() < 100) sum.failures.push_back({work[i].path, got[i].message});
+    }
+    sum.fetches = fstore.stats().fetches;
+    sum.peakFetching = fstore.stats().peakFetching;
+    sum.peakHeld = fstore.stats().peakHeld;
+    sum.peakBusy = fstore.stats().peakBusy;
+    sum.peakOpen = fstore.stats().peakOpen;
 
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return finish(kStopped, true);
     if (dirty_) {

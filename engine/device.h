@@ -80,6 +80,9 @@ struct PullSummary {
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
+    // The most at once during the pull: fetch requests in flight, replies held in memory, threads opening and
+    // writing pieces, and files open and unfinished; and the fetches made (a pack, or a stretch of ranges, each).
+    uint64_t peakFetching = 0, peakHeld = 0, peakBusy = 0, peakOpen = 0, fetches = 0;
     // Where the pull's seconds went (for the speed tool): groups of files run; the calling thread's time in
     // restoreMany() and, inside it, waiting for the oldest fetch; the workers' time together (not wall time)
     // writing pieces into files and making big files durable; then the one sync for each group, moving files into place and saving the snapshot.
@@ -159,6 +162,10 @@ public:
         // 0 is the rule: half this computer's cores, from one to four, and while files are cut the cutting
         // thread counts as one of those (see cuttingWindow()). A number here is taken as it is.
         int transfers = 0;
+        // How many fetch requests a pull keeps in flight (1 to 16). Waiting for a reply costs no processor time, so
+        // this may be more than `transfers`, which still limits the threads opening, checking, and writing pieces.
+        // 0 is twice `transfers`, at most 8 (and no more than a pool given in `pool` has).
+        int fetchConnections = 0;
         // The number of processor cores the rule counts; 0 asks the computer. For tests.
         unsigned cores = 0;
         // A checkpoint is written after a publish or pull once this many batches (all computers together)
@@ -374,8 +381,10 @@ private:
     Status verifyOwnJournal(bool &same);
 
     TransferPool *transferPool();
+    // The pool, the number of fetches in flight, and the number of busy threads a pull uses.
+    FileStore::RestoreOptions fetchSettings();
     TransferPool *cuttingPool();  // the pool as publish() uses it: fewer packs on their way when half the cores are few
-    std::shared_ptr<TransferPool> pool_, cutPool_;
+    std::shared_ptr<TransferPool> pool_, cutPool_, fetchPool_;
     std::atomic<bool> pause_{false};
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;

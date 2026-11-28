@@ -246,6 +246,8 @@ double parallelGet(S3Store &s, const std::string &key, uint64_t size, int worker
 // The device's number of workers, where the engine has the option.
 template <class O> auto setTransfers(O &o, int n, int) -> decltype((void)o.transfers, void()) { if (n > 0) o.transfers = n; }
 template <class O> void setTransfers(O &, int, long) {}
+template <class O> auto setFetch(O &o, int n, int) -> decltype((void)o.fetchConnections, void()) { if (n > 0) o.fetchConnections = n; }
+template <class O> void setFetch(O &, int, long) {}
 
 struct Tree {
     uint64_t bytes = 0;
@@ -293,7 +295,7 @@ bool sameTree(const fs::path &a, const fs::path &b) {
 
 }  // namespace
 
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) {
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections) {
     const std::string prefix = "speed-" + std::to_string(std::random_device{}() % 1000000) + "/";
     const fs::path base = fs::path(t.tmp) / "speed";
     std::error_code ec;
@@ -308,7 +310,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) 
 
     // The line: one plain put and get through S3Store, one stream (the single line), and the same object moved
     // with as many requests in flight as the engine has workers (the parallel line, the one the engine is held to).
-    double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0;
+    double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0, rawGetFetch = 0;
+    const int fetchLine = fetchConnections > 0 ? fetchConnections : std::min(8, 2 * lineWorkers);
     if (rawMb > 0) {
         Bytes big(size_t(rawMb) << 20);
         std::mt19937_64 g(7);
@@ -346,6 +349,14 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) 
         if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
         rawGetPar = rawMb / secs;
         std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawGetPar, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        if (fetchLine != lineWorkers) {  // the pull keeps this many requests in flight: the line at that many
+            resetPeak();
+            cpu0 = cpuSeconds();
+            secs = parallelGet(*s3, "raw", uint64_t(rawMb) << 20, fetchLine, delayMs, err);
+            if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
+            rawGetFetch = rawMb / secs;
+            std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", fetchLine, rawGetFetch, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        }
         store->remove("raw");
     }
 
@@ -363,6 +374,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) 
 
     Device::Options o;
     setTransfers(o, workers, 0);
+    setFetch(o, fetchConnections, 0);
     resetPeak();
     double cpu0 = cpuSeconds();
     auto t0 = Clock::now();
@@ -403,10 +415,14 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs) 
             const double rest = secs - tm.restore - tm.groupSync - tm.rename - tm.save;
             std::printf("  pull time: %.1f s = restore %.1f (this thread waiting for the workers %.1f) + group sync %.1f + rename %.1f + snapshot saves %.1f + setup and journal %.1f; %llu groups; workers' own time: writing %.1f s, fsync %.1f s (all four together); %.0f MB downloaded\n",
                         secs, tm.restore, tm.wait, tm.groupSync, tm.rename, tm.save, rest, (unsigned long long)tm.groups, tm.write, tm.sync, double(r.value.bytesDownloaded) / 1048576.0);
+            const int histMax = fetchConnections > 0 ? fetchConnections : std::min(8, 2 * lineWorkers);
             std::printf("  pull pack reads in flight (seconds with n in flight):");
-            for (size_t n = 0; n < fl.seconds.size() && n <= size_t(lineWorkers); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(lineWorkers) ? "," : "");
+            for (size_t n = 0; n < fl.seconds.size() && n <= size_t(histMax); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(histMax) ? "," : "");
             std::printf("; new connections %llu\n", (unsigned long long)(gConnections.load() - connBeforePull));
         }
+        if (rawGetFetch > 0) std::printf("  pull is %.0f%% of the parallel raw get at %d requests in flight (%.1f MB/s)\n", 100.0 * mbs / rawGetFetch, fetchLine, rawGetFetch);
+        std::printf("  pull memory: %llu fetches; at most %llu requests in flight, %llu replies held, %llu busy threads, %llu files open and unfinished\n", (unsigned long long)r.value.fetches,
+                    (unsigned long long)r.value.peakFetching, (unsigned long long)r.value.peakHeld, (unsigned long long)r.value.peakBusy, (unsigned long long)r.value.peakOpen);
         if (r.value.fetched != uint64_t(tree.files)) { std::printf("  FAIL: fetched %llu of %d files\n", (unsigned long long)r.value.fetched, tree.files); ++bad; }
     }
     if (!sameTree(base / "a", base / "b")) { std::printf("  FAIL: the pulled folder differs\n"); ++bad; }
