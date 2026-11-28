@@ -2,7 +2,7 @@
 // line; on a failure prints the seed, step, check, path, and the last steps,
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
-//            [--dir PATH] [--trace] [--durable] [--kind-swaps] [--skip CHECK]...
+//            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]...
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +27,8 @@ int main(int argc, char **argv) {
         else if (const char *v6 = value("--skip")) o.skip.insert(v6);
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
         else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
-        else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;
+        else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;  // the default; kept for old scripts
+        else if (!std::strcmp(argv[i], "--no-kind-swaps")) o.kindSwaps = false;
         else {
             std::fprintf(stderr, "drivesim: unknown option %s\n", argv[i]);
             return 2;

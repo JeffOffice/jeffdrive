@@ -31,11 +31,10 @@ struct Options {
     bool durable = false;
     // Folder-by-file swaps: with this on, a name is sometimes a file, sometimes
     // a folder, and the user replaces one by the other. Two computers that do
-    // this at once leave a file and files under it in the drive (an open rule
-    // question, see the report of slice 1g), so it is off until the rule is
-    // decided. Off: file names and folder names
-    // are disjoint, so the rest of the engine can be tested without that clash.
-    bool kindSwaps = false;
+    // this at once leave a file and files under it in the drive; the state
+    // settles it (docs/format.md, "A file under a file's name"). Off: file
+    // names and folder names are disjoint.
+    bool kindSwaps = true;
     // Names of checks to leave out (for a seed that waits for a rule decision):
     // settle, same, state, history, pieces, temp, quiet, join, pull-keeps.
     std::set<std::string> skip;

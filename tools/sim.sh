@@ -5,14 +5,14 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--kind-swaps]
+#                     [--timeout SECONDS] [--no-kind-swaps]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
 #   --first    the first seed (default 1); seed k uses 2 + (k mod 4) computers
 #   --jobs     processes at once (default 8, at most 8)
 #   --timeout  seconds one seed may take (default 1200)
-#   --kind-swaps  also swap folders and files of the same name (see sim.h:
-#              this ends in an open rule question, so it is off by default)
+#   --no-kind-swaps  leave out the swaps of a folder and a file of the same name
+#              (they are on by default; see sim.h)
 # A seed's folders are under build/sim/<seed> and are removed when it passes;
 # the output of a failed seed stays in build/sim/<seed>.log. To replay one:
 #   build/sim-bin/drivesim --seed N --steps S --devices D --trace
@@ -59,12 +59,13 @@ while [ $# -gt 0 ]; do
         --first) first=$2; shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
         --timeout) limit=$2; shift 2 ;;
-        --kind-swaps) kindswaps=1; shift ;;
+        --no-kind-swaps) kindswaps=1; shift ;;
+        --kind-swaps) shift ;;
         *) echo "sim.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
 [ "$jobs" -gt 8 ] && jobs=8
-[ -n "$kindswaps" ] && swaps="--kind-swaps"
+[ -n "$kindswaps" ] && swaps="--no-kind-swaps"
 
 start=$(date +%s)
 bin="$root/build/sim-bin"
