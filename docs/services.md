@@ -9,7 +9,7 @@ What JeffDrive's S3 client (`engine/s3store.*`) has been run against, how each o
 | Backblaze B2 | Needs an account | Both | Taken from the endpoint (`s3.<region>.backblazeb2.com`, for example `us-west-004`) | To be tested | Application keys are limited to one bucket or all of them; the preset must say which |
 | Wasabi | Needs an account | Both | The bucket's region, in the endpoint (`s3.<region>.wasabisys.com`) | To be tested | Charges a 90-day minimum for every object, so "history kept N days" has a price floor there |
 | MinIO | **Not run** (see below) | Path-style; bucket-name form only if the server is told its domain | `us-east-1` unless the server is set otherwise | Documented as supported; not run | The community edition no longer ships images or binaries |
-| Garage | **Yes**, v2.6.0, all 536 checks pass | Path-style, or bucket-name form if the server has a root domain set | Whatever the server's `s3_region` says (`garage` in its examples) | **Not honored**: a second `If-None-Match: *` write silently replaces the first (tested, and the server's PutObject code has no such check) | A suffix range on an empty object answers 206 with the range `0-18446744073709551615/0`; JeffDrive reads that as an empty object |
+| Garage | **Yes**, v2.6.0, all 609 checks pass | Path-style, or bucket-name form if the server has a root domain set | Whatever the server's `s3_region` says (`garage` in its examples) | **Not honored**: a second `If-None-Match: *` write silently replaces the first (tested, and the server's PutObject code has no such check) | A suffix range on an empty object answers 206 with the range `0-18446744073709551615/0`; JeffDrive reads that as an empty object |
 
 ## What the Garage run measured
 
@@ -137,6 +137,63 @@ Measured on this computer against Garage on 127.0.0.1 (a local server, not an in
 
 The line itself in those runs: put 72 to 85 MB/s, get 174 to 264 MB/s. Publish is now bound by the cutter: cutting and fingerprinting alone, on one thread, run at 165 to 198 MB/s (12 s of CPU for the 2 GB, about a third of the publish's 35 s of CPU; the rest is the payload hash and body copy of each put, and libcurl), so a publish at 150 MB/s is within about 15% of it. Pull gains little from more workers: one thread checks every piece's fingerprint and writes it, and that is what it waits on. A speed limit was checked live: 2 MB/s each way over 20 seconds with four threads gave 2.01 MB/s up and 2.01 MB/s down. Not measured here: a real internet line, where the round trip of each request is long and more workers matter more, and a machine with few cores (the pool is four threads whatever the core count: the rule "never more than half the cores" is not enforced yet).
 
+## What the Garage run found about parts and links
+
+`tools/bucket-test.sh garage` runs `testBucket` and a 40 MiB upload in parts that is stopped after three parts and carried on by a new store from the saved record (the three finished parts are kept, five are sent, and the object matches byte for byte). On Garage 2.6.0:
+
+- Uploads in parts: supported, and `testBucket`'s 10 MiB object (two parts) takes about 0.3 s. Garage lists a part's tag before its number, so the list of parts is read with its fields in any order.
+- Time-limited links: supported. A link fetched with plain curl and no signing headers gives the object's bytes; a link whose signature was changed answers 403; a link made for 2 seconds answers 200 at once and **400** (not 403) after 4 seconds.
+- Conditional put: not honored (as above), so `testBucket` reports it and JeffDrive looks first and then writes.
+- A missing key answers 404.
+- The whole `testBucket` takes about 0.4 s on this computer (loopback), and removes everything it wrote.
+
+## Test This Bucket
+
+`testBucket` (`engine/buckettest.*`) checks what a service can do in under a minute and says, in plain words, what will not work. The report is data: for each check an id, passed, failed, skipped, or too slow, the time taken, and a sentence for the user. It writes under one `jeffdrive-test-<random>/` name, removes all of it at the end (even after a failure in the middle), and removes what an earlier run that was stopped half way left under the same name, unfinished uploads included. It holds no key, secret, or signed link.
+
+| Check | Required | If it fails |
+|---|---|---|
+| connect (the bucket can be listed) | yes | the setup mistake gets its own sentence: wrong access key, wrong secret, no such bucket, no permission to list, wrong region (the region the service names, if it names one), an address that is not an S3 service (a web page came back), a certificate problem, an address that cannot be reached, a clock too far off |
+| store, fetch, part of an object, list by name, delete | yes | the bucket cannot be used |
+| uploads in parts (a 10 MiB object, two parts) | no | "large shared files will not upload" |
+| time-limited link (made, then fetched with no signing headers) | no | "Share Link will not be available" |
+| read-after-write, list-after-write | no | changes may reach another computer late |
+| end of an object (suffix range) | no | some files may open more slowly |
+| conditional put | no | JeffDrive looks first and then writes |
+| clock difference (from the Date header) | no | said in minutes, ahead or behind; signing fails past about 15 |
+| a missing key answers 404 or 403 | no | reported, not a failure (403 is what an unlisted key gets from Amazon) |
+
+A check that times out is "too slow", never "failed". Each call waits at most 8 seconds to connect and 12 for a stalled transfer, tries twice, and the whole test stops starting new checks after 60 seconds.
+
+### Uploads in parts
+
+A service takes a large object as numbered parts of 5 MiB or more (only the last may be smaller), at most 10,000 of them, then joins them. `S3Store::startUpload`, `uploadPart`, `completeUpload`, `abortUpload`, `listParts`, and `listUnfinished` are the calls; `uploadInParts` (`engine/partupload.*`) drives them from a source that is read one part at a time, so one part is in memory. The part size is the smallest whole number of MiB, at least 5, that fits the object in 10,000 parts (5 TiB is the most). A resume record (upload id, part size, each finished part's number, size, and tag) can be saved after every part and carried into a later run. It is never believed on its own: the service is asked which parts it holds, and only the parts that match the record are kept; a record for another file, with a part number out of range, or for an upload the service no longer has starts over. Every reply is bounded like the rest of the store: part numbers in range and increasing, tags at most 256 characters, a bounded number of pages and entries.
+
+### Time-limited links
+
+`S3Store::presignGet(key, seconds)` signs a GET into the query string (1 second to 7 days; anything else is refused). The test for it is Amazon's published `examplebucket` example, byte for byte. The link has the access key id and a signature and never the secret.
+
+## How to test a service
+
+None of these has been run: **not yet run**, all four. Each needs a small bucket made for the test and a key that may list, read, write, and delete in it. Build the program once with `tools/bucket-test.sh garage` (it leaves `build/bucket-bin/drivebucket`), then set the keys in the environment, never on the command line:
+
+```
+export JD_ACCESS_KEY_ID=...        # the test key's id
+export JD_SECRET_ACCESS_KEY=...    # its secret
+build/bucket-bin/drivebucket --test <endpoint> <region> <bucket> [--virtual-host]
+```
+
+It prints the report as plain lines and exits 0 only if the bucket is usable. `--virtual-host` addresses the bucket as the first part of the host name (`bucket.host/key`); without it the bucket is in the path (`host/bucket/key`).
+
+| Service | Command | Addressing | Not yet run |
+|---|---|---|---|
+| Amazon S3 | `drivebucket --test https://s3.us-east-1.amazonaws.com us-east-1 <bucket> --virtual-host` (the region in the endpoint and the second argument are the bucket's own) | bucket-name | not yet run |
+| Cloudflare R2 | `drivebucket --test https://<account-id>.r2.cloudflarestorage.com auto <bucket>` | path | not yet run |
+| Backblaze B2 | `drivebucket --test https://s3.us-west-004.backblazeb2.com us-west-004 <bucket>` (the region in the endpoint and the second argument are the one on the bucket's page) | path | not yet run |
+| Wasabi | `drivebucket --test https://s3.us-east-1.wasabisys.com us-east-1 <bucket>` (the region the bucket was made in; `s3.wasabisys.com` is `us-east-1`) | path | not yet run |
+
+What the run must settle for each service: whether parts, links, and conditional puts are honored; whether a missing key answers 404 or 403; the clock difference; and the exact wording of each service's refusal for a wrong key, secret, region, and bucket, since the setup sentences are chosen from the error codes of Amazon's own documentation and the other three may word them differently.
+
 ## What comes next (not in this slice)
 
-Multipart and resumable uploads (a 64 MB object is one request today, held whole in memory, and an interrupted put starts over), the request budget, "Test This Bucket" in the app, bucket versioning settings, and the four hosted services' accounts.
+Wiring these into the device and the app (Test This Bucket in the settings, shared copies and their links), the request budget, bucket versioning settings, and the four hosted services' accounts.
