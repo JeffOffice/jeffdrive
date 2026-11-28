@@ -134,7 +134,7 @@ A change starts with a 1-byte kind and the path as a string, then:
 
 The **base** names the version of a path that the writing device had in its state when it made the change: 16 bytes device id, 8 bytes sequence, 4 bytes index. "No base" is 28 zero bytes (sequence 0 with everything else 0; any other form with sequence 0 is refused). The id of a version is (device id, sequence, index), where the index is the change's position in its batch, counting from 0. A rename is a delete plus a put.
 
-**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A damaged batch is not used; the batches before it still are. A reader stops reading that one device's journal at the damaged batch, exactly as at a gap: the device's later batches wait, the damaged key is reported to the user, and every other device's journal is read as usual. A device whose own batch is damaged never writes that sequence number again; its next batch goes after the highest key it finds.
+**Reading a batch** a reader must check every count and length against the bytes that remain before using it, never allocate from a number it has not checked (a count of 4,294,967,295 must fail quickly), refuse a batch whose header does not match its key, and refuse one with bytes left after the last change. A batch object is at most 128 MiB (see "Sealed journals"). A damaged batch is not used; the batches before it still are. A reader stops reading that one device's journal at the damaged batch, exactly as at a gap: the device's later batches wait, the damaged key is reported to the user, and every other device's journal is read as usual. A device whose own batch is damaged never writes that sequence number again; its next batch goes after the highest key it finds.
 
 ## Encryption
 
@@ -170,7 +170,7 @@ On an encrypted drive a piece's fingerprint is HMAC-SHA-256 (`crypto_auth_hmacsh
 
 ### Passphrase and recovery key locks
 
-A passphrase becomes a 32-byte **lock key** with Argon2id (`crypto_pwhash`, algorithm `ARGON2ID13`) over the passphrase's UTF-8 bytes, a 16-byte random salt, a number of passes, and an amount of memory in bytes. The defaults are 3 passes and 256 MiB. The parameters are stored in the lock, so they are input from the bucket and are not trusted: a reader refuses fewer passes than 1 or more than 16, memory under 8,192 bytes or over 1 GiB, before it calls Argon2id at all.
+A passphrase becomes a 32-byte **lock key** with Argon2id (`crypto_pwhash`, algorithm `ARGON2ID13`) over the passphrase's UTF-8 bytes, a 16-byte random salt, a number of passes, and an amount of memory in bytes. The defaults are 3 passes and 256 MiB. The parameters are stored in the lock, so they are input from the bucket and are not trusted: a reader refuses fewer passes than 1 or more than 8, memory under 8,192 bytes or over 1 GiB, before it calls Argon2id at all. The slow step is also bounded by what one open call may spend, whatever the bucket holds: an object with more than 2 passphrase locks is damaged (version 1 writes exactly one) and is skipped before any derivation; one open call runs Argon2id at most once for each distinct (salt, passes, memory) and at most 2 times in all, across every object it examines. An object that would need a third run is treated as damaged.
 
 A **recovery key** is 32 random bytes. Its lock key is `crypto_kdf_derive_from_key` of it with context `JeffRcvr`, subkey id 1. It already has full strength, so it needs no slow step.
 
@@ -180,7 +180,7 @@ A lock's sealed drive key is `crypto_aead_xchacha20poly1305_ietf` of the 32 driv
 
 ### The key object
 
-One object per version of the drive's lock list, named `keys/` + a 12-digit zero-padded sequence number + `-` + 16 lowercase hex digits (8 random bytes). It is at most 64 KB and holds at most 64 locks; a reader treats anything bigger as damaged.
+One object per version of the drive's lock list, named `keys/` + a 12-digit zero-padded sequence number + `-` + 16 lowercase hex digits (8 random bytes). It is at most 64 KB and holds at most 64 locks, of which at most 2 are passphrase locks; a reader treats anything bigger as damaged. A reader examines at most the 16 objects with the highest sequence numbers in one open call.
 
 | Bytes | Content |
 |---|---|
@@ -189,20 +189,25 @@ One object per version of the drive's lock list, named `keys/` + a 12-digit zero
 | 1 | encryption: 0 none, 1 encrypted |
 | 4 | reserved, zero (a reader refuses nonzero as made by a newer version) |
 | 16 | drive id |
-| 4 | key number (0 when encryption is none) |
+| 4 | key number (0 when encryption is none; any other number is damaged) |
 | 2 | number of locks |
+| 8 | sequence number: the same number as in the object's name |
 | | the locks, each: 1 byte type, 4 bytes body length, the body |
 | 32 | tag (encrypted only) |
 
-A drive with encryption none has no locks and no tag: the object ends after the lock count. Lock types:
+A drive with encryption none has no locks and no tag: the object ends after the sequence number. Lock types:
 
 - Type 1, passphrase, body 100 bytes: salt (16), passes (4), memory in bytes (8), nonce (24), sealed drive key (48).
 - Type 2, recovery key, body 72 bytes: nonce (24), sealed drive key (48).
 - Any other type: a reader skips it by its length and keeps it unchanged when it rewrites the object. Later versions add a lock for each person.
 
-The **tag** is HMAC-SHA-256 with subkey 4 over every byte before it. The key to check it is the drive key, which a reader has only after one lock opens. So the order is: read the object, open one lock, check the tag. A tag that fails means the lock list was altered (a lock added, cut out, or swapped) and the object is damaged. A lock whose sealed drive key does not open means the passphrase or recovery key is wrong; the two are different errors. (A flipped bit inside the very lock being opened looks like a wrong passphrase.)
+The **tag** is HMAC-SHA-256 with subkey 4 over every byte before it, the sequence number included. A reader refuses (as damaged, and skips) an object whose sequence number inside differs from the one in its name, so an old object copied or renamed to a higher name does not count as newer. The key to check it is the drive key, which a reader has only after one lock opens. So the order is: read the object, open one lock, check the tag. A tag that fails means the lock list was altered (a lock added, cut out, or swapped) and the object is damaged. A lock whose sealed drive key does not open means the passphrase or recovery key is wrong; the two are different errors. (A flipped bit inside the very lock being opened looks like a wrong passphrase.)
 
 **Which object counts.** The current object is the one with the highest sequence number that parses and whose tag checks after a lock opens. A higher object that is damaged is skipped and reported, not fatal. A higher object that is intact but whose lock will not open is not skipped: the passphrase is wrong for the drive as it now stands, even if an older object would have accepted it.
+
+Anyone who can write to the bucket can make a drive unopenable: by planting key objects that are intact but whose locks open with nothing (the newest one then counts), by planting so many higher names that the real object falls below the 16 a reader examines, or by deleting the real key object. That is the same power as deleting the data, and the format does not try to prevent it. What it does is make it plain: the app reports "the newest key object in the bucket does not open with this passphrase or recovery key", never "wrong passphrase", because a typing mistake is only one of the possible causes.
+
+**Going back.** A device keeps the highest key object sequence number it has opened in its pin (below). If it is later handed a drive opened from a lower one, which is what happens when the newest key object is deleted so that an older one becomes current, it refuses to open, before it reads or writes anything in the bucket. A normal change of passphrase writes a higher number and moves the pin up.
 
 **Changing the passphrase** writes a new object with the next sequence number (above every number in the bucket, damaged ones included), with a new passphrase lock and every other lock copied byte for byte, then deletes the older key objects. Nothing else in the bucket changes, and the drive key stays the same. If the program stops between the write and the delete, the new passphrase already works. The old passphrase stops being a danger only once the old object is gone: a reader always uses the newest object, but until the delete happens the old object still opens with the old passphrase for anyone who can read it directly. A new recovery key is made the same way, replacing the recovery lock.
 
@@ -211,7 +216,7 @@ The **tag** is HMAC-SHA-256 with subkey 4 over every byte before it. The key to 
 A pack on an encrypted drive has the same three parts as a plain pack, in the same order, and is found the same way (the last 32 bytes, then the index). Only the content differs. All integers are little-endian.
 
 1. **The data area.** Each piece is sealed on its own (see "Sealed objects") with purpose 1 (pieces). The associated data is the piece's 32-byte keyed fingerprint (the fingerprint of the plain piece, see "Keyed fingerprint"), so a sealed piece opens only under the fingerprint it was made for. A sealed piece is its plain length plus 48 bytes. The sealed pieces follow one another with nothing between them.
-2. **The sealed index.** The plain index is the same list as in version 1: one 44-byte entry per piece (32-byte keyed fingerprint, 8-byte offset, 4-byte length), where the offset and length are those of the *sealed* piece in the pack. The whole list is sealed as one blob with purpose 1 (pieces; the associated data keeps it apart from a piece). The associated data is the 8 bytes `JDPACKIX` followed by the 4-byte entry count. The blob is the count times 44, plus 48 bytes.
+2. **The sealed index.** The plain index is the same list as in version 1: one 44-byte entry per piece (32-byte keyed fingerprint, 8-byte offset, 4-byte length), where the offset and length are those of the *sealed* piece in the pack. The whole list is sealed as one blob with purpose 1 (pieces; the associated data keeps it apart from a piece). The associated data is the 8 bytes `JDPACKIX`, the 8-byte index offset (little-endian, the same number as in the trailer), and the 4-byte entry count, so an index copied onto another pack, even one with the same count, does not open. The blob is the count times 44, plus 48 bytes.
 3. **The trailer.** 32 bytes, plain (not sealed), so that a reader finds the index with one request for the last 32 bytes. Same layout as version 1, with these meanings:
 
 | Bytes | Field |
@@ -240,12 +245,13 @@ The sealed index blob must fill exactly the bytes between the index offset and t
 - A sealed index or piece that does not open (a flipped bit, the wrong drive, the wrong fingerprint) is damaged: for an index, the whole pack is not used and the other packs still are; for a piece, that location is bad and the next location of the piece is tried.
 - A sealed index or piece made with a key number the reader does not have means the pack cannot be used by this reader. It is reported apart from damage, because a newer version of the program may hold the key.
 - Every size read from the bucket (count, index length, piece length) is checked against the limits above and the size of the object before any buffer is made.
+- A pack object is at most 96 MiB (the biggest a writer makes is under 64 MiB: a data area of 16 MiB plus one piece, an index of at most 1,048,576 entries, and the trailer). A reader that wants a whole pack asks for 96 MiB plus 1 byte at most; a longer pack is damaged and is never fetched whole. A trailer on an object longer than that is refused without reading the index.
 
 **What the storage service can still see.** It cannot read file contents, names, or folder structure, and it cannot tell whether two pieces are equal across drives (fingerprints are keyed per drive). It can see how many objects there are and when each is written, how large each pack is, and, from the byte ranges a reader asks for, where one piece ends and the next begins, so every piece length to within the 48 bytes of sealing. From the pattern of writes and reads it can guess when files change and roughly how big they are. Anyone who can write to the bucket can delete or replace objects; sealing detects a changed pack or piece but cannot prevent a deletion.
 
 ### Sealed journals
 
-On an encrypted drive each batch object is one sealed blob (see "Sealed objects"; purpose `Journals`, subkey 2) whose plain content is exactly the batch described under "The batch". The **associated data** is the object's full bucket key as text, `journal/<device id, 32 hex digits>/<12-digit sequence>`, so a batch copied to another name, another device's folder, or another sequence number does not open. A reader still checks that the device id and sequence inside the opened batch equal the ones in the name.
+On an encrypted drive each batch object is one sealed blob (see "Sealed objects"; purpose `Journals`, subkey 2) whose plain content is exactly the batch described under "The batch". The **associated data** is the object's full bucket key as text, `journal/<device id, 32 hex digits>/<12-digit sequence>`, so a batch copied to another name, another device's folder, or another sequence number does not open. A reader still checks that the device id and sequence inside the opened batch equal the ones in the name. A batch object is at most 128 MiB, sealed or not (a writer's biggest batch without long recipes is 10,000 changes with 4,096-byte paths, about 42 MB, and a writer refuses to write more than the limit). A reader asks for 128 MiB plus 1 byte at most, and a longer object is damaged exactly like any other damaged batch.
 
 A reader refuses (the batch is *damaged*, with the same effect as any damaged batch: it stops that one device's journal and the batches after it wait; other devices go on) when:
 
@@ -258,7 +264,7 @@ Sizes are checked against the limits of the batch format before any buffer is ma
 
 **What the storage service can still see.** The device ids and sequence numbers (they are in the keys), how many batches each device has and when each was written, and the size of each batch to within the 48 bytes of sealing, which tells roughly how many changes it holds. It cannot see paths, file names, device display names, recipes, or modification times.
 
-**The pin.** A computer's own protection against a downgrade is not part of the bucket format. At its first open a device writes a small file, `pin`, in its state folder with the drive id (or just "plain") and whether the drive is encrypted. At every later open it compares that with what it was handed, and refuses to open, before it reads or writes anything in the bucket or the folder, if the pin says encrypted and it is given no keys or the keys of another drive, or if the pin says plain and it is given keys. A state folder made before pins existed is taken to be a plain drive. For the same reason, a secret never opens a key object that says "encryption: none" (that is a distinct "not encrypted" answer); a plain drive is opened only by an explicit call.
+**The pin.** A computer's own protection against a downgrade is not part of the bucket format. At its first open a device writes a small file, `pin`, in its state folder with the drive id (or just "plain"), whether the drive is encrypted, and for an encrypted drive the highest key object sequence number it has opened ("sequence N"; a pin without that line counts as 0, and the line is added at the next open). At every later open it compares that with what it was handed, and refuses to open, before it reads or writes anything in the bucket or the folder, if the pin says encrypted and it is given no keys or the keys of another drive, or if the pin says plain and it is given keys. A state folder made before pins existed is taken to be a plain drive. A pin that exists but cannot be read or understood is a refusal, never a reason to write a new one. For the same reason, a secret never opens a key object that says "encryption: none" (that is a distinct "not encrypted" answer); a plain drive is opened only by an explicit call.
 
 ## Putting journals together
 
