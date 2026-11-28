@@ -1,11 +1,11 @@
 # Storage services
 
-What JeffDrive's S3 client (`engine/s3store.*`) has been run against, how each of the six services is addressed, and what was found. "Tested here" means `tools/bucket-test.sh` ran the whole conformance program (`tests/drivebucket.cpp`) against a real server on a development computer. The four hosted services need an account and a small test bucket; they are marked "needs an account" and have not been run. Anything in the table that comes from a service's own documentation, not from a run, says so.
+What JeffDrive's S3 client (`engine/s3store.*`) has been run against, how each of the six services is addressed, and what was found. "Tested here" means `tools/bucket-test.sh` ran the whole conformance program (`tests/drivebucket.cpp`) against a real server on a development computer. The hosted services need an account and a small test bucket; Cloudflare R2 has been run (Nov 28 2026, `tools/bucket-test.sh hosted`), the other three are marked "needs an account" and have not. Anything in the table that comes from a service's own documentation, not from a run, says so.
 
 | Service | Tested here | Addressing | Region rule | Conditional put (`If-None-Match: *`) | Oddities |
 |---|---|---|---|---|---|
 | Amazon S3 | Needs an account | Bucket-name (`bucket.s3.<region>.amazonaws.com`) is the current form; path-style still works for existing buckets | The bucket's own region, signed into every request; a wrong one gets a redirect, which JeffDrive refuses to follow and reports | Documented as supported; to be tested | A request for a missing key answers 403, not 404, when the key has no permission to list the bucket; a bucket name with dots fails the certificate check in bucket-name form, so those use path-style |
-| Cloudflare R2 | Needs an account | Both: `<account>.r2.cloudflarestorage.com` with the bucket in the path, or the bucket as the first label | `auto` (documented; the other names are accepted as aliases) | To be tested | The endpoint holds the account id, so it is part of the setup preset |
+| Cloudflare R2 | **Yes**, Nov 28 2026, a bucket-scoped key, all 609 checks pass (`tools/bucket-test.sh hosted`) | Path-style tested (`<account>.r2.cloudflarestorage.com/<bucket>/<key>`); the bucket-name form was not | `auto` only. `us-east-1` is accepted as an alias; any other name (`eu-west-1`) is refused with 400 `InvalidRegionName` ("Must be one of: wnam, enam, weur, eeur, apac, oc, auto") | **Honored** (the second `If-None-Match: *` write answers 412) | Parts and time-limited links work. A missing key answers 404. A list sends a key after the keys that begin with it (`k1` after `k14`); `S3Store` sorts it. An expired link answers 403 (Garage: 400). A bucket that does not exist answers 403 `AccessDenied` to a key limited to one bucket, so it looks like a missing permission. Details below |
 | Backblaze B2 | Needs an account | Both | Taken from the endpoint (`s3.<region>.backblazeb2.com`, for example `us-west-004`) | To be tested | Application keys are limited to one bucket or all of them; the preset must say which |
 | Wasabi | Needs an account | Both | The bucket's region, in the endpoint (`s3.<region>.wasabisys.com`) | To be tested | Charges a 90-day minimum for every object, so "history kept N days" has a price floor there |
 | MinIO | **Not run** (see below) | Path-style; bucket-name form only if the server is told its domain | `us-east-1` unless the server is set otherwise | Documented as supported; not run | The community edition no longer ships images or binaries |
@@ -23,6 +23,39 @@ Garage 2.6.0 in docker on the same computer (127.0.0.1, plain http, one node, da
 - A wrong secret gives "access refused"; a missing bucket gives a plain "bucket does not exist" error.
 
 These numbers come from loopback and a RAM disk, so they say nothing about the speed of a real service; they show that the client itself is not the slow part.
+
+## What the Cloudflare R2 run found
+
+Run on Nov 28 2026 from a home line (one run, one line: the timings below say nothing about R2's speed elsewhere), with `tools/bucket-test.sh hosted <env file>`: the default conformance and then `--test`, all under one fresh prefix (`jeffdrive-test-<UTC time>-<16 hex>/`) that is removed at the end, even after a failure, along with any unfinished part upload. The key could reach one bucket. The first run found a real problem (the list order, below) and failed 17 of 609 checks; the second, after the fix, passed all 609 and `--test` ("This bucket works with JeffDrive"), in 238 s with a load average of 25 to 37 (the second run's own 64 MB and list times are in the table).
+
+| What | One run on one home line |
+|---|---|
+| 64 MB object, put | 1.66 s (39 MB/s) in the first run, 2.46 s (26 MB/s) in the second |
+| 64 MB object, get | 1.35 s (48 MB/s), then 1.70 s (38 MB/s) |
+| One list of 5,000 keys (5 pages) | 0.97 s, then 0.96 s |
+| 5,000 single puts | 804 s one after the other (160 ms each); 105 s from eight threads |
+| Test This Bucket | 5.7 s; every check passed, including conditional put, parts, links, and the missing key |
+
+- **Request counts.** The program counts requests on the bucket and on memory for the polling, restart, and catch-up rounds, and asserts that they agree (an idle poll is one range or tail request, a restart with nothing new one list, five new packs one list and 18 ranges or tails). All of those lines are the same on R2 as on Garage and the in-memory store. The two computers' whole run made 10,414 requests on R2 and 10,413 on Garage; I did not chase the one request.
+- **Conditional put** is honored on R2, so `probeConditionalPut` says so and `putIfAbsent` is a single request.
+- **List order.** R2 lists a key after the keys that begin with it: `k0, k10, k11, k1, k2`. `S3Store` refused that as out of order, so the 25 list-after-write rounds with `raw/k10` and up failed. A key that is a prefix of the one before it is now accepted, the finished list is sorted into byte order for the caller, and a key twice is still refused (`s3_list_in_the_order_cloudflare_r2_sends_it`). The engine's own keys are fixed-width and never begin with each other, so nothing there depended on the order. A list that starts after a key (`start-after`) follows R2's order too; the engine does not use it with keys of unequal length.
+- **Consistency.** Read-after-write, list-after-write, and overwrite-then-read all held on R2 (a 15-put probe of the time between a put and a list that shows it gave 0 polls of 100 ms each time).
+- **Links.** A link with its signature changed answers 403; a 2-second link answers 200 at once and 403 four seconds later.
+
+### The six set-up mistakes, made on purpose against R2
+
+Each wrong input was made inside the test's own shell from the right one and never printed (`drivebucket --mistakes`). The sentence is the one Test This Bucket shows.
+
+| Mistake | R2 answered | Sentence before | Right? | Sentence now |
+|---|---|---|---|---|
+| Wrong secret key | 403 `SignatureDoesNotMatch` | "The service refused the secret key..." | Yes | unchanged |
+| Wrong access key id | 401 `Unauthorized` (not Amazon's `InvalidAccessKeyId`) | "The service refused the request. Check the access key, the secret key, and that the key may use this bucket." | Close but vague | "The service does not know this access key. Check that the access key ID was copied exactly." |
+| A bucket that does not exist | 403 `AccessDenied` (the key is limited to one bucket, so R2 cannot say "no such bucket") | "This key is not allowed to list the files in the bucket..." | Half: it never mentioned the name | the same sentence, now also saying the bucket name may not be right |
+| A wrong region name (`eu-west-1`) | 400 `InvalidRegionName` | "The service answered with an error. Try again in a few minutes, and check the address." (from the code: a 400 with a code it did not know; the first run used `us-east-1`, which R2 accepts, so it did not show this) | No | "The region looks wrong for this bucket. Check the region the service shows for it." |
+| Another valid-looking account id | No answer: the TLS handshake is refused (an alert, not a bad certificate) | "The service's security certificate could not be verified..." | No | "A secure connection to the service could not be made. Check that the address is spelled right, and that this computer's date and time are right." |
+| `http://` for `https://` | Without "allow plain connections": nothing is sent, and the address is refused with "plain http is only allowed for this computer unless insecure connections are turned on" (right, a little technical). With them allowed: 301 to the same address with `https://` | "The address answered with a web page, or with something that is not an S3 service" (from the code and R2's real 301 page; the first run did not include this case) | No | "The service only takes secure connections. Use an address that begins with "https", not "http"." |
+
+A region of `us-east-1` is not a mistake on R2 (it is an alias and R2 answers 200), so the report says "Reached the service". Each fix has a no-network test that plays R2's real reply with the account id and request ids left out (`bucketTestSetupMistakesAsCloudflareR2AnswersThem`).
 
 ## MinIO: why it was not run
 
@@ -122,7 +155,7 @@ Everything the server sends is untrusted (a wrong endpoint, a captive portal, a 
 
 ## Transfer speed
 
-A device sends and fetches packs with a small pool of workers (`Device::Options::transfers`, 1 to 16, default 4). Each worker makes one store request at a time. While four packs are on their way the cutter goes on with the next one, so a device holds at most the workers plus one pack in memory (about 20 MB each: a pack of 16 MB plus its last piece), and waits when every worker is busy. A journal batch is written only after every pack it depends on is in the bucket; a pack that fails fails the publish, and the packs that did arrive are written down, so the next publish does not send them again. A pull reads packs on the workers and checks and writes the pieces on its own thread, in the same order as before. `S3Store` and the HTTP client take requests from several threads (one libcurl handle per worker, kept open between requests, so a worker's connection is reused); `FolderStore` needed no change (every request works on its own temporary file and a rename).
+A device sends and fetches packs with a small pool of workers (`Device::Options::transfers`, 1 to 16; 0, the default, is the rule in "Half the cores" below). Each worker makes one store request at a time. While four packs are on their way the cutter goes on with the next one, so a device holds at most the workers plus one pack in memory (about 20 MB each: a pack of 16 MB plus its last piece), and waits when every worker is busy. A journal batch is written only after every pack it depends on is in the bucket; a pack that fails fails the publish, and the packs that did arrive are written down, so the next publish does not send them again. A pull reads packs on the workers, and the workers also open and check every piece of what they read (decrypt and hash, most of the work); the calling thread takes the finished fetches in the order they were asked for and is the only writer of the files and the only one that changes the index, so a local file is still replaced only after every piece of it checked out. At most `workers` fetches are asked for and not yet taken in, so memory holds at most that many replies, each as it came and, on an encrypted drive, once more opened (the raw copy is let go as soon as its pieces are open); `restore_opens_pieces_on_the_workers_writes_from_one_thread_and_holds_one_window` checks the window, the thread that opens, and the thread that writes. Measured peak memory of a pull is about 130 MB plus 70 MB for each worker. `S3Store` no longer copies a request body (it sends the caller's bytes in place) or a reply (it moves it out), which took a publish's peak at four workers from 268 MB to 128 MB. `S3Store` and the HTTP client take requests from several threads (one libcurl handle per worker, kept open between requests, so a worker's connection is reused); `FolderStore` needed no change (every request works on its own temporary file and a rename).
 
 Limits are a token bucket for the whole device, one for each direction (`TransferLimits`, `makeCurlClient(limits)`), taken in the transfer callbacks a few KB at a time, so four connections together keep to the number; the rate can be changed while transfers run. `requestPause()` stops a publish or pull at the next file or pack (never in the middle of a rename) and the next call goes on; a pull keeps the files it finished, a publish keeps the packs it sent. A proxy is an explicit option on `S3Options` (`proxyUrl`, `proxyUser`, `proxyPassword`); the environment's proxy variables are still ignored.
 
@@ -135,7 +168,21 @@ Measured on this computer against Garage on 127.0.0.1 (a local server, not an in
 | 4 workers | 145.5 | 203 | 127 | 268 | 36.6 | 34.8 | 90.2 | 52 | 385 | 15.0 |
 | 8 workers | 154.9 | 203 | 127 | 471 | 35.1 | 22.0 | 92.5 | 37 | 627 | 13.7 |
 
-The line itself in those runs: put 72 to 85 MB/s, get 174 to 264 MB/s. Publish is now bound by the cutter: cutting and fingerprinting alone, on one thread, run at 165 to 198 MB/s (12 s of CPU for the 2 GB, about a third of the publish's 35 s of CPU; the rest is the payload hash and body copy of each put, and libcurl), so a publish at 150 MB/s is within about 15% of it. Pull gains little from more workers: one thread checks every piece's fingerprint and writes it, and that is what it waits on. A speed limit was checked live: 2 MB/s each way over 20 seconds with four threads gave 2.01 MB/s up and 2.01 MB/s down. Not measured here: a real internet line, where the round trip of each request is long and more workers matter more, and a machine with few cores (the pool is four threads whatever the core count: the rule "never more than half the cores" is not enforced yet).
+After the change (three runs of `tools/bucket-test.sh garage --speed --workers N`, N = 1, 4, 8, the same data and seed as above). **The machine was far busier than for the rows above** (load 56 to 147 against 6 to 35), so MB/s and CPU seconds are not comparable with them; the share of the line, which is measured in the same run, is.
+
+| After | Publish MB/s | % of line put | Peak MB | CPU s | Load | Pull MB/s | % of line get | Peak MB | CPU s | Load |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 worker | 45.4 | 60 | 72 | 42.6 | 56.5 | 38.5 | 15 | 135 | 22.3 | 96.2 |
+| 4 workers | 71.9 | 214 | 128 | 59.7 | 119.8 | 78.6 | 65 | 411 | 21.5 | 137.4 |
+| 8 workers | 78.9 | 232 | 206 | 60.7 | 117.7 | 98.1 | 88 | 703 | 23.8 | 108.7 |
+
+The line in those runs: put 76, 34, and 34 MB/s, get 250, 122, and 112 MB/s (the line slowed with the load too). Pull went from 52% and 37% of the line at 4 and 8 workers to 65% and 88%, and from 90 MB/s at both to 79 and 98 MB/s on a line that was half as fast; the pieces now open on every worker, so more workers help. A publish's peak memory fell by half at 4 workers (268 to 128 MB) and by more than half at 8 (471 to 206 MB). A pull's peak is a little higher (385 to 411 MB, 627 to 703 MB): a finished fetch now holds its opened pieces beside the reply until it is written. Pull CPU seconds were 21 to 24 against 14 to 15; much of that is the busy machine (CPU time grows when the cores are shared), and some may be the extra copies, so the CPU column is not settled. A run on an idle machine is still to be done.
+
+The line itself in the earlier runs: put 72 to 85 MB/s, get 174 to 264 MB/s. Publish is bound by the cutter: cutting and fingerprinting alone, on one thread, run at 165 to 198 MB/s (12 s of CPU for the 2 GB, about a third of the publish's 35 s of CPU; the rest is the payload hash and body copy of each put, and libcurl). A speed limit was checked live: 2 MB/s each way over 20 seconds with four threads gave 2.01 MB/s up and 2.01 MB/s down. Not measured here: a real internet line, where the round trip of each request is long and more workers matter more.
+
+### Half the cores
+
+The rule is "syncing never uses more than half the processor cores unless asked". `Device::Options::transfers` of 0 (the default) means `min(4, max(1, cores / 2))` workers (`defaultTransfers(cores)`; 1 core, 2, and 3 give one worker, 4 give two, 8 or more give four), and `Options::cores` (0 asks the computer) is there so a test can pretend. How it is counted: the budget is `max(1, cores / 2)` busy threads. While files are cut, the thread that cuts, fingerprints, and seals the pieces is one of them, so a publish keeps at most `budget - 1` packs on their way (`cuttingWindow`): with 8 cores, four workers exist but three packs are in flight with the cutter; with 4 cores, one; with 2 or fewer, none, and the cutting thread sends each pack itself. A pull has no cutter (its calling thread mostly waits for the workers and writes what they open), so it uses all `defaultTransfers` workers. A number given in `transfers`, or a pool the caller supplies (the simulation's pretend pool), is taken as it is: that is the "unless asked". The simulation still replays exactly. Not counted: the threads libcurl and the operating system run for the network, and the cores the checks of a stopped publish use.
 
 ## What the Garage run found about parts and links
 
@@ -174,7 +221,9 @@ A service takes a large object as numbered parts of 5 MiB or more (only the last
 
 ## How to test a service
 
-None of these has been run: **not yet run**, all four. Each needs a small bucket made for the test and a key that may list, read, write, and delete in it. Build the program once with `tools/bucket-test.sh garage` (it leaves `build/bucket-bin/drivebucket`), then set the keys in the environment, never on the command line:
+Cloudflare R2 has been run (Nov 28 2026, above); Amazon S3, Backblaze B2, and Wasabi are **not yet run**. Each needs a small bucket made for the test and a key that may list, read, write, and delete in it.
+
+The whole thing in one command: put the values in a private file (`JD_ACCESS_KEY_ID`, `JD_SECRET_ACCESS_KEY`, `JD_ENDPOINT`, `JD_BUCKET`, and optionally `JD_REGION`, default `auto`, and `JD_PATH_STYLE=0` for bucket-name addressing) and run `tools/bucket-test.sh hosted <file>`. It builds the program, runs the whole conformance and then `--test` under a fresh `jeffdrive-test-<UTC time>-<16 hex>/` prefix, removes that prefix (and any unfinished part upload) even when something failed, masks a 32-digit account id in everything it prints, and exits 0 only if every check passed. It writes under 300 MB, and never runs `--speed`: that moves 2 GB and needs the owner's say-so against a hosted service. `drivebucket --mistakes` makes the six set-up mistakes from the right values and prints the sentence each gets, and `drivebucket --count` lists what a bucket holds. By hand: build the program once with `tools/bucket-test.sh garage` (it leaves `build/bucket-bin/drivebucket`), then set the keys in the environment, never on the command line:
 
 ```
 export JD_ACCESS_KEY_ID=...        # the test key's id
@@ -187,11 +236,11 @@ It prints the report as plain lines and exits 0 only if the bucket is usable. `-
 | Service | Command | Addressing | Not yet run |
 |---|---|---|---|
 | Amazon S3 | `drivebucket --test https://s3.us-east-1.amazonaws.com us-east-1 <bucket> --virtual-host` (the region in the endpoint and the second argument are the bucket's own) | bucket-name | not yet run |
-| Cloudflare R2 | `drivebucket --test https://<account-id>.r2.cloudflarestorage.com auto <bucket>` | path | not yet run |
+| Cloudflare R2 | `drivebucket --test https://<account-id>.r2.cloudflarestorage.com auto <bucket>` | path | run Nov 28 2026, all pass |
 | Backblaze B2 | `drivebucket --test https://s3.us-west-004.backblazeb2.com us-west-004 <bucket>` (the region in the endpoint and the second argument are the one on the bucket's page) | path | not yet run |
 | Wasabi | `drivebucket --test https://s3.us-east-1.wasabisys.com us-east-1 <bucket>` (the region the bucket was made in; `s3.wasabisys.com` is `us-east-1`) | path | not yet run |
 
-What the run must settle for each service: whether parts, links, and conditional puts are honored; whether a missing key answers 404 or 403; the clock difference; and the exact wording of each service's refusal for a wrong key, secret, region, and bucket, since the setup sentences are chosen from the error codes of Amazon's own documentation and the other three may word them differently.
+What the run must settle for each of the three that are left (R2 is settled above; its set-up replies were `Unauthorized` for a wrong key id, `InvalidRegionName`, and a refused handshake for an account that does not exist): whether parts, links, and conditional puts are honored; whether a missing key answers 404 or 403; the clock difference; and the exact wording of each service's refusal for a wrong key, secret, region, and bucket, since the setup sentences are chosen from the error codes of Amazon's own documentation and the other three may word them differently.
 
 ## What comes next (not in this slice)
 

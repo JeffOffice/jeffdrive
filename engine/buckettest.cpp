@@ -48,7 +48,7 @@ std::string setupSentence(const Diagnosis &d) {
     case Problem::Certificate:
         return "The service's security certificate could not be verified. Check the address, and that this computer's date and time are right.";
     case Problem::SecureFailed:
-        return "A secure connection to the service could not be made. Check the address, a part of it may be misspelled, and that this computer's date and time are right.";
+        return "A secure connection to the service could not be made. Check that the address is spelled right, and that this computer's date and time are right.";
     case Problem::UseHttps:
         return "The service only takes secure connections. Use an address that begins with \"https\", not \"http\".";
     case Problem::NotS3:
