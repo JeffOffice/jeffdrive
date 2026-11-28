@@ -186,14 +186,18 @@ void buildTree(const fs::path &root, uint64_t seed, int files, size_t bigFile) {
 }
 
 struct Rig {
-    fs::path root, state, scratch;
+    fs::path base, root, state, scratch;
     explicit Rig(const std::string &name) {
-        fs::path base = freshDir(name);
+        base = freshDir(name);
         root = base / "folder";
         state = base / "state";
         scratch = base / "scratch";
         fs::create_directories(root);
         fs::create_directories(scratch);
+    }
+    ~Rig() {
+        std::error_code ec;
+        fs::remove_all(base, ec);
     }
 };
 
