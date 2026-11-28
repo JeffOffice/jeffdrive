@@ -25,6 +25,7 @@
 #include <random>
 #include "device.h"
 #include "drivekey.h"
+#include "memstore.h"
 #include "platform.h"
 #include "s3store.h"
 #include "sigv4.h"
@@ -42,6 +43,7 @@ void check(bool ok, const std::string &what) {
     if (!ok) { ++gFailed; std::printf("  FAIL %s\n", what.c_str()); }
 }
 #define CHECK(c) check((c), #c)
+#define CHECK_EQ(a, b) check((a) == (b), #a " == " #b)
 
 double secondsSince(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
@@ -361,6 +363,73 @@ void twoDevices(const Config &c, S3Store &s) {
     fs::remove_all(base, ec);
 }
 
+// What asking "anything new?" costs, on the bucket and on an in-memory one: the same scenario, and the
+// request counts of every step must be equal (the S3 client adds no request of its own, and a real service
+// answers the probes the way the counting model says).
+struct PollingRun {
+    std::vector<jdtest::RequestCounts> steps;  // idle poll, poll after a change, pull after it, search that finds a computer, pull after it
+    bool ok = false;
+};
+
+PollingRun pollingRun(ObjectStore &bucket, const fs::path &base) {
+    PollingRun run;
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    jdtest::CountingStore sa(bucket), sb(bucket), sc(bucket);
+    Node a(base, "A", sa, nullptr), b(base, "B", sb, nullptr), c(base, "C", sc, nullptr);
+    writeFile(a.root / "one.txt", text("first", 5000));
+    writeFile(b.root / "two.txt", text("second", 7000));
+    if (!a.sync() || !b.sync() || !a.sync()) return run;
+    auto step = [&](auto &&what) {
+        const auto before = sa.counts();
+        const bool good = what();
+        run.steps.push_back(sa.counts() - before);
+        return good;
+    };
+    bool good = true;
+    good &= step([&] { auto p = a.dev->poll(); return p.ok() && !p.value.somethingNew; });
+    writeFile(b.root / "three.txt", text("third", 9000));
+    good &= b.dev->publish().ok();
+    good &= step([&] { auto p = a.dev->poll(); return p.ok() && p.value.somethingNew && p.value.newBatches == 1; });
+    good &= step([&] { auto g = a.dev->pull(); return g.ok() && g.value.fetched == 1; });
+    good &= fs::exists(a.root / "three.txt");
+    writeFile(c.root / "four.txt", text("fourth", 4000));
+    good &= c.sync();  // a computer A has never heard of joins
+    good &= step([&] { auto p = a.dev->poll(true); return p.ok() && p.value.newDevices == 1 && p.value.somethingNew; });
+    good &= step([&] { auto g = a.dev->pull(); return g.ok() && g.value.fetched == 1; });
+    good &= fs::exists(a.root / "four.txt");
+    run.ok = good;
+    return run;
+}
+
+void polling(const Config &c) {
+    std::printf("asking \"anything new?\": requests on the bucket and on memory\n");
+    auto s = openStore(c, c.runPrefix + "/polling/");
+    jdtest::MemStore mem;
+    PollingRun real = pollingRun(*s, fs::path(c.tmp) / "polling-s3"), model = pollingRun(mem, fs::path(c.tmp) / "polling-mem");
+    CHECK(real.ok);
+    CHECK(model.ok);
+    CHECK_EQ(real.steps.size(), size_t(5));
+    CHECK_EQ(model.steps.size(), size_t(5));
+    static const char *names[] = {"idle poll", "poll after a change", "pull after it", "search finding a computer", "pull after it"};
+    for (size_t i = 0; i < real.steps.size() && i < model.steps.size(); ++i) {
+        std::printf("  %-26s %s\n", names[i], real.steps[i].text().c_str());
+        CHECK(real.steps[i].list == model.steps[i].list && real.steps[i].get == model.steps[i].get &&
+              real.steps[i].range == model.steps[i].range && real.steps[i].head == model.steps[i].head &&
+              real.steps[i].put == model.steps[i].put && real.steps[i].del == model.steps[i].del);
+    }
+    if (real.steps.size() == 5) {
+        CHECK_EQ(real.steps[0].list, uint64_t(0));   // nothing new: one probe for the one other computer, no list
+        CHECK_EQ(real.steps[0].total(), uint64_t(1));
+        CHECK_EQ(real.steps[1].list, uint64_t(0));   // a change: the batch, and the probe after it
+        CHECK_EQ(real.steps[1].total(), uint64_t(2));
+        CHECK_EQ(real.steps[3].list, uint64_t(1));   // the search is one list of the journal folders
+    }
+    std::error_code ec;
+    fs::remove_all(fs::path(c.tmp) / "polling-s3", ec);
+    fs::remove_all(fs::path(c.tmp) / "polling-mem", ec);
+}
+
 }  // namespace
 
 int main() {
@@ -397,6 +466,7 @@ int main() {
     bigList(*s, 5000);
     bigObject(*s);
     twoDevices(c, *s);
+    polling(c);
     removeAll(*s);
     check(s->list("", "", 10).value.empty(), "the run's area is empty again");
     std::printf("conditional put: %s\n", honored ? "honored" : "not honored");

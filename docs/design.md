@@ -64,7 +64,7 @@ The design rests on one rule: **no two computers ever write to the same object i
 
 A computer learns what the others did by reading their journals. Putting the journals together in order gives the current state of the drive, and also its state on any past day, which is how Version History and "restore to a day" work without any extra copies.
 
-**Finding out that something changed.** A bucket cannot tell a computer that something is new, so each computer asks, by default every 30 seconds while it is in use and less often when it is idle. The question is one small request per other computer ("anything after entry number 4,812?"). Storage services charge for each request, so this is designed to a budget (see the bar below).
+**Finding out that something changed.** A bucket cannot tell a computer that something is new, so each computer asks, by default every 30 seconds while it is in use and less often when it is idle. The question is one small request per other computer ("anything after entry number 4,812?"). Storage services charge for each request, so this is designed to a budget (see the bar below). A computer it has never heard of is found by a list of the journal folders, made at most every 10 minutes while in use and once an hour when idle.
 
 **Cutting files into pieces.** Cut points are chosen from the file's own contents, not at fixed distances, so inserting a paragraph near the start of a document shifts one piece and leaves the rest matching what is already stored. Pieces average about 1 MB.
 
@@ -109,7 +109,7 @@ JeffDrive ships as a preview when it meets every line below. Each is measured by
 | **Encryption.** Every object in a test bucket is examined. | No file name, folder name, or run of file contents appears anywhere; a changed byte in any object is detected and reported |
 | **First upload:** 100,000 files, 50 GB. | Limited by the connection, not by JeffDrive: at least 90% of the measured line speed; under 20,000 requests |
 | **Small change to a big file:** 1 MB inserted at each of 40 places in a 1 GB file. | Under 4 MB uploaded at half the places or more; never over 9 MB. (The piece the change lands in is uploaded again whole, and a piece can be as large as 4 MB, so a fixed 4 MB limit cannot hold at every place. Measured on the first build: 2.4 to 5.7 MB.) |
-| **Idle cost.** Three computers, nothing changing, for a simulated month. | Under 10 cents a month in requests at each tested company's listed prices (to be confirmed against current price lists) |
+| **Idle cost.** Three computers, nothing changing, for a simulated month. | Under 10 cents a month in requests at each tested company's listed prices (measured and priced in services.md, "Idle cost") |
 | **Light on the computer.** A drive of 500,000 files, idle and then syncing. | Idle: no measurable processor use and under 150 MB of memory. Syncing: never more than half the processor cores unless you ask |
 | **Noticing changes.** A saved file on one computer. | Starts uploading within 2 seconds; appears on another running computer within 60 seconds |
 | **Online-only (Windows, macOS).** A 2 GB video opened from online-only. | Starts playing within 3 seconds on a 100 Mbit line; Free Up Space returns the disk space at once |

@@ -1,5 +1,6 @@
 // What asking "anything new?" costs in requests: measured on a drive of three
 // computers and 2,000 files, and the month's ledger behind the idle-cost bar.
+#include <algorithm>
 #include <cstdio>
 #include "check.h"
 #include "idle_rig.h"
@@ -25,25 +26,6 @@ void build3(IdleRig &r) {
         for (int i = 0; i < 3; ++i) CHECK(r.pcs[size_t(i)].dev->sync().ok());
 }
 }  // namespace
-
-TEST(idle_measure_what_a_quiet_pull_and_sync_cost) {
-    IdleRig r("idle_measure", 3);
-    build(r);
-    CountingStore &a = *r.pcs[0].store;
-    auto before = a.counts();
-    CHECK(r.pcs[0].dev->pull().ok());
-    std::printf("  idle pull:   %s\n", (a.counts() - before).text().c_str());
-    before = a.counts();
-    CHECK(r.pcs[0].dev->sync().ok());
-    std::printf("  idle sync:   %s\n", (a.counts() - before).text().c_str());
-    idleWrite(r.pcs[1].root / "d0" / "new.txt", idleBytes(99, 500));
-    CHECK(r.pcs[1].dev->publish().ok());
-    before = a.counts();
-    auto p = r.pcs[0].dev->pull();
-    CHECK(p.ok());
-    CHECK_EQ(p.value.fetched, uint64_t(1));
-    std::printf("  pull after one small change: %s\n", (a.counts() - before).text().c_str());
-}
 
 namespace {
 bool hasFile(IdleRig &r, int i, const std::string &rel) { return std::filesystem::exists(r.pcs[size_t(i)].root / rel); }
@@ -238,4 +220,56 @@ TEST(a_403_for_a_batch_that_is_there_is_an_error_not_nothing_new) {
     CHECK(!p.ok());
     CHECK(p.status.code == Status::AccessRefused);
     CHECK(!r.pcs[0].dev->pull().ok());
+}
+
+// ---------------------------------------------------------------- the ledger
+
+#include "pollschedule.h"
+
+// Three computers, nothing changing, 30 days. Each is in use 8 hours a day (the other 16 it is off or asleep and
+// asks nothing), keeps its program running all month, and asks by the schedule: poll() on the due times, with a
+// search for new computers when the schedule says so. The program's own start (its full read) is not part of the
+// month: it happens once, before the count starts. The counts print so docs/services.md can price them.
+SLOW_TEST(ledger_three_computers_nothing_changing_for_a_simulated_month) {
+    IdleRig r("ledger", 3);
+    build(r);
+    constexpr int64_t kDayMs = 24 * 3600 * 1000, kUseMs = 8 * 3600 * 1000;
+    constexpr int kDays = 30;
+    RequestCounts start[3];
+    for (int i = 0; i < 3; ++i) start[i] = r.pcs[size_t(i)].store->counts();
+    RequestCounts total;
+    int polls[3] = {0, 0, 0}, searches[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+        PollSchedule sched(0);
+        // the three computers come on at different hours, which changes nothing about their own cost
+        const int64_t offset = int64_t(i) * 3600 * 1000;
+        for (int day = 0; day < kDays; ++day) {
+            const int64_t wake = day * kDayMs + offset, end = wake + kUseMs;
+            sched.localChange(wake);  // the user is back
+            for (int64_t t = wake;;) {
+                t = std::max(t, sched.nextPollAtMs());
+                if (t >= end) break;
+                const bool find = sched.findDevicesDue(t);
+                auto p = r.pcs[size_t(i)].dev->poll(find);
+                CHECK(p.ok());
+                CHECK(!p.value.somethingNew);
+                sched.polled(t, p.value.somethingNew, find);
+                ++polls[i];
+                if (find) ++searches[i];
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const RequestCounts c = r.pcs[size_t(i)].store->counts() - start[i];
+        std::printf("  computer %c: %d polls, %d searches for computers; %s\n", 'A' + i, polls[i], searches[i], c.text().c_str());
+        CHECK_EQ(c.put + c.del, uint64_t(0));
+        CHECK_EQ(c.bytesIn + c.bytesOut, uint64_t(0));
+        CHECK_EQ(c.list, uint64_t(searches[i]));
+        CHECK_EQ(c.get + c.range + c.head, uint64_t(polls[i]) * 2);  // one probe for each of the two others
+        total += c;
+    }
+    std::printf("  all three, 30 days: %s\n", total.text().c_str());
+    std::printf("  LEDGER list %llu get %llu\n", (unsigned long long)total.list, (unsigned long long)(total.get + total.range + total.head));
+    CHECK(total.list < 1000);
+    CHECK(total.get + total.range + total.head < 30000);
 }

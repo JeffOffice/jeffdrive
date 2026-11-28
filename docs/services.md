@@ -40,6 +40,56 @@ Garage is AGPL-3.0 (its repository's `LICENSE` file). The image is `dxflrs/garag
 
 A retried conditional put that finds the object already there reads the object back: if it holds exactly the bytes being written, the first try had gone through and only its answer was lost, so the call succeeds. Any other content is "another writer has this sequence", as before.
 
+## Idle cost
+
+The bar (design.md, "version 1 bar"): three computers, nothing changing, a simulated month, under 10 cents in requests. The test `ledger_three_computers_nothing_changing_for_a_simulated_month` (run with `tools/check.sh --slow`) runs three devices through 30 days on a counting store and prints what each asked for.
+
+**How the month is run.** Each computer is in use 8 hours a day and off or asleep the other 16, when it asks nothing. Its program runs all month, so its one full read at the start is not in the count. It asks by the schedule in `engine/pollschedule.h`: every 30 seconds for the first 10 minutes after it wakes, then every minute until 15 minutes, every 2 minutes until 20, then every 5 minutes. Each ask is `Device::poll()`: one small request for the next batch of each of the other two computers, which the bucket answers "not there". Once an hour (every 10 minutes in the first 10 minutes after waking) the ask also lists the journal folders with a delimiter, one LIST request, to hear of a computer it has never seen. No list of any journal or of the packs is made.
+
+**What was counted** (all three computers, 30 days, from the test):
+
+| Request class | Count | Per computer |
+|---|---|---|
+| LIST (journal folders, with a delimiter) | 719 | about 240 |
+| GET (a ranged get of the next batch, answered "not there") | 21,598 | about 7,200 |
+| PUT, DELETE, bytes | 0 | 0 |
+
+For comparison, before this change an idle pull listed 7 times (measured with 3 computers and 2,000 files). At the same 30-second pace for 8 hours a day with no back-off, that is 604,800 LISTs for the three computers in the month, about $3.02 at Amazon's list price below.
+
+### Inputs: prices
+
+Everything below is computed from this one table. A blank "not confirmed" means the price page could not be read or does not say; no number is taken from memory. Fetched November 28, 2026.
+
+| Service | Price of a LIST | Price of a GET | Free allowance the page states | Source |
+|---|---|---|---|---|
+| Amazon S3 (Standard, US East N. Virginia) | $0.005 per 1,000 (the "PUT/COPY/POST or LIST" rate) | $0.0004 per 1,000 ("GET and all other requests") | None stated for requests (new accounts get credits; not counted here) | AWS's own price list file for S3, `pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.json`, published 2026-11-27. The text of `aws.amazon.com/s3/pricing/` showed the GET rate but its tables did not load, so the file behind it was used |
+| Cloudflare R2 (Standard) | $4.50 per million (Class A) | $0.36 per million (Class B; get and head) | Each month: 1 million Class A and 10 million Class B | `developers.cloudflare.com/r2/pricing/` |
+| Backblaze B2 | Free (Class C) | Free (Class B) | Not needed | `backblaze.com/cloud-storage/transaction-pricing`: Classes A, B, and C each say "Cost: Free" |
+| Wasabi | No charge | No charge | Not needed | `wasabi.com/cloud-storage-pricing`: "No charge for egress or API requests." It has a 90-day minimum on stored objects and a minimum charge tied to 1 TB, which are storage prices, not request prices |
+| MinIO, Garage | Not applicable: a server you run has no per-request price | | | |
+
+### Result
+
+| Service | Month, three computers, requests only | Against the 10-cent bar |
+|---|---|---|
+| Amazon S3 | 719 LISTs = $0.0036, plus 21,598 GETs = $0.0086; **$0.012 (1.2 cents)** | Under, by a factor of 8 |
+| Cloudflare R2 | $0.0032 + $0.0078 = **$0.011 (1.1 cents)** before the free allowance; **$0** with it, since 719 and 21,598 are far under 1 million and 10 million | Under, by a factor of 9 (or free) |
+| Backblaze B2 | **$0** | Under |
+| Wasabi | **$0** in requests | Under for requests (its storage minimum is a different matter) |
+| MinIO, Garage | No request price | Not applicable |
+
+This is the cost of idle polling only. It does not include the full read at each start of the program, a start that follows a change, the cost of the changes themselves, storage, or egress. A computer that is in use more than 8 hours a day, or whose program restarts every day, costs more in proportion (a restart reads every batch of the drive's history once, one GET each). A bucket whose key cannot list (Amazon answers 403, not 404, for a missing key then) adds one list per computer per search for new computers, as the reader checks that a 403 still means "not there".
+
+## When a bucket says 403 for a missing key
+
+A probe for a batch that is not there normally answers 404. Amazon answers 403 when the access key may not list the bucket. A reader that gets a 403 for the next batch asks once, with a list of that computer's journal folder, whether the batch is there. If it is not, the bucket's 403 means "not there", the reader remembers that for as long as the program runs, and later 403s cost nothing extra. If the list shows the batch is there, the 403 is a real refusal and is reported as such, never as "nothing new". When a bucket has been seen to answer this way, each search for new computers also checks every known computer's journal with one list, so a key whose rights changed later is noticed within the hour.
+
+## Finding the packs of other computers
+
+A journal batch names the pieces of a file by fingerprint, not by pack, so a computer that needs a piece it has no pack for has to find the pack. It does this by listing `packs/` and reading the trailer and the index (two requests) of each pack it has not read before; a pack's name is made from its bytes, so a known name is never read twice. That is one list per 1,000 packs plus two requests per new pack, made only when a pull needs a piece that no known pack holds. It is not made by a poll. A drive of 100 GB is about 6,000 packs of 16 MB: 6 list requests for a full look, and only the new packs are read.
+
+Cheaper in requests, with a format change: put the pack's name beside each piece in the batch (or write each computer a small `packs-written` object next to its journal). Then no list of `packs/` is needed and a pull reads exactly the packs it needs. This is not built here.
+
 ## What the client does with a hostile or broken server
 
 Everything the server sends is untrusted (a wrong endpoint, a captive portal, a broken proxy):
