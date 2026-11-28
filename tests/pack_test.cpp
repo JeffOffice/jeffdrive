@@ -3,6 +3,13 @@
 #include <cstring>
 #include <new>
 #include <random>
+#if defined(_WIN32)
+#include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 #include "check.h"
 #include "cutter.h"
 #include "memstore.h"
@@ -16,20 +23,42 @@ using jdtest::MemStore;
 // number was never turned into a big buffer. Replacing operator new affects
 // the whole test program, which is fine: it only counts.
 std::atomic<size_t> gBiggestAlloc{0};  // read by the journal tests too
+// Bytes held right now and the most held since the last reset: lets a test
+// state a memory bound. Read by the state tests.
+std::atomic<size_t> gLiveBytes{0};
+std::atomic<size_t> gPeakBytes{0};
 namespace {
+size_t usable(void *p) {
+#if defined(_WIN32)
+    return _msize(p);
+#elif defined(__APPLE__)
+    return malloc_size(p);
+#else
+    return malloc_usable_size(p);
+#endif
+}
 void *counted(size_t n) {
     size_t seen = gBiggestAlloc.load(std::memory_order_relaxed);
     while (n > seen && !gBiggestAlloc.compare_exchange_weak(seen, n)) {}
-    if (void *p = std::malloc(n ? n : 1)) return p;
+    if (void *p = std::malloc(n ? n : 1)) {
+        size_t now = gLiveBytes.fetch_add(usable(p)) + usable(p);
+        size_t peak = gPeakBytes.load(std::memory_order_relaxed);
+        while (now > peak && !gPeakBytes.compare_exchange_weak(peak, now)) {}
+        return p;
+    }
     throw std::bad_alloc();
+}
+void release(void *p) {
+    if (p) gLiveBytes.fetch_sub(usable(p));
+    std::free(p);
 }
 }  // namespace
 void *operator new(size_t n) { return counted(n); }
 void *operator new[](size_t n) { return counted(n); }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete[](void *p) noexcept { std::free(p); }
-void operator delete(void *p, size_t) noexcept { std::free(p); }
-void operator delete[](void *p, size_t) noexcept { std::free(p); }
+void operator delete(void *p) noexcept { release(p); }
+void operator delete[](void *p) noexcept { release(p); }
+void operator delete(void *p, size_t) noexcept { release(p); }
+void operator delete[](void *p, size_t) noexcept { release(p); }
 
 namespace {
 

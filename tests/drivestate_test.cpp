@@ -7,7 +7,11 @@
 #include "drivestate.h"
 #include "memstore.h"
 
+#include <atomic>
+
 using namespace jd;
+
+extern std::atomic<size_t> gLiveBytes, gPeakBytes;  // counted in pack_test.cpp
 
 namespace {
 
@@ -661,6 +665,38 @@ TEST(state_same_batches_same_state_whatever_the_order) {
             if (b.timeMs <= t) upto.push_back(b);
         CHECK(full.stateAsOf(t) == build(upto));
     }
+}
+
+TEST(state_deep_paths_stay_inside_a_memory_bound) {
+    // 2,000 paths of the greatest depth the rules allow (64 parts), each as
+    // long as they allow (4,095 bytes), none sharing a folder: the worst case
+    // for a state that keeps every parent folder.
+    Batch b = batch(1, 1, 1, kT0, {});
+    size_t pathBytes = 0;
+    for (int i = 0; i < 2000; ++i) {
+        std::string p;
+        for (int part = 0; part < 64; ++part) {
+            std::string name = std::to_string(i * 64 + part) + "-";
+            name.append(63 - name.size(), 'x');
+            p += (part ? "/" : "") + name;
+        }
+        CHECK(validPath(p));
+        pathBytes += p.size();
+        b.changes.push_back(put(p, uint8_t(i)));
+    }
+    DriveState d;
+    d.addBatch(b);
+    const size_t before = gLiveBytes;
+    gPeakBytes = gLiveBytes.load();
+    State s = d.state();
+    const size_t peak = gPeakBytes - before;
+    CHECK_EQ(s.files.size(), size_t(2000));
+    CHECK_EQ(s.folders.size(), size_t(2000 * 63));
+    // every folder string is a prefix of its path, so the state may hold each
+    // path's bytes about 32 times over (63 prefixes of an average half length)
+    // and nothing more than the overhead of the sets themselves
+    printf("  deep paths: %zu path bytes, state peak %zu bytes (%.1f x)\n", pathBytes, peak, double(peak) / double(pathBytes));
+    CHECK(peak < pathBytes * 48);
 }
 
 SLOW_TEST(state_speed_200000_changes) {
