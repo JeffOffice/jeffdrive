@@ -61,6 +61,8 @@ public:
     // piece to a file, from whatever thread does it (a worker; the calling thread when there are none).
     struct Probe {
         std::function<void()> opened, written;
+        // Called by a lane of the local-piece pass when it holds both its files open (the local file and the temporary one).
+        std::function<void()> reuseOpen;
     };
     void setProbe(Probe probe) { probe_ = std::move(probe); }
     // Over all calls of restoreMany(): seconds the calling thread waited for the oldest fetch, seconds the workers
@@ -142,7 +144,7 @@ public:
 
 private:
     std::vector<Status> restoreManyPass(const std::vector<RestoreJob> &jobs, const std::vector<Hint> &hints, const RestoreOptions &options,
-                                        const ReadyFn &onReady, std::vector<bool> &retry, bool &aborted);
+                                        const ReadyFn &onReady, std::vector<bool> &retry, bool &aborted, bool firstPass);
     Result<Bytes> readAnyLocation(const RecipePiece &p);
     // (piece, pack) pairs on the bad list that one restoreMany() has already looked at once more.
     std::set<std::pair<Fingerprint, std::string>> triedBad_;

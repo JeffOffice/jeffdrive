@@ -1082,7 +1082,24 @@ TEST(filestore_gets_no_reuse_from_a_truncated_or_missing_local_file) {
     CHECK(r.fsr.stats().reusedBytes == 0);
 }
 
-// Local files read are open files: with maxOpen of 4, never more than 4 at once (two for each lane at most).
+namespace {
+// A barrier for the lanes of the local-piece pass: each waits (by events, 30 s only as a way out for a failing
+// test) until `need` lanes hold their two files at once.
+struct LaneBarrier {
+    std::mutex m;
+    std::condition_variable cv;
+    int arrived = 0;
+    void arrive(int need) {
+        std::unique_lock<std::mutex> lock(m);
+        ++arrived;
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(30), [&] { return arrived >= need; });
+    }
+};
+}  // namespace
+
+// Local files read are open files, and a lane holds two (the local file and the temporary one): with maxOpen of 4
+// there are two lanes, forced here to be inside at once, and the peak is exactly 4.
 TEST(filestore_reuse_keeps_the_files_open_inside_the_bound) {
     ReuseRig r(16);
     auto pool = makeThreadPool(4);
@@ -1090,9 +1107,190 @@ TEST(filestore_reuse_keeps_the_files_open_inside_the_bound) {
     o.pool = pool.get();
     o.connections = 4;
     o.maxOpen = 4;
+    LaneBarrier b;
+    r.fsr.setProbe({nullptr, nullptr, [&] { b.arrive(2); }});
     auto st = r.fsr.restoreStream(r.jobs(true), {}, o, nullptr);
     for (const Status &s : st) CHECK(s.ok());
     CHECK(r.fsr.stats().reusedPieces > 0);
-    CHECK(r.fsr.stats().peakOpen <= 4);
+    CHECK_EQ(r.fsr.stats().peakOpen, uint64_t(4));
     for (const std::string &n : r.names) CHECK(sameContents(r.edited / n, r.out / n));
+}
+
+// With room for one open file there is no room for a lane (two files): no reuse, and never more than one open.
+// With room for two there is one lane, and the peak is two.
+TEST(filestore_reuse_with_room_for_one_or_two_open_files) {
+    for (size_t room = 1; room <= 2; ++room) {
+        ReuseRig r(4);
+        auto pool = makeThreadPool(4);
+        FileStore::RestoreOptions o;
+        o.pool = pool.get();
+        o.connections = 4;
+        o.maxOpen = room;
+        auto st = r.fsr.restoreStream(r.jobs(true), {}, o, nullptr);
+        for (const Status &s : st) CHECK(s.ok());
+        CHECK(r.fsr.stats().peakOpen <= room);
+        if (room == 1) CHECK_EQ(r.fsr.stats().reusedPieces, uint64_t(0));
+        else CHECK(r.fsr.stats().reusedPieces > 0);
+        for (const std::string &n : r.names) CHECK(sameContents(r.edited / n, r.out / n));
+    }
+}
+
+// A piece found late (in a pack read whole because no index of it is known) comes before pieces that are located:
+// each located piece is checked against its own fingerprint, so nothing is condemned and the file is right.
+TEST(filestore_a_late_found_piece_does_not_shift_the_fingerprints_of_located_ones) {
+    fs::path src = freshDir("fs-late-src"), out = freshDir("fs-late-out");
+    MemStore mem;
+    PieceIndex index;
+    FileStore fsr{mem, index};
+    std::map<std::string, Recipe> rx, ry;
+    writeFile(src / "x", randomBytes(71, 3000000));
+    CHECK(storeAll(fsr, src, {"x"}, rx).ok());
+    PieceIndex index2;
+    CHECK(index2.rebuild(mem).ok());  // knows the pack of x, not the next
+    writeFile(src / "y", randomBytes(72, 3000000));
+    CHECK(storeAll(fsr, src, {"y"}, ry).ok());
+    std::string late;
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0 && !index2.hasPack(kv.first)) late = kv.first;
+    CHECK(!late.empty());
+    Recipe r;
+    r.pieces.push_back(ry["y"].pieces[0]);
+    for (const RecipePiece &p : rx["x"].pieces) r.pieces.push_back(p);
+    for (const RecipePiece &p : r.pieces) r.size += p.length;
+    Bytes want = readBytes(src / "y");
+    want.resize(r.pieces[0].length);
+    const Bytes xs = readBytes(src / "x");
+    want.insert(want.end(), xs.begin(), xs.end());
+    FileStore f2{mem, index2};
+    std::vector<FileStore::RestoreJob> jobs;
+    jobs.push_back({&r, out / "m"});
+    auto st = f2.restoreStream(jobs, {{late, 0}}, FileStore::RestoreOptions(), nullptr);
+    CHECK(st[0].ok());
+    CHECK(readBytes(out / "m") == want);
+    CHECK(!index2.badChanged());  // no (piece, pack) was put on the bad list: nothing was wrongly condemned
+}
+
+namespace {
+// Local old file and new version made from two byte strings; `after` is stored, the old file is the local copy.
+struct BytesRig {
+    fs::path old, out, edited;
+    MemStore mem;
+    PieceIndex index;
+    FileStore fsr{mem, index};
+    Recipe before, after;
+    BytesRig(const char *name, const Bytes &was, const Bytes &now) {
+        old = freshDir((std::string(name) + "-old").c_str());
+        out = freshDir((std::string(name) + "-out").c_str());
+        edited = freshDir((std::string(name) + "-new").c_str());
+        writeFile(old / "f", was);
+        writeFile(edited / "f", now);
+        std::map<std::string, Recipe> a, b;
+        CHECK(storeAll(fsr, old, {"f"}, a).ok());
+        CHECK(storeAll(fsr, edited, {"f"}, b).ok());
+        before = a["f"];
+        after = b["f"];
+    }
+};
+}  // namespace
+
+// A piece that appears at several places of the new file is written at every one of them.
+TEST(filestore_reuse_writes_a_repeated_piece_at_every_position) {
+    const Bytes block = randomBytes(81, 1 << 20);
+    Bytes was, now;
+    for (int i = 0; i < 8; ++i) was.insert(was.end(), block.begin(), block.end());
+    now = was;
+    const Bytes tail = randomBytes(82, 400000), tail2 = randomBytes(83, 400000);
+    was.insert(was.end(), tail.begin(), tail.end());
+    now.insert(now.end(), tail2.begin(), tail2.end());
+    BytesRig r("fs-repeat", was, now);
+    std::set<Fingerprint> distinct;
+    for (const RecipePiece &p : r.after.pieces) distinct.insert(p.fp);
+    CHECK(distinct.size() < r.after.pieces.size());  // the new version repeats a piece
+    std::vector<FileStore::RestoreJob> jobs;
+    jobs.push_back({&r.after, r.out / "f", &r.before, r.old / "f"});
+    for (const Status &s : r.fsr.restoreMany(jobs)) CHECK(s.ok());
+    CHECK(sameContents(r.edited / "f", r.out / "f"));
+    CHECK(r.fsr.stats().reusedPieces >= r.after.pieces.size() - 2);
+}
+
+namespace {
+// Flips bytes in the first big reply once armed: every piece in it fails its check.
+class FlipOnceStore : public ObjectStore {
+public:
+    explicit FlipOnceStore(ObjectStore &inner) : inner_(inner) {}
+    std::atomic<bool> armed{false};
+    std::atomic<int> flipped{0};
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { return flip(inner_.get(k)); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return flip(inner_.getRange(k, o, l)); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    Result<Bytes> flip(Result<Bytes> r) {
+        if (r.ok() && r.value.size() >= 65536 && armed.exchange(false)) {
+            for (size_t i = 0; i < r.value.size(); i += 65536) r.value[i] ^= 0x01;
+            ++flipped;
+        }
+        return r;
+    }
+    ObjectStore &inner_;
+};
+}  // namespace
+
+// A fetch that fails its check once (the piece has a second copy) runs the job again: the pieces taken from the
+// local file are not counted twice, the output is right, and a longer temporary file left at the same name
+// does not matter.
+TEST(filestore_reuse_then_a_retry_pass_gives_the_right_file_and_counts_once) {
+    const Bytes was = randomBytes(91, 6000000);
+    Bytes now = was;
+    const Bytes mid = randomBytes(92, 70000);
+    std::copy(mid.begin(), mid.end(), now.begin() + 3000000);
+    BytesRig r("fs-retry", was, now);
+    PieceIndex other;  // a second computer stores the new version again: a second copy of every new piece
+    FileStore second{r.mem, other};
+    std::map<std::string, Recipe> again;
+    CHECK(storeAll(second, r.edited, {"f"}, again).ok());
+    FlipOnceStore flipper(r.mem);
+    PieceIndex both;
+    CHECK(both.rebuild(flipper).ok());
+    FileStore f3{flipper, both};
+    std::set<Fingerprint> oldFps;
+    for (const RecipePiece &p : r.before.pieces) oldFps.insert(p.fp);
+    uint64_t candidates = 0;
+    for (const RecipePiece &p : r.after.pieces) candidates += oldFps.count(p.fp);
+    CHECK(candidates > 0 && candidates < r.after.pieces.size());
+    {  // a stale, longer file at the temporary name
+        std::ofstream stale(r.out / "f", std::ios::binary);
+        const Bytes junk(10u << 20, 0xAB);
+        stale.write(reinterpret_cast<const char *>(junk.data()), std::streamsize(junk.size()));
+    }
+    flipper.armed = true;
+    std::vector<FileStore::RestoreJob> jobs;
+    jobs.push_back({&r.after, r.out / "f", &r.before, r.old / "f"});
+    auto st = f3.restoreMany(jobs);
+    CHECK(st[0].ok());
+    CHECK_EQ(flipper.flipped.load(), 1);
+    CHECK(sameContents(r.edited / "f", r.out / "f"));
+    CHECK_EQ(f3.stats().reusedPieces, candidates);
+    CHECK_EQ(f3.stats().reuseFailed, uint64_t(0));
+    CHECK_EQ(leftoversIn(r.out), size_t(1));
+}
+
+// A link in the place of the local file is never read: it is not "the file this path recorded".
+TEST(filestore_reuse_never_reads_through_a_link) {
+    ReuseRig r(1);
+    const fs::path target = freshDir("fs-reuse-linktarget") / "same";
+    fs::copy_file(r.old / "r0", target);
+    fs::remove(r.old / "r0");
+    std::error_code ec;
+    fs::create_symlink(target, r.old / "r0", ec);
+    if (ec) return;  // no links here
+    for (const Status &s : r.fsr.restoreMany(r.jobs(true))) CHECK(s.ok());
+    CHECK_EQ(r.fsr.stats().reusedPieces, uint64_t(0));
+    CHECK(sameContents(r.edited / "r0", r.out / "r0"));
 }

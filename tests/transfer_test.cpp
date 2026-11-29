@@ -808,6 +808,30 @@ TEST(a_local_file_edited_after_the_reuse_and_before_the_rename_is_not_replaced) 
         CHECK(it->path().filename().string().compare(0, 4, ".jd-") != 0);  // no temporary file left
 }
 
+// A link at the place of the file (to a file outside the synced folder, with the same bytes as the old version):
+// the pull's first look (lstat) sees a link, not the recorded file, and leaves it alone as an edit not published
+// yet. Nothing is read through it, and the file outside is untouched.
+TEST(a_link_in_the_place_of_the_local_file_is_left_alone_and_never_a_source) {
+    EditRig rig("reuse_link", 8u << 20);
+    rig.editMiddle(100 * 1024);
+    const fs::path p = rig.root / "b" / "big.bin";
+    const fs::path outside = freshDir("reuse_link_outside") / "elsewhere.bin";
+    fs::copy_file(p, outside);
+    const Bytes outsideBytes = readFile(outside);
+    fs::remove(p);
+    std::error_code ec;
+    fs::create_symlink(outside, p, ec);
+    if (ec) return;  // no links here
+    Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(0));
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK_EQ(r.value.reusedPieces, uint64_t(0));
+    CHECK(fs::is_symlink(p));
+    CHECK(readFile(outside) == outsideBytes);
+}
+
 // Many small files, a third of them edited: the pull's result is what it was, and the files open at once stay
 // inside the bound.
 TEST(a_pull_of_many_edited_small_files_stays_inside_the_open_file_bound_and_comes_out_right) {

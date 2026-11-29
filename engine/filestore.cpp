@@ -257,7 +257,7 @@ std::vector<Status> FileStore::restoreStream(const std::vector<RestoreJob> &jobs
     std::vector<Status> status(jobs.size());
     std::vector<size_t> todo(jobs.size());
     for (size_t i = 0; i < todo.size(); ++i) todo[i] = i;
-    bool aborted = false;
+    bool aborted = false, first = true;
     while (!todo.empty() && !aborted) {
         std::vector<RestoreJob> sub;
         for (size_t i : todo) sub.push_back(jobs[i]);
@@ -269,7 +269,8 @@ std::vector<Status> FileStore::restoreStream(const std::vector<RestoreJob> &jobs
                 for (size_t k : part) whole.push_back(todo[k]);
                 return onReady(whole);
             };
-        std::vector<Status> got = restoreManyPass(sub, hints, options, mapped, retry, aborted);
+        std::vector<Status> got = restoreManyPass(sub, hints, options, mapped, retry, aborted, first);
+        first = false;
         std::vector<size_t> next;
         for (size_t k = 0; k < todo.size(); ++k) {
             status[todo[k]] = got[k];
@@ -281,7 +282,7 @@ std::vector<Status> FileStore::restoreStream(const std::vector<RestoreJob> &jobs
 }
 
 std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jobs, const std::vector<Hint> &hints, const RestoreOptions &opt,
-                                               const ReadyFn &onReady, std::vector<bool> &retry, bool &aborted) {
+                                               const ReadyFn &onReady, std::vector<bool> &retry, bool &aborted, bool firstPass) {
     retry.assign(jobs.size(), false);
     std::vector<Status> status(jobs.size());
     std::deque<JobFile> files(jobs.size());
@@ -332,7 +333,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     {
         std::vector<size_t> cand;
         for (size_t j = 0; j < jobs.size(); ++j)
-            if (jobs[j].local && !jobs[j].localPath.empty()) cand.push_back(j);
+            if (maxOpen >= 2 && jobs[j].local && !jobs[j].localPath.empty()) cand.push_back(j);
         std::atomic<size_t> next{0}, openFiles{0};
         std::atomic<uint64_t> usedPieces{0}, usedBytes{0}, badPieces{0}, peakFiles{0};
         auto sane = [](const Recipe &r) {
@@ -346,8 +347,11 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         auto one = [&](size_t j) {
             const Recipe &now = *jobs[j].recipe;
             const Recipe &old = *jobs[j].local;
-            std::error_code e1;
-            if (!sane(now) || !sane(old) || fs::file_size(jobs[j].localPath, e1) != old.size || e1) return;
+            if (!sane(now) || !sane(old)) return;
+            {  // a plain file of the recorded size; never a link (its target is not this path's file)
+                const FileFacts lf = fileFacts(jobs[j].localPath);
+                if (lf.kind != FileFacts::File || lf.size != old.size) return;
+            }
             std::unordered_map<Fingerprint, std::pair<uint64_t, uint32_t>, FingerprintHash> oldAt;
             uint64_t at = 0;
             for (const RecipePiece &p : old.pieces) {
@@ -374,6 +378,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 if (out) {
                     ++openFiles;
                     rise(peakFiles, openFiles.load());
+                    if (probe_.reuseOpen) probe_.reuseOpen();
                     Bytes buf;
                     uint64_t to = 0;
                     for (size_t i = 0; i < now.pieces.size() && !broken; ++i) {
@@ -445,9 +450,11 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 lane();
             }
         }
-        stats_.reusedPieces += usedPieces;
-        stats_.reusedBytes += usedBytes;
-        stats_.reuseFailed += badPieces;
+        if (firstPass) {  // a job run again after a failed piece is not counted twice
+            stats_.reusedPieces += usedPieces;
+            stats_.reusedBytes += usedBytes;
+            stats_.reuseFailed += badPieces;
+        }
         stats_.peakOpen = std::max(stats_.peakOpen, peakFiles.load());
     }
     std::vector<char> hasLate(jobs.size(), 0);
