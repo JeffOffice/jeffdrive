@@ -15,6 +15,7 @@
 #include <vector>
 #include "device.h"
 #include "ratelimit.h"
+#include "speedline.h"
 #include "s3store.h"
 
 using namespace jd;
@@ -182,67 +183,6 @@ private:
     std::vector<double> hist_ = std::vector<double>(33, 0.0);
 };
 
-// The parallel line: `workers` threads each take the next part of the object, as a part of a parts upload
-// (put) or as a ranged get. Returns the seconds from the first request to the last answer, or a negative
-// number with `err` set.
-constexpr uint64_t kLinePart = 16ull << 20;
-double parallelPut(S3Store &s, const std::string &key, const Bytes &data, int workers, int delayMs, std::string &err) {
-    const auto t0 = Clock::now();
-    if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-    auto up = s.startUpload(key);
-    if (!up.ok()) { err = up.status.message; return -1; }
-    const uint32_t parts = uint32_t((data.size() + kLinePart - 1) / kLinePart);
-    std::vector<UploadPart> done(parts);
-    std::atomic<uint32_t> next{0};
-    std::mutex m;
-    std::vector<std::thread> threads;
-    for (int w = 0; w < workers; ++w)
-        threads.emplace_back([&] {
-            for (;;) {
-                const uint32_t i = next++;
-                if (i >= parts) return;
-                if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-                const uint64_t from = uint64_t(i) * kLinePart, to = std::min<uint64_t>(data.size(), from + kLinePart);
-                Bytes slice(data.begin() + std::ptrdiff_t(from), data.begin() + std::ptrdiff_t(to));
-                auto tag = s.uploadPart(key, up.value, i + 1, slice);
-                std::lock_guard<std::mutex> lock(m);
-                if (!tag.ok()) { if (err.empty()) err = tag.status.message; continue; }
-                done[i] = UploadPart{i + 1, to - from, tag.value};
-            }
-        });
-    for (auto &th : threads) th.join();
-    if (err.empty()) {
-        if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-        Status st = s.completeUpload(key, up.value, done);
-        if (!st.ok()) err = st.message;
-    }
-    if (!err.empty()) { s.abortUpload(key, up.value); return -1; }
-    return since(t0);
-}
-double parallelGet(S3Store &s, const std::string &key, uint64_t size, int workers, int delayMs, std::string &err) {
-    const auto t0 = Clock::now();
-    const uint32_t parts = uint32_t((size + kLinePart - 1) / kLinePart);
-    std::atomic<uint32_t> next{0};
-    std::atomic<uint64_t> got{0};
-    std::mutex m;
-    std::vector<std::thread> threads;
-    for (int w = 0; w < workers; ++w)
-        threads.emplace_back([&] {
-            for (;;) {
-                const uint32_t i = next++;
-                if (i >= parts) return;
-                if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
-                auto r = s.getRange(key, uint64_t(i) * kLinePart, kLinePart);
-                std::lock_guard<std::mutex> lock(m);
-                if (!r.ok()) { if (err.empty()) err = r.status.message; continue; }
-                got += r.value.size();
-            }
-        });
-    for (auto &th : threads) th.join();
-    if (err.empty() && got != size) err = "a ranged get came back short";
-    return err.empty() ? since(t0) : -1;
-}
-
 // The device's number of workers, where the engine has the option.
 template <class O> auto setTransfers(O &o, int n, int) -> decltype((void)o.transfers, void()) { if (n > 0) o.transfers = n; }
 template <class O> void setTransfers(O &, int, long) {}
@@ -308,10 +248,18 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     const int lineWorkers = workers > 0 ? workers : 4;
     std::printf("speed: workers %d, data %d MB, raw object %d MB, request delay %d ms, pack target %d MB, load at start %s\n", workers, totalMb, rawMb, delayMs, packMb, loadAvg().c_str());
 
-    // The line: one plain put and get through S3Store, one stream (the single line), and the same object moved
-    // with as many requests in flight as the engine has workers (the parallel line, the one the engine is held to).
-    double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0, rawGetFetch = 0;
+    // The line. Single stream: one plain put and get of `rawMb` MB, short, so it may burst; it is printed and
+    // used for no percentage. The parallel line is measured over the same bytes as the tree, in objects of the
+    // pack size, with as many requests in flight as the engine uses: raw put xN right before the publish, raw
+    // get xN right before the pull (the line drifts, and a short sample bursts). Each object is made from its
+    // index and checked by length and sum as it comes back, so only about N objects are in memory.
+    // Stored in the bucket at most: the raw set (--mb) while the publish adds its packs (about --mb), so about
+    // 2x --mb; the raw set is removed right after the raw get, before the pull.
+    double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0;
     const int fetchLine = fetchConnections > 0 ? fetchConnections : lineWorkers;
+    jdspeed::RawSet rawSet;
+    rawSet.totalBytes = uint64_t(totalMb) << 20;
+    rawSet.objectBytes = uint64_t(packMb) << 20;
     if (rawMb > 0) {
         Bytes big(size_t(rawMb) << 20);
         std::mt19937_64 g(7);
@@ -323,7 +271,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         double secs = since(t0);
         if (!st.ok()) { std::printf("  raw put failed: %s\n", st.message.c_str()); return 1; }
         rawPut = rawMb / secs;
-        std::printf("  raw put   %7.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", rawPut, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        std::printf("  single stream, short (may burst): raw put %.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", rawPut, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
         resetPeak();
         cpu0 = cpuSeconds();
         t0 = Clock::now();
@@ -331,37 +279,21 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         secs = since(t0);
         if (!got.ok()) { std::printf("  raw get failed: %s\n", got.status.message.c_str()); return 1; }
         rawGet = rawMb / secs;
-        std::printf("  raw get   %7.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", rawGet, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
-        got.value = Bytes();
-        store->remove("raw");
-        // the parallel line: the object again, `lineWorkers` parts of 16 MB in flight each way
-        resetPeak();
-        cpu0 = cpuSeconds();
-        std::string err;
-        secs = parallelPut(*s3, "raw", big, lineWorkers, delayMs, err);
-        if (secs < 0) { std::printf("  raw parallel put failed: %s\n", err.c_str()); return 1; }
-        rawPutPar = rawMb / secs;
-        std::printf("  raw put x%-2d %6.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawPutPar, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
-        big = Bytes();
-        resetPeak();
-        cpu0 = cpuSeconds();
-        secs = parallelGet(*s3, "raw", uint64_t(rawMb) << 20, lineWorkers, delayMs, err);
-        if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
-        rawGetPar = rawMb / secs;
-        std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawGetPar, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
-        if (fetchLine != lineWorkers) {  // the pull keeps this many requests in flight: the line at that many
-            resetPeak();
-            cpu0 = cpuSeconds();
-            secs = parallelGet(*s3, "raw", uint64_t(rawMb) << 20, fetchLine, delayMs, err);
-            if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
-            rawGetFetch = rawMb / secs;
-            std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", fetchLine, rawGetFetch, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
-        }
+        std::printf("  single stream, short (may burst): raw get %.1f MB/s  (%d MB in %.1f s, cpu %.1f s, peak %.0f MB, load %s)\n", rawGet, rawMb, secs, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
         store->remove("raw");
     }
 
     const Tree tree = makeTree(base / "a", uint64_t(totalMb) << 20);
     std::printf("  made %d files, %.0f MB\n", tree.files, double(tree.bytes) / 1048576.0);
+    if (totalMb > 0) {
+        resetPeak();
+        const double cpu0 = cpuSeconds();
+        std::string err;
+        const double secs = jdspeed::rawPutSet(*s3, rawSet, lineWorkers, delayMs, err);
+        if (secs < 0) { std::printf("  raw parallel put failed: %s\n", err.c_str()); return 1; }
+        rawPutPar = totalMb / secs;
+        std::printf("  raw put x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawPutPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+    }
 
     // What cutting and fingerprinting alone cost, on one thread: the share of the publish that stays on one.
     {
@@ -388,8 +320,18 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         if (!r.ok()) { std::printf("  publish failed: %s\n", r.status.message.c_str()); return 1; }
         pubCounts = delayed.takeCounts();
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
-        std::printf("  publish   %7.1f MB/s  (%.1f s, %.0f%% of the parallel raw put, %.0f%% of the single stream, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
-                    rawPutPar > 0 ? 100.0 * mbs / rawPutPar : 0.0, rawPut > 0 ? 100.0 * mbs / rawPut : 0.0, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        std::printf("  publish   %7.1f MB/s  (%.1f s, %.0f%% of the line over the same %d MB, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
+                    rawPutPar > 0 ? 100.0 * mbs / rawPutPar : 0.0, totalMb, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+    }
+    if (totalMb > 0) {
+        resetPeak();
+        const double cpu0 = cpuSeconds();
+        std::string err;
+        const double secs = jdspeed::rawGetSet(*s3, rawSet, fetchLine, delayMs, err);
+        if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
+        rawGetPar = totalMb / secs;
+        std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", fetchLine, rawGetPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        jdspeed::rawRemoveSet(*s3, rawSet);
     }
     fs::create_directories(base / "b");
     const uint64_t connBeforePull = gConnections.load();
@@ -404,8 +346,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         if (!r.ok()) { std::printf("  pull failed: %s\n", r.status.message.c_str()); return 1; }
         pullCounts = delayed.takeCounts();
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
-        std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the parallel raw get, %.0f%% of the single stream, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
-                    rawGetPar > 0 ? 100.0 * mbs / rawGetPar : 0.0, rawGet > 0 ? 100.0 * mbs / rawGet : 0.0, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the line over the same %d MB, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
+                    rawGetPar > 0 ? 100.0 * mbs / rawGetPar : 0.0, totalMb, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
         std::printf("  packs written %llu, largest pack %.1f MB stored\n", (unsigned long long)pubCounts.distinctPacks, double(pubCounts.largestPut) / 1048576.0);
         std::printf("  requests: publish %llu journal, %llu pack (%llu packs); pull %llu journal, %llu pack for %llu packs (%llu of them tails), %llu lists, %llu other\n",
                     (unsigned long long)pubCounts.journal, (unsigned long long)pubCounts.packs, (unsigned long long)pubCounts.distinctPacks,
@@ -422,7 +364,6 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             for (size_t n = 0; n < fl.seconds.size() && n <= size_t(histMax); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(histMax) ? "," : "");
             std::printf("; new connections %llu\n", (unsigned long long)(gConnections.load() - connBeforePull));
         }
-        if (rawGetFetch > 0) std::printf("  pull is %.0f%% of the parallel raw get at %d requests in flight (%.1f MB/s)\n", 100.0 * mbs / rawGetFetch, fetchLine, rawGetFetch);
         std::printf("  pull memory: %llu fetches; at most %llu requests in flight, %llu replies held, %llu busy threads, %llu files open and unfinished\n", (unsigned long long)r.value.fetches,
                     (unsigned long long)r.value.peakFetching, (unsigned long long)r.value.peakHeld, (unsigned long long)r.value.peakBusy, (unsigned long long)r.value.peakOpen);
         if (r.value.fetched != uint64_t(tree.files)) { std::printf("  FAIL: fetched %llu of %d files\n", (unsigned long long)r.value.fetched, tree.files); ++bad; }

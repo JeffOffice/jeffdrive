@@ -715,10 +715,10 @@ int runTest(int argc, char **argv) {
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a run that is stopped still shows how far it got
     if (argc >= 2 && std::string(argv[1]) == "--test") return runTest(argc, argv);
-    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 1024] [--request-delay-ms N] [--fetch-connections N] [--pack-mb N]   what the engine moves, against the line
+    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 64] [--request-delay-ms N] [--fetch-connections N] [--pack-mb N]   what the engine moves, against the line
     // drivebucket --limit-check [--rate 2097152] [--seconds 20]       a speed limit, held both ways
     bool speed = false, limit = false, clean = false, count = false, mistakes = false, lag = false;
-    int workers = 0, mb = 2048, rawMb = 1024, seconds = 20, delayMs = 0, fetchConns = 0, packMb = 16;
+    int workers = 0, mb = 2048, rawMb = 64, seconds = 20, delayMs = 0, fetchConns = 0, packMb = 16;
     unsigned long long rate = 2097152;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -731,7 +731,7 @@ int main(int argc, char **argv) {
         else if (a == "--list-lag") lag = true;
         else if (a == "--workers") workers = int(next(0));
         else if (a == "--mb") mb = int(next(2048));
-        else if (a == "--raw-mb") rawMb = int(next(1024));
+        else if (a == "--raw-mb") rawMb = int(next(64));
         else if (a == "--fetch-connections") fetchConns = int(next(0));
         else if (a == "--pack-mb") packMb = int(next(16));
         else if (a == "--request-delay-ms") delayMs = int(next(0));

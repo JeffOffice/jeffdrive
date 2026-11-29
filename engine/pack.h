@@ -29,10 +29,12 @@ constexpr uint32_t kPackVersion = 1;        // plain
 constexpr uint32_t kPackVersionSealed = 2;  // pieces and index sealed
 constexpr size_t kPackEntrySize = 44;    // 32 fingerprint + 8 offset + 4 length
 constexpr size_t kPackTrailerSize = 32;
-// The most bytes a pack object may have. The biggest a writer makes is a data area of 16 MiB plus one
-// piece (4 MiB, and 48 for a seal), an index of at most 1,048,576 entries of 44 bytes plus 48, and the
-// 32-byte trailer: under 64 MiB, and in practice far less because tiny pieces fill the data area first.
-// A longer object is damaged and is never fetched whole.
+// The most bytes a pack object may have. A writer's data area is `Device::Options::packTarget` (kPackTarget,
+// 16 MiB, unless an option or the speed tool's --pack-mb raises it, to 64 MiB at most) plus one piece (4 MiB,
+// and 48 for a seal), then an index of 44 bytes a piece plus 48, and the 32-byte trailer. At the default that
+// is under 64 MiB even with a full index of 1,048,576 entries; at a 64 MiB target the data area alone is up to
+// 68 MiB, and the limit still holds because every piece but a file's last is at least 256 KiB, so a real index
+// is a few hundred KiB. A longer object is damaged and is never fetched whole.
 constexpr uint64_t kMaxPackObjectBytes = 96ull << 20;
 constexpr const char *kPackPrefix = "packs/";
 
