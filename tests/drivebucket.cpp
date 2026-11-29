@@ -535,7 +535,14 @@ void testBucketAndParts(const Config &c, S3Store &s) {
     auto first = uploadInParts(s, "parts-40", src, rec, hooks);
     CHECK(first.ok() && first.value == UploadEnd::Stopped);
     CHECK_EQ(rec.parts.size(), size_t(3));
-    CHECK_EQ(s.listUnfinished("parts-", 10).value.size(), size_t(1));
+    auto byPrefix = s.listUnfinished("parts-", 10);
+    if (byPrefix.ok() && byPrefix.value.empty()) {
+        // some services (MinIO) list an unfinished upload only when the prefix is its whole name: both behaviors pass
+        std::printf("  this service lists unfinished uploads only by whole name\n");
+        CHECK_EQ(s.listUnfinished("parts-40", 10).value.size(), size_t(1));
+    } else {
+        CHECK_EQ(byPrefix.value.size(), size_t(1));
+    }
     auto s2 = openStore(c, c.runPrefix + "/");  // a new run of the program
     ResumeRecord back;
     CHECK(resumeFromText(resumeToText(rec), back));
@@ -548,6 +555,7 @@ void testBucketAndParts(const Config &c, S3Store &s) {
     auto got = s.get("parts-40");
     CHECK(got.ok() && got.value == whole);
     CHECK(s.listUnfinished("parts-", 10).value.empty());
+    CHECK(s.listUnfinished("parts-40", 10).value.empty());  // the resume finished the upload the check started
     std::printf("  %.1f s, %u parts kept from the record, %u sent after it\n", secondsSince(t0), st.partsKept, st.partsSent);
 
     std::printf("time-limited links, fetched with plain curl and no signing headers\n");

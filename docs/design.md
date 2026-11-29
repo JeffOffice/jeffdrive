@@ -97,6 +97,8 @@ Each of the six tested services gets a setup preset (so you paste two keys and p
 
 "Test This Bucket" checks, in under a minute, that the service can: store and fetch an object, fetch part of an object, list by name, upload a large object in parts, make a time-limited link, and delete. If something is missing it says which, in plain words, and what will not work.
 
+Uploads in parts: the engine remembers its unfinished uploads by name and upload id in its own state, and never relies on listing them by prefix, because at least one service (MinIO) lists an unfinished upload only when the prefix is its whole name.
+
 Before any service is named as supported on the website, its behavior is checked by test, not taken from its documentation.
 
 ## The version 1 bar

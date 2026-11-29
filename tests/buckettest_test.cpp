@@ -419,6 +419,35 @@ TEST(bucketTestRemovesAnAbortedRunsLeftoversAndOnlyThose) {
     CHECK(fake.uploads.count("up-keep") == 1 && fake.uploads.count("up-fresh") == 1);
 }
 
+TEST(bucketTestFindsUnfinishedUploadsOnAServiceThatListsThemOnlyByWholeName) {
+    FakeS3 fake;
+    fake.listUploadsByWholeNameOnly = true;
+    fake.dateHeader = "Fri, 24 May 2013 00:00:00 GMT";
+    const std::string run = "jeffdrive-test-20130101T000000Z-0123456789abcdef/";  // long ago
+    fake.objects[run + "part"] = Bytes(10, 1);
+    fake.uploads["up-old"].key = run + "big";
+    fake.uploads["up-keep"].key = "other/big";
+    BucketReport r = testBucket(optionsFor(fake));
+    CHECK(r.usable);
+    CHECK(get(r, "cleanup").state == CheckState::Passed);
+    CHECK_EQ(fake.uploads.size(), size_t(1));
+    CHECK(fake.uploads.count("up-keep") == 1);
+    CHECK_EQ(fake.objects.size(), size_t(0));
+}
+
+TEST(bucketTestRemovesItsOwnUploadOnAServiceThatListsThemOnlyByWholeName) {
+    FakeS3 fake;
+    fake.listUploadsByWholeNameOnly = true;
+    fake.intercept = [&fake](const HttpRequest &q) -> std::optional<HttpResult> {
+        // the completing call is lost on the wire after the service has the parts: the upload stays open
+        if (q.method == "POST" && has(q, "uploadId=") && !has(q, "uploads")) return netError(HttpError::Connect);
+        return std::nullopt;
+    };
+    BucketReport r = testBucket(optionsFor(fake));
+    CHECK(fake.uploads.empty());
+    noLeaks(r);
+}
+
 TEST(bucketTestSaysWhenMoreLeftoversRemain) {
     FakeS3 fake;
     for (int i = 0; i < 1001; ++i) fake.objects["jeffdrive-test-notes-" + std::to_string(i)] = Bytes{'q'};

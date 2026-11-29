@@ -85,6 +85,7 @@ std::string setupSentence(const Diagnosis &d) {
 constexpr size_t kLeftoverLimit = 1000;
 constexpr int64_t kLeftoverAgeSeconds = 24 * 3600;
 const std::string kTestName = "jeffdrive-test-";
+const std::string kUploadName = "big";  // the one name the test starts an upload under, inside its run prefix
 
 int64_t daysFromCivil(int64_t y, int m, int d) {
     y -= m <= 2;
@@ -183,6 +184,21 @@ struct Run {
     // The leftovers of an earlier run that stopped half way: its files and unfinished uploads. Only a name that is
     // exactly one of ours, and more than 24 hours older than the service's clock, is touched. At most 1,000 keys
     // are looked at per run.
+    // Some services (MinIO) list an unfinished upload only when the prefix is its whole name, so the test also asks
+    // for the one whole name it uses, besides the prefix.
+    Result<std::vector<UnfinishedUpload>> unfinishedIn(const std::string &runPrefix, size_t limit) {
+        auto byPrefix = store->listUnfinished(runPrefix, limit);
+        if (!byPrefix.ok()) return byPrefix;
+        auto byName = store->listUnfinished(runPrefix + kUploadName, limit);
+        if (byName.ok())
+            for (const auto &u : byName.value) {
+                bool known = false;
+                for (const auto &v : byPrefix.value) known = known || (v.key == u.key && v.uploadId == u.uploadId);
+                if (!known) byPrefix.value.push_back(u);
+            }
+        return byPrefix;
+    }
+
     void clearLeftovers(int64_t serviceNow) {
         size_t budget = kLeftoverLimit;
         auto old = [&](const std::string &key) {
@@ -207,6 +223,21 @@ struct Run {
                 --budget;
                 if (old(k)) store->remove(k);
             }
+            // an old run's unfinished upload, on a service that lists them only by whole name: ask run by run
+            std::vector<std::string> runs;
+            for (const auto &k : keys.value) {
+                const size_t slash = k.find('/');
+                if (slash == std::string::npos || !old(k)) continue;
+                const std::string run = k.substr(0, slash + 1);
+                if (std::find(runs.begin(), runs.end(), run) == runs.end()) runs.push_back(run);
+            }
+            for (const auto &run : runs) {
+                if (budget == 0) { moreLeftovers = true; break; }
+                --budget;
+                auto named = store->listUnfinished(run + kUploadName, 10);
+                if (named.ok())
+                    for (const auto &u : named.value) store->abortUpload(u.key, u.uploadId);
+            }
         }
     }
 
@@ -217,7 +248,7 @@ struct Run {
             Status s = store->remove(*it);
             if (!s.ok()) { clean = false; slowOnes = slowOnes || isTimeout(s); }
         }
-        auto open = store->listUnfinished(prefix, 100);
+        auto open = unfinishedIn(prefix, 100);
         if (open.ok()) {
             for (const auto &u : open.value) {
                 Status s = store->abortUpload(u.key, u.uploadId);
@@ -225,7 +256,7 @@ struct Run {
             }
         } else if (startedUpload) { clean = false; slowOnes = slowOnes || isTimeout(open.status); }
         auto left = store->list(prefix, "", 5);
-        auto leftUploads = store->listUnfinished(prefix, 5);
+        auto leftUploads = unfinishedIn(prefix, 5);
         if (!left.ok() || !left.value.empty() || (startedUpload && (!leftUploads.ok() || !leftUploads.value.empty()))) {
             clean = false;
             slowOnes = slowOnes || isTimeout(left.status) || isTimeout(leftUploads.status);
@@ -237,7 +268,7 @@ struct Run {
 
     Outcome partsUpload() {
         const std::string fail = "This service cannot upload a large file in parts, so large shared files will not upload. Everything else will work.";
-        const std::string key = prefix + "big";
+        const std::string key = prefix + kUploadName;
         written.push_back(key);
         PartSource src;
         src.size = kBigSize;

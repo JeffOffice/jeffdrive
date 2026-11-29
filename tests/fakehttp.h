@@ -125,6 +125,7 @@ public:
     std::vector<std::string> methodsSeen;     // "METHOD url" of every request
     struct Upload { std::string key; std::map<int, jd::Bytes> parts; };
     std::map<std::string, Upload> uploads;
+    bool listUploadsByWholeNameOnly = false;  // as MinIO: a listing finds an unfinished upload only if the prefix is its whole key
     int nextUpload = 1;
 
     std::unique_ptr<jd::HttpClient> ref() { return refTo(*this); }
@@ -259,7 +260,7 @@ private:
             std::string prefix = qv("prefix");
             std::vector<std::pair<std::string, std::string>> all;  // key, id: in key order, then id
             for (auto &u : uploads)
-                if (u.second.key.compare(0, prefix.size(), prefix) == 0) all.emplace_back(u.second.key, u.first);
+                if (listUploadsByWholeNameOnly ? u.second.key == prefix : u.second.key.compare(0, prefix.size(), prefix) == 0) all.emplace_back(u.second.key, u.first);
             std::sort(all.begin(), all.end());
             const std::string keyMarker = qv("key-marker"), idMarker = qv("upload-id-marker");
             size_t max = qv("max-uploads").empty() ? 1000 : std::stoul(qv("max-uploads")), n = 0;
