@@ -373,7 +373,13 @@ private:
     // `deferred` (when given): the announced packs of the version's batch are not read; they are put in it
     // instead, for restoreMany() to fetch whole and take the index from the same bytes, and the other packs
     // are not read either (what the batch's packs lack is looked for if the restore does not find it).
-    Status findPieces(const FileEntry &fe, std::set<std::string> *deferred = nullptr);
+    // `whole` (with `deferred`): says of a pack whether the restore is sure to fetch it whole; only such packs
+    // go to `deferred` (without it, every pack of the version's batch does), the others are read. A pack found
+    // in the walk that is put in `deferred` ends the walk.
+    // Several packs are read at once (as many as the fetches use), each by its own two requests.
+    Status findPieces(const FileEntry &fe, std::set<std::string> *deferred = nullptr,
+                      const std::function<bool(const std::string &)> *whole = nullptr);
+    Status readPendingPacks(const std::vector<std::string> &keys);
     // ---- drive checkpoints
     // At a start with no journals of its own: the newest checkpoint that opens and agrees with the bucket's
     // journals is folded in (one list, one get, and one get for each computer it names to check it).

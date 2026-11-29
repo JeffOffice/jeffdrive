@@ -861,6 +861,185 @@ TEST(a_pull_of_many_edited_small_files_stays_inside_the_open_file_bound_and_come
     CHECK(sameTree(root / "a", root / "b"));
 }
 
+// ---- a pull whose files reuse pieces from the packs of earlier batches
+
+namespace {
+// A counting store that also keeps which bytes of each pack were asked for (a whole get is 0 to its size).
+class SpanStore : public jdtest::CountingStore {
+public:
+    using jdtest::CountingStore::CountingStore;
+    std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> spans;
+    Result<Bytes> get(const std::string &k) override {
+        auto r = CountingStore::get(k);
+        note(k, 0, r.value.size());
+        return r;
+    }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        auto r = CountingStore::getRange(k, o, l);
+        note(k, o, o + r.value.size());
+        return r;
+    }
+    jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override {
+        {
+            std::unique_lock<std::mutex> lock(m2_);
+            tailed.insert(k);
+            peakTails = std::max(peakTails, ++tailsInside);
+            cv_.notify_all();
+            // With `meetTails`, an index read that finds itself alone waits until a second one is inside (events, not
+            // timing; the 5 s is only a way out for a test that is already failing).
+            if (meetTails && !metOrGaveUp_) {
+                cv_.wait_for(lock, std::chrono::seconds(5), [&] { return peakTails >= 2; });
+                metOrGaveUp_ = true;  // (a store that never gets a second read together is made to wait once, not for every read)
+            }
+        }
+        auto r = CountingStore::getTail(k, l);
+        std::lock_guard<std::mutex> lock(m2_);
+        --tailsInside;
+        return r;
+    }
+    bool meetTails = false;
+    int tailsInside = 0, peakTails = 0;
+    std::set<std::string> tailed;  // packs whose index was read by a request of its own
+    // Packs whose index was read separately although most of the pack was asked for anyway (its bytes came with
+    // the index, had the pack been fetched whole).
+    int indexReadsOfFetchedPacks(MemStore &mem) {
+        int n = 0;
+        for (const std::string &k : tailed) {
+            uint64_t asked = 0;
+            for (auto &sp : spans[k]) asked += sp.second - sp.first;
+            if (asked * 2 >= mem.objects[k].size()) ++n;
+        }
+        return n;
+    }
+    // Packs with some byte asked for twice.
+    int packsAskedTwice() {
+        int n = 0;
+        for (auto &kv : spans) {
+            if (kv.first.compare(0, 6, "packs/") != 0) continue;
+            auto v = kv.second;
+            std::sort(v.begin(), v.end());
+            for (size_t i = 1; i < v.size(); ++i)
+                if (v[i].first < v[i - 1].second) { ++n; break; }
+        }
+        return n;
+    }
+    int packsTouched() {
+        int n = 0;
+        for (auto &kv : spans) n += kv.first.compare(0, 6, "packs/") == 0 && !kv.second.empty();
+        return n;
+    }
+private:
+    void note(const std::string &k, uint64_t a, uint64_t b) {
+        std::lock_guard<std::mutex> lock(m2_);
+        spans[k].push_back({a, b});
+    }
+    std::mutex m2_;
+    std::condition_variable cv_;
+    bool metOrGaveUp_ = false;
+};
+
+// A drive that has been through rounds of editing: each round edits a third of the files in the middle (most
+// pieces stay as they were, in the packs of earlier batches) and adds new ones.
+struct ReuseRig {
+    fs::path root;
+    MemStore mem;
+    Device::Options opts = smallPacks(4);
+    int files, rounds = 0, editEvery = 3;
+    ReuseRig(const std::string &name, int count) : root(freshDir(name)), files(count) {
+        opts.packTarget = 4u << 20;
+        opts.saveEvery = 200;
+        makeFiles(root / "a", count, 700000);
+        publish();
+    }
+    void publish() {
+        Device a(mem, root / "a", root / "sa", opts);
+        CHECK(a.publish().ok());
+    }
+    void round() {
+        ++rounds;
+        for (int i = 0; i < files; i += editEvery) {
+            const fs::path p = root / "a" / ("d" + std::to_string(i % 5)) / ("f" + std::to_string(i));
+            Bytes b = readFile(p);
+            const Bytes mid = randomBytes(uint64_t(rounds) * 100000 + uint64_t(i), 8192);
+            std::copy(mid.begin(), mid.end(), b.begin() + std::ptrdiff_t(b.size() / 2));
+            writeFile(p, b);
+        }
+        for (int k = 0; k < files / 6; ++k)
+            writeFile(root / "a" / "new" / ("r" + std::to_string(rounds) + "n" + std::to_string(k)), randomBytes(uint64_t(rounds) * 7777 + uint64_t(k), 700000));
+        publish();
+    }
+    // Bytes of the files that b does not have as they are: what a pull has to bring.
+    uint64_t needed(const fs::path &b) {
+        uint64_t n = 0;
+        for (auto it = fs::recursive_directory_iterator(root / "a"); it != fs::recursive_directory_iterator(); ++it) {
+            if (!it->is_regular_file()) continue;
+            const fs::path q = b / fs::relative(it->path(), root / "a");
+            if (!fs::exists(q) || readFile(q) != readFile(it->path())) n += fs::file_size(it->path());
+        }
+        return n;
+    }
+};
+struct PullReport {
+    int packRequests, packsTouched, packsTwice, tails, heavyIndexReads, peakTails;
+    uint64_t bytes, needed, packBytes;
+    PullSummary s;
+};
+PullReport pullAndCount(ReuseRig &rig, const char *label, bool meetTails = false) {
+    PullReport rp{};
+    rp.needed = rig.needed(rig.root / "b");
+    SpanStore cs(rig.mem);
+    cs.meetTails = meetTails;
+    Device b(cs, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.failed, uint64_t(0));
+    CHECK(sameTree(rig.root / "a", rig.root / "b"));
+    rp.s = r.value;
+    rp.packRequests = packRequests(cs);
+    rp.packsTouched = cs.packsTouched();
+    rp.packsTwice = cs.packsAskedTwice();
+    rp.tails = cs.tails.load();
+    rp.heavyIndexReads = cs.indexReadsOfFetchedPacks(rig.mem);
+    rp.peakTails = cs.peakTails;
+    rp.bytes = cs.bytesGot;
+    rp.packBytes = packBytes(rig.mem);
+    std::cout << "  [" << label << "] pack requests " << rp.packRequests << " over " << rp.packsTouched << " packs of "
+              << packObjects(rig.mem) << ", asked twice " << rp.packsTwice << ", pack index reads " << rp.tails << " (of packs mostly fetched " << rp.heavyIndexReads << ", most at once " << rp.peakTails << "), bytes "
+              << rp.bytes << " for " << rp.needed << " needed (drive packs " << rp.packBytes << "), fetched " << r.value.fetched
+              << "\n";
+    return rp;
+}
+// What one pull may download: what it needs, up to the whole-pack rule (a pack comes whole when half of it is
+// wanted), and a range gap for each request.
+void checkWithinBounds(const PullReport &rp) {
+    CHECK(rp.bytes <= rp.needed * kWholePackShare + uint64_t(rp.packRequests) * 256 * 1024);
+}
+}  // namespace
+
+TEST(a_pull_of_edited_files_asks_each_pack_once_and_reads_no_pack_index) {
+    ReuseRig rig("reuse_a", 60);
+    fs::create_directories(rig.root / "b");
+    { Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts); CHECK(b.pull().ok()); }
+    rig.round();
+    const PullReport rp = pullAndCount(rig, "A: second pull");
+    CHECK_EQ(rp.packsTwice, 0);
+    CHECK_EQ(rp.tails, 0);
+    checkWithinBounds(rp);
+}
+
+TEST(a_fresh_pull_after_ten_rounds_asks_each_pack_once_and_reads_indexes_together) {
+    ReuseRig rig("reuse_b", 60);
+    for (int i = 0; i < 10; ++i) rig.round();
+    fs::create_directories(rig.root / "b");
+    const PullReport rp = pullAndCount(rig, "B: fresh joiner", true);
+    CHECK_EQ(rp.packsTwice, 0);
+    // (An index is still read on its own for packs of batches that are mostly not wanted, some of which turn out to
+    // be wanted by half: the number of those is printed above, not asserted.)
+    CHECK(rp.tails > 0);
+    CHECK(rp.peakTails > 1);          // and those reads go out together
+    checkWithinBounds(rp);
+}
+
 // ---- the stores the workers share
 
 TEST(a_folder_store_takes_requests_from_four_threads_at_once) {
@@ -994,4 +1173,15 @@ TEST(a_file_edited_after_a_stopped_pull_is_not_replaced_by_the_next_pull) {
         if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(0));  // all 40 are the user's now: nothing is fetched
         for (const auto &kv : mine) CHECK(readFile(root / "b" / kv.first) == kv.second);
     }
+}
+
+TEST(a_fresh_pull_of_a_drive_edited_everywhere_in_one_round_asks_each_pack_once) {
+    ReuseRig rig("reuse_c", 60);
+    rig.editEvery = 1;
+    rig.round();
+    fs::create_directories(rig.root / "b");
+    const PullReport rp = pullAndCount(rig, "C: fresh joiner, all edited");
+    CHECK_EQ(rp.packsTwice, 0);
+    CHECK_EQ(rp.heavyIndexReads, 0);
+    checkWithinBounds(rp);
 }

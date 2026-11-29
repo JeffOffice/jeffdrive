@@ -621,25 +621,75 @@ Status Device::readPendingPack(const std::string &key) {
     return index_.addPack(*store_, key, crypto());
 }
 
-Status Device::findPieces(const FileEntry &fe, std::set<std::string> *deferred) {
+// The indexes of `keys`, asked for together (each by its own two requests); a missing or damaged pack is noted.
+Status Device::readPendingPacks(const std::vector<std::string> &keys) {
+    std::vector<std::string> todo;
+    for (const std::string &k : keys) {
+        pendingSet_.erase(k);
+        if (!index_.hasPack(k)) todo.push_back(k);
+    }
+    if (todo.empty()) return Status::good();
+    if (todo.size() == 1) return index_.addPack(*store_, todo[0], crypto());
+    const FileStore::RestoreOptions o = fetchSettings();
+    const size_t window = std::max<size_t>(1, o.connections);
+    for (size_t from = 0; from < todo.size(); from += window) {
+        const size_t n = std::min(window, todo.size() - from);
+        std::vector<Result<std::vector<PackEntry>>> got(n);
+        std::vector<TransferPool::Ticket> tickets;
+        for (size_t k = 0; k < n; ++k) {
+            const std::string &key = todo[from + k];
+            tickets.push_back(o.pool->submit([this, &key, &got, k] {
+                try {
+                    got[k] = readPackIndex(*store_, key, crypto());
+                } catch (...) {
+                    got[k].status = Status::error(Status::IoError, "a pack index could not be read");
+                }
+            }));
+        }
+        for (auto t : tickets) o.pool->wait(t);
+        for (size_t k = 0; k < n; ++k) {
+            const Status &st = got[k].status;
+            if (st.code == Status::NotFound || st.code == Status::Corrupt) index_.markUnreadable(todo[from + k]);
+            else if (!st.ok()) return st;
+            else index_.addPackEntries(todo[from + k], got[k].value);
+        }
+    }
+    return Status::good();
+}
+
+Status Device::findPieces(const FileEntry &fe, std::set<std::string> *deferred, const std::function<bool(const std::string &)> *whole) {
     auto missing = [&]() {
         for (const RecipePiece &p : fe.recipe().pieces)
             if (!index_.knows(p.fp)) return true;
         return false;
     };
     if (!missing()) return Status::good();
+    std::vector<std::string> own;
     for (const Fingerprint &n : fe.batch->packs) {
         const std::string key = packKeyOfName(n);
         if (!pendingSet_.count(key)) continue;
-        if (deferred) { deferred->insert(key); continue; }
-        if (Status st = readPendingPack(key); !st.ok()) return st;
+        if (index_.hasPack(key)) { pendingSet_.erase(key); continue; }  // (read whole by an earlier restore)
+        if (deferred && (!whole || (*whole)(key))) { deferred->insert(key); continue; }
+        own.push_back(key);
     }
+    if (Status st = readPendingPacks(own); !st.ok()) return st;
     if (deferred && !deferred->empty()) return Status::good();  // (the caller gives each file its own set)
+    const size_t window = std::max<size_t>(1, fetchSettings().connections);
     while (missing() && !pendingPacks_.empty()) {
-        const std::string key = pendingPacks_.back();
-        pendingPacks_.pop_back();
-        if (!pendingSet_.count(key)) continue;
-        if (Status st = readPendingPack(key); !st.ok()) return st;
+        std::vector<std::string> next;
+        while (next.size() < window && !pendingPacks_.empty()) {
+            const std::string key = pendingPacks_.back();
+            pendingPacks_.pop_back();
+            if (!pendingSet_.count(key)) continue;
+            if (index_.hasPack(key)) { pendingSet_.erase(key); continue; }
+            if (deferred && whole && (*whole)(key)) {  // fetched whole anyway: its index comes with it
+                deferred->insert(key);
+                break;
+            }
+            next.push_back(key);
+        }
+        if (Status st = readPendingPacks(next); !st.ok()) return st;
+        if (deferred && !deferred->empty()) return Status::good();
     }
     return Status::good();
 }
@@ -2279,20 +2329,53 @@ Status Device::pullInner(PullSummary &sum) {
     // Which batches have the larger part of their data wanted by this pull: their announced packs are fetched
     // whole, with no separate read of an index (restoreMany() takes the index from the pack itself). The batch's
     // own size is the sizes of its files, the wanted part the sizes of those of them that this pull restores.
-    std::map<const Batch *, uint64_t> wantedBytes;
+    // A batch's own data is the pieces it stored first (a piece already stored by an earlier batch is not stored
+    // again), so its size is the bytes of those, and the part this pull wants is the bytes of those among the
+    // pieces of the files it restores: an old batch whose pieces the newest versions still use is wanted, though
+    // none of its own versions is.
+    std::unordered_set<Fingerprint, FingerprintHash> wantedPieces;
     for (const auto &kv : drive.files) {
         auto have = snap_.files.find(kv.first);
         if (have == snap_.files.end() || have->second.version != kv.second.version)
-            wantedBytes[kv.second.batch.get()] += kv.second.recipe().size;
+            for (const RecipePiece &p : kv.second.recipe().pieces) wantedPieces.insert(p.fp);
     }
+    std::map<const Batch *, std::pair<uint64_t, uint64_t>> batchBytes;  // (stored, wanted)
+    bool batchBytesKnown = false;
     std::map<const Batch *, bool> wholeBatch;
     auto wholeLikely = [&](const Batch *b) {
+        if (!batchBytesKnown) {
+            batchBytesKnown = true;
+            std::unordered_set<Fingerprint, FingerprintHash> seen;
+            std::vector<const Batch *> inOrder;  // oldest first, as the drive's clock has it
+            for (const auto &bp : drive_->batches()) inOrder.push_back(bp.get());
+            std::stable_sort(inOrder.begin(), inOrder.end(), [](const Batch *x, const Batch *y) { return x->lamport < y->lamport; });
+            for (const Batch *bp : inOrder)
+                for (const Change &c : bp->changes) {
+                    if (c.kind != Change::Put) continue;
+                    for (const RecipePiece &p : c.recipe.pieces) {
+                        if (!seen.insert(p.fp).second) continue;
+                        batchBytes[bp].first += p.length;
+                        if (wantedPieces.count(p.fp)) batchBytes[bp].second += p.length;
+                    }
+                }
+        }
         auto it = wholeBatch.find(b);
         if (it != wholeBatch.end()) return it->second;
-        uint64_t total = 0;
-        for (const Change &c : b->changes)
-            if (c.kind == Change::Put) total += c.recipe.size;
-        return wholeBatch[b] = !b->packs.empty() && total != 0 && wantedBytes[b] * kWholePackShare >= total;
+        const auto bb = batchBytes[b];
+        return wholeBatch[b] = !b->packs.empty() && bb.first != 0 && bb.second * kWholePackShare >= bb.first;
+    };
+    // Whether a pack is one the restore is sure to fetch whole: it is announced by a batch most of whose data this
+    // pull wants. (Its owners are found once, when first asked.)
+    std::map<std::string, const Batch *> packOwner;
+    bool ownersKnown = false;
+    const std::function<bool(const std::string &)> wholeKey = [&](const std::string &key) {
+        if (!ownersKnown) {
+            ownersKnown = true;
+            for (const auto &b : drive_->batches())
+                for (const Fingerprint &n : b->packs) packOwner[packKeyOfName(n)] = b.get();
+        }
+        auto it = packOwner.find(key);
+        return it != packOwner.end() && wholeLikely(it->second);
     };
     for (const auto &kv : drive.files) {
         if (pause_.load()) {  // between files: what is finished is in place, and the group below is run
@@ -2332,7 +2415,7 @@ Status Device::pullInner(PullSummary &sum) {
         // The packs the batches announced, read as the files need them; the list of packs/ only when a
         // piece is in none of them (a batch that did not announce its pack, or an announcing journal gone).
         std::set<std::string> mine;
-        if (Status st = findPieces(fe, wholeLikely(fe.batch.get()) ? &mine : nullptr); !st.ok()) return finish(st, false);
+        if (Status st = findPieces(fe, &mine, &wholeKey); !st.ok()) return finish(st, false);
         bool inIndex = true;
         for (const RecipePiece &p : fe.recipe().pieces) inIndex = inIndex && index_.contains(p.fp);
         if (!inIndex && mine.empty() && !indexRefreshed) {
@@ -2377,9 +2460,12 @@ Status Device::pullInner(PullSummary &sum) {
     };
     // One restore of the files `which` (numbers in `work`), the finished ones going to runGroup() as they come.
     bool ended = false;
+    // What each file's restore has written and checked into its temporary file so far in this pull: a later call
+    // for the same file (a piece located only after the first one) does not fetch it again.
+    std::vector<std::vector<char>> keptPieces(work.size());
     auto restoreSome = [&](const std::vector<size_t> &which, const std::vector<FileStore::Hint> &with) {
         std::vector<FileStore::RestoreJob> jobs;
-        for (size_t i : which) jobs.push_back({&work[i].fe->recipe(), work[i].tmp, work[i].old, work[i].old ? work[i].dest : fs::path()});
+        for (size_t i : which) jobs.push_back({&work[i].fe->recipe(), work[i].tmp, work[i].old, work[i].old ? work[i].dest : fs::path(), &keptPieces[i]});
         const auto restoreFrom = Clock::now();
         const double called0 = callbackSeconds;
         const FileStore::Stats before = fstore.stats();
@@ -2410,21 +2496,32 @@ Status Device::pullInner(PullSummary &sum) {
     }
     if (!hints.empty()) {
         // A piece in none of the packs read whole (an old piece, stored in the pack of an earlier batch):
-        // look for it as a pull does without the hint, packs read the usual way, and try those files again.
-        std::vector<size_t> which;
-        for (size_t i = 0; i < got.size(); ++i) {
-            if (got[i].code != Status::NotFound) continue;
-            if (Status st = findPieces(*work[i].fe); !st.ok()) {
-                dropAll();
-                groupStatus = st;
-                return finish(groupStatus, false);
+        // look for it as the file loop did, and try those files again, each time asking only for the pieces
+        // that are not yet written (a file keeps what it has). A file whose pieces are all located is tried once.
+        std::vector<char> triedLocated(got.size(), 0);
+        for (int round = 0; round < 64; ++round) {
+            std::vector<size_t> which;
+            std::vector<FileStore::Hint> more;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i].code != Status::NotFound || triedLocated[i]) continue;
+                std::set<std::string> found;
+                if (Status st = findPieces(*work[i].fe, &found, &wholeKey); !st.ok()) {
+                    dropAll();
+                    groupStatus = st;
+                    return finish(groupStatus, false);
+                }
+                bool every = true;
+                for (const RecipePiece &p : work[i].fe->recipe().pieces) every = every && index_.contains(p.fp);
+                std::vector<std::string> fresh;
+                for (const std::string &k : found)
+                    if (hintSeen.insert(k).second) fresh.push_back(k);
+                if (!every && fresh.empty()) continue;  // nothing new to look in
+                which.push_back(i);
+                if (every) triedLocated[i] = 1;
+                for (const std::string &k : fresh) more.push_back({k, which.size() - 1});
             }
-            bool every = true;
-            for (const RecipePiece &p : work[i].fe->recipe().pieces) every = every && index_.contains(p.fp);
-            if (every) which.push_back(i);
-        }
-        if (!which.empty()) {
-            std::vector<Status> second = restoreSome(which, {});
+            if (which.empty()) break;
+            std::vector<Status> second = restoreSome(which, more);
             for (size_t k = 0; k < which.size(); ++k) got[which[k]] = second[k];
             if (ended) {
                 if (!groupKilled) dropAll();
@@ -2458,6 +2555,7 @@ Status Device::pullInner(PullSummary &sum) {
     for (size_t i = 0; i < work.size(); ++i) {
         if (got[i].ok()) continue;  // finished, and handed to runGroup()
         std::error_code ec;
+        fs::remove(work[i].tmp, ec);  // (a file the restore kept for another try is given up now)
         if (got[i].code == Status::Paused) {  // not fetched: the next call does it
             fs::remove(work[i].tmp, ec);
             sum.paused = true;
@@ -2488,3 +2586,4 @@ Status Device::pullInner(PullSummary &sum) {
 }
 
 }  // namespace jd
+
