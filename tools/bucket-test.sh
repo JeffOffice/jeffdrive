@@ -8,9 +8,11 @@
 #   Options go to drivebucket (--speed, --limit-check: see tests/drivebucket.cpp); with --speed the
 #   server's in-memory disk is 12 GB instead of 3, and the data and the server stay in memory.
 #   garage  dxflrs/garage (the Garage project's own image), container jd-test-garage
-#   minio   container jd-test-minio from the image named in JD_MINIO_IMAGE. MinIO's
-#           community edition no longer publishes images (docs/services.md says why), so there
-#           is no default, and this branch has not been run yet.
+#   minio   container jd-test-minio from MinIO's current edition (AIStor), pinned below to the image's
+#           digest; JD_MINIO_IMAGE names another local image. It needs a license file (a free one exists
+#           for one computer): JD_MINIO_LICENSE, default $HOME/minio/minio.license, mounted read-only
+#           and never printed. docs/services.md has the story. Without the image or the license the
+#           run prints one line and exits 3, "not run".
 #   hosted  no docker: a bucket on a hosted service. The env file (never printed, read only inside a
 #           subshell) has JD_ACCESS_KEY_ID, JD_SECRET_ACCESS_KEY, JD_ENDPOINT, JD_BUCKET, and optionally
 #           JD_REGION (default auto) and JD_PATH_STYLE=0. The conformance run and then --test go under one
@@ -132,16 +134,22 @@ TOML
     g bucket allow --read --write --owner $bucket --key jd-test >/dev/null 2>&1 || { echo "bucket-test: cannot grant the key"; exit 1; }
     ;;
 minio)
-    image=$JD_MINIO_IMAGE
-    if [ -z "$image" ] || ! docker image inspect "$image" >/dev/null 2>&1; then
-        echo "bucket-test: no MinIO image. The community edition's official images are gone (docs/services.md);"
-        echo "bucket-test: set JD_MINIO_IMAGE to a local image of an official MinIO build to run this."
+    image=${JD_MINIO_IMAGE:-quay.io/minio/aistor/minio@sha256:107cf2014a9583c74c11e3cdbd6903d89c2244355886b89ce532f4ecae9c23f3}
+    license=${JD_MINIO_LICENSE:-$HOME/minio/minio.license}
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "bucket-test: minio not run, image $image is not on this computer; pull it, or set JD_MINIO_IMAGE to another local image."
         exit 3
     fi
+    if [ ! -f "$license" ]; then
+        echo "bucket-test: minio not run, no license file at $license; get MinIO's free license and set JD_MINIO_LICENSE to its path."
+        exit 3
+    fi
+    mkdir -p "$work/minio-data"
     access=$(hex 8); secret=$(hex 16)
     export MINIO_ROOT_USER=$access MINIO_ROOT_PASSWORD=$secret
-    docker run -d --name "$name" -p 127.0.0.1:$port:9000 --tmpfs /data:rw,size=$disk \
-        -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$image" server /data >/dev/null || { echo "bucket-test: cannot start $image"; exit 1; }
+    docker run -d --name "$name" -p 127.0.0.1:$port:9000 --user "$(id -u):$(id -g)" \
+        -v "$work/minio-data:/mnt/data" -v "$license:/minio.license:ro" \
+        -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$image" minio server /mnt/data --license /minio.license >/dev/null || { echo "bucket-test: cannot start $image"; exit 1; }
     unset MINIO_ROOT_USER MINIO_ROOT_PASSWORD
     ;;
 esac
@@ -159,8 +167,13 @@ if [ "$svc" = minio ]; then
     # MinIO makes a bucket through the S3 call for it, which S3Store has no use for: curl signs one.
     # The keys go to curl in a private file, not on its command line.
     printf 'user = "%s:%s"\n' "$access" "$secret" >"$work/curlrc"
-    curl -s -o /dev/null -f --max-time 20 -K "$work/curlrc" --aws-sigv4 "aws:amz:$region:s3" -X PUT \
-        "http://127.0.0.1:$port/$bucket" || { echo "bucket-test: cannot create the bucket"; exit 1; }
+    # It answers before it is ready ("Server not initialized yet"), so try for up to 30 seconds.
+    i=0
+    until curl -s -o /dev/null -f --max-time 20 -K "$work/curlrc" --aws-sigv4 "aws:amz:$region:s3" -X PUT \
+        "http://127.0.0.1:$port/$bucket"; do
+        i=$((i + 1)); [ $i -gt 30 ] && { echo "bucket-test: cannot create the bucket"; exit 1; }
+        sleep 1
+    done
     rm -f "$work/curlrc"
 fi
 start=$(date +%s)
