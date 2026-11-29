@@ -415,9 +415,10 @@ TEST(filestore_restore_many_merges_ranges_under_256_kb_apart_and_not_further) {
     r.counted.ranges = 0;
     r.counted.bytesGot = 0;
     for (const Status &s : r.restore({"c", "e"})) CHECK(s.ok());
-    // c and e are 300 KB apart: two ranges, and two requests would cost more than the bytes between them: the pack
+    // c and e are 300 KB apart: two ranges, and two requests would cost more than the bytes between them: one
+    // request for everything from c to e (not the pack: its index is known, and nothing after e is wanted)
     CHECK_EQ(r.counted.ranges, 1);
-    CHECK(r.counted.bytesGot > 15000000);
+    CHECK(r.counted.bytesGot < 400000);
     CHECK(sameContents(r.src / "e", r.out / "e"));
 }
 
@@ -435,7 +436,7 @@ TEST(filestore_restore_many_gets_ranges_for_under_half_and_the_whole_pack_for_ha
     r.counted.bytesGot = 0;
     for (const Status &s : r.restore({"rest1", "rest2"})) CHECK(s.ok());  // 96%
     CHECK_EQ(r.counted.ranges, 1);
-    CHECK(r.counted.bytesGot > 15000000);  // the whole pack came
+    CHECK(r.counted.bytesGot >= 15000000);  // all of the pack's data came, in one request
     CHECK_EQ(r.counted.tails, 0);
 }
 
@@ -462,7 +463,7 @@ TEST(filestore_restore_many_gets_a_small_pack_whole_rather_than_in_many_ranges) 
     for (const char *n : {"w0", "w2", "w4"}) jobs.push_back({&recipes[n], out / n});  // 3 ranges, 300 KB of 3.1 MB
     for (const Status &s : fsr.restoreMany(jobs)) CHECK(s.ok());
     CHECK_EQ(counted.ranges, 1);
-    CHECK(counted.bytesGot > 3000000);
+    CHECK(counted.bytesGot >= 2500000);  // one request from the first piece wanted to the last (the pack is 3.1 MB)
     for (const char *n : {"w0", "w2", "w4"}) CHECK(sameContents(src / n, out / n));
     fs::remove_all(src);
     fs::remove_all(out);
@@ -991,6 +992,163 @@ TEST(restore_stream_holds_back_files_it_may_not_open_and_makes_them_in_a_later_p
         if (cap == 3) CHECK(fsr.stats().peakOpen >= 1);
         else CHECK(fsr.stats().peakOpen > 3);  // the cap, not the data, kept it small
     }
+}
+
+// ---- a file keeps what was written into it, for the next call of the same pull
+
+namespace {
+// Files of two or three pieces, one piece to a pack. `idx` knows every pack but the ones named in `unknown`.
+struct KeepRig : ParRig {
+    CountingStore counted{mem};
+    PieceIndex idx;
+    explicit KeepRig(const std::string &tag, int count = 6) : ParRig(tag, count, 2500000, 64 * 1024) {}
+    std::string packOf(const std::string &name, size_t piece) {
+        const auto at = index.locations(recipes[name].pieces[piece].fp);
+        CHECK(!at.empty());
+        return at.empty() ? std::string() : at[0].packKey;
+    }
+    void learnAllBut(const std::set<std::string> &unknown) {
+        for (const auto &kv : mem.objects)
+            if (kv.first.compare(0, 6, "packs/") == 0 && !unknown.count(kv.first)) CHECK(idx.addPack(counted, kv.first).ok());
+        counted.gets = counted.ranges = 0;
+        counted.bytesGot = 0;
+    }
+    uint64_t sizeOf(const std::string &name) { return fs::file_size(src / name); }
+};
+}  // namespace
+
+// The last piece of f0 is in a pack the index does not know and that no hint names: f0 fails with NotFound after its
+// other pieces were written, and the temporary file stays with a mask of them. The caller then learns the pack, and
+// the next call fetches that one piece only. A stale temporary file, longer than the file, at another job's name is
+// emptied as usual. Both files come out exactly right.
+TEST(a_file_kept_for_a_second_call_is_not_fetched_again_and_a_stale_temp_elsewhere_is_emptied) {
+    KeepRig rig("keep1");
+    const std::string a = rig.names[0], b = rig.names[1], c = rig.names[2];
+    CHECK(rig.recipes[a].pieces.size() >= 2);
+    CHECK(rig.recipes[c].pieces.size() >= 2);
+    const std::string lastA = rig.packOf(a, rig.recipes[a].pieces.size() - 1);
+    const std::string lastC = rig.packOf(c, rig.recipes[c].pieces.size() - 1);
+    CHECK(lastA != lastC);
+    rig.learnAllBut({lastA, lastC});
+    FileStore fs1(rig.counted, rig.idx);
+    std::vector<char> mask;
+    const std::vector<FileStore::Hint> hint = {{lastC, 0}};  // c's last piece comes with its pack read whole; a's is in none
+    {
+        std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}, {&rig.recipes[c], rig.out / c}};
+        auto st = fs1.restoreStream(jobs, hint, FileStore::RestoreOptions(), nullptr);
+        CHECK_EQ(int(st[0].code), int(Status::NotFound));
+        CHECK(st[1].ok());
+        CHECK(fs::exists(rig.out / a));  // kept for the next call
+        CHECK_EQ(mask.size(), rig.recipes[a].pieces.size());
+        size_t have = 0;
+        for (char m : mask) have += m != 0;
+        CHECK_EQ(have, rig.recipes[a].pieces.size() - 1);
+    }
+    CHECK(rig.idx.addPack(rig.counted, lastA).ok());
+    {  // a stale file, longer than b, at b's name
+        std::ofstream(rig.out / b, std::ios::binary) << std::string(rig.sizeOf(b) + 5000, 'x');
+        rig.counted.gets = rig.counted.ranges = 0;
+        rig.counted.bytesGot = 0;
+        std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}, {&rig.recipes[b], rig.out / b}};
+        auto st = fs1.restoreStream(jobs, {}, FileStore::RestoreOptions(), nullptr);
+        CHECK(st[0].ok());
+        CHECK(st[1].ok());
+        // what a had written is not fetched again: the bytes that came are b's, and a's last piece
+        const uint64_t last = rig.recipes[a].pieces.back().length;
+        CHECK(rig.counted.bytesGot <= rig.sizeOf(b) + last + 3 * 64 * 1024);
+    }
+    CHECK(sameContents(rig.src / a, rig.out / a));
+    CHECK(sameContents(rig.src / b, rig.out / b));
+    CHECK(sameContents(rig.src / c, rig.out / c));
+}
+
+// The same, but the pack that holds the missing piece is damaged: the second call fails the file, its temporary
+// file (kept from the first call) is removed, the mask is emptied, and the other file of the call is fine.
+TEST(a_kept_file_whose_second_call_fails_is_removed_and_the_others_are_fine) {
+    KeepRig rig("keep2");
+    const std::string a = rig.names[0], b = rig.names[1], c = rig.names[2];
+    const std::string lastA = rig.packOf(a, rig.recipes[a].pieces.size() - 1);
+    const std::string lastC = rig.packOf(c, rig.recipes[c].pieces.size() - 1);
+    rig.learnAllBut({lastA, lastC});
+    FileStore fs1(rig.counted, rig.idx);
+    std::vector<char> mask;
+    {
+        std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}, {&rig.recipes[c], rig.out / c}};
+        auto st = fs1.restoreStream(jobs, {{lastC, 0}}, FileStore::RestoreOptions(), nullptr);
+        CHECK_EQ(int(st[0].code), int(Status::NotFound));
+        CHECK(fs::exists(rig.out / a));
+    }
+    CHECK(rig.idx.addPack(rig.counted, lastA).ok());
+    rig.mem.objects[lastA][1000] ^= 0x40;  // damaged after its index was read
+    std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}, {&rig.recipes[b], rig.out / b}};
+    auto st = fs1.restoreStream(jobs, {}, FileStore::RestoreOptions(), nullptr);
+    CHECK(!st[0].ok());
+    CHECK(st[1].ok());
+    CHECK(!fs::exists(rig.out / a));
+    CHECK(mask.empty());
+    CHECK(sameContents(rig.src / b, rig.out / b));
+}
+
+// With room for one open file, files are held back and made in later passes of one call. A piece that is damaged
+// fails its file there; the temporary file is removed and every other file is right.
+TEST(files_held_back_for_a_later_pass_leave_nothing_behind_when_one_of_them_fails) {
+    ParRig rig("held-fail", 30, 1500000, 400 * 1024);
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, &pool);
+    const std::string bad = rig.names[17];
+    const auto at = rig.index.locations(rig.recipes[bad].pieces[1].fp);
+    CHECK(!at.empty());
+    rig.mem.objects[at[0].packKey][at[0].offset + 10] ^= 0x01;
+    auto jobs = rig.jobs();
+    std::mt19937 g(9);
+    std::shuffle(jobs.begin(), jobs.end(), g);
+    FileStore::RestoreOptions o;
+    o.maxOpen = 1;
+    auto st = fsr.restoreStream(jobs, {}, o, nullptr);
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const std::string n = jobs[i].tmp.filename().string();
+        if (n == bad) {
+            CHECK(!st[i].ok());
+            CHECK(!fs::exists(jobs[i].tmp));
+        } else {
+            CHECK(st[i].ok());
+            CHECK(sameContents(rig.src / n, rig.out / n));
+        }
+    }
+    size_t files = 0;
+    for (auto &e : fs::directory_iterator(rig.out)) files += e.is_regular_file();
+    CHECK_EQ(files, rig.names.size() - 1);
+}
+
+// A pause in the middle of a call with files held back: what is not finished is removed (nothing kept for a
+// later pass is left behind), and the next call makes everything.
+TEST(a_pause_between_passes_leaves_no_temporary_file_and_the_next_call_completes) {
+    ParRig rig("held-pause", 30, 1500000, 400 * 1024);
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, &pool);
+    std::atomic<bool> pause{false};
+    std::atomic<int> written{0};
+    fsr.setPause(&pause);
+    fsr.setProbe({nullptr, [&] { if (++written == 40) pause = true; }});
+    auto jobs = rig.jobs();
+    std::mt19937 g(4);
+    std::shuffle(jobs.begin(), jobs.end(), g);
+    FileStore::RestoreOptions o;
+    o.maxOpen = 1;
+    auto st = fsr.restoreStream(jobs, {}, o, nullptr);
+    size_t paused = 0;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (st[i].ok()) continue;
+        ++paused;
+        CHECK_EQ(int(st[i].code), int(Status::Paused));
+        CHECK(!fs::exists(jobs[i].tmp));
+    }
+    CHECK(paused > 0);
+    pause = false;
+    fsr.setProbe({});
+    for (size_t i = 0; i < jobs.size(); ++i) fs::remove(jobs[i].tmp);
+    for (const Status &s : fsr.restoreStream(rig.jobs(), {}, o, nullptr)) CHECK(s.ok());
+    CHECK(rig.same());
 }
 
 // ---- pieces taken from the local old version of the same path

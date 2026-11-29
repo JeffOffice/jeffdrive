@@ -189,6 +189,7 @@ constexpr uint64_t kRangeWorth = 8 * 1024 * 1024;
 struct Dest {
     size_t job;
     uint64_t at;  // offset in the file being rebuilt
+    size_t piece = 0;  // the piece's number in the recipe
 };
 struct Want {
     Fingerprint fp;
@@ -211,7 +212,8 @@ struct JobFile {
     bool counted = false;    // open, with pieces still to come: one of the files the cap counts
     bool dead = false;       // failed, or held back: pieces still arriving for it are dropped
     bool held = false;       // held back because too many files were open (a later pass makes it)
-    bool preset = false;     // already holds the pieces taken from the local file: opened without emptying it
+    bool preset = false;     // already holds pieces (from the local file, an earlier pass, or written while held): opened without emptying it
+    std::vector<char> done;  // per piece: written and verified into the file
     std::atomic<bool> writeFailed{false}, syncFailed{false};
 };
 // A counting gate: how many threads may be opening, checking, and writing at once.
@@ -257,10 +259,16 @@ std::vector<Status> FileStore::restoreStream(const std::vector<RestoreJob> &jobs
     std::vector<Status> status(jobs.size());
     std::vector<size_t> todo(jobs.size());
     for (size_t i = 0; i < todo.size(); ++i) todo[i] = i;
+    // What a job wrote in one pass stays in its temporary file for the next one: the mask is the caller's, or ours.
+    std::vector<std::vector<char>> own(jobs.size());
+    auto maskOf = [&](size_t i) { return jobs[i].kept ? jobs[i].kept : &own[i]; };
     bool aborted = false, first = true;
     while (!todo.empty() && !aborted) {
         std::vector<RestoreJob> sub;
-        for (size_t i : todo) sub.push_back(jobs[i]);
+        for (size_t i : todo) {
+            sub.push_back(jobs[i]);
+            sub.back().kept = maskOf(i);
+        }
         std::vector<bool> retry;
         ReadyFn mapped;
         if (onReady)
@@ -277,6 +285,13 @@ std::vector<Status> FileStore::restoreStream(const std::vector<RestoreJob> &jobs
             if (!got[k].ok() && retry[k]) next.push_back(todo[k]);
         }
         todo = std::move(next);
+    }
+    // A temporary file is left only for a caller that asked to keep it and may try again (NotFound).
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (status[i].ok() || (jobs[i].kept && status[i].code == Status::NotFound && !jobs[i].kept->empty())) continue;
+        std::error_code e;
+        if (!status[i].ok()) fs::remove(jobs[i].tmp, e);
+        maskOf(i)->clear();
     }
     return status;
 }
@@ -297,6 +312,12 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     const size_t connections = std::max<size_t>(1, opt.connections ? opt.connections : pool ? pool->workers() : 1);
     auto gate = std::make_shared<Gate>(std::max<size_t>(1, opt.busy ? opt.busy : connections));
     const size_t maxOpen = std::max<size_t>(1, opt.maxOpen);
+    // Files held open and unfinished at most `lastingCap`; the one slot left over serves a file that may not stay
+    // open: each of its pieces is written by opening it, writing, and closing it, one such write at a time, so
+    // nothing fetched for it is thrown away. With room for one file only there is no such slot.
+    const bool transientOk = maxOpen >= 2;
+    const size_t lastingCap = transientOk ? maxOpen - 1 : maxOpen;
+    std::mutex transientM;
     // Files that are finished (every piece written, the file closed and, when big, durable): taken by the calling thread.
     std::mutex doneM;
     std::vector<size_t> completed;
@@ -310,7 +331,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // pack -> (offset, length) -> who wants that piece
     std::map<std::string, std::map<std::pair<uint64_t, uint32_t>, Want>> wanted;
     std::error_code ec;
-    // A job that fails: its file is closed and removed, and pieces still to come for it are dropped.
+    // A job that fails: its file is closed (removed at the end of the pass, unless it is kept), and pieces still to come for it are dropped.
     auto fail = [&](size_t j, Status st) {
         if (status[j].ok()) status[j] = std::move(st);
         JobFile &jf = files[j];
@@ -320,8 +341,6 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             jf.f.close();
             if (jf.counted) --openNow;
             jf.counted = false;
-            std::error_code e2;
-            fs::remove(jobs[j].tmp, e2);
         }
     };
     // Pieces taken from the local old version of the same path, before any fetch is planned: each candidate is
@@ -330,10 +349,19 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // Each lane holds at most one piece and two open files (the local file and the temporary one), and there are
     // at most maxOpen / 2 lanes, so the files open stay inside maxOpen.
     std::vector<std::vector<char>> reused(jobs.size());
+    for (size_t j = 0; j < jobs.size(); ++j) {  // a file kept from an earlier pass of this pull: what it holds stays
+        if (!jobs[j].kept || jobs[j].kept->empty()) continue;
+        if (jobs[j].kept->size() == jobs[j].recipe->pieces.size() && fileFacts(jobs[j].tmp).kind == FileFacts::File) reused[j] = *jobs[j].kept;
+        else {
+            jobs[j].kept->clear();
+            std::error_code e;
+            fs::remove(jobs[j].tmp, e);
+        }
+    }
     {
         std::vector<size_t> cand;
         for (size_t j = 0; j < jobs.size(); ++j)
-            if (maxOpen >= 2 && jobs[j].local && !jobs[j].localPath.empty()) cand.push_back(j);
+            if (maxOpen >= 2 && jobs[j].local && !jobs[j].localPath.empty() && reused[j].empty()) cand.push_back(j);
         std::atomic<size_t> next{0}, openFiles{0};
         std::atomic<uint64_t> usedPieces{0}, usedBytes{0}, badPieces{0}, peakFiles{0};
         auto sane = [](const Recipe &r) {
@@ -484,7 +512,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 const std::vector<PieceLocation> any = index_.locations(p.fp);
                 if (any.empty()) {
                     if (!discoverKeys.empty()) {
-                        lates.push_back({size_t(&p - recipe.pieces.data()), Dest{j, at}});
+                        lates.push_back({size_t(&p - recipe.pieces.data()), Dest{j, at, size_t(&p - recipe.pieces.data())}});
                         at += p.length;
                         continue;
                     }
@@ -508,7 +536,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 fail(j, Status::error(Status::Corrupt, "index and recipe disagree on a piece's length"));
                 break;
             }
-            locs.push_back({where, Dest{j, at}});
+            locs.push_back({where, Dest{j, at, size_t(&p - recipe.pieces.data())}});
             locFps.push_back(p.fp);
             at += p.length;
         }
@@ -519,6 +547,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
         files[j].left = locs.size() + lates.size();
         files[j].preset = !reused[j].empty();
+        files[j].done = reused[j].empty() ? std::vector<char>(recipe.pieces.size(), 0) : reused[j];
         hasLate[j] = !lates.empty();
         if (files[j].left == 0 && files[j].preset) {  // every piece came from the local file: finished at once
             completed.push_back(j);
@@ -601,6 +630,14 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         f.touched.erase(std::unique(f.touched.begin(), f.touched.end()), f.touched.end());
         f.rank = f.touched.front();
     };
+    // A pack whose index is known and that is mostly wanted: one request for the stretch from its first wanted
+    // piece to its last, which leaves out the index and the trailer that were read already, so that no byte of
+    // a pack is asked for twice. (A pack whose index is not known is fetched whole, with the index in it.)
+    auto oneStretch = [&](const std::string &key, std::map<std::pair<uint64_t, uint32_t>, Want> &pieces) {
+        uint64_t end = 0;
+        for (auto &pw : pieces) end = std::max<uint64_t>(end, pw.first.first + pw.first.second);
+        fetches.push_back({&key, &pieces, false, pieces.begin(), std::prev(pieces.end()), pieces.begin()->first.first, end, false, 0, {}});
+    };
     for (auto &pk : wanted) {
         const std::string &key = pk.first;
         auto &pieces = pk.second;
@@ -608,7 +645,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         for (auto &pw : pieces) total += pw.first.second;
         const uint64_t size = index_.packSizeEstimate(key);
         if (size != 0 && total * kWholePackShare >= size) {
-            fetches.push_back({&key, &pieces, true, pieces.begin(), pieces.end(), 0, 0, false, 0, {}});
+            oneStretch(key, pieces);
             continue;
         }
         // Ranges, merged when they touch or lie within kRangeGap.
@@ -628,7 +665,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         const uint64_t ranges = fetches.size() - first;
         if (size != 0 && ranges > 1 && size - std::min(size, total) <= ranges * kRangeWorth) {
             fetches.erase(fetches.begin() + std::ptrdiff_t(first), fetches.end());
-            fetches.push_back({&key, &pieces, true, pieces.begin(), pieces.end(), 0, 0, false, 0, {}});
+            oneStretch(key, pieces);
         }
     }
     for (Fetch &f : fetches) touchedBy(f);
@@ -659,36 +696,45 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         bool hasProc = false;
     };
     // Writes one verified piece to everyone who wants it.
-    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, maxOpen](const Want &w, const uint8_t *bytes, size_t n) {
+    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, lastingCap, transientOk, &transientM](const Want &w, const uint8_t *bytes, size_t n) {
         using Tick = std::chrono::steady_clock;
         for (const Dest &d : w.dests) {
             JobFile &jf = files[d.job];
-            bool finished = false, midway = false;
+            bool finished = false, midway = false, transient = false;
             const auto from = Tick::now();
+            std::unique_lock<std::mutex> shortOpen(transientM, std::defer_lock);
             {
                 std::lock_guard<std::mutex> lock(jf.m);
                 if (jf.dead) continue;
                 if (!jf.f.is_open()) {
                     // The first piece makes the file. One that is not also its last leaves the file open and
-                    // unfinished: only so many of those at once, the rest are held back for a later pass.
+                    // unfinished: only so many of those at once; a file over that is written one piece at a time,
+                    // opened and closed for each (or, with no room for that, held back for a later pass).
                     const bool lasting = jf.left > 1;
-                    if (lasting && openNow.fetch_add(1) >= maxOpen) {
+                    if (lasting && openNow.fetch_add(1) >= lastingCap) {
                         --openNow;
-                        jf.dead = jf.held = true;
-                        continue;
+                        if (!transientOk) {
+                            jf.dead = jf.held = true;
+                            continue;
+                        }
+                        transient = true;
+                        shortOpen.lock();
                     }
                     jf.f.open(jobs[d.job].tmp, std::ios::in | std::ios::out | std::ios::binary | (jf.preset ? std::ios::openmode() : std::ios::trunc));
                     if (!jf.f) {
-                        if (lasting) --openNow;
+                        if (lasting && !transient) --openNow;
                         jf.dead = true;
                         jf.writeFailed = true;
                         continue;
                     }
-                    jf.counted = lasting;
-                    if (lasting) rise(peakOpen, openNow.load());
+                    jf.counted = lasting && !transient;
+                    if (jf.counted) rise(peakOpen, openNow.load());
+                    if (transient) rise(peakOpen, openNow.load() + 1);
+                    jf.preset = true;  // from now on it holds pieces: never emptied again
                 }
                 jf.f.seekp(std::streamoff(d.at));
                 jf.f.write(reinterpret_cast<const char *>(bytes), std::streamsize(n));
+                if (jf.f && d.piece < jf.done.size()) jf.done[d.piece] = 1;
                 jf.unsynced += n;
                 finished = --jf.left == 0;
                 midway = !finished && jf.unsynced >= kSyncEvery;
@@ -697,12 +743,15 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                     jf.unsynced = 0;
                 }
                 if (!jf.f) jf.writeFailed = true;
-                if (finished) {
+                if (finished || transient) {
+                    if (transient && !finished) jf.f.flush();
+                    if (!jf.f) jf.writeFailed = true;
                     jf.f.close();
                     if (jf.counted) --openNow;
                     jf.counted = false;
                 }
             }
+            if (shortOpen.owns_lock()) shortOpen.unlock();
             writeNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Tick::now() - from).count());
             if (probe_.written) probe_.written();
             if ((finished || midway) && !jf.writeFailed && jobs[d.job].recipe->size >= kSyncAtLeast) {
@@ -831,7 +880,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             size_t added = 0;
             for (size_t j : fetches[i].touched)
                 if (began[j] == 0 && spans(j)) ++added;
-            if (openPlanned + added <= maxOpen) { pick = i; break; }
+            if (openPlanned + added <= lastingCap) { pick = i; break; }
         }
         if (pick == fetches.size() && nothingFlying && firstFree < fetches.size()) pick = firstFree;
         if (pick == fetches.size()) return pick;
@@ -1030,14 +1079,25 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             if (!jf.f) jf.writeFailed = true;
             jf.f.close();
         }
-        if (jf.held && status[j].ok()) {
+        if (jf.held && jf.left != 0 && status[j].ok()) {
             retry[j] = true;
             status[j] = Status::error(Status::Unavailable, "too many files open at once");
         }
         if (jf.writeFailed) fail(j, localIo("write failed: " + jobs[j].tmp.string()));
         if (jf.syncFailed) fail(j, io("cannot sync " + jobs[j].tmp.string()));
         if (status[j].ok() && (jf.left != 0 || (onReady && !handed[j]))) status[j] = Status::error(Status::Paused, "paused");
-        if (!status[j].ok()) fs::remove(jobs[j].tmp, ec);
+        if (!status[j].ok()) {
+            // What was written stays for the next pass (a job to run again), or for the caller (NotFound: a piece
+            // it has still to locate); the rest is removed.
+            const bool keep = jobs[j].kept && (retry[j] || status[j].code == Status::NotFound) && !jf.writeFailed && !jf.syncFailed &&
+                              !jf.done.empty() && std::count(jf.done.begin(), jf.done.end(), char(1)) > 0 && fileFacts(jobs[j].tmp).kind == FileFacts::File;
+            if (keep) {
+                *jobs[j].kept = jf.done;
+            } else {
+                fs::remove(jobs[j].tmp, ec);
+                if (jobs[j].kept) jobs[j].kept->clear();
+            }
+        }
     }
     stats_.write += double(writeNs.load()) / 1e9;
     stats_.sync += double(syncNs.load()) / 1e9;

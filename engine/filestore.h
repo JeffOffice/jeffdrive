@@ -96,6 +96,12 @@ public:
         // other. The local file is only read.
         const Recipe *local = nullptr;
         std::filesystem::path localPath;
+        // Optional: pieces of `tmp` already written and verified earlier in the same pull (one flag per piece, or
+        // empty: none). A non-empty mask means `tmp` exists with those pieces in it; they are not fetched again and
+        // the file is reopened without being emptied. On return it holds what `tmp` has in it when the job failed
+        // with NotFound and `tmp` was left in place for the caller to try again (the caller removes `tmp` when it
+        // gives up); every other failure removes `tmp` and empties the mask.
+        std::vector<char> *kept = nullptr;
     };
     // A pack to be fetched whole and read for its index, because no index of it is known: `rank` is the number
     // of the first job that wants pieces of it, which orders the fetches so that files complete steadily.
@@ -124,8 +130,9 @@ public:
     using ReadyFn = std::function<bool(const std::vector<size_t> &)>;
     // Rebuilds several files at once with few requests. The pieces wanted are
     // grouped by pack. A pack of which at least half its size is wanted comes
-    // whole in one request; otherwise ranges are fetched, those within 256 KB
-    // of each other as one request. A pack whose index is not known is never
+    // in one request (from its first wanted piece to its last: the index it was
+    // read for is not asked for again); otherwise ranges are fetched, those
+    // within 256 KB of each other as one request. A pack whose index is not known is never
     // asked for its trailer or index when it is fetched whole: the caller names
     // such packs in `hints`, and each comes as one request whose bytes give the index and the pieces
     // both; a piece found in none of them fails its file with NotFound. Each pack (or range stretch) is
