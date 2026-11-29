@@ -780,50 +780,121 @@ TEST(restore_stream_asks_for_each_pack_once_and_hands_files_over_in_groups) {
     CHECK(control.requests() > packs);
 }
 
-TEST(restore_stream_keeps_every_connection_busy_through_the_hand_overs) {
-    // A shared machine can stall a whole run (a disk busy with other programs): the best of three counts.
-    auto attempt = [&]() -> bool {
-        ParRig rig("s2", 60, 1500000, 400 * 1024);
-        const size_t packs = packsIn(rig.mem);
-        WindowStore store(rig.mem, 0, packs, 25);
-        auto fetch = makeThreadPool(8), process = makeThreadPool(2);
-        FileStore fsr(store, rig.index, 64 * 1024, nullptr, fetch.get());
-        FileStore::RestoreOptions o;
-        o.pool = fetch.get();
-        o.process = process.get();
-        o.connections = 8;
-        o.groupSize = 5;
-        size_t groups = 0;
-        auto got = fsr.restoreStream(rig.jobs(), {}, o, [&](const std::vector<size_t> &) {
-            ++groups;
-            std::this_thread::sleep_for(std::chrono::milliseconds(6));  // the caller syncs, renames, and saves
+namespace {
+// A store whose requests wait until the test lets each one go (by the number it was started as), and that counts
+// how many are inside it. Nothing here depends on how fast the machine is.
+class LatchStore : public ObjectStore {
+public:
+    explicit LatchStore(ObjectStore &inner) : inner_(inner) {}
+    std::map<std::string, int> asked;
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { Hold h(*this, k); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { Hold h(*this, k); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { Hold h(*this, k); return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+    void let(size_t number) { std::lock_guard<std::mutex> l(m_); letGo_.insert(number); cv_.notify_all(); }
+    void letAll() { std::lock_guard<std::mutex> l(m_); all_ = true; cv_.notify_all(); }
+    // Waits (ten seconds at most) until `started` requests have begun and `inside` are in the store.
+    bool settle(size_t started, int inside) {
+        std::unique_lock<std::mutex> l(m_);
+        return cv_.wait_for(l, std::chrono::seconds(10), [&] { return started_ == started && inside_ == inside; });
+    }
+    int mostInside() { std::lock_guard<std::mutex> l(m_); return most_; }
+
+private:
+    struct Hold {
+        Hold(LatchStore &s, const std::string &key) : s_(s) {
+            std::unique_lock<std::mutex> l(s_.m_);
+            ++s_.asked[key];
+            const size_t me = s_.started_++;
+            s_.most_ = std::max(s_.most_, ++s_.inside_);
+            s_.cv_.notify_all();
+            s_.cv_.wait(l, [&] { return s_.all_ || s_.letGo_.count(me) != 0; });
+        }
+        ~Hold() {
+            std::lock_guard<std::mutex> l(s_.m_);
+            --s_.inside_;
+            s_.cv_.notify_all();
+        }
+        LatchStore &s_;
+    };
+    ObjectStore &inner_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::set<size_t> letGo_;
+    bool all_ = false;
+    size_t started_ = 0;
+    int inside_ = 0, most_ = 0;
+};
+
+// While the oldest request is held back for good, or the caller is held inside a hand-over, the connections stay
+// full: each request that ends is replaced by the next one, however many have ended since the caller last took
+// one in.
+void connectionsStayFull(bool holdOldest, bool holdCaller, const char *tag) {
+    const size_t conns = 4, steps = 40;
+    ParRig rig(tag, 40, 1500000, 400 * 1024);
+    CHECK(packsIn(rig.mem) > steps + 2 * conns + 10);
+    LatchStore store(rig.mem);
+    auto fetch = makeThreadPool(int(conns)), process = makeThreadPool(2);
+    FileStore fsr(store, rig.index, 64 * 1024, nullptr, fetch.get());
+    FileStore::RestoreOptions o;
+    o.pool = fetch.get();
+    o.process = process.get();
+    o.connections = conns;
+    o.groupSize = holdCaller ? 2 : 1000;
+    std::mutex cbM;
+    std::condition_variable cbCv;
+    bool inHandOver = false, handOverOpen = false;
+    std::vector<Status> got;
+    std::thread run([&] {
+        got = fsr.restoreStream(rig.jobs(), {}, o, [&](const std::vector<size_t> &) {
+            std::unique_lock<std::mutex> l(cbM);
+            inHandOver = true;
+            cbCv.notify_all();
+            cbCv.wait(l, [&] { return handOverOpen; });
             return true;
         });
-        for (const Status &s : got) CHECK(s.ok());
-        CHECK(rig.same());
-        CHECK(groups >= 10);
-        CHECK_EQ(store.maxActive.load(), 8);
-        // In the steady middle (from the 8th request to the 8th from the end) the number in flight is the limit for
-        // nearly all of the time: a thread turning round between two requests costs microseconds, a window that runs dry
-        // during a hand-over costs the hand-over.
-        auto ev = store.events;
-        std::sort(ev.begin(), ev.end());
-        const auto from = ev[2 * 8].first, to = ev[ev.size() - 2 * 8].first;
-        double full = 0, all = 0;
-        for (size_t i = 0; i + 1 < ev.size(); ++i) {
-            if (ev[i].first < from || ev[i + 1].first > to) continue;
-            const double d = std::chrono::duration<double>(ev[i + 1].first - ev[i].first).count();
-            all += d;
-            if (ev[i].second >= 8) full += d;
+    });
+    // The window fills at once and never holds more than the limit.
+    CHECK(store.settle(conns, int(conns)));
+    size_t released = 0;
+    bool stayed = true;
+    for (size_t k = holdOldest ? 1 : 0; k < steps && stayed; ++k) {
+        if (holdCaller && k == 12) {  // by now two files are done: the caller is inside its hand-over, and stays there
+            std::unique_lock<std::mutex> l(cbM);
+            CHECK(cbCv.wait_for(l, std::chrono::seconds(10), [&] { return inHandOver; }));
         }
-        std::printf("  window full %.0f%% of the steady middle (%.2f s, %zu hand-overs)\n", 100.0 * full / all, all, groups);
-        CHECK(all > 0.2);
-        CHECK_EQ(fsr.stats().peakFetching, uint64_t(8));
-        return full >= 0.8 * all;
-    };
-    bool full = false;
-    for (int tries = 0; tries < 3 && !full; ++tries) full = attempt();
-    CHECK(full);
+        store.let(k);
+        ++released;
+        stayed = store.settle(conns + released, int(conns));  // the ended request was replaced: exactly the limit again
+        CHECK(stayed);
+    }
+    CHECK_EQ(store.mostInside(), int(conns));
+    {
+        std::lock_guard<std::mutex> l(cbM);
+        handOverOpen = true;
+        cbCv.notify_all();
+    }
+    store.letAll();
+    run.join();
+    for (const Status &s : got) CHECK(s.ok());
+    CHECK(rig.same());
+    CHECK_EQ(store.mostInside(), int(conns));
+    for (const auto &kv : store.asked) CHECK_EQ(kv.second, 1);
+    CHECK_EQ(fsr.stats().peakFetching, uint64_t(conns));
+}
+}  // namespace
+
+TEST(restore_stream_keeps_every_connection_busy_while_the_oldest_fetch_is_slow) {
+    connectionsStayFull(true, false, "s2a");
+}
+
+TEST(restore_stream_keeps_every_connection_busy_while_the_caller_is_held_in_a_hand_over) {
+    connectionsStayFull(false, true, "s2b");
 }
 
 TEST(restore_stream_busy_threads_stay_in_budget_while_more_fetches_are_in_flight) {

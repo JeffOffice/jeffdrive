@@ -421,7 +421,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         index_.clearBad(w.fp, key);
     };
     // The request itself failed: a missing pack is the pack's fault, anything else is not.
-    bool fatal = false;  // a failure that is not the pack's fault: the rest is not fetched
+    std::atomic<bool> fatal{false};  // a failure that is not the pack's fault: the rest is not fetched
     auto failAll = [&](const std::string &key, const Want &w, const Status &st) {
         if (st.code == Status::NotFound || st.code == Status::Corrupt) return condemn(key, w, st);
         fatal = true;
@@ -700,18 +700,33 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         std::shared_ptr<Box> box;
         size_t fetch;
     };
+    // `flying` holds every fetch handed to the pool and not yet taken in; `pending` is how many of those have
+    // not ended. Whoever ends a fetch (a pool thread) asks for the next one, so the pool stays full while the
+    // calling thread is inside a hand-over or waiting for the oldest fetch. All of this is under `planM`.
+    std::mutex planM;
     std::deque<Flying> flying;
-    bool stopped = false;
-    const size_t flyingMax = connections * 2;
-    auto topUp = [&] {
-        while (pool && !stopped && !fatal && !aborted && flying.size() < flyingMax) {
+    size_t pending = 0;
+    std::atomic<bool> stopped{false}, closing{false};
+    const size_t flyingMax = connections * 2;   // handed to the pool and not ended: the running ones and as many waiting
+    const size_t untakenMax = connections * 16;  // not taken in yet, ended or not (each is a few bytes: its reply is let go)
+    std::function<void()> topUp = [&] {
+        std::lock_guard<std::mutex> lock(planM);
+        while (pool && !stopped && !fatal && !closing && pending < flyingMax && flying.size() < untakenMax) {
             if (pause_ && pause_->load()) { stopped = true; break; }
             const size_t i = nextFetch(flying.empty());
             if (i == fetches.size()) break;
             auto box = std::make_shared<Box>();
             const Fetch f = fetches[i];
             const std::atomic<bool> *pause = pause_;
-            auto ticket = pool->submit([box, f, fetchAndOpen, pause] {
+            ++pending;
+            auto ticket = pool->submit([box, f, fetchAndOpen, pause, &pending, &planM, &topUp] {
+                Guard ended{[&] {
+                    {
+                        std::lock_guard<std::mutex> lock(planM);
+                        --pending;
+                    }
+                    topUp();
+                }};
                 if (pause && pause->load()) { box->skipped = true; return; }
                 fetchAndOpen(f, box);
             });
@@ -741,14 +756,17 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             std::vector<size_t> part(ready.begin(), ready.begin() + std::ptrdiff_t(n));
             ready.erase(ready.begin(), ready.begin() + std::ptrdiff_t(n));
             for (size_t j : part) handed[j] = 1;
-            if (!onReady(part)) aborted = true;
+            if (!onReady(part)) closing = aborted = true;
         }
     };
     // Takes one fetch in: the index and the statuses.
     auto takeIn = [&](size_t fi, Box &box) {
         const Fetch &f = fetches[fi];
-        for (size_t j : f.touched)
-            if (++taken[j] == spread[j] && spans(j)) --openPlanned;
+        {
+            std::lock_guard<std::mutex> lock(planM);
+            for (size_t j : f.touched)
+                if (++taken[j] == spread[j] && spans(j)) --openPlanned;
+        }
         if (box.skipped) {
             stopped = true;
             markPaused(f);
@@ -798,14 +816,22 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         size_t fi = 0;
         if (pool) {
             topUp();
-            if (flying.empty()) break;
+            Flying front;
+            {
+                std::lock_guard<std::mutex> lock(planM);
+                if (flying.empty()) break;
+                front = flying.front();  // the box stays in the queue until it has ended
+            }
             const auto waitFrom = Clock::now();
-            pool->wait(flying.front().ticket);
-            if (flying.front().box->hasProc) processPool->wait(flying.front().box->proc);
+            pool->wait(front.ticket);
+            if (front.box->hasProc) processPool->wait(front.box->proc);
             stats_.wait += std::chrono::duration<double>(Clock::now() - waitFrom).count();
-            box = std::move(flying.front().box);
-            fi = flying.front().fetch;
-            flying.pop_front();
+            {
+                std::lock_guard<std::mutex> lock(planM);
+                flying.pop_front();
+            }
+            box = std::move(front.box);
+            fi = front.fetch;
         } else {
             if (pause_ && pause_->load()) { stopped = true; break; }
             if (fatal) break;
@@ -821,7 +847,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // A stop (pause, a request that failed for a reason of its own, or the caller): what is in flight is taken
     // in, what was never asked for is not fetched.
     if (aborted) {
-        for (auto &fl : flying) {
+        closing = true;
+        std::deque<Flying> rest;
+        {
+            std::lock_guard<std::mutex> lock(planM);
+            rest.swap(flying);
+        }
+        for (auto &fl : rest) {
             pool->discard(fl.ticket);
             if (fl.box->hasProc) processPool->discard(fl.box->proc);
         }
