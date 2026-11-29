@@ -17,8 +17,8 @@ struct Target {
 // raw get right before the pull; publish and pull are given as a percent of those. `workers` 0: leave the
 // device's default (and, in an engine that has no such option, the only way there is). With
 // `requestDelayMs` every request waits that long before it starts (the engine's and the line's alike). Prints one line per phase, and for the raw put and the publish a summary of every put (which connection, idle time before it, speed);
-// `verbose`: one line per put too. `packAhead` > 0: publish hands over that many packs per worker before it waits (the engine's own is 2). Returns 0 when the pulled folder matches.
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int requestDelayMs = 0, int fetchConnections = 0, int packMb = 16, int putMbps = 0, bool verbose = false, int packAhead = 0);
+// `verbose`: one line per put too. `packAhead` > 0: publish hands over that many packs per worker before it waits (the engine's own is 2). `pullWhole`: pull reads whole packs with a plain GET (an experiment). `recvBufferKb` > 0: libcurl's receive buffer for every request. Returns 0 when the pulled folder matches.
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int requestDelayMs = 0, int fetchConnections = 0, int packMb = 16, int putMbps = 0, bool verbose = false, int packAhead = 0, bool pullWhole = false, int recvBufferKb = 0);
 
 // Holds the whole device to `bytesPerSecond` both ways for `seconds` with four threads, and prints the
 // rate each way. Returns 0 when both are within 10% of the limit.

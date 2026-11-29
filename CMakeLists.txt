@@ -85,6 +85,7 @@ add_executable(drivetests
   tests/pollschedule_test.cpp
   tests/transfer_test.cpp
   tests/speedline_test.cpp
+  tests/getstats_test.cpp
   tests/putstats_test.cpp
   tests/sim/sim.cpp)
 target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

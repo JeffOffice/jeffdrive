@@ -1,4 +1,5 @@
 #include "filestore.h"
+#include "putprobe.h"
 #include <deque>
 #include <algorithm>
 #include <atomic>
@@ -695,6 +696,10 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     auto oneStretch = [&](const std::string &key, std::map<std::pair<uint64_t, uint32_t>, Want> &pieces) {
         uint64_t end = 0;
         for (auto &pw : pieces) end = std::max<uint64_t>(end, pw.first.first + pw.first.second);
+        if (gPullWholeObjects.load()) {  // speed tool experiment: the whole object with a plain GET
+            fetches.push_back({&key, &pieces, true, pieces.begin(), pieces.end(), 0, 0, false, 0, {}});
+            return;
+        }
         fetches.push_back({&key, &pieces, false, pieces.begin(), std::prev(pieces.end()), pieces.begin()->first.first, end, false, 0, {}});
     };
     for (auto &pk : wanted) {
@@ -741,6 +746,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     auto spans = [&](size_t j) { return spread[j] > 1 && !hasLate[j]; };
 
     auto request = [this](const Fetch &f) {
+        if (f.whole && !f.discover && gPullWholeObjects.load()) return store_.get(*f.key);  // speed tool experiment
         return f.whole ? readWholePack(store_, *f.key) : store_.getRange(*f.key, f.start, f.end - f.start);
     };
     struct Box {
@@ -890,6 +896,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // Runs on a fetch thread: the request (a wait, not work); then the reply goes to a busy thread (the process
     // pool, or this thread when there is none, under the gate) and this thread is free to ask again.
     auto fetchAndOpen = [this, request, process, gate, slots, processPool, &fetchNow, &heldNow, &busyNow, &peakFetching, &peakHeld, &peakBusy, &rise](const Fetch &f, std::shared_ptr<Box> box) {
+        gGetReadyS = steadySeconds();  // for the speed tool's per-get records
         slots->enter();
         rise(peakHeld, ++heldNow);
         auto work = [=, &heldNow, &busyNow, &peakBusy, &rise] {
@@ -917,7 +924,9 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             box->hasProc = true;
         } else {
             gate->enter();
+            const double procFrom = steadySeconds();
             work();
+            gGetInlineProcS += steadySeconds() - procFrom;
             gate->leave();
         }
     };

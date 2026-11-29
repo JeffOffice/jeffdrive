@@ -62,6 +62,9 @@ struct HttpTiming {
     double startS = 0, endS = 0;  // just before and just after curl_easy_perform
     double connectS = 0, pretransferS = 0, startTransferS = 0, totalS = 0;  // libcurl's own clocks
     double firstReadS = -1;   // the first body byte asked for, since startS (-1: none was)
+    double bodyCallbackS = 0;     // time spent inside the body callback (not reading the socket)
+    uint64_t bodyBytes = 0;       // reply body bytes handed to the callback
+    uint64_t bodyBytesFirst2S = 0;  // of them, the ones that arrived within 2 s of startS
 };
 
 struct HttpResult {

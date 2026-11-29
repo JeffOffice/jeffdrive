@@ -15,6 +15,7 @@
 #include <vector>
 #include "device.h"
 #include "putprobe.h"
+#include "getstats.h"
 #include "putstats.h"
 #include "ratelimit.h"
 #include "speedline.h"
@@ -74,6 +75,52 @@ struct PutLog {
 };
 PutLog gPutLog;
 
+// The same for gets: a record for every pack or raw-line read of 1 MB or more; smaller GETs (tails, indexes) and
+// the other requests are counted by method.
+struct GetLog {
+    std::mutex m;
+    std::vector<GetRecord> gets;
+    std::map<std::string, uint64_t> others;
+    void add(const HttpRequest &q, const HttpResult &r) {
+        const bool where = q.url.find("/packs/") != std::string::npos || q.url.find("/rawline/") != std::string::npos;
+        const uint64_t n = r.timing.bodyBytes;
+        std::lock_guard<std::mutex> lock(m);
+        if (q.method != "GET" || !where || n < (1u << 20)) { if (q.method != "PUT" || !where) ++others[q.method == "GET" && where ? "GET small" : q.method]; return; }
+        const HttpTiming &t = r.timing;
+        GetRecord g;
+        g.key = q.url.substr(q.url.rfind('/') + 1);
+        g.conn = t.connId >= 0 ? uint64_t(t.connId) : t.handle;
+        g.fresh = r.connections > 0;
+        for (const auto &h : q.headers) {
+            std::string k = h.first;
+            for (char &c : k) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (k == "range") g.ranged = true;
+        }
+        g.readyS = gGetReadyS;
+        g.inlineProcS = gGetInlineProcS;
+        gGetInlineProcS = 0;
+        g.startS = t.startS;
+        g.endS = t.endS;
+        g.connectS = t.connectS;
+        g.pretransferS = t.pretransferS;
+        g.startTransferS = t.startTransferS;
+        g.totalS = t.totalS;
+        g.bodyCallbackS = t.bodyCallbackS;
+        g.bytes = n;
+        g.bytesFirst2S = t.bodyBytesFirst2S;
+        gets.push_back(std::move(g));
+    }
+    std::vector<GetRecord> take(std::map<std::string, uint64_t> *otherOut = nullptr) {
+        std::lock_guard<std::mutex> lock(m);
+        std::vector<GetRecord> v;
+        v.swap(gets);
+        if (otherOut) *otherOut = others;
+        others.clear();
+        return v;
+    }
+};
+GetLog gGetLog;
+
 // Counts the new connections the libcurl client had to open (a reused one counts none).
 std::atomic<uint64_t> gConnections{0};
 class CountingClient : public HttpClient {
@@ -83,6 +130,7 @@ public:
         HttpResult r = inner_->perform(request);
         gConnections += r.connections;
         gPutLog.add(request, r);
+        gGetLog.add(request, r);
         return r;
     }
 
@@ -101,6 +149,19 @@ void printPuts(const char *what, std::vector<PutRecord> recs, const std::map<std
         double zero = recs[0].startS;
         for (const auto &r : recs) zero = std::min(zero, r.startS);
         std::printf("%s", formatPuts(recs, zero, "    ").c_str());
+    }
+}
+
+void printGets(const char *what, std::vector<GetRecord> recs, const std::map<std::string, uint64_t> &others, bool verbose) {
+    std::printf("  %s, per get:\n%s", what, formatGetSummary(summarizeGets(recs), "    ").c_str());
+    std::printf("    other requests in the phase:");
+    if (others.empty()) std::printf(" none");
+    for (const auto &kv : others) std::printf(" %s %llu", kv.first.c_str(), (unsigned long long)kv.second);
+    std::printf("\n");
+    if (verbose && !recs.empty()) {
+        double zero = recs[0].startS;
+        for (const auto &r : recs) zero = std::min(zero, r.startS);
+        std::printf("%s", formatGets(recs, zero, "    ").c_str());
     }
 }
 
@@ -323,7 +384,9 @@ bool sameTree(const fs::path &a, const fs::path &b) {
 
 }  // namespace
 
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb, int putMbps, bool verbose, int packAhead) {
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb, int putMbps, bool verbose, int packAhead, bool pullWhole, int recvBufferKb) {
+    gPullWholeObjects = pullWhole;
+    gRecvBufferBytes = long(recvBufferKb) * 1024;
     const std::string prefix = "speed-" + std::to_string(std::random_device{}() % 1000000) + "/";
     const fs::path base = fs::path(t.tmp) / "speed";
     std::error_code ec;
@@ -346,7 +409,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     // 2x --mb; the raw set is removed right after the raw get, before the pull.
     double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0;
     std::vector<PutRecord> rawPuts, pubPuts;
-    std::map<std::string, uint64_t> rawPutOthers, pubOthers;
+    std::map<std::string, uint64_t> rawPutOthers, pubOthers, rawGetOthers, pullGetOthers;
+    std::vector<GetRecord> rawGets;
     const int fetchLine = fetchConnections > 0 ? fetchConnections : lineWorkers;
     jdspeed::RawSet rawSet;
     rawSet.totalBytes = uint64_t(totalMb) << 20;
@@ -432,7 +496,9 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         resetPeak();
         const double cpu0 = cpuSeconds();
         std::string err;
+        gGetLog.take();
         const double secs = jdspeed::rawGetSet(*s3, rawSet, fetchLine, delayMs, err);
+        rawGets = gGetLog.take(&rawGetOthers);
         if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
         rawGetPar = totalMb / secs;
         std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", fetchLine, rawGetPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
@@ -440,6 +506,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     }
     fs::create_directories(base / "b");
     const uint64_t connBeforePull = gConnections.load();
+    gGetLog.take();
     delayed.takeFlight();
     resetPeak();
     cpu0 = cpuSeconds();
@@ -448,6 +515,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         Device b(*store, base / "b", base / "sb", o);
         auto r = b.pull();
         const double secs = since(t0);
+        std::vector<GetRecord> pullGets = gGetLog.take(&pullGetOthers);
         if (!r.ok()) { std::printf("  pull failed: %s\n", r.status.message.c_str()); return 1; }
         pullCounts = delayed.takeCounts();
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
@@ -461,6 +529,10 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             std::printf("  pack ahead per worker: %d (0 is the engine's own, 2)\n", packAhead);
             printPuts("raw put", rawPuts, rawPutOthers, verbose);
             printPuts("publish", pubPuts, pubOthers, verbose);
+            std::printf("  pull fetches: %s; receive buffer %s\n", pullWhole ? "whole objects with a plain GET (--pull-whole-objects)" : "the engine's own (Range GETs of the wanted stretch)",
+                        recvBufferKb > 0 ? (std::to_string(recvBufferKb) + " KB").c_str() : "libcurl's own");
+            printGets("raw get", rawGets, rawGetOthers, verbose);
+            printGets("pull", pullGets, pullGetOthers, verbose);
         }
         std::printf("  packs written %llu, largest pack %.1f MB stored\n", (unsigned long long)pubCounts.distinctPacks, double(pubCounts.largestPut) / 1048576.0);
         std::printf("  requests: publish %llu journal, %llu pack (%llu packs); pull %llu journal, %llu pack for %llu packs (%llu of them tails), %llu lists, %llu other\n",

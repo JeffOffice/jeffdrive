@@ -38,6 +38,9 @@ struct Transfer {
     size_t uploaded = 0;
     RateLimiter *up = nullptr, *down = nullptr;  // null: no limit
     double firstReadS = -1;  // steadySeconds() at the first read of the body
+    double startS = 0;       // steadySeconds() just before the request
+    double bodyCallbackS = 0;  // seconds inside onBody
+    uint64_t bodyBytes = 0, bodyBytesFirst2S = 0;
 };
 
 // Bytes are let through a few KB at a time, so a limit is kept to within a fraction of a second.
@@ -46,6 +49,18 @@ constexpr size_t kLimitedChunk = 16 * 1024;
 size_t onBody(char *data, size_t size, size_t n, void *user) {
     auto *t = static_cast<Transfer *>(user);
     size_t got = size * n;
+    const double enterS = steadySeconds();
+    struct Stamp {
+        Transfer *t;
+        double enterS;
+        size_t got;
+        ~Stamp() {
+            const double now = steadySeconds();
+            t->bodyCallbackS += now - enterS;
+            t->bodyBytes += got;
+            if (enterS - t->startS <= 2.0) t->bodyBytesFirst2S += got;
+        }
+    } stamp{t, enterS, got};
     if (t->down && got) t->down->take(got);  // waiting here lets the connection back up: the server slows down
     uint64_t room = t->cap - std::min<uint64_t>(t->cap, t->response->body.size());
     if (got > room) {
@@ -137,6 +152,7 @@ public:
             curl_easy_setopt(c, CURLOPT_BUFFERSIZE, long(kLimitedChunk));
             curl_easy_setopt(c, CURLOPT_UPLOAD_BUFFERSIZE, long(kLimitedChunk));
         }
+        if (const long rb = gRecvBufferBytes.load()) curl_easy_setopt(c, CURLOPT_BUFFERSIZE, rb);  // speed tool experiment
         curl_easy_setopt(c, CURLOPT_NETRC, long(CURL_NETRC_IGNORED));
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
@@ -167,6 +183,7 @@ public:
             curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
         }
         double startS = steadySeconds();
+        t.startS = startS;
         CURLcode rc = curl_easy_perform(c);
         // A kept connection the server has since closed fails at once, before any answer: that is not
         // the request's fault, so it is made again, once, on a new connection (a body from memory
@@ -177,8 +194,11 @@ public:
             out = HttpResult();
             t.uploaded = 0;
             t.firstReadS = -1;
+            t.bodyCallbackS = 0;
+            t.bodyBytes = t.bodyBytesFirst2S = 0;
             curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
             startS = steadySeconds();
+            t.startS = startS;
             rc = curl_easy_perform(c);
         }
         out.timing = timingOf(c, t, startS);
@@ -229,6 +249,9 @@ private:
         m.startS = startS;
         m.endS = steadySeconds();
         if (t.firstReadS >= 0) m.firstReadS = t.firstReadS - startS;
+        m.bodyCallbackS = t.bodyCallbackS;
+        m.bodyBytes = t.bodyBytes;
+        m.bodyBytesFirst2S = t.bodyBytesFirst2S;
         curl_off_t v = 0;
 #ifdef CURLINFO_CONN_ID
         if (curl_easy_getinfo(c, CURLINFO_CONN_ID, &v) == CURLE_OK) m.connId = int64_t(v);
