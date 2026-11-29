@@ -255,13 +255,13 @@ PackWriter::~PackWriter() {
     }
 }
 
-size_t PackWriter::heldNow() {
+size_t PackWriter::packsHeld() {
     if (!gate_) return data_.empty() ? 0 : 1;
     std::lock_guard<std::mutex> lock(gate_->m);
     return gate_->running + gate_->waiting + (data_.empty() ? 0 : 1);
 }
 
-void PackWriter::noteHeld() { peak_ = std::max(peak_, heldNow()); }
+void PackWriter::noteHeld() { peak_ = std::max(peak_, packsHeld()); }
 
 size_t PackWriter::peakPacksHeld() const { return peak_; }
 

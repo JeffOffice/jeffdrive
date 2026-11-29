@@ -466,7 +466,7 @@ TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behi
     t.join();
     CHECK(!r.ok());
     CHECK_EQ(journalObjects(mem), size_t(0));  // no batch names a pack that is not stored
-    CHECK(store.enteredNow() <= 8);            // not one put for each of the 30 packs
+    CHECK_EQ(store.enteredNow(), 4);           // the four that were in flight; the packs waiting were not put
     store.failIds.clear();
     Device b(store, root / "a", root / "sa", smallPacks(4));
     auto good = b.publish();
@@ -476,6 +476,41 @@ TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behi
     Device c(mem, root / "c", root / "sc", smallPacks(4));
     CHECK(c.pull().ok());
     CHECK(sameTree(root / "a", root / "c"));
+}
+
+// A failure that is only noticed at the end (few packs, none waiting on a full queue) must stop the publish before
+// any journal batch; and after any failure the writer holds no pack bytes.
+TEST(a_failure_found_in_the_final_flush_writes_no_batch_and_a_failed_writer_holds_no_packs) {
+    const fs::path root = freshDir("par_failflush");
+    MemStore mem;
+    HoldStore store(mem);
+    store.failIds.insert(1);
+    store.releaseAll();
+    makeFiles(root / "a", 12, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    auto bad = a.publish();
+    CHECK(!bad.ok());
+    CHECK_EQ(journalObjects(mem), size_t(0));
+    store.failIds.clear();
+    CHECK(a.publish().ok());
+    CHECK(journalObjects(mem) >= size_t(1));
+    // the writer itself, after a failure with packs queued behind it
+    MemStore mem2;
+    HoldStore store2(mem2);
+    store2.failIds.insert(1);
+    store2.releaseAll();
+    PieceIndex idx;
+    auto pool = makeThreadPool(4);
+    {
+        PackWriter w(store2, idx, 64 * 1024, nullptr, pool.get());
+        for (int i = 0; i < 40; ++i) {
+            const Bytes b = randomBytes(900 + uint64_t(i), 70000);
+            if (!w.add(b.data(), b.size()).ok()) break;
+        }
+        CHECK(!w.flush().ok());
+        CHECK(w.packsHeld() <= 1);  // none queued or on the way; only the half-built pack stays, until the writer goes
+        CHECK(w.peakPacksHeld() <= 9);
+    }
 }
 
 // ---- pause and resume

@@ -125,6 +125,8 @@ public:
     size_t packsPut() const { return packsPut_; }
     // The most packs held at once (on their way, plus the one being built).
     size_t peakPacksHeld() const;
+    // Packs with their bytes in memory now: being put or waiting for a connection, and the one being built.
+    size_t packsHeld();
     // Seconds the caller waited for a pack on its way: for a free slot while a full pack was ready (slot), and in flush().
     double slotWaitSeconds() const { return slotWait_; }
     double flushWaitSeconds() const { return flushWait_; }
@@ -153,7 +155,6 @@ private:
     Status sealAsync();
     void takeOne();  // waits for the oldest pack on its way and takes it in
     void noteHeld();
-    size_t heldNow();  // packs with their bytes in memory: being put or waiting for a connection, and the one being built
     ObjectStore &store_;
     PieceIndex &index_;
     size_t target_;
