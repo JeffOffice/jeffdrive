@@ -659,8 +659,19 @@ TEST(restore_opens_and_writes_pieces_on_the_workers_and_holds_the_workers_worth_
     std::set<std::thread::id> openedOn, writtenOn;
     size_t opened = 0;
     FileStore::Probe probe;
-    probe.opened = [&] { std::lock_guard<std::mutex> l(m); openedOn.insert(std::this_thread::get_id()); ++opened; };
-    probe.written = [&] { std::lock_guard<std::mutex> l(m); writtenOn.insert(std::this_thread::get_id()); };
+    // The first worker to open (and to write) waits, a few seconds at most, until a second worker has too, so that
+    // "on at least two workers" is forced by the order of events and not by how the threads are scheduled.
+    auto meet = [&](std::set<std::thread::id> &on) {
+        std::unique_lock<std::mutex> l(m);
+        on.insert(std::this_thread::get_id());
+        for (int i = 0; i < 3000 && on.size() < 2; ++i) {
+            l.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            l.lock();
+        }
+    };
+    probe.opened = [&] { { std::lock_guard<std::mutex> l(m); ++opened; } meet(openedOn); };
+    probe.written = [&] { meet(writtenOn); };
     fsr.setProbe(probe);
     auto got = fsr.restoreMany(rig.jobs());
     for (const Status &s : got) CHECK(s.ok());
@@ -932,7 +943,8 @@ TEST(restore_stream_keeps_every_connection_busy_while_the_caller_is_held_in_a_ha
 TEST(restore_stream_busy_threads_stay_in_budget_while_more_fetches_are_in_flight) {
     for (int mode = 0; mode < 2; ++mode) {  // 0: a process pool of two, 1: the fetch threads themselves, two at a time
         ParRig rig("s3" + std::to_string(mode), 40, 1500000, 400 * 1024);
-        WindowStore store(rig.mem, 0, 0, 6);
+        // limit 3: a request waits until three are inside, so "more in flight than threads busy" is forced
+        WindowStore store(rig.mem, 3, packsIn(rig.mem), 6);
         auto fetch = makeThreadPool(8), process = makeThreadPool(2);
         FileStore fsr(store, rig.index, 64 * 1024, nullptr, fetch.get());
         std::atomic<int> busy{0}, mostBusy{0};

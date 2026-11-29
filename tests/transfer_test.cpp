@@ -59,6 +59,10 @@ public:
     explicit SlowStore(ObjectStore &inner, int millis = 4) : inner_(inner), millis_(millis) {}
     std::atomic<int> active{0}, maxActive{0}, packPutsDone{0}, packPutsStarted{0}, failPutAt{0}, putsSeen{0};
     std::atomic<int> journalPutsWithPackInFlight{0};
+    // With `meet` set, a request that finds itself alone waits (3 s at most) until a second one is inside, as long
+    // as no two have been seen together since maxActive was last cleared: "at least two at once" is then forced
+    // by the order of events, not by how the threads happen to be scheduled.
+    bool meet = false;
     std::mutex m;
     std::vector<std::string> packKeysPut;  // in order of success
 
@@ -94,6 +98,8 @@ private:
             const int now = ++s_.active;
             int seen = s_.maxActive;
             while (seen < now && !s_.maxActive.compare_exchange_weak(seen, now)) {}
+            if (s_.meet)
+                for (int i = 0; i < 3000 && s_.maxActive.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             std::this_thread::sleep_for(std::chrono::milliseconds(s_.millis_));
         }
         ~Enter() { --s_.active; }
@@ -182,6 +188,7 @@ TEST(publish_sends_packs_in_parallel_and_pull_reads_them_in_parallel) {
     const fs::path root = freshDir("par_pub");
     MemStore mem;
     SlowStore store(mem);
+    store.meet = true;
     makeFiles(root / "a", 60, 30000);
     Device a(store, root / "a", root / "sa", smallPacks(4));
     auto r = a.publish();
@@ -264,6 +271,7 @@ TEST(a_device_on_a_few_cores_keeps_cutting_and_sending_inside_half_of_them) {
         fs::remove_all(root / "s", ec);
         mem.objects.clear();
         store.maxActive = 0;
+        store.meet = r.most > 1;
         Device::Options o = smallPacks(r.transfers);
         o.cores = r.cores;
         Device a(store, root / "a", root / "s", o);
@@ -518,35 +526,6 @@ TEST(a_folder_store_takes_requests_from_four_threads_at_once) {
 }
 
 namespace {
-// A store that runs `onPackRead` once, at the `n`th read of a pack.
-class TripStore : public ObjectStore {
-public:
-    explicit TripStore(ObjectStore &inner) : inner_(inner) {}
-    int n = 0;
-    std::function<void()> onPackRead;
-    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
-    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
-    Result<Bytes> get(const std::string &k) override { trip(k); return inner_.get(k); }
-    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { trip(k); return inner_.getRange(k, o, l); }
-    Result<Tail> getTail(const std::string &k, uint64_t l) override { return inner_.getTail(k, l); }
-    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
-    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t m) override { return inner_.list(p, a, m); }
-    Result<std::vector<std::string>> listFolders(const std::string &p, size_t m) override { return inner_.listFolders(p, m); }
-    Status remove(const std::string &k) override { return inner_.remove(k); }
-
-private:
-    void trip(const std::string &k) {
-        if (k.compare(0, 6, "packs/") != 0) return;
-        std::lock_guard<std::mutex> lock(m_);
-        if (++n == target && onPackRead) onPackRead();
-    }
-    ObjectStore &inner_;
-    std::mutex m_;
-
-public:
-    int target = 0;
-};
-
 size_t filesOnDisk(const fs::path &root) {
     size_t n = 0;
     for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
@@ -569,14 +548,17 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
         Device a(mem, root / "a", root / "sa", o);
         CHECK(a.publish().ok());
         fs::create_directories(root / "b");
-        TripStore trip(mem);
         size_t total = 40, inPlace = 0;
         {
-            Device b(trip, root / "b", root / "sb", o);
+            Device b(mem, root / "b", root / "sb", o);
             int groupsRestored = 0, renamed = 0;
+            size_t started = 0;
             if (ph == 0) {
-                trip.target = 10;
-                trip.onPackRead = [&] { b.requestPause(); };
+                // The pause is asked for by the pull itself, at the first file of the SECOND group (the first
+                // file is renamed in place and its group saved by then), so the point is counted in events and
+                // does not depend on how fast the fetches run. The second group is handed over whole; no
+                // third group is.
+                b.hooks.beforeRename = [&](const std::string &) { if (++started == o.saveEvery + 1) b.requestPause(); };
             } else if (ph == 1) {
                 b.hooks.stopAfterGroupRestored = [&] { return ++groupsRestored == 3; };
             } else if (ph == 2) {
@@ -589,7 +571,13 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
             else CHECK(!r.ok());
             inPlace = filesOnDisk(root / "b");
             std::printf("  stopped %s with %zu of %zu files in place\n", phase[ph], inPlace, total);
-            CHECK(inPlace > 0 && (ph == 3 || inPlace < total));
+            // In place at each stop (groups are 6 files, as saveEvery):
+            //   mid-fetch: groups 1 and 2 (12 files), group 3 and the fetches in flight are dropped
+            //   finished-not-renamed: groups 1 and 2 (12), group 3 is restored to temporary names only
+            //   mid-rename: groups 1 and 2, and the first 2 files of group 3 (14)
+            //   before-snapshot: all 40
+            const size_t expected[] = {12, 12, 14, 40};
+            CHECK_EQ(inPlace, expected[ph]);
         }
         jdtest::CountingStore cs(mem);
         Device b2(cs, root / "b", root / "sb", o);
