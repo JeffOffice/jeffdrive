@@ -38,9 +38,10 @@ struct CheckpointSource {
 
 // The object to store under `key`, sealed on an encrypted drive. `tooLarge` is set (and the status is not
 // ok) when the checkpoint would pass the object limit or hold more changes than a reader takes.
-// `limitBytes` 0 is the object limit (a smaller one is for tests).
+// `limitBytes` 0 is the object limit and `limitChanges` 0 is kMaxCheckpointChanges (smaller ones are for tests).
 Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, const std::string &key,
-                               const DriveCrypto *crypto, bool *tooLarge = nullptr, uint64_t limitBytes = 0);
+                               const DriveCrypto *crypto, bool *tooLarge = nullptr, uint64_t limitBytes = 0,
+                               uint64_t limitChanges = 0);
 
 struct CheckpointContent {
     // Each computer with the last batch it holds, in the order listed; `batches` holds each computer's
@@ -50,7 +51,8 @@ struct CheckpointContent {
 };
 // Opens and parses with every count checked against the bytes that remain. Any failure is Corrupt; an
 // unknown version is Corrupt with `unknownVersion` set. Never fatal to a caller: it skips the checkpoint.
+// `limitBytes` and `limitChanges` are as for encodeCheckpoint: 0 is the real limit, a smaller one is for tests.
 Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string &key, const DriveCrypto *crypto,
-                                           bool *unknownVersion = nullptr);
+                                           bool *unknownVersion = nullptr, uint64_t limitBytes = 0, uint64_t limitChanges = 0);
 
 }  // namespace jd

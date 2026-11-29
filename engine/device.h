@@ -176,7 +176,10 @@ public:
         uint64_t checkpointEveryBatches = 500;
         int64_t checkpointEveryMs = 24ll * 3600 * 1000;
         // A smaller object limit than the real one (128 MiB), so a test can make a checkpoint too large; 0 is the limit.
+        // A reader also refuses (and never fetches more than this plus one byte of) a checkpoint over it.
         uint64_t checkpointMaxBytes = 0;
+        // A smaller change-count limit than the real one (4,000,000), for tests, as above; 0 is the limit.
+        uint64_t checkpointMaxChanges = 0;
         // The workers themselves, when the caller supplies them (tests and the simulation give a
         // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
         std::shared_ptr<TransferPool> pool;
@@ -375,6 +378,7 @@ private:
     // The names of the newest checkpoints, highest last (one list, at most a few pages); false if the list failed.
     bool listCheckpoints(std::vector<std::string> &names);
     // True when enough batches are folded since the newest known checkpoint, and long enough since this computer's last.
+    uint64_t checkpointByteLimit() const;
     bool checkpointDue() const;
     void maybeWriteCheckpoint(uint64_t &written, uint64_t &tooLarge);
     bool collectSources(std::vector<CheckpointSource> &out) const;

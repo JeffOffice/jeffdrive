@@ -890,6 +890,10 @@ bool Device::listCheckpoints(std::vector<std::string> &names) {
     return true;
 }
 
+uint64_t Device::checkpointByteLimit() const {
+    return options_.checkpointMaxBytes ? std::min<uint64_t>(options_.checkpointMaxBytes, kMaxBatchObjectBytes) : kMaxBatchObjectBytes;
+}
+
 bool Device::checkpointDue() const {
     uint64_t folded = 0;
     for (const auto &kv : readSeq_) folded += kv.second;
@@ -917,10 +921,10 @@ void Device::tryCheckpoint() {
     JournalReader reader(*store_, crypto(), &probeMemory_);
     for (size_t tried = 0; tried < kCheckpointsTried && tried < names.size(); ++tried) {
         const std::string &key = names[names.size() - 1 - tried];
-        auto got = store_->getRange(key, 0, kMaxBatchObjectBytes + 1);
+        auto got = store_->getRange(key, 0, checkpointByteLimit() + 1);
         if (got.status.code == Status::NotFound) { ++checkpointsRejected_; continue; }
         if (!got.ok()) return;  // the store failed: the full read will meet the same failure and say so
-        auto cp = decodeCheckpoint(got.value, key, crypto());
+        auto cp = decodeCheckpoint(got.value, key, crypto(), nullptr, options_.checkpointMaxBytes, options_.checkpointMaxChanges);
         if (!cp.ok()) { ++checkpointsRejected_; continue; }
         // The last batch it names of each computer must be in the journal, and the same: a checkpoint that
         // is ahead of the journals (or names a batch that is not there, or differs) is not used.
@@ -1007,7 +1011,7 @@ void Device::maybeWriteCheckpoint(uint64_t &written, uint64_t &tooLarge) {
     for (const auto &s : sources) total += s.batches.size();
     const std::string key = checkpointKey(total, id_);
     bool big = false;
-    auto obj = encodeCheckpoint(sources, key, crypto(), &big, options_.checkpointMaxBytes);
+    auto obj = encodeCheckpoint(sources, key, crypto(), &big, options_.checkpointMaxBytes, options_.checkpointMaxChanges);
     if (!obj.ok()) {
         if (big) {
             ++tooLarge;
@@ -1393,10 +1397,10 @@ Status Device::verifyCheckpoint(VerifySummary &sum) {
     if (names.empty()) return Status::good();
     const std::string &key = names.back();
     ++sum.checkpointsChecked;
-    auto got = store_->getRange(key, 0, kMaxBatchObjectBytes + 1);
+    auto got = store_->getRange(key, 0, checkpointByteLimit() + 1);
     if (got.status.code == Status::NotFound) { ++sum.checkpointMismatches; return Status::good(); }
     if (!got.ok()) return got.status;
-    auto cp = decodeCheckpoint(got.value, key, crypto());
+    auto cp = decodeCheckpoint(got.value, key, crypto(), nullptr, options_.checkpointMaxBytes, options_.checkpointMaxChanges);
     bool same = cp.ok();
     if (same) {
         std::map<std::pair<DeviceId, uint64_t>, const Batch *> mine;

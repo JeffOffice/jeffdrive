@@ -73,7 +73,7 @@ bool parseCheckpointKey(const std::string &key, uint64_t &total, DeviceId &write
 Bytes checkpointAssociated(const std::string &key) { return Bytes(key.begin(), key.end()); }
 
 Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, const std::string &key,
-                               const DriveCrypto *crypto, bool *tooLarge, uint64_t limitBytes) {
+                               const DriveCrypto *crypto, bool *tooLarge, uint64_t limitBytes, uint64_t limitChanges) {
     Result<Bytes> r;
     if (tooLarge) *tooLarge = false;
     uint64_t total = 0, changes = 0;
@@ -95,7 +95,7 @@ Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, con
             auto e = encodeBatch(b);
             if (!e.ok()) { r.status = e.status; return r; }
             changes += b.changes.size();
-            if (changes > kMaxCheckpointChanges || o.size() + 4 + e.value.size() + 8 > limit) {
+            if (changes > (limitChanges ? limitChanges : kMaxCheckpointChanges) || o.size() + 4 + e.value.size() + 8 > limit) {
                 if (tooLarge) *tooLarge = true;
                 r.status = Status::error(Status::BadArgument, "checkpoint is too large");
                 return r;
@@ -117,13 +117,14 @@ Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, con
     return r;
 }
 
-Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string &key, const DriveCrypto *crypto, bool *unknownVersion) {
+Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string &key, const DriveCrypto *crypto, bool *unknownVersion,
+                                           uint64_t limitBytes, uint64_t limitChanges) {
     Result<CheckpointContent> r;
     if (unknownVersion) *unknownVersion = false;
     uint64_t keyTotal;
     DeviceId keyWriter;
     if (!parseCheckpointKey(key, keyTotal, keyWriter)) { r.status = corrupt("not a checkpoint name"); return r; }
-    if (bytes.size() > kMaxBatchObjectBytes) { r.status = corrupt("object is larger than a checkpoint may be"); return r; }
+    if (bytes.size() > (limitBytes ? std::min<uint64_t>(limitBytes, kMaxBatchObjectBytes) : kMaxBatchObjectBytes)) { r.status = corrupt("object is larger than a checkpoint may be"); return r; }
     Bytes plainStore;
     const Bytes *plain = &bytes;
     if (crypto) {
@@ -161,7 +162,7 @@ Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string
         r.value.positions.push_back({d, pos});
     }
     if (total != keyTotal) { r.status = corrupt("positions do not add up to the name"); return r; }
-    r.value.batches.reserve(size_t(total));
+    r.value.batches.reserve(size_t(std::min<uint64_t>(total, 4096)));  // not for what the header claims: the batches grow it
     uint64_t changes = 0;
     for (const auto &p : r.value.positions) {
         for (uint64_t seq = 1; seq <= p.second; ++seq) {
@@ -170,7 +171,7 @@ Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string
             auto b = decodeBatch(Bytes(q, q + len), journalKey(p.first, seq), nullptr);
             if (!b.ok()) { r.status = corrupt("a batch inside is damaged"); return r; }
             changes += b.value.changes.size();
-            if (changes > kMaxCheckpointChanges) { r.status = corrupt("more changes than a reader takes"); return r; }
+            if (changes > (limitChanges ? limitChanges : kMaxCheckpointChanges)) { r.status = corrupt("more changes than a reader takes"); return r; }
             r.value.batches.push_back(std::move(b.value));
         }
     }
