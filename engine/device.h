@@ -164,7 +164,7 @@ public:
         int transfers = 0;
         // How many fetch requests a pull keeps in flight (1 to 16). Waiting for a reply costs no processor time, so
         // this may be more than `transfers`, which still limits the threads opening, checking, and writing pieces.
-        // 0 is twice `transfers`, at most 8 (and no more than a pool given in `pool` has).
+        // 0 is `transfers` (see defaultFetchConnections()); more helped only on a pretend delay, not on a real service.
         int fetchConnections = 0;
         // The number of processor cores the rule counts; 0 asks the computer. For tests.
         unsigned cores = 0;

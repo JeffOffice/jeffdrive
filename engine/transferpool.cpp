@@ -135,6 +135,8 @@ unsigned coresHere() { return std::thread::hardware_concurrency(); }
 
 int defaultTransfers(unsigned cores) { return std::min(kDefaultTransfers, std::max(1, int(cores / 2))); }
 
+size_t defaultFetchConnections(size_t workers) { return workers; }
+
 size_t cuttingWindow(size_t workers, unsigned cores) {
     const size_t budget = std::max<size_t>(1, cores / 2);
     return std::min(workers, budget - 1);

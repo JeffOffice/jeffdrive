@@ -311,7 +311,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     // The line: one plain put and get through S3Store, one stream (the single line), and the same object moved
     // with as many requests in flight as the engine has workers (the parallel line, the one the engine is held to).
     double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0, rawGetFetch = 0;
-    const int fetchLine = fetchConnections > 0 ? fetchConnections : std::min(8, 2 * lineWorkers);
+    const int fetchLine = fetchConnections > 0 ? fetchConnections : lineWorkers;
     if (rawMb > 0) {
         Bytes big(size_t(rawMb) << 20);
         std::mt19937_64 g(7);
@@ -415,7 +415,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             const double rest = secs - tm.restore - tm.groupSync - tm.rename - tm.save;
             std::printf("  pull time: %.1f s = restore %.1f (this thread waiting for the workers %.1f) + group sync %.1f + rename %.1f + snapshot saves %.1f + setup and journal %.1f; %llu groups; workers' own time: writing %.1f s, fsync %.1f s (all four together); %.0f MB downloaded\n",
                         secs, tm.restore, tm.wait, tm.groupSync, tm.rename, tm.save, rest, (unsigned long long)tm.groups, tm.write, tm.sync, double(r.value.bytesDownloaded) / 1048576.0);
-            const int histMax = fetchConnections > 0 ? fetchConnections : std::min(8, 2 * lineWorkers);
+            const int histMax = fetchConnections > 0 ? fetchConnections : lineWorkers;
             std::printf("  pull pack reads in flight (seconds with n in flight):");
             for (size_t n = 0; n < fl.seconds.size() && n <= size_t(histMax); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(histMax) ? "," : "");
             std::printf("; new connections %llu\n", (unsigned long long)(gConnections.load() - connBeforePull));

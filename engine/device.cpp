@@ -304,7 +304,7 @@ FileStore::RestoreOptions Device::fetchSettings() {
     TransferPool *base = transferPool();
     FileStore::RestoreOptions o;
     const size_t workers = options_.transfers > 0 ? size_t(options_.transfers) : base->workers();
-    size_t connections = options_.fetchConnections > 0 ? size_t(options_.fetchConnections) : std::min<size_t>(8, 2 * workers);
+    size_t connections = options_.fetchConnections > 0 ? size_t(options_.fetchConnections) : defaultFetchConnections(workers);
     connections = std::min<size_t>(kMaxTransfers, std::max<size_t>(1, connections));
     o.busy = std::min(workers, connections);
     if (options_.pool || connections <= base->workers()) {

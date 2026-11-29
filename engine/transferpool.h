@@ -36,6 +36,8 @@ constexpr int kDefaultTransfers = 4;
 unsigned coresHere();
 // The default number of workers: half the cores, from one to four.
 int defaultTransfers(unsigned cores);
+// The default number of fetch requests in flight for a pull with `workers` workers.
+size_t defaultFetchConnections(size_t workers);
 // While the calling thread cuts files it is one of the busy threads, so cutting and sending together stay
 // inside half the cores: at most this many packs are on their way at once (0: the caller sends each pack
 // itself, with no workers at all).

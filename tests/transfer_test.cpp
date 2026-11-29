@@ -239,6 +239,10 @@ TEST(the_default_worker_count_is_half_the_cores_from_one_to_four) {
     for (size_t i = 0; i < 10; ++i) CHECK_EQ(defaultTransfers(cores[i]), want[i]);
 }
 
+TEST(the_default_fetch_connections_equal_the_worker_count) {
+    for (size_t w = 1; w <= 16; ++w) CHECK_EQ(defaultFetchConnections(w), w);
+}
+
 TEST(while_the_caller_cuts_it_is_one_of_the_busy_threads_that_half_the_cores_allow) {
     // half the cores is the budget; the cutting thread takes one of it, the packs on their way the rest
     CHECK_EQ(cuttingWindow(4, 8), size_t(3));
