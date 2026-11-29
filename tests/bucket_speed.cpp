@@ -111,7 +111,7 @@ public:
     DelayedStore(ObjectStore &inner, int ms) : inner_(inner), ms_(ms) {}
     // What was asked since the last takeCounts(): requests by kind of key, and how many different packs they were for.
     struct Counts {
-        uint64_t journal = 0, packs = 0, other = 0, tails = 0, lists = 0, distinctPacks = 0;
+        uint64_t journal = 0, packs = 0, other = 0, tails = 0, lists = 0, distinctPacks = 0, largestPut = 0;
     };
     Counts takeCounts() {
         std::lock_guard<std::mutex> lock(m_);
@@ -121,8 +121,8 @@ public:
         packsSeen_.clear();
         return c;
     }
-    Status put(const std::string &k, const Bytes &d) override { note(k); return inner_.put(k, d); }
-    Status putIfAbsent(const std::string &k, const Bytes &d) override { note(k); return inner_.putIfAbsent(k, d); }
+    Status put(const std::string &k, const Bytes &d) override { note(k, false, false, d.size()); return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { note(k, false, false, d.size()); return inner_.putIfAbsent(k, d); }
     Result<Bytes> get(const std::string &k) override { Flight f(*this, k); note(k); return inner_.get(k); }
     Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { Flight f(*this, k); note(k); return inner_.getRange(k, o, l); }
     Result<Tail> getTail(const std::string &k, uint64_t l) override { Flight f(*this, k); note(k, true); return inner_.getTail(k, l); }
@@ -163,11 +163,11 @@ private:
         account();
         level_ += d;
     }
-    void note(const std::string &k, bool tail = false, bool list = false) {
+    void note(const std::string &k, bool tail = false, bool list = false, uint64_t putBytes = 0) {
         if (ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms_));
         std::lock_guard<std::mutex> lock(m_);
         if (list) ++counts_.lists;
-        else if (k.compare(0, 6, "packs/") == 0) { ++counts_.packs; packsSeen_.insert(k); }
+        else if (k.compare(0, 6, "packs/") == 0) { ++counts_.packs; packsSeen_.insert(k); counts_.largestPut = std::max(counts_.largestPut, putBytes); }
         else if (k.compare(0, 8, "journal/") == 0) ++counts_.journal;
         else ++counts_.other;
         if (tail) ++counts_.tails;
@@ -295,7 +295,7 @@ bool sameTree(const fs::path &a, const fs::path &b) {
 
 }  // namespace
 
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections) {
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb) {
     const std::string prefix = "speed-" + std::to_string(std::random_device{}() % 1000000) + "/";
     const fs::path base = fs::path(t.tmp) / "speed";
     std::error_code ec;
@@ -306,7 +306,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     ObjectStore *store = &delayed;  // what the engine and the single-stream line use (it also counts what is asked)
     int bad = 0;
     const int lineWorkers = workers > 0 ? workers : 4;
-    std::printf("speed: workers %d, data %d MB, raw object %d MB, request delay %d ms, load at start %s\n", workers, totalMb, rawMb, delayMs, loadAvg().c_str());
+    std::printf("speed: workers %d, data %d MB, raw object %d MB, request delay %d ms, pack target %d MB, load at start %s\n", workers, totalMb, rawMb, delayMs, packMb, loadAvg().c_str());
 
     // The line: one plain put and get through S3Store, one stream (the single line), and the same object moved
     // with as many requests in flight as the engine has workers (the parallel line, the one the engine is held to).
@@ -375,6 +375,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     Device::Options o;
     setTransfers(o, workers, 0);
     setFetch(o, fetchConnections, 0);
+    o.packTarget = size_t(packMb) << 20;
     resetPeak();
     double cpu0 = cpuSeconds();
     auto t0 = Clock::now();
@@ -405,6 +406,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
         std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the parallel raw get, %.0f%% of the single stream, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
                     rawGetPar > 0 ? 100.0 * mbs / rawGetPar : 0.0, rawGet > 0 ? 100.0 * mbs / rawGet : 0.0, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        std::printf("  packs written %llu, largest pack %.1f MB stored\n", (unsigned long long)pubCounts.distinctPacks, double(pubCounts.largestPut) / 1048576.0);
         std::printf("  requests: publish %llu journal, %llu pack (%llu packs); pull %llu journal, %llu pack for %llu packs (%llu of them tails), %llu lists, %llu other\n",
                     (unsigned long long)pubCounts.journal, (unsigned long long)pubCounts.packs, (unsigned long long)pubCounts.distinctPacks,
                     (unsigned long long)pullCounts.journal, (unsigned long long)pullCounts.packs, (unsigned long long)pullCounts.distinctPacks,

@@ -597,8 +597,49 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
         CHECK(r.ok());
         CHECK(r.value.fetched + inPlace <= total);  // nothing in place is fetched again
         for (const auto &kv : cs.asked) CHECK(kv.second <= 1);
+        // and none of its bytes: with every file in place, nothing at all is downloaded (a file refetched and then
+        // not renamed over the one in place would still show here)
+        CHECK_EQ(r.value.fetched, uint64_t(total - inPlace));
+        if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(0));
         CHECK(b2.publish().ok());  // adopts what the stopped run left unrecorded
         CHECK(b2.pull().ok());
         CHECK(sameTree(root / "a", root / "b"));
+    }
+}
+
+// A file the user edits after a pull was stopped (it is on disk, and the snapshot may not hold it yet) is never
+// replaced by the next pull, in any phase, and only the files still missing are fetched.
+TEST(a_file_edited_after_a_stopped_pull_is_not_replaced_by_the_next_pull) {
+    for (int ph = 1; ph < 4; ph += 2) {  // finished-not-renamed, and before-snapshot
+        const fs::path root = freshDir(std::string("stopedit") + std::to_string(ph));
+        MemStore mem;
+        makeFiles(root / "a", 40, 30000);
+        Device::Options o = smallPacks(3);
+        o.saveEvery = 6;
+        Device a(mem, root / "a", root / "sa", o);
+        CHECK(a.publish().ok());
+        fs::create_directories(root / "b");
+        {
+            Device b(mem, root / "b", root / "sb", o);
+            int groupsRestored = 0;
+            if (ph == 1) b.hooks.stopAfterGroupRestored = [&] { return ++groupsRestored == 3; };
+            else b.hooks.stopBeforeSnapshot = [] { return true; };
+            CHECK(!b.pull().ok());
+        }
+        std::map<std::string, Bytes> mine;
+        for (auto it = fs::recursive_directory_iterator(root / "b"); it != fs::recursive_directory_iterator(); ++it) {
+            if (!it->is_regular_file() || it->path().filename().string().compare(0, 4, ".jd-") == 0) continue;
+            const std::string rel = fs::relative(it->path(), root / "b").generic_string();
+            mine[rel] = randomBytes(5000 + mine.size(), 777 + mine.size());
+            writeFile(it->path(), mine[rel]);
+        }
+        CHECK(!mine.empty());
+        jdtest::CountingStore cs(mem);
+        Device b2(cs, root / "b", root / "sb", o);
+        auto r = b2.pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.fetched, uint64_t(40 - mine.size()));
+        if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(0));  // all 40 are the user's now: nothing is fetched
+        for (const auto &kv : mine) CHECK(readFile(root / "b" / kv.first) == kv.second);
     }
 }

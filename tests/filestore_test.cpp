@@ -468,6 +468,38 @@ TEST(filestore_restore_many_gets_a_small_pack_whole_rather_than_in_many_ranges) 
     fs::remove_all(out);
 }
 
+// One 1 MB file in the middle of a big pack costs one ranged get of its own bytes, whether the pack target is 16 or 64 MB.
+TEST(filestore_restoring_one_file_from_a_large_pack_reads_only_its_bytes) {
+    for (size_t targetMb : {size_t(16), size_t(64)}) {
+        fs::path src = freshDir("fs-big-src"), out = freshDir("fs-big-out");
+        MemStore mem;
+        CountingStore counted{mem};
+        PieceIndex index;
+        FileStore fsr{counted, index, targetMb << 20};
+        std::vector<std::string> names;
+        std::map<std::string, Recipe> recipes;
+        for (int i = 0; i < 56; ++i) {
+            names.push_back("m" + std::to_string(i));
+            writeFile(src / names.back(), randomBytes(9500 + uint64_t(i), 1000000));
+        }
+        CHECK(storeAll(fsr, src, names, recipes).ok());
+        size_t packs = 0;
+        for (const auto &kv : mem.objects) packs += kv.first.compare(0, 6, "packs/") == 0;
+        CHECK_EQ(packs, targetMb == 16 ? size_t(4) : size_t(1));  // 56 MB: 16 MB packs hold 17 files each, a 64 MB pack all
+        counted.gets = counted.ranges = counted.tails = 0;
+        counted.bytesGot = 0;
+        std::vector<FileStore::RestoreJob> jobs;
+        jobs.push_back({&recipes["m30"], out / "m30"});
+        for (const Status &st : fsr.restoreMany(jobs)) CHECK(st.ok());
+        CHECK_EQ(counted.gets, 0);
+        CHECK_EQ(counted.ranges, 1);
+        CHECK_EQ(counted.bytesGot.load(), uint64_t(1000000));
+        CHECK(sameContents(src / "m30", out / "m30"));
+        fs::remove_all(src);
+        fs::remove_all(out);
+    }
+}
+
 TEST(filestore_restore_many_checks_every_piece_and_fails_only_the_damaged_file) {
     ManyRig r;
     auto keys = r.mem.list(kPackPrefix, "", 10);
