@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "putprobe.h"
 #include "store.h"
 
 namespace jdspeed {
@@ -73,10 +74,13 @@ double rawRun(size_t count, int workers, std::string &err, Work work) {
 inline double rawPutSet(jd::ObjectStore &s, RawSet &set, int workers, int delayMs, std::string &err) {
     set.sums.assign(set.count(), 0);
     return rawRun(set.count(), workers, err, [&](size_t i) -> std::string {
+        const double readyS = jd::steadySeconds();  // for the speed tool's records: the object is wanted from here
         if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
         jd::Bytes b = rawObject(i, size_t(set.sizeOf(i)));
         set.sums[i] = rawSum(b);
+        jd::gPutReadyS = readyS;
         jd::Status st = s.put(rawKey(i), b);
+        jd::gPutReadyS = 0;
         return st.ok() ? std::string() : st.message;
     });
 }

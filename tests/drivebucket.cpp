@@ -739,10 +739,11 @@ int runTest(int argc, char **argv) {
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a run that is stopped still shows how far it got
     if (argc >= 2 && std::string(argv[1]) == "--test") return runTest(argc, argv);
-    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 64] [--request-delay-ms N] [--put-mbps N] [--fetch-connections N] [--pack-mb N]   what the engine moves, against the line
+    // drivebucket --speed [--workers N] [--mb 2048] [--raw-mb 64] [--request-delay-ms N] [--put-mbps N] [--fetch-connections N] [--pack-mb N] [--publish-ahead N] [--speed-verbose]   what the engine moves, against the line
     // drivebucket --limit-check [--rate 2097152] [--seconds 20]       a speed limit, held both ways
+    bool speedVerbose = false;
     bool speed = false, limit = false, clean = false, count = false, mistakes = false, lag = false;
-    int workers = 0, mb = 2048, rawMb = 64, seconds = 20, delayMs = 0, fetchConns = 0, packMb = 16, putMbps = 0;
+    int workers = 0, mb = 2048, rawMb = 64, seconds = 20, delayMs = 0, fetchConns = 0, packMb = 16, putMbps = 0, publishAhead = 0;
     unsigned long long rate = 2097152;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -758,6 +759,8 @@ int main(int argc, char **argv) {
         else if (a == "--raw-mb") rawMb = int(next(64));
         else if (a == "--fetch-connections") fetchConns = int(next(0));
         else if (a == "--pack-mb") packMb = int(next(16));
+        else if (a == "--publish-ahead") publishAhead = int(next(0));
+        else if (a == "--speed-verbose") speedVerbose = true;
         else if (a == "--put-mbps") putMbps = int(next(0));
         else if (a == "--request-delay-ms") delayMs = int(next(0));
         else if (a == "--rate") rate = (unsigned long long)next(2097152);
@@ -790,7 +793,7 @@ int main(int argc, char **argv) {
         t.endpoint = c.endpoint; t.region = c.region; t.bucket = c.bucket; t.access = c.access; t.secret = c.secret;
         t.tmp = c.tmp; t.pathStyle = c.pathStyle; t.insecure = c.insecure;
         fs::create_directories(c.tmp);
-        return speed ? jdspeed::runSpeed(t, workers, mb, rawMb, delayMs, fetchConns, packMb, putMbps) : jdspeed::runLimitCheck(t, rate, seconds);
+        return speed ? jdspeed::runSpeed(t, workers, mb, rawMb, delayMs, fetchConns, packMb, putMbps, speedVerbose, publishAhead) : jdspeed::runLimitCheck(t, rate, seconds);
     }
     uint8_t rnd[6];
     randombytes_buf(rnd, sizeof rnd);

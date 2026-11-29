@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 #include "device.h"
+#include "putprobe.h"
+#include "putstats.h"
 #include "ratelimit.h"
 #include "speedline.h"
 #include "s3store.h"
@@ -34,6 +36,44 @@ std::string loadAvg() {
     return a + " " + b + " " + c;
 }
 
+// What the speed tool saw of the requests since the last take(): a record for every pack or raw-line put, and a
+// count of every other request by method (a HEAD before a put would show here).
+struct PutLog {
+    std::mutex m;
+    std::vector<PutRecord> puts;
+    std::map<std::string, uint64_t> others;
+    void add(const HttpRequest &q, const HttpResult &r) {
+        const bool pack = q.method == "PUT" && (q.url.find("/packs/") != std::string::npos || q.url.find("/rawline/") != std::string::npos);
+        std::lock_guard<std::mutex> lock(m);
+        if (!pack) { ++others[q.method]; return; }
+        const HttpTiming &t = r.timing;
+        PutRecord p;
+        p.key = q.url.substr(q.url.rfind('/') + 1);
+        p.conn = t.connId >= 0 ? uint64_t(t.connId) : t.handle;
+        p.fresh = r.connections > 0;
+        p.readyS = gPutReadyS;
+        p.callS = gPutCallS;
+        p.startS = t.startS;
+        p.endS = t.endS;
+        p.connectS = t.connectS;
+        p.pretransferS = t.pretransferS;
+        p.startTransferS = t.startTransferS;
+        p.totalS = t.totalS;
+        p.firstReadS = t.firstReadS;
+        p.bytes = q.payload().size();
+        puts.push_back(std::move(p));
+    }
+    std::vector<PutRecord> take(std::map<std::string, uint64_t> *otherOut = nullptr) {
+        std::lock_guard<std::mutex> lock(m);
+        std::vector<PutRecord> v;
+        v.swap(puts);
+        if (otherOut) *otherOut = others;
+        others.clear();
+        return v;
+    }
+};
+PutLog gPutLog;
+
 // Counts the new connections the libcurl client had to open (a reused one counts none).
 std::atomic<uint64_t> gConnections{0};
 class CountingClient : public HttpClient {
@@ -42,12 +82,27 @@ public:
     HttpResult perform(const HttpRequest &request) override {
         HttpResult r = inner_->perform(request);
         gConnections += r.connections;
+        gPutLog.add(request, r);
         return r;
     }
 
 private:
     std::unique_ptr<HttpClient> inner_;
 };
+
+// The lines for one phase's puts: the summary, the requests that were not pack puts, and (verbose) one line per put.
+void printPuts(const char *what, std::vector<PutRecord> recs, const std::map<std::string, uint64_t> &others, bool verbose) {
+    std::printf("  %s, per put:\n%s", what, formatSummary(summarize(recs), "    ").c_str());
+    std::printf("    other requests in the phase:");
+    if (others.empty()) std::printf(" none");
+    for (const auto &kv : others) std::printf(" %s %llu", kv.first.c_str(), (unsigned long long)kv.second);
+    std::printf("\n");
+    if (verbose && !recs.empty()) {
+        double zero = recs[0].startS;
+        for (const auto &r : recs) zero = std::min(zero, r.startS);
+        std::printf("%s", formatPuts(recs, zero, "    ").c_str());
+    }
+}
 
 double cpuSeconds() {
     rusage ru{};
@@ -124,8 +179,8 @@ public:
         packsSeen_.clear();
         return c;
     }
-    Status put(const std::string &k, const Bytes &d) override { PutFlight f(*this, k); note(k, false, false, d.size()); slowBytes(d.size()); return inner_.put(k, d); }
-    Status putIfAbsent(const std::string &k, const Bytes &d) override { PutFlight f(*this, k); note(k, false, false, d.size()); slowBytes(d.size()); return inner_.putIfAbsent(k, d); }
+    Status put(const std::string &k, const Bytes &d) override { PutFlight f(*this, k); note(k, false, false, d.size()); slowBytes(d.size()); gPutCallS = steadySeconds(); return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { PutFlight f(*this, k); note(k, false, false, d.size()); slowBytes(d.size()); gPutCallS = steadySeconds(); return inner_.putIfAbsent(k, d); }
     // Seconds with 0, 1, 2, ... pack puts in flight since the last call.
     std::vector<double> takePutFlight() {
         std::lock_guard<std::mutex> lock(m_);
@@ -268,7 +323,7 @@ bool sameTree(const fs::path &a, const fs::path &b) {
 
 }  // namespace
 
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb, int putMbps) {
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb, int putMbps, bool verbose, int packAhead) {
     const std::string prefix = "speed-" + std::to_string(std::random_device{}() % 1000000) + "/";
     const fs::path base = fs::path(t.tmp) / "speed";
     std::error_code ec;
@@ -290,6 +345,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     // Stored in the bucket at most: the raw set (--mb) while the publish adds its packs (about --mb), so about
     // 2x --mb; the raw set is removed right after the raw get, before the pull.
     double rawPut = 0, rawGet = 0, rawPutPar = 0, rawGetPar = 0;
+    std::vector<PutRecord> rawPuts, pubPuts;
+    std::map<std::string, uint64_t> rawPutOthers, pubOthers;
     const int fetchLine = fetchConnections > 0 ? fetchConnections : lineWorkers;
     jdspeed::RawSet rawSet;
     rawSet.totalBytes = uint64_t(totalMb) << 20;
@@ -323,7 +380,11 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         resetPeak();
         const double cpu0 = cpuSeconds();
         std::string err;
+        gPutLog.take();
         const double secs = jdspeed::rawPutSet(rawLine, rawSet, lineWorkers, delayMs, err);
+        std::map<std::string, uint64_t> rawOthers;
+        rawPuts = gPutLog.take(&rawOthers);
+        rawPutOthers = rawOthers;
         if (secs < 0) { std::printf("  raw parallel put failed: %s\n", err.c_str()); return 1; }
         rawPutPar = totalMb / secs;
         std::printf("  raw put x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawPutPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
@@ -342,6 +403,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     setTransfers(o, workers, 0);
     setFetch(o, fetchConnections, 0);
     o.packTarget = size_t(packMb) << 20;
+    o.packAhead = packAhead;
     resetPeak();
     double cpu0 = cpuSeconds();
     auto t0 = Clock::now();
@@ -350,11 +412,13 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     double pubSlot = 0, pubFlush = 0, pubSecs = 0;
     delayed.takeCounts();
     delayed.takePutFlight();
+    gPutLog.take();
     {
         Device a(*store, base / "a", base / "sa", o);
         auto r = a.publish();
         const double secs = since(t0);
         if (!r.ok()) { std::printf("  publish failed: %s\n", r.status.message.c_str()); return 1; }
+        pubPuts = gPutLog.take(&pubOthers);
         pubCounts = delayed.takeCounts();
         pubHist = delayed.takePutFlight();
         pubSlot = r.value.packSlotWait;
@@ -394,6 +458,9 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             std::printf("  publish pack puts in flight (seconds with n in flight):");
             for (size_t n = 0; n < pubHist.size() && n <= size_t(lineWorkers); ++n) std::printf(" %zu: %.1f%s", n, pubHist[n], n < size_t(lineWorkers) ? "," : "");
             std::printf("\n  publish waits: cutting thread waited for a free slot %.1f s, and %.1f s at the end for the last packs (of %.1f s)\n", pubSlot, pubFlush, pubSecs);
+            std::printf("  pack ahead per worker: %d (0 is the engine's own, 2)\n", packAhead);
+            printPuts("raw put", rawPuts, rawPutOthers, verbose);
+            printPuts("publish", pubPuts, pubOthers, verbose);
         }
         std::printf("  packs written %llu, largest pack %.1f MB stored\n", (unsigned long long)pubCounts.distinctPacks, double(pubCounts.largestPut) / 1048576.0);
         std::printf("  requests: publish %llu journal, %llu pack (%llu packs); pull %llu journal, %llu pack for %llu packs (%llu of them tails), %llu lists, %llu other\n",
