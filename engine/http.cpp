@@ -1,7 +1,10 @@
 #include "http.h"
+#include "putprobe.h"
 #include <curl/curl.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <vector>
 
@@ -34,6 +37,7 @@ struct Transfer {
     const Bytes *upload;
     size_t uploaded = 0;
     RateLimiter *up = nullptr, *down = nullptr;  // null: no limit
+    double firstReadS = -1;  // steadySeconds() at the first read of the body
 };
 
 // Bytes are let through a few KB at a time, so a limit is kept to within a fraction of a second.
@@ -77,6 +81,7 @@ size_t onHeader(char *data, size_t size, size_t n, void *user) {
 
 size_t onRead(char *dest, size_t size, size_t n, void *user) {
     auto *t = static_cast<Transfer *>(user);
+    if (t->firstReadS < 0) t->firstReadS = steadySeconds();
     size_t room = size * n;
     size_t left = t->upload->size() - t->uploaded;
     size_t take = std::min(room, left);
@@ -161,6 +166,7 @@ public:
             curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, req.method.c_str());
             curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
         }
+        double startS = steadySeconds();
         CURLcode rc = curl_easy_perform(c);
         // A kept connection the server has since closed fails at once, before any answer: that is not
         // the request's fault, so it is made again, once, on a new connection (a body from memory
@@ -170,9 +176,12 @@ public:
         if (fresh == 0 && (rc == CURLE_SEND_ERROR || rc == CURLE_RECV_ERROR || rc == CURLE_GOT_NOTHING)) {
             out = HttpResult();
             t.uploaded = 0;
+            t.firstReadS = -1;
             curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
+            startS = steadySeconds();
             rc = curl_easy_perform(c);
         }
+        out.timing = timingOf(c, t, startS);
         long status = 0;
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
         long opened = 0;
@@ -214,6 +223,22 @@ public:
     }
 
 private:
+    static HttpTiming timingOf(CURL *c, const Transfer &t, double startS) {
+        HttpTiming m;
+        m.handle = uint64_t(reinterpret_cast<uintptr_t>(c));
+        m.startS = startS;
+        m.endS = steadySeconds();
+        if (t.firstReadS >= 0) m.firstReadS = t.firstReadS - startS;
+        curl_off_t v = 0;
+#ifdef CURLINFO_CONN_ID
+        if (curl_easy_getinfo(c, CURLINFO_CONN_ID, &v) == CURLE_OK) m.connId = int64_t(v);
+#endif
+        if (curl_easy_getinfo(c, CURLINFO_CONNECT_TIME_T, &v) == CURLE_OK) m.connectS = double(v) / 1e6;
+        if (curl_easy_getinfo(c, CURLINFO_PRETRANSFER_TIME_T, &v) == CURLE_OK) m.pretransferS = double(v) / 1e6;
+        if (curl_easy_getinfo(c, CURLINFO_STARTTRANSFER_TIME_T, &v) == CURLE_OK) m.startTransferS = double(v) / 1e6;
+        if (curl_easy_getinfo(c, CURLINFO_TOTAL_TIME_T, &v) == CURLE_OK) m.totalS = double(v) / 1e6;
+        return m;
+    }
     // At most this many idle handles are kept: more workers than that open a connection each time.
     static constexpr size_t kKeep = 16;
     CURL *take() {

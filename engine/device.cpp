@@ -1580,6 +1580,7 @@ Status Device::publishInner(PublishSummary &sum) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
+    if (options_.packAhead > 0) fstore.setPackAhead(size_t(options_.packAhead));
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;

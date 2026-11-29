@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstring>
 #include "cutter.h"
+#include "putprobe.h"
 
 namespace jd {
 namespace {
@@ -329,7 +330,8 @@ Status PackWriter::seal() {
 // waits only when twice the workers' worth of packs are handed over and not yet taken in.
 Status PackWriter::sealAsync() {
     const auto t0 = std::chrono::steady_clock::now();
-    while (flying_.size() >= 2 * pool_->workers()) takeOne();
+    const double readyS = steadySeconds();
+    while (flying_.size() >= ahead_ * pool_->workers()) takeOne();
     slotWait_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!error_.ok()) return error_;
     auto job = std::make_shared<Job>();
@@ -347,7 +349,7 @@ Status PackWriter::sealAsync() {
     ObjectStore *store = &store_;
     const DriveCrypto *crypto = crypto_;
     std::shared_ptr<Gate> gate = gate_;
-    TransferPool::Ticket t = pool_->submit([job, store, crypto, gate] {
+    TransferPool::Ticket t = pool_->submit([job, store, crypto, gate, readyS] {
         bool took = false;
         try {
             {
@@ -365,7 +367,9 @@ Status PackWriter::sealAsync() {
             }
             sealPack(job->data, job->entries, crypto);
             job->key = packKeyFor(job->data);
+            gPutReadyS = readyS;
             job->status = store->put(job->key, job->data);
+            gPutReadyS = 0;
         } catch (...) {
             job->status = Status::error(Status::IoError, "a pack could not be sent");
         }

@@ -170,6 +170,9 @@ public:
         // 0 is the rule: half this computer's cores, from one to four, and while files are cut the cutting
         // thread counts as one of those (see cuttingWindow()). A number here is taken as it is.
         int transfers = 0;
+        // How many packs per worker publish() hands over before it waits for the oldest to arrive (the cutting
+        // thread is held up beyond that). 0 is the rule, 2. More packs stay in memory (this x workers x pack size).
+        int packAhead = 0;
         // How many fetch requests a pull keeps in flight (1 to 16). Waiting for a reply costs no processor time, so
         // this may be more than `transfers`, which still limits the threads opening, checking, and writing pieces.
         // 0 is `transfers` (see defaultFetchConnections()); more helped only on a pretend delay, not on a real service.

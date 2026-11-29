@@ -54,11 +54,22 @@ struct HttpResponse {
 // common protocol) is never retried: asking again cannot make it true.
 enum class HttpError { None, Connect, Timeout, TlsFailed, Other };
 
+// What libcurl and the clock say about one request, for the speed tool (measurement only; nothing reads it
+// to decide anything). Times are seconds on the steady clock (startS, endS) or since the request began.
+struct HttpTiming {
+    uint64_t handle = 0;      // the libcurl handle that carried it (the same handle keeps its connection)
+    int64_t connId = -1;      // the connection's id from libcurl, -1 when the library does not say
+    double startS = 0, endS = 0;  // just before and just after curl_easy_perform
+    double connectS = 0, pretransferS = 0, startTransferS = 0, totalS = 0;  // libcurl's own clocks
+    double firstReadS = -1;   // the first body byte asked for, since startS (-1: none was)
+};
+
 struct HttpResult {
     HttpError error = HttpError::None;
     std::string message;  // short, fixed wording; never carries a header, a URL, or a key
     bool tlsHandshake = false;  // with TlsFailed: the secure handshake was refused (not a certificate that failed the check)
     uint32_t connections = 0;   // new connections this request had to open (0: a kept one was reused); for counting
+    HttpTiming timing;  // of the last try
     HttpResponse response;
 };
 

@@ -56,6 +56,7 @@ public:
     void setPause(const std::atomic<bool> *pause) { pause_ = pause; }
     size_t peakPacksHeld() const { return writer_.peakPacksHeld(); }
     double slotWaitSeconds() const { return writer_.slotWaitSeconds(); }
+    void setPackAhead(size_t perWorker) { writer_.setAhead(perWorker); }
     double flushWaitSeconds() const { return writer_.flushWaitSeconds(); }
     // Only for tests: called each time restoreMany() opens (decrypts and checks) a piece, and each time it writes a
     // piece to a file, from whatever thread does it (a worker; the calling thread when there are none).

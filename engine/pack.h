@@ -7,6 +7,7 @@
 // A reader fetches the trailer with one byte-range request, then the index
 // with a second, and never needs the whole pack.
 #pragma once
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -129,6 +130,8 @@ public:
     size_t packsHeld();
     // Seconds the caller waited for a pack on its way: for a free slot while a full pack was ready (slot), and in flush().
     double slotWaitSeconds() const { return slotWait_; }
+    // How many packs per worker may be handed over and not yet taken in (2 unless set; at least 1).
+    void setAhead(size_t perWorker) { ahead_ = std::max<size_t>(1, perWorker); }
     double flushWaitSeconds() const { return flushWait_; }
 
 private:
@@ -169,6 +172,7 @@ private:
     Status error_;                                                   // the first failure of a pack on its way
     std::shared_ptr<Gate> gate_;
     size_t peak_ = 0;
+    size_t ahead_ = 2;
     double slotWait_ = 0, flushWait_ = 0;
 };
 
