@@ -1185,3 +1185,23 @@ TEST(a_fresh_pull_of_a_drive_edited_everywhere_in_one_round_asks_each_pack_once)
     CHECK_EQ(rp.heavyIndexReads, 0);
     checkWithinBounds(rp);
 }
+
+// The estimate of which batches a pull wants most of counts the distinct pieces of the whole history: over a limit it
+// is not made (no set of every piece in memory) and the batches are judged by the sizes of the versions, as before.
+// The pull is right either way.
+TEST(a_pull_of_a_drive_with_more_pieces_than_the_estimate_may_count_judges_batches_by_version_sizes) {
+    for (uint64_t cap : {uint64_t(0), uint64_t(1)}) {
+        ReuseRig rig("reuse_d" + std::to_string(cap), 60);
+        for (int i = 0; i < 3; ++i) rig.round();
+        fs::create_directories(rig.root / "b");
+        rig.opts.batchEstimateMaxPieces = cap;
+        int capped = 0;
+        Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts);
+        b.hooks.batchEstimateCapped = [&] { ++capped; };
+        auto r = b.pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.failed, uint64_t(0));
+        CHECK(sameTree(rig.root / "a", rig.root / "b"));
+        CHECK_EQ(capped, cap == 0 ? 0 : 1);
+    }
+}

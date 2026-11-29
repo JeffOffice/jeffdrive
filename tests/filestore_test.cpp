@@ -5,8 +5,10 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <random>
 #include "check.h"
@@ -418,7 +420,8 @@ TEST(filestore_restore_many_merges_ranges_under_256_kb_apart_and_not_further) {
     // c and e are 300 KB apart: two ranges, and two requests would cost more than the bytes between them: one
     // request for everything from c to e (not the pack: its index is known, and nothing after e is wanted)
     CHECK_EQ(r.counted.ranges, 1);
-    CHECK(r.counted.bytesGot < 400000);
+    CHECK_EQ(r.counted.tails, 0);  // no trailer or index asked for again
+    CHECK_EQ(r.counted.bytesGot, 380000);  // c to e: 40 KB + 300 KB + 40 KB, nothing before c or after e, nothing of the index
     CHECK(sameContents(r.src / "e", r.out / "e"));
 }
 
@@ -436,7 +439,7 @@ TEST(filestore_restore_many_gets_ranges_for_under_half_and_the_whole_pack_for_ha
     r.counted.bytesGot = 0;
     for (const Status &s : r.restore({"rest1", "rest2"})) CHECK(s.ok());  // 96%
     CHECK_EQ(r.counted.ranges, 1);
-    CHECK(r.counted.bytesGot >= 15000000);  // all of the pack's data came, in one request
+    CHECK_EQ(r.counted.bytesGot, 15000000);  // all of rest1 and rest2 came, in one request, and not the 570 KB before them, nor the index or the trailer (the pack is more than 15.57 MB)
     CHECK_EQ(r.counted.tails, 0);
 }
 
@@ -463,7 +466,8 @@ TEST(filestore_restore_many_gets_a_small_pack_whole_rather_than_in_many_ranges) 
     for (const char *n : {"w0", "w2", "w4"}) jobs.push_back({&recipes[n], out / n});  // 3 ranges, 300 KB of 3.1 MB
     for (const Status &s : fsr.restoreMany(jobs)) CHECK(s.ok());
     CHECK_EQ(counted.ranges, 1);
-    CHECK(counted.bytesGot >= 2500000);  // one request from the first piece wanted to the last (the pack is 3.1 MB)
+    CHECK_EQ(counted.bytesGot, 2500000);  // one request from the first piece wanted to the last (the pack is 3.1 MB), not the whole pack, nor the index or the trailer
+    CHECK_EQ(counted.tails, 0);
     for (const char *n : {"w0", "w2", "w4"}) CHECK(sameContents(src / n, out / n));
     fs::remove_all(src);
     fs::remove_all(out);
@@ -992,6 +996,42 @@ TEST(restore_stream_holds_back_files_it_may_not_open_and_makes_them_in_a_later_p
         if (cap == 3) CHECK(fsr.stats().peakOpen >= 1);
         else CHECK(fsr.stats().peakOpen > 3);  // the cap, not the data, kept it small
     }
+    // Many files that finish together: each is one piece, so each is opened for its last piece only. Counted by the
+    // hooks at the real opens and closes, not by the store's own accounting. With cap 3 the first file to open waits
+    // (events: until a fourth is open; two seconds is only a way out for an engine that never lets a fourth open).
+    for (size_t cap : {size_t(1), size_t(3), kMaxOpenFiles}) {
+        ParRig rig("s4b", 80, 20000, 400 * 1024);
+        CountingPool pool(makeThreadPool(4));
+        FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, &pool);
+        std::mutex m;
+        std::condition_variable cv;
+        size_t now = 0, most = 0;
+        bool released = false;
+        FileStore::Probe probe;
+        probe.tempOpened = [&] {
+            std::unique_lock<std::mutex> lock(m);
+            most = std::max(most, ++now);
+            cv.notify_all();
+            if (cap == 3 && !released) {
+                cv.wait_for(lock, std::chrono::seconds(2), [&] { return most > cap; });
+                released = true;
+                cv.notify_all();
+            }
+        };
+        probe.tempClosed = [&] {
+            std::lock_guard<std::mutex> lock(m);
+            --now;
+        };
+        fsr.setProbe(probe);
+        FileStore::RestoreOptions o;
+        o.maxOpen = cap;
+        for (const Status &s : fsr.restoreStream(rig.jobs(), {}, o, nullptr)) CHECK(s.ok());
+        CHECK(rig.same());
+        CHECK(most >= 1);
+        CHECK(most <= cap);
+        CHECK(fsr.stats().peakOpen <= cap);
+        std::printf("  small files, cap %zu: most open %zu, store's peak %llu\n", cap, most, (unsigned long long)fsr.stats().peakOpen);
+    }
 }
 
 // ---- a file keeps what was written into it, for the next call of the same pull
@@ -1039,9 +1079,9 @@ TEST(a_file_kept_for_a_second_call_is_not_fetched_again_and_a_stale_temp_elsewhe
         CHECK_EQ(int(st[0].code), int(Status::NotFound));
         CHECK(st[1].ok());
         CHECK(fs::exists(rig.out / a));  // kept for the next call
-        CHECK_EQ(mask.size(), rig.recipes[a].pieces.size());
+        CHECK(mask.size() > rig.recipes[a].pieces.size());  // a flag for each piece, then the tag of the recipe
         size_t have = 0;
-        for (char m : mask) have += m != 0;
+        for (size_t i = 0; i < rig.recipes[a].pieces.size(); ++i) have += mask[i] != 0;
         CHECK_EQ(have, rig.recipes[a].pieces.size() - 1);
     }
     CHECK(rig.idx.addPack(rig.counted, lastA).ok());
@@ -1060,6 +1100,99 @@ TEST(a_file_kept_for_a_second_call_is_not_fetched_again_and_a_stale_temp_elsewhe
     CHECK(sameContents(rig.src / a, rig.out / a));
     CHECK(sameContents(rig.src / b, rig.out / b));
     CHECK(sameContents(rig.src / c, rig.out / c));
+}
+
+// What a kept file's mask says is written must be on the disk. A close that fails (the buffered bytes of a small piece
+// are written at the close) fails the file's write: the temporary file is removed, the mask is emptied, and the
+// next call makes the whole file.
+TEST(a_kept_file_whose_close_fails_is_not_kept_and_the_next_call_makes_it_whole) {
+    KeepRig rig("keep3");
+    const std::string a = rig.names[0];
+    const std::string lastA = rig.packOf(a, rig.recipes[a].pieces.size() - 1);
+    const std::string lastX = rig.packOf(rig.names[1], rig.recipes[rig.names[1]].pieces.size() - 1);
+    rig.learnAllBut({lastA, lastX});  // (the hint names lastX, so a piece found in no known pack is looked for, not failed at once)
+    FileStore fs1(rig.counted, rig.idx);
+    FileStore::Probe probe;
+    std::atomic<int> faults{0};
+    probe.closeFault = [&](const std::string &path) {
+        const bool mine = fs::path(path).filename() == a;
+        faults += mine;
+        return mine;
+    };
+    fs1.setProbe(probe);
+    std::vector<char> mask;
+    {
+        std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}};
+        auto st = fs1.restoreStream(jobs, {{lastX, 0}}, FileStore::RestoreOptions(), nullptr);
+        CHECK(!st[0].ok());
+        CHECK(faults.load() >= 1);
+        CHECK(!fs::exists(rig.out / a));
+        CHECK(mask.empty());
+    }
+    fs1.setProbe({});
+    CHECK(rig.idx.addPack(rig.counted, lastA).ok());
+    std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}};
+    auto st = fs1.restoreStream(jobs, {}, FileStore::RestoreOptions(), nullptr);
+    CHECK(st[0].ok());
+    CHECK(sameContents(rig.src / a, rig.out / a));
+}
+
+namespace {
+// Pass one of a file `a` whose last piece is in a pack the index does not know: a kept temporary file and its mask.
+struct KeptA {
+    KeepRig rig;
+    std::string a, lastA;
+    std::vector<char> mask;
+    std::unique_ptr<FileStore> fs1;
+    explicit KeptA(const char *tag) : rig(tag) {
+        a = rig.names[0];
+        lastA = rig.packOf(a, rig.recipes[a].pieces.size() - 1);
+        const std::string lastX = rig.packOf(rig.names[1], rig.recipes[rig.names[1]].pieces.size() - 1);
+        rig.learnAllBut({lastA, lastX});
+        fs1.reset(new FileStore(rig.counted, rig.idx));
+        std::vector<FileStore::RestoreJob> jobs = {{&rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}};
+        auto st = fs1->restoreStream(jobs, {{lastX, 0}}, FileStore::RestoreOptions(), nullptr);
+        CHECK_EQ(int(st[0].code), int(Status::NotFound));
+        CHECK(fs::exists(rig.out / a));
+        CHECK(!mask.empty());
+        CHECK(rig.idx.addPack(rig.counted, lastA).ok());
+    }
+    // The second call, for recipe `r` (default: a's own) into a's temporary name.
+    Status second(const Recipe *r = nullptr) {
+        std::vector<FileStore::RestoreJob> jobs = {{r ? r : &rig.recipes[a], rig.out / a, nullptr, fs::path(), &mask}};
+        return fs1->restoreStream(jobs, {}, FileStore::RestoreOptions(), nullptr)[0];
+    }
+};
+}  // namespace
+
+// A temporary file that was cut short while it was kept holds nothing of what the mask says: the mask and the file
+// are given up and the file is made from nothing.
+TEST(a_kept_file_that_was_cut_short_is_made_again_from_nothing) {
+    KeptA k("keep4");
+    fs::resize_file(k.rig.out / k.a, 10);
+    CHECK(k.second().ok());
+    CHECK(sameContents(k.rig.src / k.a, k.rig.out / k.a));
+}
+
+// A kept file replaced by a longer one (its bytes where the mask says, then more): it ends exactly as long as the file.
+TEST(a_kept_file_that_grew_comes_out_exactly_as_long_as_the_file) {
+    KeptA k("keep5");
+    fs::resize_file(k.rig.out / k.a, k.rig.sizeOf(k.a) + 5000);
+    const Status st = k.second();
+    CHECK(st.ok());
+    CHECK_EQ(fs::file_size(k.rig.out / k.a), k.rig.sizeOf(k.a));
+    CHECK(sameContents(k.rig.src / k.a, k.rig.out / k.a));
+}
+
+// A mask kept for one file does not apply to another file of the same number of pieces.
+TEST(a_kept_mask_of_another_file_with_as_many_pieces_is_not_believed) {
+    KeptA k("keep6");
+    std::string other;
+    for (const std::string &n : k.rig.names)
+        if (n != k.a && k.rig.recipes[n].pieces.size() == k.rig.recipes[k.a].pieces.size()) { other = n; break; }
+    CHECK(!other.empty());
+    CHECK(k.second(&k.rig.recipes[other]).ok());
+    CHECK(sameContents(k.rig.src / other, k.rig.out / k.a));
 }
 
 // The same, but the pack that holds the missing piece is damaged: the second call fails the file, its temporary
@@ -1149,6 +1282,37 @@ TEST(a_pause_between_passes_leaves_no_temporary_file_and_the_next_call_completes
     for (size_t i = 0; i < jobs.size(); ++i) fs::remove(jobs[i].tmp);
     for (const Status &s : fsr.restoreStream(rig.jobs(), {}, o, nullptr)) CHECK(s.ok());
     CHECK(rig.same());
+}
+
+// A callback that throws: the files that were not handed over leave no temporary file behind (the one handed over
+// is the caller's), and the exception goes on.
+TEST(a_throwing_hand_over_leaves_no_temporary_file_of_a_file_that_failed_or_was_not_finished) {
+    ParRig rig("throw", 30, 1500000, 400 * 1024);
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, &pool);
+    const std::string bad = rig.names[0];
+    CHECK(rig.recipes[bad].pieces.size() >= 2);
+    const auto at = rig.index.locations(rig.recipes[bad].pieces[1].fp);
+    CHECK(!at.empty());
+    rig.mem.objects[at[0].packKey][at[0].offset + 10] ^= 0x01;
+    FileStore::RestoreOptions o;
+    o.groupSize = 1;
+    size_t calls = 0;
+    std::set<std::string> handed;
+    bool thrown = false;
+    try {
+        fsr.restoreStream(rig.jobs(), {}, o, [&](const std::vector<size_t> &part) -> bool {
+            for (size_t j : part) handed.insert(rig.names[j]);
+            if (++calls == rig.names.size() - 1) throw std::runtime_error("the caller gave up");
+            return true;
+        });
+    } catch (const std::runtime_error &) {
+        thrown = true;
+    }
+    CHECK(thrown);
+    CHECK_EQ(calls, rig.names.size() - 1);
+    for (const std::string &n : rig.names) CHECK_EQ(fs::exists(rig.out / n), handed.count(n) != 0);
+    CHECK(!fs::exists(rig.out / bad));
 }
 
 // ---- pieces taken from the local old version of the same path

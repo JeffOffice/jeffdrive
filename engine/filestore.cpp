@@ -239,6 +239,41 @@ struct Guard {
     std::function<void()> f;
     ~Guard() { f(); }
 };
+// What a kept file's mask is tied to: the mask holds one flag per piece and then this tag of the recipe it was made
+// for (the pieces' fingerprints and lengths, and the size), so a mask is never taken for another file's.
+constexpr size_t kMaskTagBytes = 8;
+uint64_t recipeTag(const Recipe &r) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](uint8_t b) { h = (h ^ b) * 1099511628211ull; };
+    for (const RecipePiece &p : r.pieces) {
+        for (uint8_t b : p.fp) mix(b);
+        for (int k = 0; k < 4; ++k) mix(uint8_t(p.length >> (8 * k)));
+    }
+    for (int k = 0; k < 8; ++k) mix(uint8_t(r.size >> (8 * k)));
+    return h;
+}
+std::vector<char> maskWithTag(std::vector<char> done, const Recipe &r) {
+    const uint64_t t = recipeTag(r);
+    for (int k = 0; k < 8; ++k) done.push_back(char(uint8_t(t >> (8 * k))));
+    return done;
+}
+// The flags of a kept mask, when it is the mask of this recipe and the file holds every piece it says it does
+// (it reaches the end of the last of them); an empty answer otherwise.
+std::vector<char> maskFlags(const std::vector<char> &mask, const Recipe &r, const fs::path &tmp) {
+    const size_t n = r.pieces.size();
+    if (mask.size() != n + kMaskTagBytes || fileFacts(tmp).kind != FileFacts::File) return {};
+    const std::vector<char> want = maskWithTag(std::vector<char>(n, 0), r);
+    if (!std::equal(mask.begin() + std::ptrdiff_t(n), mask.end(), want.begin() + std::ptrdiff_t(n))) return {};
+    uint64_t at = 0, end = 0;
+    for (size_t i = 0; i < n; ++i) {
+        at += r.pieces[i].length;
+        if (mask[i]) end = at;
+    }
+    std::error_code ec;
+    const uint64_t have = fs::file_size(tmp, ec);
+    if (ec || have < end) return {};
+    return std::vector<char>(mask.begin(), mask.begin() + std::ptrdiff_t(n));
+}
 // A big file is made durable as it grows, so the caller's one sync for the group is short and the disk works
 // while the packs come. Small files are left to that one call (a sync of each would cost more than the file).
 constexpr uint64_t kSyncEvery = 64ull << 20;
@@ -301,6 +336,20 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     retry.assign(jobs.size(), false);
     std::vector<Status> status(jobs.size());
     std::deque<JobFile> files(jobs.size());
+    std::vector<char> handed(jobs.size(), 0);
+    // However this call ends, an exception included, no temporary file of a job that was not handed over is left,
+    // except the one a caller keeps for NotFound (its mask is not touched before the end).
+    const int unwinding = std::uncaught_exceptions();
+    Guard removeTemps{[&] {
+        if (std::uncaught_exceptions() <= unwinding) return;
+        for (size_t j = 0; j < jobs.size(); ++j) {
+            if (handed[j] || (jobs[j].kept && status[j].code == Status::NotFound && !jobs[j].kept->empty())) continue;
+            if (files[j].f.is_open()) files[j].f.close();
+            std::error_code e;
+            fs::remove(jobs[j].tmp, e);
+            if (jobs[j].kept) jobs[j].kept->clear();
+        }
+    }};
     std::atomic<uint64_t> writeNs{0}, syncNs{0};
     std::atomic<size_t> fetchNow{0}, heldNow{0}, busyNow{0}, openNow{0};
     std::atomic<uint64_t> peakFetching{0}, peakHeld{0}, peakBusy{0}, peakOpen{0};
@@ -331,6 +380,15 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // pack -> (offset, length) -> who wants that piece
     std::map<std::string, std::map<std::pair<uint64_t, uint32_t>, Want>> wanted;
     std::error_code ec;
+    // Closes a temporary file that may be kept: what is buffered is written first, and a stream that has failed (a
+    // piece the mask says is written may not be) makes it a write failure, which keeps nothing.
+    auto closeTemp = [this](JobFile &jf, const fs::path &tmp) {
+        jf.f.flush();
+        if (probe_.closeFault && probe_.closeFault(tmp.string())) jf.f.setstate(std::ios::badbit);
+        jf.f.close();
+        if (!jf.f) jf.writeFailed = true;
+        if (probe_.tempClosed) probe_.tempClosed();
+    };
     // A job that fails: its file is closed (removed at the end of the pass, unless it is kept), and pieces still to come for it are dropped.
     auto fail = [&](size_t j, Status st) {
         if (status[j].ok()) status[j] = std::move(st);
@@ -338,7 +396,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         std::lock_guard<std::mutex> lock(jf.m);
         jf.dead = true;
         if (jf.f.is_open()) {
-            jf.f.close();
+            closeTemp(jf, jobs[j].tmp);
             if (jf.counted) --openNow;
             jf.counted = false;
         }
@@ -351,8 +409,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     std::vector<std::vector<char>> reused(jobs.size());
     for (size_t j = 0; j < jobs.size(); ++j) {  // a file kept from an earlier pass of this pull: what it holds stays
         if (!jobs[j].kept || jobs[j].kept->empty()) continue;
-        if (jobs[j].kept->size() == jobs[j].recipe->pieces.size() && fileFacts(jobs[j].tmp).kind == FileFacts::File) reused[j] = *jobs[j].kept;
-        else {
+        reused[j] = maskFlags(*jobs[j].kept, *jobs[j].recipe, jobs[j].tmp);
+        if (reused[j].empty()) {  // not this file's mask, or the file no longer holds what it says: from nothing
             jobs[j].kept->clear();
             std::error_code e;
             fs::remove(jobs[j].tmp, e);
@@ -436,6 +494,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                         broken = !out;
                     }
                     out.close();
+                    if (!out) broken = true;
                     --openFiles;
                 } else {
                     broken = true;
@@ -696,7 +755,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         bool hasProc = false;
     };
     // Writes one verified piece to everyone who wants it.
-    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, lastingCap, transientOk, &transientM](const Want &w, const uint8_t *bytes, size_t n) {
+    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, lastingCap, transientOk, &transientM, &closeTemp](const Want &w, const uint8_t *bytes, size_t n) {
         using Tick = std::chrono::steady_clock;
         for (const Dest &d : w.dests) {
             JobFile &jf = files[d.job];
@@ -709,9 +768,15 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 if (!jf.f.is_open()) {
                     // The first piece makes the file. One that is not also its last leaves the file open and
                     // unfinished: only so many of those at once; a file over that is written one piece at a time,
-                    // opened and closed for each (or, with no room for that, held back for a later pass).
+                    // opened and closed for each, as is a file opened for its last piece, all through the one
+                    // slot left over (with no room for that, a file that cannot take a place is held back for a
+                    // later pass). So the files open never pass `maxOpen`.
                     const bool lasting = jf.left > 1;
-                    if (lasting && openNow.fetch_add(1) >= lastingCap) {
+                    bool slot = false;
+                    if (transientOk && !lasting) {
+                        transient = true;
+                        shortOpen.lock();
+                    } else if (openNow.fetch_add(1) >= lastingCap) {
                         --openNow;
                         if (!transientOk) {
                             jf.dead = jf.held = true;
@@ -719,16 +784,19 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                         }
                         transient = true;
                         shortOpen.lock();
+                    } else {
+                        slot = true;
                     }
                     jf.f.open(jobs[d.job].tmp, std::ios::in | std::ios::out | std::ios::binary | (jf.preset ? std::ios::openmode() : std::ios::trunc));
                     if (!jf.f) {
-                        if (lasting && !transient) --openNow;
+                        if (slot) --openNow;
                         jf.dead = true;
                         jf.writeFailed = true;
                         continue;
                     }
-                    jf.counted = lasting && !transient;
-                    if (jf.counted) rise(peakOpen, openNow.load());
+                    if (probe_.tempOpened) probe_.tempOpened();
+                    jf.counted = slot;
+                    if (slot) rise(peakOpen, openNow.load());
                     if (transient) rise(peakOpen, openNow.load() + 1);
                     jf.preset = true;  // from now on it holds pieces: never emptied again
                 }
@@ -744,9 +812,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 }
                 if (!jf.f) jf.writeFailed = true;
                 if (finished || transient) {
-                    if (transient && !finished) jf.f.flush();
                     if (!jf.f) jf.writeFailed = true;
-                    jf.f.close();
+                    closeTemp(jf, jobs[d.job].tmp);
                     if (jf.counted) --openNow;
                     jf.counted = false;
                 }
@@ -902,6 +969,20 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     std::deque<Flying> flying;
     size_t pending = 0;
     std::atomic<bool> stopped{false}, closing{false};
+    // An exception (the caller's hand-over, say) leaves no fetch running for the locals that are about to go.
+    Guard drain{[&] {
+        if (std::uncaught_exceptions() <= unwinding) return;
+        closing = true;
+        std::deque<Flying> rest;
+        {
+            std::lock_guard<std::mutex> lock(planM);
+            rest.swap(flying);
+        }
+        for (auto &fl : rest) {
+            pool->discard(fl.ticket);
+            if (fl.box->hasProc) processPool->discard(fl.box->proc);
+        }
+    }};
     const size_t flyingMax = connections * 2;   // handed to the pool and not ended: the running ones and as many waiting
     const size_t untakenMax = connections * 16;  // not taken in yet, ended or not (each is a few bytes: its reply is let go)
     std::function<void()> topUp = [&] {
@@ -929,7 +1010,6 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
     };
     std::vector<size_t> ready;
-    std::vector<char> handed(jobs.size(), 0);
     auto collect = [&] {
         std::vector<size_t> done;
         {
@@ -940,6 +1020,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             if (!status[j].ok()) continue;
             if (files[j].writeFailed) { fail(j, localIo("write failed: " + jobs[j].tmp.string())); continue; }
             if (files[j].syncFailed) { fail(j, io("cannot sync " + jobs[j].tmp.string())); continue; }
+            // What is handed on is exactly as long as the recipe says: a longer file (a kept file that was changed
+            // meanwhile) is cut, a shorter one is a failure.
+            std::error_code se;
+            const uint64_t have = fs::file_size(jobs[j].tmp, se);
+            const uint64_t want = jobs[j].recipe->size;
+            if (!se && have > want) fs::resize_file(jobs[j].tmp, want, se);
+            if (se || have < want) { fail(j, localIo("write failed: " + jobs[j].tmp.string())); files[j].writeFailed = true; continue; }
             ready.push_back(j);
         }
     };
@@ -1075,9 +1162,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     for (size_t j = 0; j < jobs.size(); ++j) {
         JobFile &jf = files[j];
         if (jf.f.is_open()) {
-            jf.f.flush();
             if (!jf.f) jf.writeFailed = true;
-            jf.f.close();
+            closeTemp(jf, jobs[j].tmp);
         }
         if (jf.held && jf.left != 0 && status[j].ok()) {
             retry[j] = true;
@@ -1092,7 +1178,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             const bool keep = jobs[j].kept && (retry[j] || status[j].code == Status::NotFound) && !jf.writeFailed && !jf.syncFailed &&
                               !jf.done.empty() && std::count(jf.done.begin(), jf.done.end(), char(1)) > 0 && fileFacts(jobs[j].tmp).kind == FileFacts::File;
             if (keep) {
-                *jobs[j].kept = jf.done;
+                *jobs[j].kept = maskWithTag(jf.done, *jobs[j].recipe);
             } else {
                 fs::remove(jobs[j].tmp, ec);
                 if (jobs[j].kept) jobs[j].kept->clear();

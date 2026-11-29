@@ -63,6 +63,11 @@ public:
         std::function<void()> opened, written;
         // Called by a lane of the local-piece pass when it holds both its files open (the local file and the temporary one).
         std::function<void()> reuseOpen;
+        // Called with a temporary file's path each time one is about to be closed: true makes that close fail, as a
+        // disk that is full does when the last buffered bytes are written.
+        std::function<bool(const std::string &)> closeFault;
+        // Called each time a temporary file is opened for writing pieces, and each time it is closed again.
+        std::function<void()> tempOpened, tempClosed;
     };
     void setProbe(Probe probe) { probe_ = std::move(probe); }
     // Over all calls of restoreMany(): seconds the calling thread waited for the oldest fetch, seconds the workers

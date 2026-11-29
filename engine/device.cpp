@@ -2340,7 +2340,15 @@ Status Device::pullInner(PullSummary &sum) {
             for (const RecipePiece &p : kv.second.recipe().pieces) wantedPieces.insert(p.fp);
     }
     std::map<const Batch *, std::pair<uint64_t, uint64_t>> batchBytes;  // (stored, wanted)
-    bool batchBytesKnown = false;
+    bool batchBytesKnown = false, batchBytesCapped = false;
+    // Over kBatchEstimateMaxPieces distinct pieces in the history there is no set of them: the batches are judged
+    // by the sizes of the versions this pull restores against the sizes of all their versions, as before.
+    const uint64_t estimateMax = options_.batchEstimateMaxPieces ? options_.batchEstimateMaxPieces : kBatchEstimateMaxPieces;
+    std::map<const Batch *, uint64_t> wantedVersionBytes;
+    for (const auto &kv : drive.files) {
+        auto have = snap_.files.find(kv.first);
+        if (have == snap_.files.end() || have->second.version != kv.second.version) wantedVersionBytes[kv.second.batch.get()] += kv.second.recipe().size;
+    }
     std::map<const Batch *, bool> wholeBatch;
     auto wholeLikely = [&](const Batch *b) {
         if (!batchBytesKnown) {
@@ -2349,18 +2357,35 @@ Status Device::pullInner(PullSummary &sum) {
             std::vector<const Batch *> inOrder;  // oldest first, as the drive's clock has it
             for (const auto &bp : drive_->batches()) inOrder.push_back(bp.get());
             std::stable_sort(inOrder.begin(), inOrder.end(), [](const Batch *x, const Batch *y) { return x->lamport < y->lamport; });
-            for (const Batch *bp : inOrder)
+            for (const Batch *bp : inOrder) {
                 for (const Change &c : bp->changes) {
                     if (c.kind != Change::Put) continue;
                     for (const RecipePiece &p : c.recipe.pieces) {
                         if (!seen.insert(p.fp).second) continue;
+                        if (seen.size() > estimateMax) {
+                            batchBytesCapped = true;
+                            break;
+                        }
                         batchBytes[bp].first += p.length;
                         if (wantedPieces.count(p.fp)) batchBytes[bp].second += p.length;
                     }
+                    if (batchBytesCapped) break;
                 }
+                if (batchBytesCapped) break;
+            }
+            if (batchBytesCapped) {
+                batchBytes.clear();
+                if (hooks.batchEstimateCapped) hooks.batchEstimateCapped();
+            }
         }
         auto it = wholeBatch.find(b);
         if (it != wholeBatch.end()) return it->second;
+        if (batchBytesCapped) {
+            uint64_t total = 0;
+            for (const Change &c : b->changes)
+                if (c.kind == Change::Put) total += c.recipe.size;
+            return wholeBatch[b] = !b->packs.empty() && total != 0 && wantedVersionBytes[b] * kWholePackShare >= total;
+        }
         const auto bb = batchBytes[b];
         return wholeBatch[b] = !b->packs.empty() && bb.first != 0 && bb.second * kWholePackShare >= bb.first;
     };
@@ -2586,4 +2611,3 @@ Status Device::pullInner(PullSummary &sum) {
 }
 
 }  // namespace jd
-

@@ -149,6 +149,9 @@ struct SyncSummary {
     PullSummary pulled;
 };
 
+// The most distinct pieces a pull counts over the whole history of a drive to judge which batches it wants most of.
+constexpr uint64_t kBatchEstimateMaxPieces = 2000000;
+
 class Device {
 public:
     struct Options {
@@ -183,6 +186,9 @@ public:
         uint64_t checkpointMaxBytes = 0;
         // A smaller change-count limit than the real one (4,000,000), for tests, as above; 0 is the limit.
         uint64_t checkpointMaxChanges = 0;
+        // How many distinct pieces a pull counts, over the whole history of the drive, to see which batches it wants most
+        // of (kBatchEstimateMaxPieces when 0); a drive with more is judged by the sizes of the versions instead.
+        uint64_t batchEstimateMaxPieces = 0;
         // The workers themselves, when the caller supplies them (tests and the simulation give a
         // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
         std::shared_ptr<TransferPool> pool;
@@ -220,6 +226,8 @@ public:
         std::function<bool(const std::string &rel, size_t listed)> breakListing;
         // Replaces the time of day that entries of the snapshot are stamped with (ms since 1970).
         std::function<int64_t()> clock;
+        // pull(): the count of pieces in the history is over the limit, and the batches are judged by version sizes.
+        std::function<void()> batchEstimateCapped;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
