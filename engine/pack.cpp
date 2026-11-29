@@ -331,7 +331,7 @@ Status PackWriter::seal() {
 Status PackWriter::sealAsync() {
     const auto t0 = std::chrono::steady_clock::now();
     const double readyS = steadySeconds();
-    while (flying_.size() >= ahead_ * pool_->workers()) takeOne();
+    while (flying_.size() >= ahead_ * pool_->workers()) takeAny();
     slotWait_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!error_.ok()) return error_;
     auto job = std::make_shared<Job>();
@@ -360,6 +360,8 @@ Status PackWriter::sealAsync() {
                     Bytes().swap(job->data);
                     job->skipped = true;  // the failure itself is reported by the pack that failed
                     job->status = Status::error(Status::IoError, "not sent: an earlier pack failed");
+                    job->done = true;
+                    gate->cv.notify_all();
                     return;
                 }
                 ++gate->running;
@@ -378,15 +380,36 @@ Status PackWriter::sealAsync() {
         std::lock_guard<std::mutex> lock(gate->m);
         if (!job->status.ok()) gate->failed = true;
         if (took) --gate->running;
+        job->done = true;
         gate->cv.notify_all();
     });
     flying_.push_back({t, std::move(job)});
     return Status::good();
 }
 
-void PackWriter::takeOne() {
-    InFlight f = std::move(flying_.front());
-    flying_.pop_front();
+// A slot is free as soon as any put has finished: the caller does not wait for the oldest while a later pack is
+// already in. (A pool that runs jobs only on the waiting thread has nothing finished until somebody waits, so the
+// oldest is waited for, which runs the jobs in order.)
+void PackWriter::takeAny() {
+    auto firstDone = [&] {
+        for (auto it = flying_.begin(); it != flying_.end(); ++it)
+            if (it->job->done) return it;
+        return flying_.end();
+    };
+    auto it = flying_.end();
+    {
+        std::unique_lock<std::mutex> lock(gate_->m);
+        it = firstDone();
+        if (it == flying_.end() && !pool_->runsOnWait()) gate_->cv.wait(lock, [&] { return (it = firstDone()) != flying_.end(); });
+    }
+    takeAt(it == flying_.end() ? flying_.begin() : it);
+}
+
+void PackWriter::takeOne() { takeAt(flying_.begin()); }
+
+void PackWriter::takeAt(std::deque<InFlight>::iterator it) {
+    InFlight f = std::move(*it);
+    flying_.erase(it);
     pool_->wait(f.ticket);
     Job &j = *f.job;
     for (const PackEntry &e : j.entries) flyingPieces_.erase(e.fp);

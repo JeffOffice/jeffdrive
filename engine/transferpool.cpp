@@ -89,6 +89,7 @@ class DeferredPool : public TransferPool {
 public:
     explicit DeferredPool(size_t n) : n_(n) {}
     size_t workers() const override { return n_; }
+    bool runsOnWait() const override { return true; }
     Ticket submit(std::function<void()> job) override {
         const Ticket id = next_++;
         queue_.push_back({id, std::move(job)});
@@ -120,6 +121,7 @@ class WindowView : public TransferPool {
 public:
     WindowView(std::shared_ptr<TransferPool> pool, size_t window) : pool_(std::move(pool)), window_(window) {}
     size_t workers() const override { return window_; }
+    bool runsOnWait() const override { return pool_->runsOnWait(); }
     Ticket submit(std::function<void()> job) override { return pool_->submit(std::move(job)); }
     void wait(Ticket t) override { pool_->wait(t); }
     void discard(Ticket t) override { pool_->discard(t); }

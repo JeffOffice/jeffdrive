@@ -20,6 +20,8 @@ public:
     virtual ~TransferPool() = default;
     // How many jobs may be running at once; callers keep that many in flight and no more.
     virtual size_t workers() const = 0;
+    // True when jobs run only on the thread that waits (the deferred pool): a caller must wait() to make progress.
+    virtual bool runsOnWait() const { return false; }
     virtual Ticket submit(std::function<void()> job) = 0;
     // Returns when the job has finished. Once per ticket.
     virtual void wait(Ticket t) = 0;

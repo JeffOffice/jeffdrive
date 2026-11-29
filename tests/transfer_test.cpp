@@ -118,7 +118,7 @@ public:
     explicit HoldStore(ObjectStore &inner) : inner_(inner) {}
     int entered = 0, inside = 0, maxInside = 0, returned = 0;
     bool all = false;
-    std::set<int> released, failIds;
+    std::set<int> released, failIds, holdIds;  // holdIds: let go only by release(id), not by releaseAll()
     bool waitEntered(int n) {
         std::unique_lock<std::mutex> lock(m_);
         return cv_.wait_for(lock, std::chrono::seconds(30), [&] { return entered >= n; });
@@ -136,7 +136,7 @@ public:
         const int id = ++entered;
         maxInside = std::max(maxInside, ++inside);
         cv_.notify_all();
-        cv_.wait_for(lock, std::chrono::seconds(30), [&] { return all || released.count(id) > 0; });
+        cv_.wait_for(lock, std::chrono::seconds(30), [&] { return (all && holdIds.count(id) == 0) || released.count(id) > 0; });
         --inside;
         const bool fail = failIds.count(id) > 0;
         lock.unlock();
@@ -476,6 +476,119 @@ TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behi
     Device c(mem, root / "c", root / "sc", smallPacks(4));
     CHECK(c.pull().ok());
     CHECK(sameTree(root / "a", root / "c"));
+}
+
+// A slow put delays only itself: pack 1's put is held for good while 39 more are cut and put on the other
+// connections, far past the old window (the oldest put had to be taken in before the 2 x workers + 1st pack could
+// be handed over). The memory bound holds the whole time, and when the slow put is let go the writer finishes.
+TEST(a_held_put_does_not_stop_the_cutter_or_the_other_connections) {
+    for (int w : {2, 4}) {
+        MemStore mem;
+        HoldStore store(mem);
+        store.holdIds.insert(1);
+        store.releaseAll();
+        PieceIndex idx;
+        auto pool = makeThreadPool(w);
+        PackWriter writer(store, idx, 64 * 1024, nullptr, pool.get());
+        std::atomic<int> added{0};
+        Status flushed;
+        std::thread t([&] {
+            for (int i = 0; i < 40; ++i) {
+                const Bytes b = randomBytes(700 + uint64_t(i), 70000);
+                if (!writer.add(b.data(), b.size()).ok()) break;
+                ++added;
+            }
+            flushed = writer.flush();
+        });
+        CHECK(store.waitReturned(39));  // all but the held one, which is 2 x workers or more past the old window
+        CHECK(store.maxInside <= w);
+        CHECK(writer.peakPacksHeld() <= size_t(2 * w + 1));
+        store.release(1);
+        t.join();
+        CHECK(flushed.ok());
+        CHECK_EQ(added.load(), 40);
+        CHECK_EQ(writer.packsPut(), size_t(40));
+        CHECK(writer.peakPacksHeld() <= size_t(2 * w + 1));
+    }
+}
+
+// Every connection held: the cutter stops at the bound (2 x workers on their way, one in hand) and no further.
+TEST(with_every_put_held_the_packs_held_stay_inside_twice_the_workers_plus_one) {
+    for (int w : {1, 3, 4}) {
+        MemStore mem;
+        HoldStore store(mem);
+        for (int i = 1; i <= w; ++i) store.holdIds.insert(i);
+        store.releaseAll();
+        PieceIndex idx;
+        auto pool = makeThreadPool(w);
+        PackWriter writer(store, idx, 64 * 1024, nullptr, pool.get());
+        Status flushed;
+        std::thread t([&] {
+            for (int i = 0; i < 40; ++i) {
+                const Bytes b = randomBytes(800 + uint64_t(i), 70000);
+                if (!writer.add(b.data(), b.size()).ok()) break;
+            }
+            flushed = writer.flush();
+        });
+        CHECK(store.waitEntered(w));  // all the connections are inside held puts
+        for (int i = 1; i <= w; ++i) store.release(i);
+        t.join();
+        CHECK(flushed.ok());
+        CHECK_EQ(writer.packsPut(), size_t(40));
+        CHECK(writer.peakPacksHeld() <= size_t(2 * w + 1));
+    }
+}
+
+// The held put fails after later packs have finished: the publish fails, no batch is written, and the next publish
+// sends what is missing and the drive pulls whole.
+TEST(a_held_put_that_fails_after_later_packs_finished_fails_the_publish_with_no_batch) {
+    const fs::path root = freshDir("par_failheld");
+    MemStore mem;
+    HoldStore store(mem);
+    store.holdIds.insert(1);
+    store.failIds.insert(1);
+    store.releaseAll();
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    Result<PublishSummary> r;
+    std::thread t([&] { r = a.publish(); });
+    CHECK(store.waitReturned(12));  // twelve later packs done while pack 1 is still held
+    CHECK_EQ(journalObjects(mem), size_t(0));
+    store.release(1);
+    t.join();
+    CHECK(!r.ok());
+    CHECK_EQ(journalObjects(mem), size_t(0));
+    store.failIds.clear();
+    Device b(store, root / "a", root / "sa", smallPacks(4));
+    CHECK(b.publish().ok());
+    fs::create_directories(root / "c");
+    Device c(mem, root / "c", root / "sc", smallPacks(4));
+    CHECK(c.pull().ok());
+    CHECK(sameTree(root / "a", root / "c"));
+}
+
+// Puts finish out of order (the first is last): no batch is written until it is in, and the batch then names
+// only stored packs (a second device pulls everything).
+TEST(the_batch_names_only_stored_packs_when_puts_finish_out_of_order) {
+    const fs::path root = freshDir("par_ooo");
+    MemStore mem;
+    HoldStore store(mem);
+    store.holdIds.insert(1);
+    store.releaseAll();
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    Result<PublishSummary> r;
+    std::thread t([&] { r = a.publish(); });
+    CHECK(store.waitReturned(12));
+    CHECK_EQ(journalObjects(mem), size_t(0));
+    store.release(1);
+    t.join();
+    CHECK(r.ok());
+    CHECK(journalObjects(mem) >= size_t(1));
+    fs::create_directories(root / "b");
+    Device b(mem, root / "b", root / "sb", smallPacks(4));
+    CHECK(b.pull().ok());
+    CHECK(sameTree(root / "a", root / "b"));
 }
 
 // A failure that is only noticed at the end (few packs, none waiting on a full queue) must stop the publish before

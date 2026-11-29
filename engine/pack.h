@@ -149,6 +149,7 @@ private:
         std::string key;
         Status status;
         bool skipped = false;  // not put, because a pack before it failed
+        bool done = false;     // the job has finished (read and written under the gate's mutex)
     };
     struct InFlight {
         TransferPool::Ticket ticket;
@@ -157,6 +158,8 @@ private:
     Status seal();
     Status sealAsync();
     void takeOne();  // waits for the oldest pack on its way and takes it in
+    void takeAny();  // takes in the first pack that has finished, whichever it is (waits for one if none has)
+    void takeAt(std::deque<InFlight>::iterator it);
     void noteHeld();
     ObjectStore &store_;
     PieceIndex &index_;
