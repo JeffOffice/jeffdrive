@@ -46,7 +46,8 @@ struct S3Options {
     size_t keysPerPage = 1000;
     // False for a service that ignores "If-None-Match: *" (probeConditionalPut
     // found out): putIfAbsent then looks first and writes after, which two
-    // writers can still race through.
+    // writers can still race through. A service that refuses the header (B2
+    // answers 501) is found out by the store itself, on the first write.
     bool trustConditionalPut = true;
     int connectTimeoutSec = 15;
     int stallTimeoutSec = 30;
@@ -74,6 +75,9 @@ struct UnfinishedUpload {
 };
 
 // What went wrong with a bucket that could not be listed, told apart for the "Test This Bucket" sentences.
+// How a service answers "If-None-Match: *" on a write.
+enum class ConditionalPut { Honored, Ignored, Refused };
+
 enum class Problem {
     None, CannotReach, TooSlow, Certificate, NotS3, BadAccessKey, BadSecret, NoBucket, NoListPermission,
     WrongRegion, ClockOff, SecureFailed, UseHttps, Other
@@ -111,11 +115,16 @@ public:
     Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override;
     Status remove(const std::string &key) override;
 
-    // Asks the service whether it really honors "If-None-Match: *": writes a
-    // probe object twice and sees whether the second write is refused. True:
-    // honored. False: the second write replaced the first (a service that
-    // ignores the header). The probe is removed. An error means the answer is unknown.
-    Result<bool> probeConditionalPut();
+    // True once a service has refused a request carrying "If-None-Match: *"
+    // (HTTP 501, or 400 naming that header). It is remembered for the store's
+    // lifetime: putIfAbsent then looks first and writes without the header.
+    bool conditionalRefused() const;
+
+    // Asks the service how it answers "If-None-Match: *": Honored (a second
+    // write is refused), Ignored (the second write replaced the first), or
+    // Refused (the request itself was refused; the store now remembers that).
+    // The probe is removed. An error means the answer is unknown.
+    Result<ConditionalPut> probeConditionalPut();
 
     // ---- uploads in parts. Each reply is checked as hostile input: part numbers in range, ETags capped.
     Result<std::string> startUpload(const std::string &key);

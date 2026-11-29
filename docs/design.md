@@ -64,6 +64,8 @@ The design rests on one rule: **no two computers ever write to the same object i
 
 A computer learns what the others did by reading their journals. Putting the journals together in order gives the current state of the drive, and also its state on any past day, which is how Version History and "restore to a day" work without any extra copies.
 
+**Conditional writes.** A journal entry is stored with "only if absent" (`If-None-Match: *`) as a second line of defense. Storage services answer that header three ways: honored (Amazon S3, R2, Wasabi, MinIO answer 412 to a second write), ignored (Garage writes anyway), or refused (Backblaze B2 answers HTTP 501). The engine accepts all three: a refusal is learned once and never retried as an outage, and an ignoring or refusing service gets a look before the write. That is safe because only a computer itself writes under its own name; the Test This Bucket report says which of the three it saw.
+
 **Finding out that something changed.** A bucket cannot tell a computer that something is new, so each computer asks, by default every 30 seconds while it is in use and less often when it is idle. The question is one small request per other computer ("anything after entry number 4,812?"). Storage services charge for each request, so this is designed to a budget (see the bar below). A computer it has never heard of is found by a list of the journal folders, made at most every 10 minutes while in use and once an hour when idle.
 
 **Cutting files into pieces.** Cut points are chosen from the file's own contents, not at fixed distances, so inserting a paragraph near the start of a document shifts one piece and leaves the rest matching what is already stored. Pieces average about 1 MB.

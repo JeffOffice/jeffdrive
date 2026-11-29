@@ -110,6 +110,12 @@ public:
     std::string bucket = "bkt";
     bool pathStyle = true;
     bool honorsIfNoneMatch = true;
+    // A service that refuses a request carrying If-None-Match (Backblaze B2: 501 NotImplemented).
+    bool refusesIfNoneMatch = false;
+    int refuseStatus = 501;
+    std::string refuseCode = "NotImplemented";
+    std::string refuseMessage = "A header you provided implies functionality that is not implemented";
+    int conditionalRequests = 0;  // requests that carried If-None-Match
     size_t serverPageSize = 1000;
     std::map<std::string, jd::Bytes> objects;  // full keys
     std::vector<std::string> problems;         // what the fake found wrong with a request
@@ -211,6 +217,9 @@ private:
 
         if (key.empty() && req.method == "GET") return list(q, qv);
         if (req.method == "PUT") {
+            if (!header("if-none-match").empty()) ++conditionalRequests;
+            if (!header("if-none-match").empty() && refusesIfNoneMatch)
+                return reply(refuseStatus, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>" + refuseCode + "</Code><Message>" + refuseMessage + "</Message></Error>");
             if (!header("if-none-match").empty() && honorsIfNoneMatch && objects.count(key))
                 return reply(412, errorXml("PreconditionFailed"));
             objects[key] = req.payload();

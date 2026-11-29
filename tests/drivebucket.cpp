@@ -234,21 +234,37 @@ void consistency(S3Store &s) {
     }
 }
 
-bool conditional(S3Store &s) {
+const char *conditionalName(ConditionalPut v) {
+    return v == ConditionalPut::Honored ? "honored" : v == ConditionalPut::Ignored ? "ignored" : "refused";
+}
+
+ConditionalPut conditional(S3Store &s) {
     std::printf("the put that refuses to replace\n");
-    CHECK(s.putIfAbsent("cond/a", bytesOf("first")).ok());
-    Status second = s.putIfAbsent("cond/a", bytesOf("second"));
-    const bool honored = second.code == Status::Exists;
-    auto got = s.get("cond/a");
-    CHECK(got.ok() && got.value == (honored ? bytesOf("first") : bytesOf("second")));
-    CHECK(s.remove("cond/a").ok());
-    CHECK(s.putIfAbsent("cond/a", bytesOf("again")).ok());  // after a delete the key is free
+    // A service has three valid answers to If-None-Match: *: honored (the second write answers 412),
+    // ignored (the second write replaces the first), or refused (the header itself is rejected, B2: 501).
+    // Each has its own expectation; the store must give the same two results for the first two writes
+    // in every case, because on a refusal it falls back to looking first.
     auto probe = s.probeConditionalPut();
     CHECK(probe.ok());
-    CHECK(probe.value == honored);
-    std::printf("  If-None-Match: * is %s\n", honored ? "HONORED" : "NOT HONORED (the second write replaced the first)");
+    const ConditionalPut kind = probe.value;
+    CHECK_EQ(s.conditionalRefused(), kind == ConditionalPut::Refused);
+    CHECK(s.putIfAbsent("cond/a", bytesOf("first")).ok());
+    Status second = s.putIfAbsent("cond/a", bytesOf("second"));
+    auto got = s.get("cond/a");
+    if (kind == ConditionalPut::Ignored) {
+        CHECK(second.ok());
+        CHECK(got.ok() && got.value == bytesOf("second"));
+    } else {  // honored by the service, or refused and answered by the store's own look first
+        CHECK(second.code == Status::Exists);
+        CHECK(got.ok() && got.value == bytesOf("first"));
+    }
     CHECK(s.remove("cond/a").ok());
-    return honored;
+    CHECK(s.putIfAbsent("cond/a", bytesOf("again")).ok());  // after a delete the key is free
+    std::printf("  If-None-Match: * is %s\n", kind == ConditionalPut::Honored ? "HONORED"
+               : kind == ConditionalPut::Ignored ? "IGNORED (the second write replaced the first)"
+                                                 : "REFUSED (the service rejects the header; the store looks first instead)");
+    CHECK(s.remove("cond/a").ok());
+    return kind;
 }
 
 void errors(const Config &c) {
@@ -515,7 +531,7 @@ void testBucketAndParts(const Config &c, S3Store &s) {
     const CheckResult *clean = rep.find("cleanup");
     CHECK(clean && clean->state == CheckState::Passed);
     std::printf("  this service: parts %s, time-limited links %s, conditional put %s, a missing key answers %s\n",
-                rep.canUploadInParts ? "yes" : "NO", rep.canShareLinks ? "yes" : "NO", rep.honorsConditionalPut ? "honored" : "NOT honored",
+                rep.canUploadInParts ? "yes" : "NO", rep.canShareLinks ? "yes" : "NO", conditionalName(rep.conditionalPut),
                 rep.missingKeyAnswer.empty() ? "?" : rep.missingKeyAnswer.c_str());
 
     std::printf("40 MiB in parts, stopped after three and resumed\n");
@@ -792,7 +808,7 @@ int main(int argc, char **argv) {
     std::printf("endpoint %s, %s addressing, region %s\n", c.endpoint.c_str(), c.pathStyle ? "path-style" : "bucket-name", c.region.c_str());
     basics(*s);
     consistency(*s);
-    const bool honored = conditional(*s);
+    const ConditionalPut conditionalKind = conditional(*s);
     errors(c);
     bigList(*s, 5000);
     bigObject(*s);
@@ -801,7 +817,7 @@ int main(int argc, char **argv) {
     polling(c);
     removeAll(*s);
     check(s->list("", "", 10).value.empty(), "the run's area is empty again");
-    std::printf("conditional put: %s\n", honored ? "honored" : "not honored");
+    std::printf("conditional put: %s\n", conditionalName(conditionalKind));
     std::printf("%d checks, %d failed, %.0f s\n", gChecks, gFailed, secondsSince(t0));
     return gFailed == 0 ? 0 : 1;
 }

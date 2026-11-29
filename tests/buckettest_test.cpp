@@ -14,7 +14,7 @@ namespace {
 const char *kBtKeyId = "AKIABUCKETTESTKEYID";
 const char *kBtSecret = "bucket-test-secret-must-never-show-0123456789";
 
-const char *kAllIds[] = {"connect", "store", "fetch", "part", "list", "delete", "suffix_range", "parts_upload", "link", "read_after_write",
+const char *kAllIds[] = {"connect", "store", "fetch", "part", "list", "delete", "suffix_range", "record_write", "parts_upload", "link", "read_after_write",
                          "list_after_write", "conditional_put", "clock", "missing_key", "cleanup"};
 
 BucketTestOptions optionsFor(FakeS3 &fake, const std::string &keyPrefix = "") {
@@ -98,7 +98,7 @@ TEST(bucketTestEverythingWorks) {
         CHECK(!r.checks[i].sentence.empty());
         CHECK(r.checks[i].ms >= 0);
     }
-    for (const char *id : {"connect", "store", "fetch", "part", "list", "delete", "suffix_range"}) CHECK(get(r, id).required);
+    for (const char *id : {"connect", "store", "fetch", "part", "list", "delete", "suffix_range", "record_write"}) CHECK(get(r, id).required);
     for (const char *id : {"parts_upload", "link", "read_after_write", "list_after_write", "conditional_put", "clock", "missing_key", "cleanup"})
         CHECK(!get(r, id).required);
     CHECK(r.canShareLinks && r.canUploadInParts && r.honorsConditionalPut);
@@ -177,6 +177,42 @@ TEST(bucketTestOptionalFeaturesSwitchOff) {
                  std::string("This service ignores \"only if absent\" writes. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working."));
         CHECK(!get(r, "conditional_put").required);
         CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
+        leftovers(fake);
+    }
+    {   // a service that refuses the header (B2: 501): sync still works, so the bucket is usable and the test says so
+        FakeS3 fake;
+        fake.refusesIfNoneMatch = true;
+        BucketReport r = testBucket(optionsFor(fake));
+        CHECK(r.usable);
+        CHECK(get(r, "record_write").state == CheckState::Passed);
+        CHECK(get(r, "conditional_put").state == CheckState::Failed);
+        CHECK(!r.honorsConditionalPut);
+        CHECK(r.conditionalPut == ConditionalPut::Refused);
+        const std::string &said = get(r, "conditional_put").sentence;
+        CHECK(said.find("refuses") != std::string::npos);
+        CHECK(said.find("Nothing stops working") == std::string::npos);
+        CHECK(said.find("Sync keeps working") != std::string::npos);
+        CHECK(r.summary.find("works with JeffDrive") == std::string::npos);
+        CHECK_EQ(fake.conditionalRequests, 1);  // one refusal is enough, nothing is retried as an outage
+        leftovers(fake);
+    }
+    {   // honored and ignored are told apart in the report too
+        FakeS3 a, b;
+        b.honorsIfNoneMatch = false;
+        CHECK(testBucket(optionsFor(a)).conditionalPut == ConditionalPut::Honored);
+        CHECK(testBucket(optionsFor(b)).conditionalPut == ConditionalPut::Ignored);
+    }
+    {   // a service that fails the write sync really uses cannot get "works with JeffDrive"
+        FakeS3 fake;
+        fake.intercept = [](const HttpRequest &q) -> std::optional<HttpResult> {
+            if (q.method == "PUT" && pathOf(q).find("/record") != std::string::npos) return okReply(500, errorXml("InternalError"));
+            return std::nullopt;
+        };
+        BucketReport r = testBucket(optionsFor(fake));
+        CHECK(!r.usable);
+        CHECK(get(r, "record_write").state == CheckState::Failed);
+        CHECK(get(r, "record_write").required);
+        CHECK(r.summary.find("works with JeffDrive") == std::string::npos);
         leftovers(fake);
     }
     {   // a read right after a write that shows the old bytes

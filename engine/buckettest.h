@@ -15,7 +15,7 @@ enum class CheckState { Passed, Failed, Skipped, TooSlow };
 
 struct CheckResult {
     std::string id;        // "connect", "store", "fetch", "part", "list", "delete" (required), "parts_upload", "link",
-                           // "read_after_write", "list_after_write", "suffix_range", "conditional_put", "clock",
+                           // "record_write" (required), "read_after_write", "list_after_write", "suffix_range", "conditional_put", "clock",
                            // "missing_key", "cleanup"
     CheckState state = CheckState::Skipped;
     bool required = false; // a required check that does not pass makes the bucket unusable
@@ -30,6 +30,7 @@ struct BucketReport {
     std::string summary;       // one sentence for the whole result
     // What the rest of the program switches on or off:
     bool canShareLinks = false, canUploadInParts = false, honorsConditionalPut = false;
+    ConditionalPut conditionalPut = ConditionalPut::Honored;  // what was seen; meaningful when conditional_put ran
     std::string missingKeyAnswer;  // "404", "403", or "" when not found out
     bool clockKnown = false;
     int64_t clockOffsetSeconds = 0;  // the service's clock minus this computer's

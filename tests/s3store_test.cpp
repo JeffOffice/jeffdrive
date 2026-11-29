@@ -3,7 +3,10 @@
 // broken proxy). Every hostile case must end in a short error and no more
 // memory than was asked for.
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include "check.h"
+#include "device.h"
 #include "fakehttp.h"
 #include "journal.h"
 #include "s3store.h"
@@ -299,13 +302,13 @@ TEST(s3_probe_tells_a_service_that_ignores_the_condition) {
     FakeS3 honest;
     auto a = open(settings(), refTo(honest), fastOptions(sl));
     auto pa = a->probeConditionalPut();
-    CHECK(pa.ok() && pa.value);
+    CHECK(pa.ok() && pa.value == ConditionalPut::Honored);
     CHECK(honest.objects.empty());  // the probe cleaned up
     FakeS3 careless;
     careless.honorsIfNoneMatch = false;
     auto b = open(settings(), refTo(careless), fastOptions(sl));
     auto pb = b->probeConditionalPut();
-    CHECK(pb.ok() && !pb.value);
+    CHECK(pb.ok() && pb.value == ConditionalPut::Ignored);
     CHECK(careless.objects.empty());
 }
 
@@ -744,4 +747,116 @@ TEST(s3_an_empty_object_tail_from_garage_is_size_zero) {
     auto s = open(settings(), http.ref(), fastOptions(sl));
     auto t = s->getTail("k", 10);
     CHECK(t.ok() && t.value.bytes.empty() && t.value.objectSize == 0);
+}
+
+// ---- a service that refuses the conditional header (Backblaze B2 answers 501)
+TEST(s3_a_refused_condition_is_learned_once_and_never_retried_as_an_outage) {
+    Slept sl;
+    FakeS3 b2;
+    b2.refusesIfNoneMatch = true;
+    auto s = open(settings(), refTo(b2), fastOptions(sl));
+    CHECK(!s->conditionalRefused());
+    CHECK(s->putIfAbsent("j/1", toBytes("first")).ok());
+    CHECK_EQ(b2.conditionalRequests, 1);  // one refused request, not five
+    CHECK(sl.ms.empty());                 // no back-off: it was not treated as an outage
+    CHECK(s->conditionalRefused());
+    CHECK_EQ(str(s->get("j/1").value), std::string("first"));
+    CHECK(s->putIfAbsent("j/1", toBytes("second")).code == Status::Exists);  // the same look-first guarantee
+    CHECK(s->putIfAbsent("j/2", toBytes("x")).ok());
+    CHECK_EQ(b2.conditionalRequests, 1);  // later writes do not send the header
+    CHECK_EQ(str(s->get("j/1").value), std::string("first"));
+}
+
+TEST(s3_which_answers_count_as_a_refusal_of_the_condition) {
+    struct Case { int status; const char *code; const char *message; bool refused; };
+    const Case cases[] = {
+        {501, "NotImplemented", "x", true},
+        {501, "Whatever", "x", true},
+        {400, "NotImplemented", "If-None-Match is not supported", true},
+        {400, "InvalidArgument", "Unsupported header 'If-None-Match'", true},
+        {400, "InvalidArgument", "something else is wrong", false},
+        {400, "NotImplemented", "multipart is not supported", false},
+        {403, "NotImplemented", "If-None-Match", false},
+    };
+    for (const Case &c : cases) {
+        Slept sl;
+        FakeS3 f;
+        f.refusesIfNoneMatch = true;
+        f.refuseStatus = c.status;
+        f.refuseCode = c.code;
+        f.refuseMessage = c.message;
+        auto s = open(settings(), refTo(f), fastOptions(sl));
+        Status st = s->putIfAbsent("j/1", toBytes("v"));
+        CHECK_EQ(s->conditionalRefused(), c.refused);
+        CHECK_EQ(st.ok(), c.refused);
+        if (!c.refused) CHECK(!st.ok());
+    }
+}
+
+TEST(s3_a_plain_501_without_the_condition_is_still_an_outage) {
+    Slept sl;
+    FakeS3 f;
+    f.refusesIfNoneMatch = true;  // only requests carrying the header are refused
+    f.intercept = [](const HttpRequest &q) -> std::optional<HttpResult> {
+        if (q.method == "PUT") return okReply(501, errorXml("NotImplemented"));
+        return std::nullopt;
+    };
+    auto s = open(settings(), refTo(f), fastOptions(sl));
+    Status st = s->put("k", toBytes("v"));
+    CHECK(st.code == Status::Unavailable);
+    CHECK_EQ(sl.ms.size(), size_t(4));  // five tries
+    CHECK(!s->conditionalRefused());
+}
+
+TEST(s3_the_probe_tells_honored_ignored_and_refused) {
+    Slept sl;
+    FakeS3 honest, careless, b2;
+    careless.honorsIfNoneMatch = false;
+    b2.refusesIfNoneMatch = true;
+    auto a = open(settings(), refTo(honest), fastOptions(sl));
+    auto c = open(settings(), refTo(careless), fastOptions(sl));
+    auto r = open(settings(), refTo(b2), fastOptions(sl));
+    auto pa = a->probeConditionalPut(), pc = c->probeConditionalPut(), pr = r->probeConditionalPut();
+    CHECK(pa.ok() && pa.value == ConditionalPut::Honored);
+    CHECK(pc.ok() && pc.value == ConditionalPut::Ignored);
+    CHECK(pr.ok() && pr.value == ConditionalPut::Refused);
+    CHECK(r->conditionalRefused());
+    CHECK(honest.objects.empty() && careless.objects.empty() && b2.objects.empty());
+    CHECK_EQ(b2.conditionalRequests, 1);
+}
+
+TEST(s3_two_computers_sync_end_to_end_on_a_service_that_refuses_the_condition) {
+    Slept sl;
+    FakeS3 b2;
+    b2.refusesIfNoneMatch = true;
+    const std::filesystem::path base = std::filesystem::temp_directory_path() / "jd_s3_refused_sync";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    auto sa = open(settings(), refTo(b2), fastOptions(sl));
+    auto sb = open(settings(), refTo(b2), fastOptions(sl));
+    auto make = [&](const char *name, ObjectStore &st) {
+        Device::Options o;
+        o.displayName = name;
+        o.reserveBytes = 1 << 20;
+        o.packTarget = 64 * 1024;
+        std::filesystem::create_directories(base / name / "folder");
+        return std::make_unique<Device>(st, base / name / "folder", base / name / "state", o);
+    };
+    auto a = make("A", *sa), b = make("B", *sb);
+    { std::ofstream f(base / "A" / "folder" / "note.txt", std::ios::binary); f << "hello from A"; }
+    auto ra = a->sync();
+    CHECK(ra.ok());
+    if (!ra.ok()) std::printf("  sync: %s\n", ra.status.message.c_str());
+    auto rb = b->sync();
+    CHECK(rb.ok());
+    std::ifstream in(base / "B" / "folder" / "note.txt", std::ios::binary);
+    std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(got, std::string("hello from A"));
+    { std::ofstream f(base / "B" / "folder" / "back.txt", std::ios::binary); f << "hello from B"; }
+    CHECK(b->sync().ok());
+    CHECK(a->sync().ok());
+    CHECK(std::filesystem::exists(base / "A" / "folder" / "back.txt"));
+    CHECK(sa->conditionalRefused() && sb->conditionalRefused());
+    CHECK_EQ(b2.conditionalRequests, 2);  // one refused request per computer, then none
+    std::filesystem::remove_all(base, ec);
 }

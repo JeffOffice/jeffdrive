@@ -14,7 +14,7 @@ namespace {
 
 struct Spec { const char *id; bool required; };
 const Spec kSpecs[] = {{"connect", true},           {"store", true},         {"fetch", true},         {"part", true},
-                       {"list", true},              {"delete", true},        {"suffix_range", true},  {"parts_upload", false},
+                       {"list", true},              {"delete", true},        {"suffix_range", true},  {"record_write", true}, {"parts_upload", false},
                        {"link", false},             {"read_after_write", false}, {"list_after_write", false},
                        {"conditional_put", false},  {"clock", false},        {"missing_key", false},  {"cleanup", false}};
 
@@ -458,6 +458,16 @@ BucketReport testBucket(BucketTestOptions options) {
         if (got.ok() && got.value.objectSize == 1000 && got.value.bytes == Bytes(data.end() - 100, data.end())) return passed("Fetches the end of a file.");
         return run.fromStatus(got.status, "This service cannot fetch the end of a file, so it cannot be used for JeffDrive.", true);
     });
+    run.check("record_write", true, [&] {
+        // The write sync uses for a computer's record of changes: stored only if absent, then read back.
+        const Bytes record = patternRange(11, 300);
+        run.written.push_back(P + "record");
+        Status s = st.putIfAbsent(P + "record", record);
+        if (!s.ok()) return run.fromStatus(s, "This service did not accept the kind of write JeffDrive uses to save each computer's record of changes, so it cannot be used for JeffDrive.", true);
+        auto got = st.get(P + "record");
+        if (got.ok() && got.value == record) return passed("Saves a computer's record of changes and reads it back.");
+        return run.fromStatus(got.status, "This service did not give back a computer's record of changes the way it was saved, so it cannot be used for JeffDrive.", true);
+    });
     run.check("parts_upload", false, [&] { return run.partsUpload(); });
     run.check("link", false, [&] { return run.link(); });
     run.check("read_after_write", false, [&] {
@@ -476,9 +486,14 @@ BucketReport testBucket(BucketTestOptions options) {
     run.check("conditional_put", false, [&] {
         run.written.push_back(P + "cond");
         Status first = st.putIfAbsent(P + "cond", Bytes{'a'});
-        if (!first.ok()) return run.fromStatus(first, "This service did not accept a conditional write. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working.", false);
+        if (!first.ok()) return run.fromStatus(first, "This service did not accept a conditional write, so it is not known how it answers them. JeffDrive does not depend on them for its own records. If saving records works above, sync works too.", false);
+        if (st.conditionalRefused()) {
+            rep.conditionalPut = ConditionalPut::Refused;
+            return failed("This service refuses \"only if absent\" writes. JeffDrive notices this, checks whether a file is there before it writes, and then writes without the condition, which is safe because each computer writes only its own records. Sync keeps working.");
+        }
         Status second = st.putIfAbsent(P + "cond", Bytes{'b'});
-        if (second.code == Status::Exists) return passed("Honors \"only if absent\" writes.");
+        if (second.code == Status::Exists) { rep.conditionalPut = ConditionalPut::Honored; return passed("Honors \"only if absent\" writes."); }
+        if (second.ok()) rep.conditionalPut = ConditionalPut::Ignored;
         return run.fromStatus(second, "This service ignores \"only if absent\" writes. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working.", false);
     });
     run.check("clock", false, [&] {

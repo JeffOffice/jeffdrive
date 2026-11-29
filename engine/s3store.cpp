@@ -385,6 +385,7 @@ struct S3Store::Impl {
     std::unique_ptr<HttpClient> http;
     S3Options opt;
     std::atomic<uint64_t> sent{0};
+    std::atomic<bool> refusedCondition{false};  // the service rejected If-None-Match: remembered for the store's lifetime
 
     struct Req {
         std::string method;
@@ -394,11 +395,13 @@ struct S3Store::Impl {
         const Bytes *body = nullptr;
         Bytes *movable = nullptr;  // the same bytes as `body`, lent to the network layer and given back (one copy in memory)
         uint64_t maxBody = 0;
+        bool conditional = false;  // carries If-None-Match: a refusal of that header is an answer, not an outage
     };
     struct Sent {
         Status status;  // not Ok: nothing usable came back (Unavailable, or a fatal transport error)
         HttpResponse r;
         int attempts = 0;
+        bool refused = false;  // the service rejected the conditional header (r holds its reply)
     };
 
     std::string fullKey(const std::string &key) const { return s.keyPrefix + key; }
@@ -429,6 +432,11 @@ struct S3Store::Impl {
             if (res.error != HttpError::None) {
                 lastWhy = res.error == HttpError::Timeout ? "timed out" : res.error == HttpError::Connect ? "cannot connect" : "connection failed";
                 continue;
+            }
+            if (q.conditional && refusesCondition(res.response)) {
+                out.refused = true;
+                out.r = std::move(res.response);
+                return out;
             }
             if (retryableStatus(res.response.status)) {
                 lastWhy = "HTTP " + std::to_string(res.response.status);
@@ -509,6 +517,19 @@ struct S3Store::Impl {
         return code;
     }
 
+    // Whether a reply to a request carrying If-None-Match says the service will not take that header: any 501,
+    // or a 400 whose error is NotImplemented or InvalidArgument and whose text names the header. Nothing else
+    // counts (a 400 about something else, a 403, a 5xx other than 501).
+    static bool refusesCondition(const HttpResponse &r) {
+        if (r.status == 501) return true;
+        if (r.status != 400) return false;
+        std::string code = errorCode(r);
+        if (code != "NotImplemented" && code != "InvalidArgument") return false;
+        std::string body(r.body.begin(), r.body.begin() + long(std::min<size_t>(r.body.size(), kSmallBody)));
+        for (char &c : body) c = char(std::tolower(static_cast<unsigned char>(c)));
+        return body.find("if-none-match") != std::string::npos;
+    }
+
     // What a reply that is not a success means.
     Status failure(const HttpResponse &r) {
         int st = r.status;
@@ -538,34 +559,58 @@ struct S3Store::Impl {
         return Status::good();
     }
 
-    Status putWith(const std::string &key, const Bytes &data, bool onlyIfAbsent) {
+    // onlyIfAbsent with the header sent: probing (no fallback; `refusedOut` says the header was refused) or
+    // the store trusting the service. Otherwise, and after a refusal, the look-first path below.
+    Status putWith(const std::string &key, const Bytes &data, bool onlyIfAbsent, bool probing = false, bool *refusedOut = nullptr) {
         Status k = keyCheck(key);
         if (!k.ok()) return k;
-        if (onlyIfAbsent && !opt.trustConditionalPut) {
-            // The service ignores the condition: look first, then write. Two
+        const bool header = onlyIfAbsent && (probing || (opt.trustConditionalPut && !refusedCondition.load()));
+        if (header) {
+            Req q;
+            q.method = "PUT";
+            q.key = key;
+            q.body = &data;
+            q.conditional = true;
+            q.extra.emplace_back("if-none-match", "*");
+            Sent r = send(q);
+            if (!r.status.ok()) return r.status;
+            if (r.refused) {
+                refusedCondition = true;
+                if (refusedOut) *refusedOut = true;
+                if (probing) return fail(Status::IoError, "the service refuses \"If-None-Match\" (HTTP " + std::to_string(r.r.status) + ")");
+                // fall through to the look-first path
+            } else {
+                int st = r.r.status;
+                if (st == 412 || st == 409) {
+                    // If our own earlier try went through and only its answer was lost,
+                    // the object is ours: it holds exactly these bytes.
+                    if (r.attempts > 1) {
+                        auto mine = getWith(key, 0, 0, false, data.size() + 1);
+                        if (mine.ok() && mine.value == data) return Status::good();
+                    }
+                    return fail(Status::Exists, "object exists");
+                }
+                if (st == 200 || st == 201 || st == 204) {
+                    if (looksLikeWebPage(r.r)) return failure(r.r);
+                    return Status::good();
+                }
+                return failure(r.r);
+            }
+        }
+        if (onlyIfAbsent) {
+            // The service ignores or refuses the condition: look first, then write. Two
             // writers can still both pass the look; that gap is the price.
             auto there = hasObject(key);
             if (!there.ok()) return there.status;
             if (there.value) return fail(Status::Exists, "object exists");
-            onlyIfAbsent = false;
         }
         Req q;
         q.method = "PUT";
         q.key = key;
         q.body = &data;
-        if (onlyIfAbsent) q.extra.emplace_back("if-none-match", "*");
         Sent r = send(q);
         if (!r.status.ok()) return r.status;
         int st = r.r.status;
-        if (onlyIfAbsent && (st == 412 || st == 409)) {
-            // If our own earlier try went through and only its answer was lost,
-            // the object is ours: it holds exactly these bytes.
-            if (r.attempts > 1) {
-                auto mine = getWith(key, 0, 0, false, data.size() + 1);
-                if (mine.ok() && mine.value == data) return Status::good();
-            }
-            return fail(Status::Exists, "object exists");
-        }
         if (st == 200 || st == 201 || st == 204) {
             if (looksLikeWebPage(r.r)) return failure(r.r);
             return Status::good();
@@ -873,17 +918,22 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
     return out;
 }
 
-Result<bool> S3Store::probeConditionalPut() {
-    Result<bool> out;
+bool S3Store::conditionalRefused() const { return d_->refusedCondition.load(); }
+
+Result<ConditionalPut> S3Store::probeConditionalPut() {
+    Result<ConditionalPut> out;
     uint8_t rnd[8];
     randombytes_buf(rnd, sizeof rnd);
     const std::string key = "jd-probe/" + hexOf(rnd, sizeof rnd);
     const Bytes a{'a'}, b{'b'};
-    Status first = putIfAbsent(key, a);
+    bool refused = false;
+    Status first = d_->putWith(key, a, true, true, &refused);
+    if (refused) { out.value = ConditionalPut::Refused; return out; }  // nothing was written
     if (!first.ok()) { out.status = first; remove(key); return out; }
-    Status second = putIfAbsent(key, b);
-    if (second.code == Status::Exists) out.value = true;
-    else if (second.ok()) out.value = false;  // it replaced the first
+    Status second = d_->putWith(key, b, true, true, &refused);
+    if (second.code == Status::Exists) out.value = ConditionalPut::Honored;
+    else if (second.ok()) out.value = ConditionalPut::Ignored;  // it replaced the first
+    else if (refused) out.value = ConditionalPut::Refused;
     else out.status = second;
     Status gone = remove(key);
     if (out.ok() && !gone.ok()) out.status = gone;
