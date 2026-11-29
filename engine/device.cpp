@@ -2120,6 +2120,7 @@ Status Device::pullInner(PullSummary &sum) {
         std::string path;
         const FileEntry *fe;
         fs::path dest, tmp;
+        const Recipe *old = nullptr;  // the recipe of the version on disk at `dest`, which this device's record says is unchanged
     };
     // Every file this pull restores, in order, and the announced packs they find their pieces in (with the
     // number of the first file that names each). One restore covers them all; its finished files come back in
@@ -2346,7 +2347,8 @@ Status Device::pullInner(PullSummary &sum) {
         }
         for (const std::string &k : mine)
             if (hintSeen.insert(k).second) hintAt.push_back({k, everything.size()});
-        everything.push_back({path, &fe, dest, dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_))});
+        everything.push_back({path, &fe, dest, dest.parent_path() / (".jd-" + toHex(id_).substr(0, 8) + "-" + std::to_string(++tmpCounter_)),
+                              have != snap_.files.end() && f.kind == FileFacts::File ? &have->second.recipe : nullptr});
     }
 
     // Is there room? A small journal object can describe a huge file (one stored piece repeated), so the sizes a
@@ -2377,7 +2379,7 @@ Status Device::pullInner(PullSummary &sum) {
     bool ended = false;
     auto restoreSome = [&](const std::vector<size_t> &which, const std::vector<FileStore::Hint> &with) {
         std::vector<FileStore::RestoreJob> jobs;
-        for (size_t i : which) jobs.push_back({&work[i].fe->recipe(), work[i].tmp});
+        for (size_t i : which) jobs.push_back({&work[i].fe->recipe(), work[i].tmp, work[i].old, work[i].old ? work[i].dest : fs::path()});
         const auto restoreFrom = Clock::now();
         const double called0 = callbackSeconds;
         const FileStore::Stats before = fstore.stats();
@@ -2394,6 +2396,9 @@ Status Device::pullInner(PullSummary &sum) {
         sum.times.wait += fstore.stats().wait - before.wait;
         sum.times.write += fstore.stats().write - before.write;
         sum.times.sync += fstore.stats().sync - before.sync;
+        sum.reusedPieces += fstore.stats().reusedPieces - before.reusedPieces;
+        sum.reusedBytes += fstore.stats().reusedBytes - before.reusedBytes;
+        sum.reuseFailed += fstore.stats().reuseFailed - before.reuseFailed;
         return got;
     };
     std::vector<size_t> all(work.size());

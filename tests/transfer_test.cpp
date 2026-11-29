@@ -680,6 +680,163 @@ TEST(a_pack_whose_index_is_known_is_not_asked_for_its_index_again) {
     CHECK(sameTree(rig.root / "a", rig.root / "b"));
 }
 
+// ---- a pull takes the pieces this computer already holds in its old copy of the same path
+
+namespace {
+// Two devices on one bucket; a publishes `big` (a 40 MB file) and `small` files, b pulls it all.
+struct EditRig {
+    fs::path root;
+    MemStore mem;
+    Device::Options opts = smallPacks(3);
+    Bytes content;
+    explicit EditRig(const std::string &name, size_t size = 40u << 20) : root(freshDir(name)) {
+        opts.packTarget = kPackTarget;
+        opts.saveEvery = 1000;
+        content = randomBytes(41, size);
+        writeFile(root / "a" / "big.bin", content);
+        publishA();
+        fs::create_directories(root / "b");
+        Device b(mem, root / "b", root / "sb", opts);
+        CHECK(b.pull().ok());
+        CHECK(readFile(root / "b" / "big.bin") == content);
+    }
+    void publishA() {
+        Device a(mem, root / "a", root / "sa", opts);
+        CHECK(a.publish().ok());
+    }
+    void editMiddle(size_t n) {
+        const Bytes mid = randomBytes(99, n);
+        std::copy(mid.begin(), mid.end(), content.begin() + std::ptrdiff_t(content.size() / 2));
+        writeFile(root / "a" / "big.bin", content);
+        publishA();
+    }
+};
+}  // namespace
+
+TEST(a_pull_after_an_edit_in_the_middle_downloads_only_the_new_pieces) {
+    EditRig rig("reuse_mid");
+    rig.editMiddle(100 * 1024);
+    jdtest::CountingStore cs(rig.mem);
+    Device b(cs, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(1));
+    CHECK(readFile(rig.root / "b" / "big.bin") == rig.content);
+    CHECK(r.value.reusedPieces > 0);
+    CHECK(r.value.reusedBytes > 30u << 20);
+    CHECK_EQ(r.value.reuseFailed, uint64_t(0));
+    std::cout << "  middle edit: downloaded " << cs.bytesGot << " of " << rig.content.size() << "\n";
+    CHECK(cs.bytesGot < 3u << 20);
+}
+
+TEST(a_pull_after_an_insert_near_the_start_still_reuses_the_pieces_that_moved) {
+    EditRig rig("reuse_insert");
+    const Bytes ins = randomBytes(5, 1024);
+    rig.content.insert(rig.content.begin() + 1000, ins.begin(), ins.end());
+    writeFile(rig.root / "a" / "big.bin", rig.content);
+    rig.publishA();
+    jdtest::CountingStore cs(rig.mem);
+    Device b(cs, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK(readFile(rig.root / "b" / "big.bin") == rig.content);
+    CHECK(r.value.reusedPieces > 0);
+    std::cout << "  insert near start: downloaded " << cs.bytesGot << " of " << rig.content.size() << "\n";
+    CHECK(cs.bytesGot < 3u << 20);
+}
+
+// The local old copy is changed without a change of size or time in a stretch the new version would reuse: the
+// pull never builds from it. Its fingerprint check at the pull's own start (size, time, and a read of the file when
+// the change time is not trusted) finds it changed, so the file is left alone as an unpublished edit.
+TEST(a_silently_altered_local_file_is_left_as_an_edit_and_never_feeds_the_new_version) {
+    EditRig rig("reuse_altered");
+    rig.editMiddle(100 * 1024);
+    const fs::path p = rig.root / "b" / "big.bin";
+    const auto when = fs::last_write_time(p);
+    Bytes mine = readFile(p);
+    mine[5u << 20] ^= 0x55;  // inside a piece the new version shares
+    {
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(std::streamoff(5u << 20));
+        f.write(reinterpret_cast<const char *>(&mine[5u << 20]), 1);
+    }
+    fs::last_write_time(p, when);
+    Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(0));
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK(readFile(p) == mine);
+    CHECK_EQ(r.value.reusedPieces, uint64_t(0));  // the file was not a source: the pull stopped at the first check
+}
+
+// A local file truncated, or gone, since this computer's record: nothing is reused, and the pull does what it did
+// before (leaves the file as an edit that is not published yet).
+TEST(a_truncated_or_deleted_local_file_gets_no_reuse_and_the_pull_is_as_before) {
+    for (int gone = 0; gone < 2; ++gone) {
+        EditRig rig(gone ? "reuse_gone" : "reuse_trunc");
+        rig.editMiddle(100 * 1024);
+        const fs::path p = rig.root / "b" / "big.bin";
+        if (gone) fs::remove(p);
+        else fs::resize_file(p, 10u << 20);
+        jdtest::CountingStore cs(rig.mem);
+        Device b(cs, rig.root / "b", rig.root / "sb", rig.opts);
+        auto r = b.pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.fetched, uint64_t(0));
+        CHECK_EQ(r.value.waiting, uint64_t(1));
+        CHECK(r.value.bytesDownloaded < 64 * 1024);  // only the journal
+        CHECK_EQ(r.value.reusedPieces, uint64_t(0));
+    }
+}
+
+// The user edits the file after the pieces were taken and before the rename: the existing check refuses the
+// replace, and the edit stays.
+TEST(a_local_file_edited_after_the_reuse_and_before_the_rename_is_not_replaced) {
+    EditRig rig("reuse_late");
+    rig.editMiddle(100 * 1024);
+    const fs::path p = rig.root / "b" / "big.bin";
+    const Bytes mine = randomBytes(1234, 3u << 20);
+    Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts);
+    b.hooks.beforeRename = [&](const std::string &) { writeFile(p, mine); };
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(0));
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK(readFile(p) == mine);
+    for (auto it = fs::directory_iterator(rig.root / "b"); it != fs::directory_iterator(); ++it)
+        CHECK(it->path().filename().string().compare(0, 4, ".jd-") != 0);  // no temporary file left
+}
+
+// Many small files, a third of them edited: the pull's result is what it was, and the files open at once stay
+// inside the bound.
+TEST(a_pull_of_many_edited_small_files_stays_inside_the_open_file_bound_and_comes_out_right) {
+    const fs::path root = freshDir("reuse_many");
+    MemStore mem;
+    Device::Options o = smallPacks(4);
+    o.saveEvery = 1000;
+    makeFiles(root / "a", 300, 100000);
+    { Device a(mem, root / "a", root / "sa", o); CHECK(a.publish().ok()); }
+    fs::create_directories(root / "b");
+    { Device b(mem, root / "b", root / "sb", o); CHECK(b.pull().ok()); }
+    for (int i = 0; i < 300; i += 3) {
+        const fs::path p = root / "a" / ("d" + std::to_string(i % 5)) / ("f" + std::to_string(i));
+        Bytes bytes = readFile(p);
+        const Bytes mid = randomBytes(500 + uint64_t(i), 4096);
+        std::copy(mid.begin(), mid.end(), bytes.begin() + 40000);
+        writeFile(p, bytes);
+    }
+    { Device a(mem, root / "a", root / "sa", o); CHECK(a.publish().ok()); }
+    Device b(mem, root / "b", root / "sb", o);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(100));
+    CHECK_EQ(r.value.failed, uint64_t(0));
+    CHECK(r.value.peakOpen <= kMaxOpenFiles);
+    CHECK_EQ(r.value.reuseFailed, uint64_t(0));
+    CHECK(sameTree(root / "a", root / "b"));
+}
+
 // ---- the stores the workers share
 
 TEST(a_folder_store_takes_requests_from_four_threads_at_once) {

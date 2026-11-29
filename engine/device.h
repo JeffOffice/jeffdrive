@@ -82,6 +82,9 @@ struct PullSummary {
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
+    // Pieces (and their bytes) taken from this computer's own old copy of the same path instead of downloaded, and
+    // such pieces that did not check out against their fingerprint (they were downloaded instead).
+    uint64_t reusedPieces = 0, reusedBytes = 0, reuseFailed = 0;
     // The most at once during the pull: fetch requests in flight, replies held in memory, threads opening and
     // writing pieces, and files open and unfinished; and the fetches made (a pack, or a stretch of ranges, each).
     uint64_t peakFetching = 0, peakHeld = 0, peakBusy = 0, peakOpen = 0, fetches = 0;

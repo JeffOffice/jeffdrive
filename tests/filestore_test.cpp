@@ -992,3 +992,107 @@ TEST(restore_stream_holds_back_files_it_may_not_open_and_makes_them_in_a_later_p
         else CHECK(fsr.stats().peakOpen > 3);  // the cap, not the data, kept it small
     }
 }
+
+// ---- pieces taken from the local old version of the same path
+
+namespace {
+Bytes readBytes(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+// `count` files of 6 MB (several pieces each) stored, then each stored again with 64 KB changed in the middle: the
+// new recipes share most pieces with the old ones, which are the "local" files in `old`.
+struct ReuseRig {
+    fs::path old = freshDir("fs-reuse-old"), out = freshDir("fs-reuse-out"), edited = freshDir("fs-reuse-new");
+    MemStore mem;
+    CountingStore counted{mem};
+    PieceIndex index;
+    FileStore fsr{counted, index};
+    std::vector<std::string> names;
+    std::map<std::string, Recipe> before, after;
+    explicit ReuseRig(int count) {
+        for (int i = 0; i < count; ++i) names.push_back("r" + std::to_string(i));
+        for (const std::string &n : names) writeFile(old / n, randomBytes(9000 + uint64_t(n.size()) * 31 + uint64_t(n[1]), 6000000));
+        CHECK(storeAll(fsr, old, names, before).ok());
+        for (const std::string &n : names) {
+            Bytes b = readBytes(old / n);
+            const Bytes mid = randomBytes(5, 65536);
+            std::copy(mid.begin(), mid.end(), b.begin() + 3000000);
+            writeFile(edited / n, b);
+        }
+        CHECK(storeAll(fsr, edited, names, after).ok());
+        counted.gets = counted.ranges = 0;
+        counted.bytesGot = 0;
+    }
+    std::vector<FileStore::RestoreJob> jobs(bool withLocal) {
+        std::vector<FileStore::RestoreJob> j;
+        for (const std::string &n : names) j.push_back({&after[n], out / n, withLocal ? &before[n] : nullptr, withLocal ? old / n : fs::path()});
+        return j;
+    }
+};
+}  // namespace
+
+TEST(filestore_takes_the_pieces_a_local_old_copy_holds_and_fetches_the_rest) {
+    ReuseRig r(3);
+    std::atomic<int> opened{0};
+    r.fsr.setProbe({[&] { ++opened; }, nullptr});
+    auto st = r.fsr.restoreMany(r.jobs(true));
+    for (const Status &s : st) CHECK(s.ok());
+    for (const std::string &n : r.names) CHECK(sameContents(r.edited / n, r.out / n));
+    CHECK(r.fsr.stats().reusedPieces > 0);
+    CHECK_EQ(r.fsr.stats().reuseFailed, uint64_t(0));
+    size_t total = 0;
+    for (const std::string &n : r.names) total += r.after[n].pieces.size();
+    CHECK_EQ(size_t(opened.load()) + r.fsr.stats().reusedPieces, total);  // each piece comes from one place
+    CHECK(size_t(opened.load()) < total / 2);
+    // the same restore with no local copy opens every piece
+    opened = 0;
+    for (const std::string &n : r.names) fs::remove(r.out / n);
+    for (const Status &s : r.fsr.restoreMany(r.jobs(false))) CHECK(s.ok());
+    CHECK_EQ(size_t(opened.load()), total);
+}
+
+// A stretch of the local file was changed (same size) in a piece the new version shares: that piece fails its
+// check, is fetched from the bucket, and the rebuilt file is exactly the new version.
+TEST(filestore_fetches_a_piece_whose_local_bytes_no_longer_check_out) {
+    ReuseRig r(1);
+    Bytes mine = readBytes(r.old / "r0");
+    mine[100000] ^= 0x01;
+    mine[5900000] ^= 0x01;
+    writeFile(r.old / "r0", mine);
+    for (const Status &s : r.fsr.restoreMany(r.jobs(true))) CHECK(s.ok());
+    CHECK(r.fsr.stats().reuseFailed >= 1);
+    CHECK(r.fsr.stats().reusedPieces >= 1);
+    // rebuild each piece's bytes from the recipe's own fingerprints
+    Bytes got = readBytes(r.out / "r0");
+    uint64_t at = 0;
+    for (const RecipePiece &p : r.after["r0"].pieces) {
+        CHECK(fingerprint(got.data() + at, p.length) == p.fp);
+        at += p.length;
+    }
+    CHECK_EQ(at, uint64_t(got.size()));
+}
+
+TEST(filestore_gets_no_reuse_from_a_truncated_or_missing_local_file) {
+    ReuseRig r(2);
+    fs::resize_file(r.old / "r0", 1000000);
+    fs::remove(r.old / "r1");
+    for (const Status &s : r.fsr.restoreMany(r.jobs(true))) CHECK(s.ok());
+    CHECK_EQ(r.fsr.stats().reusedPieces, uint64_t(0));
+    CHECK(r.fsr.stats().reusedBytes == 0);
+}
+
+// Local files read are open files: with maxOpen of 4, never more than 4 at once (two for each lane at most).
+TEST(filestore_reuse_keeps_the_files_open_inside_the_bound) {
+    ReuseRig r(16);
+    auto pool = makeThreadPool(4);
+    FileStore::RestoreOptions o;
+    o.pool = pool.get();
+    o.connections = 4;
+    o.maxOpen = 4;
+    auto st = r.fsr.restoreStream(r.jobs(true), {}, o, nullptr);
+    for (const Status &s : st) CHECK(s.ok());
+    CHECK(r.fsr.stats().reusedPieces > 0);
+    CHECK(r.fsr.stats().peakOpen <= 4);
+    for (const std::string &n : r.names) CHECK(sameContents(r.edited / n, r.out / n));
+}

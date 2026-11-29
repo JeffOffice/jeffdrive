@@ -71,6 +71,8 @@ public:
         // Largest over all calls: requests at once, replies held at once (fetched, not yet written), threads
         // opening, checking, and writing at once, and files open and unfinished at once.
         uint64_t peakFetching = 0, peakHeld = 0, peakBusy = 0, peakOpen = 0;
+        // Pieces (and their bytes) taken from local files instead of fetched, and local pieces that did not check out.
+        uint64_t reusedPieces = 0, reusedBytes = 0, reuseFailed = 0;
     };
     const Stats &stats() const { return stats_; }
 
@@ -86,6 +88,12 @@ public:
     struct RestoreJob {
         const Recipe *recipe = nullptr;
         std::filesystem::path tmp;
+        // Optional: the file now at `localPath` is the version `local` describes (the caller has checked that it is
+        // still the file it recorded). Pieces of `recipe` that `local` also holds are taken from it, each read and
+        // checked against its fingerprint before it is written; a piece that does not check out is fetched like any
+        // other. The local file is only read.
+        const Recipe *local = nullptr;
+        std::filesystem::path localPath;
     };
     // A pack to be fetched whole and read for its index, because no index of it is known: `rank` is the number
     // of the first job that wants pieces of it, which orders the fetches so that files complete steadily.

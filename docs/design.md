@@ -70,6 +70,8 @@ A computer learns what the others did by reading their journals. Putting the jou
 
 **Cleaning up.** When history older than the limit is dropped, pieces that nothing refers to any more can be deleted. This is the one dangerous step in the design: one computer might delete a piece at the moment another computer starts using it for a new file. So cleanup takes two passes at least a week apart. The first pass only writes a list of pieces that look unused. The second pass deletes a listed piece only if every computer's journal has been read since and still none refers to it. A computer that has been off for longer than the wait checks its pieces again before it trusts them.
 
+**Reuse of local pieces.** When another computer has changed a file this computer already holds, the pull does not download the whole new version. The new version's list of pieces is compared with the list of the old version recorded for the same path, and every piece that appears in both is copied from the old file on this computer, after being read and checked against its fingerprint exactly as a downloaded piece is. A piece that fails the check (the file changed behind the program's back) is downloaded instead, and the pull goes on. The old file is only read; the new one is still built under a temporary name and moved in by the usual checks, and a file that no longer matches this computer's record is not used at all.
+
 **Opening an online-only file** fetches only the pieces needed, in order, so a video starts playing before it has all arrived.
 
 ### Encryption

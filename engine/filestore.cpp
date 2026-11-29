@@ -211,6 +211,7 @@ struct JobFile {
     bool counted = false;    // open, with pieces still to come: one of the files the cap counts
     bool dead = false;       // failed, or held back: pieces still arriving for it are dropped
     bool held = false;       // held back because too many files were open (a later pass makes it)
+    bool preset = false;     // already holds the pieces taken from the local file: opened without emptying it
     std::atomic<bool> writeFailed{false}, syncFailed{false};
 };
 // A counting gate: how many threads may be opening, checking, and writing at once.
@@ -322,6 +323,133 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             fs::remove(jobs[j].tmp, e2);
         }
     };
+    // Pieces taken from the local old version of the same path, before any fetch is planned: each candidate is
+    // read from the local file and checked against its fingerprint exactly as a fetched piece is, then written into
+    // the job's temporary file; only what did not check out is planned for fetching. The local file is only read.
+    // Each lane holds at most one piece and two open files (the local file and the temporary one), and there are
+    // at most maxOpen / 2 lanes, so the files open stay inside maxOpen.
+    std::vector<std::vector<char>> reused(jobs.size());
+    {
+        std::vector<size_t> cand;
+        for (size_t j = 0; j < jobs.size(); ++j)
+            if (jobs[j].local && !jobs[j].localPath.empty()) cand.push_back(j);
+        std::atomic<size_t> next{0}, openFiles{0};
+        std::atomic<uint64_t> usedPieces{0}, usedBytes{0}, badPieces{0}, peakFiles{0};
+        auto sane = [](const Recipe &r) {
+            uint64_t sum = 0;
+            for (const RecipePiece &p : r.pieces) {
+                if (p.length == 0 || p.length > kMaxPiece || sum > UINT64_MAX - p.length) return false;
+                sum += p.length;
+            }
+            return sum == r.size;
+        };
+        auto one = [&](size_t j) {
+            const Recipe &now = *jobs[j].recipe;
+            const Recipe &old = *jobs[j].local;
+            std::error_code e1;
+            if (!sane(now) || !sane(old) || fs::file_size(jobs[j].localPath, e1) != old.size || e1) return;
+            std::unordered_map<Fingerprint, std::pair<uint64_t, uint32_t>, FingerprintHash> oldAt;
+            uint64_t at = 0;
+            for (const RecipePiece &p : old.pieces) {
+                oldAt.emplace(p.fp, std::make_pair(at, p.length));
+                at += p.length;
+            }
+            bool any = false;
+            for (const RecipePiece &p : now.pieces) {
+                auto it = oldAt.find(p.fp);
+                if (it != oldAt.end() && it->second.second == p.length) { any = true; break; }
+            }
+            if (!any) return;
+            std::ifstream in(jobs[j].localPath, std::ios::binary);
+            if (!in) return;
+            ++openFiles;
+            rise(peakFiles, openFiles.load());
+            std::vector<char> done(now.pieces.size(), 0);
+            uint64_t pieces = 0, bytes = 0, bad = 0;
+            bool broken = false;
+            {
+                std::error_code e2;
+                if (jobs[j].tmp.has_parent_path()) fs::create_directories(jobs[j].tmp.parent_path(), e2);
+                std::fstream out(jobs[j].tmp, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+                if (out) {
+                    ++openFiles;
+                    rise(peakFiles, openFiles.load());
+                    Bytes buf;
+                    uint64_t to = 0;
+                    for (size_t i = 0; i < now.pieces.size() && !broken; ++i) {
+                        const RecipePiece &p = now.pieces[i];
+                        const uint64_t dest = to;
+                        to += p.length;
+                        auto it = oldAt.find(p.fp);
+                        if (it == oldAt.end() || it->second.second != p.length) continue;
+                        if (pause_ && pause_->load()) break;
+                        buf.resize(p.length);
+                        in.clear();
+                        in.seekg(std::streamoff(it->second.first));
+                        in.read(reinterpret_cast<char *>(buf.data()), std::streamsize(p.length));
+                        if (size_t(in.gcount()) != p.length || pieceFingerprint(crypto_, buf.data(), buf.size()) != p.fp) {
+                            ++bad;
+                            continue;
+                        }
+                        out.seekp(std::streamoff(dest));
+                        out.write(reinterpret_cast<const char *>(buf.data()), std::streamsize(p.length));
+                        if (!out) { broken = true; break; }
+                        done[i] = 1;
+                        ++pieces;
+                        bytes += p.length;
+                    }
+                    if (!broken) {
+                        out.flush();
+                        broken = !out;
+                    }
+                    out.close();
+                    --openFiles;
+                } else {
+                    broken = true;
+                }
+            }
+            in.close();
+            --openFiles;
+            badPieces += bad;
+            std::error_code e3;
+            if (!broken && pieces == now.pieces.size() && now.size >= kSyncAtLeast && !syncFile(jobs[j].tmp)) broken = true;
+            if (broken || pieces == 0) {  // nothing of it is used: every piece is fetched as without reuse
+                fs::remove(jobs[j].tmp, e3);
+                return;
+            }
+            reused[j] = std::move(done);
+            usedPieces += pieces;
+            usedBytes += bytes;
+        };
+        auto lane = [&] {
+            for (;;) {
+                const size_t k = next++;
+                if (k >= cand.size()) return;
+                try {
+                    one(cand[k]);
+                } catch (...) {
+                    std::error_code e4;
+                    fs::remove(jobs[cand[k]].tmp, e4);
+                    reused[cand[k]].clear();
+                }
+            }
+        };
+        if (!cand.empty()) {
+            TransferPool *wp = opt.pool ? opt.pool : pool_;
+            const size_t lanes = std::max<size_t>(1, std::min({cand.size(), std::max<size_t>(1, maxOpen / 2), wp ? wp->workers() : size_t(1)}));
+            if (lanes > 1 && wp) {
+                std::vector<TransferPool::Ticket> tickets;
+                for (size_t k = 0; k < lanes; ++k) tickets.push_back(wp->submit(lane));
+                for (auto t : tickets) wp->wait(t);
+            } else {
+                lane();
+            }
+        }
+        stats_.reusedPieces += usedPieces;
+        stats_.reusedBytes += usedBytes;
+        stats_.reuseFailed += badPieces;
+        stats_.peakOpen = std::max(stats_.peakOpen, peakFiles.load());
+    }
     std::vector<char> hasLate(jobs.size(), 0);
     for (size_t j = 0; j < jobs.size(); ++j) {
         const Recipe &recipe = *jobs[j].recipe;
@@ -335,8 +463,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         if (!status[j].ok()) continue;
         uint64_t at = 0;
         std::vector<std::pair<PieceLocation, Dest>> locs;
+        std::vector<Fingerprint> locFps;  // the fingerprint of each entry of locs
         std::vector<std::pair<size_t, Dest>> lates;  // (piece number, where) of pieces to be found in a discovered pack
         for (const RecipePiece &p : recipe.pieces) {
+            if (!reused[j].empty() && reused[j][size_t(&p - recipe.pieces.data())]) {  // already written from the local file
+                at += p.length;
+                continue;
+            }
             PieceLocation where;
             if (!index_.find(p.fp, where)) {
                 // Every location is on the bad list: a look at each, once, which clears the mark of a
@@ -369,6 +502,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 break;
             }
             locs.push_back({where, Dest{j, at}});
+            locFps.push_back(p.fp);
             at += p.length;
         }
         if (!status[j].ok()) continue;
@@ -377,7 +511,12 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             if (ec) { fail(j, localIo("cannot create folder: " + ec.message())); continue; }
         }
         files[j].left = locs.size() + lates.size();
+        files[j].preset = !reused[j].empty();
         hasLate[j] = !lates.empty();
+        if (files[j].left == 0 && files[j].preset) {  // every piece came from the local file: finished at once
+            completed.push_back(j);
+            continue;
+        }
         if (files[j].left == 0) {  // an empty file: made now, finished at once
             std::ofstream empty(jobs[j].tmp, std::ios::binary | std::ios::trunc);
             if (!empty) { fail(j, localIo("cannot create " + jobs[j].tmp.string())); continue; }
@@ -387,7 +526,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
         for (auto &l : locs) {
             Want &w = wanted[l.first.packKey][{l.first.offset, l.first.length}];
-            w.fp = recipe.pieces[size_t(&l - locs.data())].fp;
+            w.fp = locFps[size_t(&l - locs.data())];
             w.dests.push_back(l.second);
         }
         for (const auto &late : lates) {
@@ -531,7 +670,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                         jf.dead = jf.held = true;
                         continue;
                     }
-                    jf.f.open(jobs[d.job].tmp, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+                    jf.f.open(jobs[d.job].tmp, std::ios::in | std::ios::out | std::ios::binary | (jf.preset ? std::ios::openmode() : std::ios::trunc));
                     if (!jf.f) {
                         if (lasting) --openNow;
                         jf.dead = true;
