@@ -109,7 +109,9 @@ void clearArea(S3Store &s) {
 // any byte moves). Used only by this tool, so the engine under test is not touched.
 class DelayedStore : public ObjectStore {
 public:
-    DelayedStore(ObjectStore &inner, int ms) : inner_(inner), ms_(ms) {}
+    // `putMbps` > 0: each put also takes its size / putMbps seconds on its own connection (a pretend line, per
+    // connection, for this tool only: the memory-speed local server never leaves a slot empty otherwise).
+    DelayedStore(ObjectStore &inner, int ms, int putMbps = 0) : inner_(inner), ms_(ms), putMbps_(putMbps) {}
     // What was asked since the last takeCounts(): requests by kind of key, and how many different packs they were for.
     struct Counts {
         uint64_t journal = 0, packs = 0, other = 0, tails = 0, lists = 0, distinctPacks = 0, largestPut = 0;
@@ -122,8 +124,16 @@ public:
         packsSeen_.clear();
         return c;
     }
-    Status put(const std::string &k, const Bytes &d) override { note(k, false, false, d.size()); return inner_.put(k, d); }
-    Status putIfAbsent(const std::string &k, const Bytes &d) override { note(k, false, false, d.size()); return inner_.putIfAbsent(k, d); }
+    Status put(const std::string &k, const Bytes &d) override { PutFlight f(*this, k); note(k, false, false, d.size()); slowBytes(d.size()); return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { PutFlight f(*this, k); note(k, false, false, d.size()); slowBytes(d.size()); return inner_.putIfAbsent(k, d); }
+    // Seconds with 0, 1, 2, ... pack puts in flight since the last call.
+    std::vector<double> takePutFlight() {
+        std::lock_guard<std::mutex> lock(m_);
+        accountPut();
+        std::vector<double> h = putHist_;
+        std::fill(putHist_.begin(), putHist_.end(), 0.0);
+        return h;
+    }
     Result<Bytes> get(const std::string &k) override { Flight f(*this, k); note(k); return inner_.get(k); }
     Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { Flight f(*this, k); note(k); return inner_.getRange(k, o, l); }
     Result<Tail> getTail(const std::string &k, uint64_t l) override { Flight f(*this, k); note(k, true); return inner_.getTail(k, l); }
@@ -147,6 +157,25 @@ public:
     }
 
 private:
+    void slowBytes(size_t n) {
+        if (putMbps_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(double(n) / (double(putMbps_) * 1048576.0)));
+    }
+    struct PutFlight {
+        PutFlight(DelayedStore &s, const std::string &k) : s_(s), on_(k.compare(0, 6, "packs/") == 0) { if (on_) s_.movePut(+1); }
+        ~PutFlight() { if (on_) s_.movePut(-1); }
+        DelayedStore &s_;
+        bool on_;
+    };
+    void accountPut() {
+        const auto now = Clock::now();
+        putHist_[std::min<size_t>(putLevel_, putHist_.size() - 1)] += std::chrono::duration<double>(now - putLast_).count();
+        putLast_ = now;
+    }
+    void movePut(int d) {
+        std::lock_guard<std::mutex> lock(m_);
+        accountPut();
+        putLevel_ += d;
+    }
     // Counts one pack read as in flight for the life of the object.
     struct Flight {
         Flight(DelayedStore &s, const std::string &k) : s_(s), on_(k.compare(0, 6, "packs/") == 0) { if (on_) s_.move(+1); }
@@ -175,6 +204,10 @@ private:
     }
     ObjectStore &inner_;
     int ms_;
+    int putMbps_ = 0;
+    size_t putLevel_ = 0;
+    Clock::time_point putLast_ = Clock::now();
+    std::vector<double> putHist_ = std::vector<double>(33, 0.0);
     std::mutex m_;
     Counts counts_;
     std::set<std::string> packsSeen_;
@@ -235,18 +268,19 @@ bool sameTree(const fs::path &a, const fs::path &b) {
 
 }  // namespace
 
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb) {
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, int fetchConnections, int packMb, int putMbps) {
     const std::string prefix = "speed-" + std::to_string(std::random_device{}() % 1000000) + "/";
     const fs::path base = fs::path(t.tmp) / "speed";
     std::error_code ec;
     fs::remove_all(base, ec);
     fs::create_directories(base);
     auto s3 = open(t, prefix);
-    DelayedStore delayed(*s3, delayMs);
+    DelayedStore delayed(*s3, delayMs, putMbps);
+    DelayedStore rawLine(*s3, 0, putMbps);  // the raw parallel put goes through the same pretend line
     ObjectStore *store = &delayed;  // what the engine and the single-stream line use (it also counts what is asked)
     int bad = 0;
     const int lineWorkers = workers > 0 ? workers : 4;
-    std::printf("speed: workers %d, data %d MB, raw object %d MB, request delay %d ms, pack target %d MB, load at start %s\n", workers, totalMb, rawMb, delayMs, packMb, loadAvg().c_str());
+    std::printf("speed: workers %d, data %d MB, raw object %d MB, request delay %d ms, put line %d MB/s per connection (0: none), pack target %d MB, load at start %s\n", workers, totalMb, rawMb, delayMs, putMbps, packMb, loadAvg().c_str());
 
     // The line. Single stream: one plain put and get of `rawMb` MB, short, so it may burst; it is printed and
     // used for no percentage. The parallel line is measured over the same bytes as the tree, in objects of the
@@ -289,7 +323,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         resetPeak();
         const double cpu0 = cpuSeconds();
         std::string err;
-        const double secs = jdspeed::rawPutSet(*s3, rawSet, lineWorkers, delayMs, err);
+        const double secs = jdspeed::rawPutSet(rawLine, rawSet, lineWorkers, delayMs, err);
         if (secs < 0) { std::printf("  raw parallel put failed: %s\n", err.c_str()); return 1; }
         rawPutPar = totalMb / secs;
         std::printf("  raw put x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawPutPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
@@ -312,13 +346,20 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     double cpu0 = cpuSeconds();
     auto t0 = Clock::now();
     DelayedStore::Counts pubCounts, pullCounts;
+    std::vector<double> pubHist;
+    double pubSlot = 0, pubFlush = 0, pubSecs = 0;
     delayed.takeCounts();
+    delayed.takePutFlight();
     {
         Device a(*store, base / "a", base / "sa", o);
         auto r = a.publish();
         const double secs = since(t0);
         if (!r.ok()) { std::printf("  publish failed: %s\n", r.status.message.c_str()); return 1; }
         pubCounts = delayed.takeCounts();
+        pubHist = delayed.takePutFlight();
+        pubSlot = r.value.packSlotWait;
+        pubFlush = r.value.packFlushWait;
+        pubSecs = secs;
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
         std::printf("  publish   %7.1f MB/s  (%.1f s, %.0f%% of the line over the same %d MB, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
                     rawPutPar > 0 ? 100.0 * mbs / rawPutPar : 0.0, totalMb, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
@@ -348,6 +389,12 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
         std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the line over the same %d MB, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
                     rawGetPar > 0 ? 100.0 * mbs / rawGetPar : 0.0, totalMb, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        {
+            
+            std::printf("  publish pack puts in flight (seconds with n in flight):");
+            for (size_t n = 0; n < pubHist.size() && n <= size_t(lineWorkers); ++n) std::printf(" %zu: %.1f%s", n, pubHist[n], n < size_t(lineWorkers) ? "," : "");
+            std::printf("\n  publish waits: cutting thread waited for a free slot %.1f s, and %.1f s at the end for the last packs (of %.1f s)\n", pubSlot, pubFlush, pubSecs);
+        }
         std::printf("  packs written %llu, largest pack %.1f MB stored\n", (unsigned long long)pubCounts.distinctPacks, double(pubCounts.largestPut) / 1048576.0);
         std::printf("  requests: publish %llu journal, %llu pack (%llu packs); pull %llu journal, %llu pack for %llu packs (%llu of them tails), %llu lists, %llu other\n",
                     (unsigned long long)pubCounts.journal, (unsigned long long)pubCounts.packs, (unsigned long long)pubCounts.distinctPacks,

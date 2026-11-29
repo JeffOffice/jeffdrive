@@ -55,6 +55,8 @@ public:
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
     void setPause(const std::atomic<bool> *pause) { pause_ = pause; }
     size_t peakPacksHeld() const { return writer_.peakPacksHeld(); }
+    double slotWaitSeconds() const { return writer_.slotWaitSeconds(); }
+    double flushWaitSeconds() const { return writer_.flushWaitSeconds(); }
     // Only for tests: called each time restoreMany() opens (decrypts and checks) a piece, and each time it writes a
     // piece to a file, from whatever thread does it (a worker; the calling thread when there are none).
     struct Probe {

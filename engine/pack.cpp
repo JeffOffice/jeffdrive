@@ -1,4 +1,5 @@
 #include "pack.h"
+#include <chrono>
 #include <cstring>
 #include "cutter.h"
 
@@ -236,7 +237,12 @@ Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fi
 }
 
 PackWriter::PackWriter(ObjectStore &store, PieceIndex &index, size_t target, const DriveCrypto *crypto, TransferPool *pool)
-    : store_(store), index_(index), target_(target), crypto_(crypto), pool_(pool) {}
+    : store_(store), index_(index), target_(target), crypto_(crypto), pool_(pool) {
+    if (pool_) {
+        gate_ = std::make_shared<Gate>();
+        gate_->limit = std::max<size_t>(1, pool_->workers());
+    }
+}
 
 PackWriter::~PackWriter() {
     // A pack not started is dropped; one on the wire is waited for (it points at the store), and if it
@@ -249,7 +255,15 @@ PackWriter::~PackWriter() {
     }
 }
 
-void PackWriter::noteHeld() { peak_ = std::max(peak_, flying_.size() + (data_.empty() ? 0 : 1)); }
+size_t PackWriter::heldNow() {
+    if (!gate_) return data_.empty() ? 0 : 1;
+    std::lock_guard<std::mutex> lock(gate_->m);
+    return gate_->running + gate_->waiting + (data_.empty() ? 0 : 1);
+}
+
+void PackWriter::noteHeld() { peak_ = std::max(peak_, heldNow()); }
+
+size_t PackWriter::peakPacksHeld() const { return peak_; }
 
 Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
     Result<Fingerprint> r;
@@ -277,15 +291,17 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
     }
     entries_.push_back(e);
     pending_.insert(e.fp);
-    noteHeld();
+    if (entries_.size() == 1) noteHeld();  // a new pack has begun
     if (data_.size() >= target_ || entries_.size() >= kPackMaxEntries) r.status = seal();
     return r;
 }
 
 Status PackWriter::flush() {
     if (!pool_) return entries_.empty() ? Status::good() : seal();
+    const auto t0 = std::chrono::steady_clock::now();
     if (!entries_.empty() && error_.ok()) sealAsync();
     while (!flying_.empty()) takeOne();
+    flushWait_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return error_;
 }
 
@@ -308,10 +324,13 @@ Status PackWriter::seal() {
     return Status::good();
 }
 
-// The pack goes to a worker, which seals it, names it by its hash, and puts it. The caller waits first
-// if every worker already has one.
+// The pack is handed to the pool, where a job waits for a free connection (one of `limit`), seals the pack,
+// names it by its hash, and puts it; once a put has failed, a job not yet started puts nothing. The caller
+// waits only when twice the workers' worth of packs are handed over and not yet taken in.
 Status PackWriter::sealAsync() {
-    while (flying_.size() >= pool_->workers()) takeOne();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (flying_.size() >= 2 * pool_->workers()) takeOne();
+    slotWait_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!error_.ok()) return error_;
     auto job = std::make_shared<Job>();
     job->data = std::move(data_);
@@ -320,17 +339,42 @@ Status PackWriter::sealAsync() {
     entries_.clear();
     for (const PackEntry &e : job->entries) flyingPieces_.insert(e.fp);
     pending_.clear();
-    peak_ = std::max(peak_, flying_.size() + 1);
+    {
+        std::lock_guard<std::mutex> lock(gate_->m);
+        ++gate_->waiting;
+        peak_ = std::max(peak_, gate_->running + gate_->waiting);
+    }
     ObjectStore *store = &store_;
     const DriveCrypto *crypto = crypto_;
-    TransferPool::Ticket t = pool_->submit([job, store, crypto] {
+    std::shared_ptr<Gate> gate = gate_;
+    TransferPool::Ticket t = pool_->submit([job, store, crypto, gate] {
+        bool took = false;
         try {
+            {
+                std::unique_lock<std::mutex> lock(gate->m);
+                gate->cv.wait(lock, [&] { return gate->failed || gate->running < gate->limit; });
+                --gate->waiting;
+                if (gate->failed) {
+                    Bytes().swap(job->data);
+                    job->skipped = true;  // the failure itself is reported by the pack that failed
+                    job->status = Status::error(Status::IoError, "not sent: an earlier pack failed");
+                    return;
+                }
+                ++gate->running;
+                took = true;
+            }
             sealPack(job->data, job->entries, crypto);
             job->key = packKeyFor(job->data);
             job->status = store->put(job->key, job->data);
         } catch (...) {
             job->status = Status::error(Status::IoError, "a pack could not be sent");
         }
+        Bytes().swap(job->data);  // the bytes are no longer held, sent or not
+        // The failure is noted and the connection freed in one step, so the next job to take it sees the failure.
+        std::lock_guard<std::mutex> lock(gate->m);
+        if (!job->status.ok()) gate->failed = true;
+        if (took) --gate->running;
+        gate->cv.notify_all();
     });
     flying_.push_back({t, std::move(job)});
     return Status::good();
@@ -343,7 +387,7 @@ void PackWriter::takeOne() {
     Job &j = *f.job;
     for (const PackEntry &e : j.entries) flyingPieces_.erase(e.fp);
     if (!j.status.ok()) {
-        if (error_.ok()) error_ = j.status;
+        if (error_.ok() && !j.skipped) error_ = j.status;
         return;
     }
     for (const PackEntry &e : j.entries) index_.add(e.fp, j.key, e.offset, e.length, true);

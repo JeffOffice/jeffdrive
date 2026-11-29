@@ -1,6 +1,7 @@
 // Packs carried by several workers at once, speed limits, and pause and resume.
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -109,6 +110,57 @@ private:
     int millis_;
 };
 
+// A bucket whose pack puts wait on a latch, by the order they came in (1, 2, ...): a put is let go when the test
+// releases its number (or all), and may be made to fail. Counts by events only; the 30 s wait is only a way out
+// for a test that is already failing.
+class HoldStore : public ObjectStore {
+public:
+    explicit HoldStore(ObjectStore &inner) : inner_(inner) {}
+    int entered = 0, inside = 0, maxInside = 0, returned = 0;
+    bool all = false;
+    std::set<int> released, failIds;
+    bool waitEntered(int n) {
+        std::unique_lock<std::mutex> lock(m_);
+        return cv_.wait_for(lock, std::chrono::seconds(30), [&] { return entered >= n; });
+    }
+    bool waitReturned(int n) {
+        std::unique_lock<std::mutex> lock(m_);
+        return cv_.wait_for(lock, std::chrono::seconds(30), [&] { return returned >= n; });
+    }
+    void release(int id) { std::lock_guard<std::mutex> lock(m_); released.insert(id); cv_.notify_all(); }
+    void releaseAll() { std::lock_guard<std::mutex> lock(m_); all = true; cv_.notify_all(); }
+    int enteredNow() { std::lock_guard<std::mutex> lock(m_); return entered; }
+    Status put(const std::string &k, const Bytes &d) override {
+        if (k.compare(0, 6, "packs/") != 0) return inner_.put(k, d);
+        std::unique_lock<std::mutex> lock(m_);
+        const int id = ++entered;
+        maxInside = std::max(maxInside, ++inside);
+        cv_.notify_all();
+        cv_.wait_for(lock, std::chrono::seconds(30), [&] { return all || released.count(id) > 0; });
+        --inside;
+        const bool fail = failIds.count(id) > 0;
+        lock.unlock();
+        Status st = fail ? Status::error(Status::IoError, "injected failure") : inner_.put(k, d);
+        lock.lock();
+        ++returned;
+        cv_.notify_all();
+        return st;
+    }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    ObjectStore &inner_;
+    std::mutex m_;
+    std::condition_variable cv_;
+};
+
 // `count` files of `size` bytes each, small packs: many packs.
 void makeFiles(const fs::path &root, int count, size_t size, uint64_t seed = 1) {
     for (int i = 0; i < count; ++i) writeFile(root / ("d" + std::to_string(i % 5)) / ("f" + std::to_string(i)), randomBytes(seed * 1000 + uint64_t(i), size));
@@ -196,7 +248,7 @@ TEST(publish_sends_packs_in_parallel_and_pull_reads_them_in_parallel) {
     CHECK(!r.value.paused);
     CHECK(store.maxActive >= 2);
     CHECK(store.maxActive <= 4);
-    CHECK(r.value.peakPacksHeld <= 5);  // the workers plus the one being built
+    CHECK(r.value.peakPacksHeld <= 9);  // twice the workers plus the one being cut
     CHECK(r.value.peakPacksHeld >= 2);
     fs::create_directories(root / "b");
     store.maxActive = 0;
@@ -235,7 +287,7 @@ TEST(memory_in_flight_is_the_workers_plus_one_pack_however_many_packs) {
         mem.objects.clear();
         auto r = a.publish();
         CHECK(r.ok());
-        CHECK(r.value.peakPacksHeld <= uint64_t(w) + 1);
+        CHECK(r.value.peakPacksHeld <= uint64_t(2 * w) + 1);
         CHECK(r.value.peakPacksHeld >= uint64_t(w));  // and it really did fill every worker
     }
 }
@@ -328,6 +380,102 @@ TEST(no_batch_is_written_while_a_pack_is_still_on_its_way) {
     CHECK(store.packPutsStarted > 5);
     CHECK_EQ(store.packPutsDone.load(), store.packPutsStarted.load());
     CHECK_EQ(store.journalPutsWithPackInFlight.load(), 0);
+}
+
+// A connection that frees up takes the next finished pack at once, whichever of the four it was: the next packs are
+// cut and sealed while the puts are in flight, so no slot sits empty waiting for the oldest put to be taken in.
+TEST(a_freed_connection_takes_the_next_pack_at_once_even_when_it_was_not_the_oldest_put) {
+    const fs::path root = freshDir("par_overlap");
+    MemStore mem;
+    HoldStore store(mem);
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    Result<PublishSummary> r;
+    std::thread t([&] { r = a.publish(); });
+    CHECK(store.waitEntered(4));  // four puts inside, none let go
+    store.release(2);             // the second oldest finishes first
+    CHECK(store.waitEntered(5));  // a fifth goes in with the other three still held
+    store.releaseAll();
+    t.join();
+    CHECK(r.ok());
+    CHECK_EQ(store.maxInside, 4);
+    fs::create_directories(root / "b");
+    Device b(mem, root / "b", root / "sb", smallPacks(4));
+    CHECK(b.pull().ok());
+    CHECK(sameTree(root / "a", root / "b"));
+}
+
+// With a pool that runs nothing until the caller waits (so the order is fixed), count the packs cut before the
+// first put runs, and then how many are cut and not yet put at each put. A file of 70,000 bytes is one pack here.
+// The bound: the workers' packs on their way, at most the workers' worth finished and waiting for a connection,
+// and the one being cut: 2 x workers + 1.
+TEST(packs_cut_ahead_of_the_puts_never_pass_twice_the_workers_plus_one) {
+    for (int w : {1, 2, 4}) {
+        const fs::path root = freshDir("par_ahead");
+        MemStore mem;
+        std::atomic<int> cut{0}, started{0}, firstSeen{0}, mostAhead{0};
+        struct Probe : ObjectStore {
+            ObjectStore &in; std::atomic<int> &cut, &started, &firstSeen, &mostAhead;
+            Probe(ObjectStore &i, std::atomic<int> &c, std::atomic<int> &s, std::atomic<int> &f, std::atomic<int> &m) : in(i), cut(c), started(s), firstSeen(f), mostAhead(m) {}
+            Status put(const std::string &k, const Bytes &d) override {
+                if (k.compare(0, 6, "packs/") == 0) {
+                    const int n = started++;  // puts begun before this one
+                    if (n == 0) firstSeen = cut.load();
+                    mostAhead = std::max(mostAhead.load(), cut.load() - n);
+                }
+                return in.put(k, d);
+            }
+            Status putIfAbsent(const std::string &k, const Bytes &d) override { return in.putIfAbsent(k, d); }
+            Result<Bytes> get(const std::string &k) override { return in.get(k); }
+            Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return in.getRange(k, o, l); }
+            Result<Tail> getTail(const std::string &k, uint64_t l) override { return in.getTail(k, l); }
+            Result<bool> exists(const std::string &k) override { return in.exists(k); }
+            Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return in.list(p, a, n); }
+            Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return in.listFolders(p, n); }
+            Status remove(const std::string &k) override { return in.remove(k); }
+        } store(mem, cut, started, firstSeen, mostAhead);
+        makeFiles(root / "a", 40, 70000);
+        Device::Options o = smallPacks(w);
+        o.pool = makeDeferredPool(w);
+        Device a(store, root / "a", root / "sa", o);
+        a.hooks.afterStore = [&](const std::string &) { ++cut; };
+        auto r = a.publish();
+        CHECK(r.ok());
+        CHECK_EQ(started.load(), 40);  // one pack for each file
+        CHECK_EQ(firstSeen.load(), 2 * w);  // the first put waits until the 2w+1st pack is full (2w files done, the next in hand)
+        CHECK(mostAhead.load() <= 2 * w);   // files done and not yet put, the one in hand makes 2w+1
+        CHECK(r.value.peakPacksHeld <= uint64_t(2 * w + 1));
+    }
+}
+
+// A put fails while the others are held and more packs wait for a connection: nothing more is put after the
+// failure, no journal batch is written, and the next publish sends the rest and succeeds.
+TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behind) {
+    const fs::path root = freshDir("par_failq");
+    MemStore mem;
+    HoldStore store(mem);
+    store.failIds.insert(1);
+    makeFiles(root / "a", 60, 30000);
+    Device a(store, root / "a", root / "sa", smallPacks(4));
+    Result<PublishSummary> r;
+    std::thread t([&] { r = a.publish(); });
+    CHECK(store.waitEntered(4));
+    store.release(1);  // the failure; the packs waiting for a connection find it when the connection frees
+    CHECK(store.waitReturned(1));
+    store.releaseAll();
+    t.join();
+    CHECK(!r.ok());
+    CHECK_EQ(journalObjects(mem), size_t(0));  // no batch names a pack that is not stored
+    CHECK(store.enteredNow() <= 8);            // not one put for each of the 30 packs
+    store.failIds.clear();
+    Device b(store, root / "a", root / "sa", smallPacks(4));
+    auto good = b.publish();
+    CHECK(good.ok());
+    CHECK(journalObjects(mem) >= size_t(1));
+    fs::create_directories(root / "c");
+    Device c(mem, root / "c", root / "sc", smallPacks(4));
+    CHECK(c.pull().ok());
+    CHECK(sameTree(root / "a", root / "c"));
 }
 
 // ---- pause and resume

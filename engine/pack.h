@@ -7,8 +7,10 @@
 // A reader fetches the trailer with one byte-range request, then the index
 // with a second, and never needs the whole pack.
 #pragma once
+#include <condition_variable>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -97,11 +99,15 @@ Result<Bytes> readPiece(ObjectStore &store, const PieceLocation &where, const Fi
                         const DriveCrypto *crypto = nullptr);
 
 // Gathers pieces into packs and puts each pack when it is full. Without a pool it holds about one
-// pack in memory and puts each pack where it stands. With a pool the full pack goes to a worker and
-// the caller goes on cutting: at most pool->workers() packs are on their way, and the caller waits
-// when they all are, so memory is bounded by the workers plus the pack being built. The index, the
-// "written" notice, and every other change of state are made on the caller's thread, when it takes
-// a finished pack in (at the next full pack, and in flush()).
+// pack in memory and puts each pack where it stands. With a pool the full pack is handed over and the
+// caller goes on cutting, so the next packs are cut, hashed, and sealed while puts are in flight.
+// Memory is bounded: at most pool->workers() packs are being put, at most as many more are finished
+// and waiting for a connection, and one is being built, so 2 x workers + 1 (the caller waits when
+// 2 x workers have been handed over and not yet taken in). A connection that frees takes the next
+// waiting pack at once, whichever pack it was that finished, so no connection sits idle while
+// the caller waits for the oldest put. The index, the "written" notice, and every other change of
+// state are made on the caller's thread, when it takes a finished pack in (in order, when the
+// bound is reached, and in flush()).
 class PackWriter {
 public:
     PackWriter(ObjectStore &store, PieceIndex &index, size_t target = kPackTarget, const DriveCrypto *crypto = nullptr,
@@ -118,14 +124,26 @@ public:
     Status flush();
     size_t packsPut() const { return packsPut_; }
     // The most packs held at once (on their way, plus the one being built).
-    size_t peakPacksHeld() const { return peak_; }
+    size_t peakPacksHeld() const;
+    // Seconds the caller waited for a pack on its way: for a free slot while a full pack was ready (slot), and in flush().
+    double slotWaitSeconds() const { return slotWait_; }
+    double flushWaitSeconds() const { return flushWait_; }
 
 private:
+    // What the jobs of one writer share: how many may put at once (the pool's workers; a pool view may have fewer
+    // than its threads), and whether a put has failed, after which a pack not yet started is not put.
+    struct Gate {
+        std::mutex m;
+        std::condition_variable cv;
+        size_t limit = 1, running = 0, waiting = 0, peakHeld = 0;
+        bool failed = false;
+    };
     struct Job {
         Bytes data;
         std::vector<PackEntry> entries;
         std::string key;
         Status status;
+        bool skipped = false;  // not put, because a pack before it failed
     };
     struct InFlight {
         TransferPool::Ticket ticket;
@@ -135,6 +153,7 @@ private:
     Status sealAsync();
     void takeOne();  // waits for the oldest pack on its way and takes it in
     void noteHeld();
+    size_t heldNow();  // packs with their bytes in memory: being put or waiting for a connection, and the one being built
     ObjectStore &store_;
     PieceIndex &index_;
     size_t target_;
@@ -147,7 +166,9 @@ private:
     std::deque<InFlight> flying_;
     std::unordered_set<Fingerprint, FingerprintHash> flyingPieces_;  // pieces of packs on their way
     Status error_;                                                   // the first failure of a pack on its way
+    std::shared_ptr<Gate> gate_;
     size_t peak_ = 0;
+    double slotWait_ = 0, flushWait_ = 0;
 };
 
 }  // namespace jd

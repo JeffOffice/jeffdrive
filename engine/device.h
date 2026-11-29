@@ -47,9 +47,11 @@ struct PublishSummary {
     // Stopped at a safe point by requestPause(): packs already uploaded stay uploaded (the next call
     // does not send them again), and nothing was journaled.
     bool paused = false;
-    // The most packs held in memory at once (being built, or on their way): never more than the
-    // workers plus one.
+    // The most packs held in memory at once (being built, waiting for a connection, or being put): never more
+    // than twice the workers plus one.
     uint64_t peakPacksHeld = 0;
+    // Seconds this thread waited for a pack on its way: for a free slot with a full pack ready, and at the end.
+    double packSlotWait = 0, packFlushWait = 0;
     // This computer's own journal in the bucket was shorter than, or different from, its local cache (or a
     // batch of its own already stood where the next one goes): the cache and the snapshot were set aside and
     // the journal was read again in full, and then the publish was done.

@@ -17,7 +17,7 @@ struct Target {
 // raw get right before the pull; publish and pull are given as a percent of those. `workers` 0: leave the
 // device's default (and, in an engine that has no such option, the only way there is). With
 // `requestDelayMs` every request waits that long before it starts (the engine's and the line's alike). Prints one line per phase. Returns 0 when the pulled folder matches.
-int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int requestDelayMs = 0, int fetchConnections = 0, int packMb = 16);
+int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int requestDelayMs = 0, int fetchConnections = 0, int packMb = 16, int putMbps = 0);
 
 // Holds the whole device to `bytesPerSecond` both ways for `seconds` with four threads, and prints the
 // rate each way. Returns 0 when both are within 10% of the limit.

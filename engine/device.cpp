@@ -1858,6 +1858,8 @@ Status Device::publishInner(PublishSummary &sum) {
     // stored, and the snapshot must never be ahead of the journal.
     if (Status s = fstore.flush(); !s.ok()) return s;
     sum.peakPacksHeld = fstore.peakPacksHeld();
+    sum.packSlotWait = fstore.slotWaitSeconds();
+    sum.packFlushWait = fstore.flushWaitSeconds();
     if (hooks.stopAfterPacks && hooks.stopAfterPacks()) {
         killed_ = true;
         return io("stopped after the packs (test)");
