@@ -746,7 +746,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     auto spans = [&](size_t j) { return spread[j] > 1 && !hasLate[j]; };
 
     auto request = [this](const Fetch &f) {
-        if (f.whole && !f.discover && gPullWholeObjects.load()) return store_.get(*f.key);  // speed tool experiment
+        if (f.whole && gPullWholeObjects.load()) return store_.get(*f.key);  // speed tool experiment
         return f.whole ? readWholePack(store_, *f.key) : store_.getRange(*f.key, f.start, f.end - f.start);
     };
     struct Box {
