@@ -288,7 +288,7 @@ The rule is "syncing never uses more than half the processor cores unless asked"
 | uploads in parts (a 10 MiB object, two parts) | no | "large shared files will not upload" |
 | time-limited link (made, then fetched with no signing headers) | no | "Share Link will not be available" |
 | read-after-write, list-after-write | no | changes may reach another computer late |
-| conditional put (honored, ignored, or refused) | no | reported as which of the three; "Sync keeps working" for a refusal, because the store falls back to looking first |
+| conditional put (honored, ignored, or refused) | no | reported as which of the three; an ignored or refused answer is a `[note]`, not a failure, and the summary stays "This bucket works with JeffDrive." |
 | saving a computer's record of changes (the same stored-only-if-absent write sync uses, then read back) | yes | the bucket cannot be used, and "This bucket works with JeffDrive" is never printed |
 | clock difference (from the Date header) | no | said in minutes, ahead or behind; signing fails past about 15 |
 | a missing key answers 404 or 403 | no | reported, not a failure (403 is what an unlisted key gets from Amazon) |

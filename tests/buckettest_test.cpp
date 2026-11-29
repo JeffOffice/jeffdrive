@@ -165,18 +165,23 @@ TEST(bucketTestOptionalFeaturesSwitchOff) {
         BucketReport r = testBucket(optionsFor(fake));
         CHECK(get(r, "link").state == CheckState::Failed);
         CHECK(r.usable);
+        CHECK(r.summary.find("some things will not work") != std::string::npos);
     }
     {   // a conditional put that is ignored
         FakeS3 fake;
         fake.honorsIfNoneMatch = false;
         BucketReport r = testBucket(optionsFor(fake));
         CHECK(r.usable);
-        CHECK(get(r, "conditional_put").state == CheckState::Failed);
+        CHECK(get(r, "conditional_put").state == CheckState::Note);
         CHECK(!r.honorsConditionalPut);
         CHECK_EQ(get(r, "conditional_put").sentence,
-                 std::string("This service ignores \"only if absent\" writes. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working."));
+                 std::string("This service ignores \"only if absent\" writes, so JeffDrive does not rely on them. Nothing is lost and sync works."));
         CHECK(!get(r, "conditional_put").required);
-        CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
+        CHECK_EQ(countState(r, CheckState::Failed), size_t(0));
+        CHECK_EQ(r.summary, std::string("This bucket works with JeffDrive. One thing works differently here; the line marked [note] says what."));
+        bool tagged = false;
+        for (const auto &l : reportLines(r)) tagged = tagged || l.rfind("[note] conditional_put", 0) == 0;
+        CHECK(tagged);
         leftovers(fake);
     }
     {   // a service that refuses the header (B2: 501): sync still works, so the bucket is usable and the test says so
@@ -185,14 +190,15 @@ TEST(bucketTestOptionalFeaturesSwitchOff) {
         BucketReport r = testBucket(optionsFor(fake));
         CHECK(r.usable);
         CHECK(get(r, "record_write").state == CheckState::Passed);
-        CHECK(get(r, "conditional_put").state == CheckState::Failed);
+        CHECK(get(r, "conditional_put").state == CheckState::Note);
         CHECK(!r.honorsConditionalPut);
         CHECK(r.conditionalPut == ConditionalPut::Refused);
         const std::string &said = get(r, "conditional_put").sentence;
         CHECK(said.find("refuses") != std::string::npos);
         CHECK(said.find("Nothing stops working") == std::string::npos);
-        CHECK(said.find("Sync keeps working") != std::string::npos);
-        CHECK(r.summary.find("works with JeffDrive") == std::string::npos);
+        CHECK(said.find("Nothing is lost") != std::string::npos);
+        CHECK(said.size() < 200);
+        CHECK(r.summary.rfind("This bucket works with JeffDrive. One thing works differently", 0) == 0);
         CHECK_EQ(fake.conditionalRequests, 1);  // one refusal is enough, nothing is retried as an outage
         leftovers(fake);
     }

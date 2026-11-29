@@ -11,7 +11,8 @@
 
 namespace jd {
 
-enum class CheckState { Passed, Failed, Skipped, TooSlow };
+// Note: the service behaves differently, JeffDrive adapts, nothing is lost (an optional check only).
+enum class CheckState { Passed, Failed, Skipped, TooSlow, Note };
 
 struct CheckResult {
     std::string id;        // "connect", "store", "fetch", "part", "list", "delete" (required), "parts_upload", "link",

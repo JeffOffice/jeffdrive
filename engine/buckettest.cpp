@@ -28,6 +28,7 @@ struct Outcome {
 };
 Outcome passed(const std::string &s) { return {CheckState::Passed, s}; }
 Outcome failed(const std::string &s) { return {CheckState::Failed, s}; }
+Outcome note(const std::string &s) { return {CheckState::Note, s}; }
 Outcome skipped(const std::string &s) { return {CheckState::Skipped, s}; }
 Outcome slow(bool required) {
     return {CheckState::TooSlow, required ? "The service answered too slowly for this check to finish in time, so it is not known whether this service can be used. Try again."
@@ -360,9 +361,10 @@ BucketReport testBucket(BucketTestOptions options) {
         rep.totalMs = int(run.steady() - run.startMs);
         bool allRequired = true, anySlowRequired = false;
         const CheckResult *firstBad = nullptr;
-        size_t notPassed = 0;
+        size_t notPassed = 0, notes = 0;
         for (const CheckResult &c : rep.checks) {
-            if (c.state != CheckState::Passed && c.state != CheckState::Skipped) ++notPassed;
+            if (c.state == CheckState::Note) ++notes;
+            else if (c.state != CheckState::Passed && c.state != CheckState::Skipped) ++notPassed;
             if (c.required && c.state != CheckState::Passed) {
                 allRequired = false;
                 if (c.state == CheckState::TooSlow) anySlowRequired = true;
@@ -370,7 +372,10 @@ BucketReport testBucket(BucketTestOptions options) {
             }
         }
         rep.usable = allRequired;
-        if (allRequired && notPassed == 0) rep.summary = "This bucket works with JeffDrive.";
+        if (allRequired && notPassed == 0)
+            rep.summary = notes == 0 ? "This bucket works with JeffDrive."
+                          : notes == 1 ? "This bucket works with JeffDrive. One thing works differently here; the line marked [note] says what."
+                                       : "This bucket works with JeffDrive. Some things work differently here; the lines marked [note] say what.";
         else if (allRequired) rep.summary = "This bucket can be used with JeffDrive, but some things will not work. The lines below say which.";
         else if (anySlowRequired && firstBad && firstBad->state == CheckState::TooSlow)
             rep.summary = "This bucket could not be fully tested in time, because the service was too slow. Try again.";
@@ -489,12 +494,13 @@ BucketReport testBucket(BucketTestOptions options) {
         if (!first.ok()) return run.fromStatus(first, "This service did not accept a conditional write, so it is not known how it answers them. JeffDrive does not depend on them for its own records. If saving records works above, sync works too.", false);
         if (st.conditionalRefused()) {
             rep.conditionalPut = ConditionalPut::Refused;
-            return failed("This service refuses \"only if absent\" writes. JeffDrive notices this, checks whether a file is there before it writes, and then writes without the condition, which is safe because each computer writes only its own records. Sync keeps working.");
+            return note("This service refuses \"only if absent\" writes, so JeffDrive checks for a file first and then writes it. Nothing is lost and sync works.");
         }
         Status second = st.putIfAbsent(P + "cond", Bytes{'b'});
         if (second.code == Status::Exists) { rep.conditionalPut = ConditionalPut::Honored; return passed("Honors \"only if absent\" writes."); }
         if (second.ok()) rep.conditionalPut = ConditionalPut::Ignored;
-        return run.fromStatus(second, "This service ignores \"only if absent\" writes. JeffDrive does not depend on them, because each computer writes only its own records. Nothing stops working.", false);
+        if (second.ok()) return note("This service ignores \"only if absent\" writes, so JeffDrive does not rely on them. Nothing is lost and sync works.");
+        return run.fromStatus(second, "This service gave an odd answer to a second \"only if absent\" write, so it is not known how it handles them. If saving records works above, sync works too.", false);
     });
     run.check("clock", false, [&] {
         if (!rep.clockKnown) return skipped("The service did not tell us the time, so the two clocks were not compared.");
@@ -530,7 +536,7 @@ std::vector<std::string> reportLines(const BucketReport &r) {
     lines.push_back(r.summary);
     for (const CheckResult &c : r.checks) {
         const char *tag = c.state == CheckState::Passed ? "ok" : c.state == CheckState::Failed ? "FAILED"
-                          : c.state == CheckState::Skipped ? "skipped" : "too slow";
+                          : c.state == CheckState::Skipped ? "skipped" : c.state == CheckState::Note ? "note" : "too slow";
         char secs[32];
         std::snprintf(secs, sizeof secs, "%.1f", double(c.ms) / 1000.0);
         lines.push_back(std::string("[") + tag + "] " + c.id + (c.required ? " (required, " : " (") + secs + " s): " + c.sentence);
