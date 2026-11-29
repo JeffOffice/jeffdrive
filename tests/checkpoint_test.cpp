@@ -3,6 +3,7 @@
 // with exactly the state of one that read everything. The rest is what a bucket may do to a checkpoint
 // (every damage is skipped and the full read happens), and when a computer writes and deletes them.
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,8 @@ using namespace jd;
 using namespace jdtest;
 namespace fs = std::filesystem;
 
+extern std::atomic<size_t> gBiggestAlloc;  // counted in pack_test.cpp
+
 namespace {
 
 // Forwards to another store, counts the lists of checkpoint/, and can hide that folder (a reader that
@@ -30,10 +33,17 @@ public:
     Spy(ObjectStore &in, bool hideIt) : in_(in) { hide = hideIt; }
     int checkpointLists = 0;
     bool hide = false;
+    uint64_t biggestRange = 0, wholeGets = 0;  // of checkpoint objects: the longest range asked for, and gets without a range
     Status put(const std::string &k, const Bytes &d) override { return in_.put(k, d); }
     Status putIfAbsent(const std::string &k, const Bytes &d) override { return in_.putIfAbsent(k, d); }
-    Result<Bytes> get(const std::string &k) override { return in_.get(k); }
-    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return in_.getRange(k, o, l); }
+    Result<Bytes> get(const std::string &k) override {
+        if (k.compare(0, 11, "checkpoint/") == 0) ++wholeGets;
+        return in_.get(k);
+    }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        if (k.compare(0, 11, "checkpoint/") == 0) biggestRange = std::max(biggestRange, l);
+        return in_.getRange(k, o, l);
+    }
     Result<Tail> getTail(const std::string &k, uint64_t l) override { return in_.getTail(k, l); }
     Result<bool> exists(const std::string &k) override { return in_.exists(k); }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
@@ -64,6 +74,7 @@ struct Rig {
     int64_t now = 1800000000000LL;
     uint64_t every;
     int64_t everyMs;
+    uint64_t maxBytes = 0, maxChanges = 0;  // the test limits of every computer added from now on
     std::vector<std::unique_ptr<Pc>> pcs;
     bool wasDurable;
     Rig(const std::string &name, bool encrypted, uint64_t everyBatches = 5, int64_t ms = 3600000) : every(everyBatches), everyMs(ms) {
@@ -95,6 +106,8 @@ struct Rig {
         o.crypto = crypto;
         o.checkpointEveryBatches = reference ? ~0ull : every;
         o.checkpointEveryMs = everyMs;
+        o.checkpointMaxBytes = maxBytes;
+        o.checkpointMaxChanges = maxChanges;
         p->dev.reset(new Device(*p->store, p->root, p->state, o));
         p->dev->hooks.clock = [this] { return now; };
         pcs.push_back(std::move(p));
@@ -795,4 +808,195 @@ SLOW_TEST(a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_ninet
     const auto all = c.counts() - before;
     std::printf("  JOIN with a checkpoint, poll and then pull: %s\n", all.text().c_str());
     CHECK(all.get + all.range < 600);  // the tail and the 100 later files' packs, not 2,000 batches
+}
+
+// ---- the three limits of a checkpoint: computers in sorted order, the object size, and the change count
+
+namespace {
+
+bool sortedWithoutRepeats(const CheckpointContent &c) {
+    for (size_t i = 1; i < c.positions.size(); ++i)
+        if (!(c.positions[i - 1].first < c.positions[i].first)) return false;
+    return true;
+}
+uint64_t changesIn(const CheckpointContent &c) {
+    uint64_t n = 0;
+    for (const Batch &b : c.batches) n += b.changes.size();
+    return n;
+}
+// Only the newest checkpoint stays, so a reader that refuses it has no older one to fall back to.
+std::string keepOnlyNewest(Rig &r) {
+    const std::string newest = r.checkpoints().back();
+    for (const std::string &k : r.checkpoints())
+        if (k != newest) r.mem.objects.erase(k);
+    return newest;
+}
+
+}  // namespace
+
+TEST(a_checkpoint_with_computers_out_of_order_or_repeated_is_refused_and_the_journals_are_read) {
+    for (bool enc : {false, true}) {
+        Rig r(enc ? "ckpt_order_enc" : "ckpt_order_plain", enc);
+        buildScenario(r);
+        for (const std::string &k : r.checkpoints()) CHECK(sortedWithoutRepeats(contentOf(r, k)));  // what a writer writes
+        const std::string newest = keepOnlyNewest(r);
+        const auto good = sourcesOf(contentOf(r, newest));
+        CHECK(good.size() >= 2);
+        uint64_t total = 0;
+        DeviceId w;
+        CHECK(parseCheckpointKey(newest, total, w));
+        const DriveCrypto *c = r.crypto ? r.crypto->crypto() : nullptr;
+        // forges: the same content with the computers in another order, with one of them twice, and the control (sorted)
+        auto forge = [&](const std::string &tag, std::vector<CheckpointSource> src, bool expectUsed) {
+            uint64_t t = 0;
+            for (const auto &s : src) t += s.batches.size();
+            for (const std::string &k : r.checkpoints()) r.mem.objects.erase(k);
+            const std::string k = checkpointKey(t, w);
+            auto o = encodeCheckpoint(src, k, c);
+            CHECK(o.ok());
+            r.mem.objects[k] = o.value;
+            CHECK_EQ(decodeCheckpoint(o.value, k, c).ok(), expectUsed);
+            joinersAgree(r, tag.c_str(), expectUsed ? 1 : 0, expectUsed ? 0 : 1);
+        };
+        forge("sorted", good, true);
+        auto reversed = good;
+        std::reverse(reversed.begin(), reversed.end());
+        forge("reversed", reversed, false);
+        auto swapped = good;
+        std::swap(swapped[0], swapped[1]);
+        forge("swapped", swapped, false);
+        auto twice = good;
+        twice.insert(twice.begin() + 1, good[0]);
+        forge("twice", twice, false);
+    }
+}
+
+TEST(a_checkpoint_over_the_size_limit_is_never_fetched_whole_and_the_journals_are_read) {
+    for (bool enc : {false, true}) {
+        Rig r(enc ? "ckpt_size_enc" : "ckpt_size_plain", enc);
+        buildScenario(r);
+        const std::string newest = keepOnlyNewest(r);
+        const uint64_t size = r.mem.objects[newest].size();
+        // the real limit: a reader asks for at most 128 MiB plus one byte, and never gets a checkpoint whole
+        {
+            joinersAgree(r, "real", 1);
+            const Spy &s = *r.pcs.back()->spy;
+            CHECK_EQ(s.biggestRange, kMaxBatchObjectBytes + 1);
+            CHECK_EQ(s.wholeGets, uint64_t(0));
+        }
+        // a lower limit that the object just fits: used
+        r.maxBytes = size;
+        joinersAgree(r, "fits", 1);
+        CHECK_EQ(r.pcs.back()->spy->biggestRange, size + 1);
+        // one byte lower: refused, the journals are read, and no more than the limit plus one byte was asked for
+        r.maxBytes = size - 1;
+        joinersAgree(r, "over", 0, 1);
+        CHECK_EQ(r.pcs.back()->spy->biggestRange, size);
+        CHECK_EQ(r.pcs.back()->spy->wholeGets, uint64_t(0));
+        CHECK(!decodeCheckpoint(r.mem.objects[newest], newest, r.crypto ? r.crypto->crypto() : nullptr, nullptr, size - 1).ok());
+        CHECK(decodeCheckpoint(r.mem.objects[newest], newest, r.crypto ? r.crypto->crypto() : nullptr, nullptr, size).ok());
+    }
+}
+
+TEST(a_writer_with_more_history_than_the_size_limit_holds_writes_no_checkpoint_and_publishing_succeeds) {
+    // the same edits three times: with no limit one checkpoint is written, with a limit under its size none
+    uint64_t sizeOfOne = 0;
+    for (int variant = 0; variant < 3; ++variant) {
+        Rig r("ckpt_wlimit" + std::to_string(variant), variant == 2, 5, 0);
+        r.maxBytes = variant == 1 ? sizeOfOne / 2 : 0;
+        r.add("A");
+        uint64_t big = 0, written = 0;
+        for (int i = 0; i < 12; ++i) {
+            put(r.pc(0).root / ("file_number_" + std::to_string(i) + ".txt"), "n" + std::to_string(i));
+            auto p = r.pc(0).dev->publish();
+            CHECK(p.ok());
+            big += p.value.checkpointsTooLarge;
+            written += p.value.checkpointsWritten;
+        }
+        CHECK_EQ(r.journalBatches(), size_t(12));
+        if (variant == 1) {
+            CHECK(big >= 1);
+            CHECK_EQ(written, uint64_t(0));
+            CHECK_EQ(r.checkpoints().size(), size_t(0));
+        } else {
+            CHECK_EQ(big, uint64_t(0));
+            CHECK(written >= 1);
+            CHECK(!r.checkpoints().empty());
+            if (variant == 0) sizeOfOne = r.mem.objects[r.checkpoints().front()].size();
+        }
+    }
+    CHECK(sizeOfOne > 0);
+}
+
+TEST(a_checkpoint_with_more_changes_than_the_cap_is_refused_and_a_writer_stops_at_the_cap) {
+    Rig r("ckpt_changes", false);
+    buildScenario(r);
+    const std::string newest = keepOnlyNewest(r);
+    const uint64_t changes = changesIn(contentOf(r, newest));
+    CHECK(changes > 5);
+    // the reader: exactly the cap is taken, one over is refused and the journals are read
+    r.maxChanges = changes;
+    joinersAgree(r, "atcap", 1);
+    r.maxChanges = changes - 1;
+    joinersAgree(r, "overcap", 0, 1);
+    CHECK(!decodeCheckpoint(r.mem.objects[newest], newest, nullptr, nullptr, 0, changes - 1).ok());
+    CHECK(decodeCheckpoint(r.mem.objects[newest], newest, nullptr, nullptr, 0, changes).ok());
+    // the writer: the same sources are refused one change over, flagged as too large, and written at the cap
+    const auto src = sourcesOf(contentOf(r, newest));
+    bool big = false;
+    CHECK(!encodeCheckpoint(src, newest, nullptr, &big, 0, changes - 1).ok());
+    CHECK(big);
+    big = false;
+    CHECK(encodeCheckpoint(src, newest, nullptr, &big, 0, changes).ok());
+    CHECK(!big);
+    // and a device with a low cap writes none, counts it, and publishes on
+    Rig w("ckpt_changes_writer", false, 5, 0);
+    w.maxChanges = 3;
+    w.add("A");
+    uint64_t tooLarge = 0, written = 0;
+    for (int i = 0; i < 12; ++i) {
+        put(w.pc(0).root / ("f" + std::to_string(i) + ".txt"), "n" + std::to_string(i));
+        auto p = w.pc(0).dev->publish();
+        CHECK(p.ok());
+        tooLarge += p.value.checkpointsTooLarge;
+        written += p.value.checkpointsWritten;
+    }
+    CHECK(tooLarge >= 1);
+    CHECK_EQ(written, uint64_t(0));
+    CHECK_EQ(w.checkpoints().size(), size_t(0));
+    CHECK_EQ(w.journalBatches(), size_t(12));
+}
+
+TEST(a_checkpoint_that_claims_billions_of_changes_or_millions_of_batches_allocates_nothing_for_the_claim) {
+    const DriveCrypto *none = nullptr;
+    DeviceId dev;
+    dev.fill(7);
+    const std::string key1 = checkpointKey(1, dev);
+    // one real batch whose change count is rewritten to 4 billion (header: magic 8, version 4, device 16, seq 8,
+    // lamport 8, time 8, name length 4, name, count)
+    Batch b;
+    b.device = dev;
+    b.deviceName = "pc";
+    b.sequence = 1;
+    b.lamport = 1;
+    Bytes enc = encodeBatch(b).value;
+    const size_t countAt = 8 + 4 + 16 + 8 + 8 + 8 + 4 + b.deviceName.size();
+    for (int i = 0; i < 4; ++i) enc[countAt + size_t(i)] = 0xFF;
+    Bytes body = bodyStart(1, 1);
+    body.insert(body.end(), dev.begin(), dev.end());
+    put64le(body, 1);
+    put32le(body, uint32_t(enc.size()));
+    body.insert(body.end(), enc.begin(), enc.end());
+    gBiggestAlloc = 0;
+    CHECK_EQ(decodeCheckpoint(body, key1, none).status.code, Status::Corrupt);
+    CHECK(gBiggestAlloc <= body.size() * 4 + 1024);
+    // one computer at position 1,000,000 in a 4 MiB object: as many batches as the bytes could hold, but
+    // nothing is reserved for them before they are read
+    Bytes many = bodyStart(1, 1);
+    many.insert(many.end(), dev.begin(), dev.end());
+    put64le(many, 1000000);
+    many.insert(many.end(), 4u << 20, 0);
+    gBiggestAlloc = 0;
+    CHECK_EQ(decodeCheckpoint(many, checkpointKey(1000000, dev), none).status.code, Status::Corrupt);
+    CHECK(gBiggestAlloc <= many.size() / 4);
 }
