@@ -20,6 +20,8 @@ namespace jd {
 // What a pack takes beyond its pieces (the index and trailer), allowed for in the guess at the size of a pack whose
 // index has not been read: this computer's pack target, one more piece, and this.
 constexpr uint64_t kUnreadPackIndexAllowance = 1u << 20;
+// Whole-pack replies of unknown-size packs a pull must have seen before its count may step up.
+constexpr size_t kUnknownRepliesToStep = 4;
 
 
 // A pack is fetched whole when what is wanted of it times this is at least its size (at least half).
@@ -210,8 +212,8 @@ private:
     PackWriter writer_;
     const std::atomic<bool> *pause_ = nullptr;
     Wake *wake_ = nullptr;
-    // The largest whole-pack reply of a pack whose size the plan did not know, over this object's life (a pull).
-    std::atomic<uint64_t> wholeReplyMax_{0};
+    // Whole-pack replies of packs whose size the plan did not know, over this object's life (a pull).
+    std::atomic<size_t> unknownReplies_{0};
     Probe probe_;
     Stats stats_;
     Cutter cutter_;

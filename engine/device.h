@@ -300,6 +300,7 @@ public:
     // Asks the publish or pull that is running (or, if none is, the next one) to stop at the next safe
     // point: between files, between packs, never in the middle of a rename. It returns with `paused`
     // set and its work so far kept. Callable from any thread. The next call goes on from there.
+    // Takes a lock (to wake a waiting pull): call it from a thread, never from a signal handler.
     void requestPause() {
         pause_ = true;
         pauseWake_.notify();

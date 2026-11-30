@@ -210,6 +210,19 @@ struct Rig {
         CHECK(w.flush().ok());
         packs = packsIn(mem);
     }
+    // `n` small files stored one at a time, each flushed into a pack of its own (the tail pack of a batch).
+    void addTails(int n, size_t size = 1000) {
+        FileStore w(mem, index, 64 * 1024);
+        for (int i = 0; i < n; ++i) {
+            names.push_back("t" + std::to_string(i));
+            writeFile(src / names.back(), randomBytes(9000 + uint64_t(i), size));
+            auto r = w.storeFile(src / names.back());
+            CHECK(r.ok());
+            recipes[names.back()] = r.value;
+            CHECK(w.flush().ok());
+        }
+        packs = packsIn(mem);
+    }
     std::vector<FileStore::RestoreJob> jobs(const std::vector<size_t> &only = {}) {
         std::vector<FileStore::RestoreJob> j;
         if (only.empty()) {
@@ -270,6 +283,8 @@ struct Run {
     size_t secondFrom = 0;       // how many entries of `held` the first call made
     std::function<void(LineStore &)> after;
     uint64_t maxReply = 0;
+    size_t readerTarget = 64 * 1024;  // this computer's own pack target
+    bool unknown = false;             // a fresh joiner: no index read, every pack named in a hint, the smallest first
 };
 
 Pull pullWith(Rig &rig, Run &run) {
@@ -301,8 +316,17 @@ Pull pullWith(Rig &rig, Run &run) {
         if (run.onRequest) run.onRequest(store, *t, n);
     };
     auto fetch = makeThreadPool(int(run.cap)), process = makeThreadPool(2);
-    FileStore fsr(store, rig.index, 64 * 1024, nullptr, fetch.get());
+    PieceIndex fresh;
+    FileStore fsr(store, run.unknown ? fresh : rig.index, run.readerTarget, nullptr, fetch.get());
     if (run.pause) fsr.setPause(run.pause);
+    std::vector<FileStore::Hint> hints;
+    if (run.unknown) {
+        std::vector<std::pair<size_t, std::string>> bySize;
+        for (const auto &kv : rig.mem.objects)
+            if (kv.first.compare(0, 6, "packs/") == 0) bySize.push_back({kv.second.size(), kv.first});
+        std::sort(bySize.begin(), bySize.end());
+        for (size_t i = 0; i < bySize.size(); ++i) hints.push_back({bySize[i].second, i});
+    }
     FileStore::Probe probe;
     probe.replyHeld = [&](size_t taken, size_t has) {
         std::lock_guard<std::mutex> lock(m);
@@ -332,7 +356,7 @@ Pull pullWith(Rig &rig, Run &run) {
     o.memoryBudget = run.budget;
     const size_t liveBefore = gLiveBytes.load();
     gPeakBytes = liveBefore;
-    out.status = fsr.restoreStream(rig.jobs(), {}, o, nullptr);
+    out.status = fsr.restoreStream(rig.jobs(), hints, o, nullptr);
     run.secondFrom = out.held.size();
     if (!run.second.empty()) out.status = fsr.restoreStream(rig.jobs(run.second), {}, o, nullptr);
     out.liveDelta = gPeakBytes.load() > liveBefore ? gPeakBytes.load() - liveBefore : 0;
@@ -962,14 +986,16 @@ size_t peakOf(const PullSummary &s) {
 }  // namespace
 
 TEST(an_automatic_pull_from_a_network_store_grows_within_the_memory_budget) {
-    // A drive this computer has not read the index of yet: no pack has a size the plan can know (a batch names a pack
-    // without its size). The first whole-pack reply gives a real one, and the budget is applied to that: a budget made
-    // for 7 connections of the packs as they are lets 7 through, though this computer's own largest pack is far bigger.
-    DevicePull learn = devicePull("auto-learn", true, false, [](Device::Options &) {});
-    CHECK(learn.ok);
-    CHECK_EQ(peakOf(learn.sum), kMaxAutoConnections);  // own-size packs reach the cap
-    CHECK(learn.maxReply > 0);
-    const size_t budget = budgetFor(7, learn.maxReply);
+    // A drive this computer has not read the index of yet: each pack is taken to be as large as one of this computer's
+    // own can be (target, one more piece, the index), and never smaller, whatever replies come (a small reply says
+    // nothing about the next pack). So a budget made for 7 connections of that size lets 7 through, and the default
+    // budget reaches the cap with own-size packs. (A budget made for the real, much smaller packs cannot grow the count
+    // past the start count here; that is the price of not trusting one small reply.)
+    const uint64_t guess = 64 * 1024 + kMaxPiece + kUnreadPackIndexAllowance;
+    DevicePull full = devicePull("auto-default", true, false, [](Device::Options &) {});
+    CHECK(full.ok);
+    CHECK_EQ(peakOf(full.sum), kMaxAutoConnections);
+    const size_t budget = budgetFor(7, guess);
     DevicePull p = devicePull("auto", true, false, [&](Device::Options &o) { o.fetchMemoryBudget = budget; });
     CHECK(p.ok);
     CHECK(p.same);
@@ -978,22 +1004,41 @@ TEST(an_automatic_pull_from_a_network_store_grows_within_the_memory_budget) {
     CHECK(p.sum.peakFetching <= 7);
     CHECK(p.sum.peakHeldBytes > 0);
     CHECK(double(p.sum.peakHeldBytes) <= double(budget) / kReplyMemoryFactor);
+    CHECK(double(p.liveDelta) <= double(budget));  // the allocator's own count of what the test program held above its start
 }
 
 TEST(a_fresh_joiner_reading_packs_four_times_its_own_target_holds_the_budget_and_grows_to_what_it_allows) {
-    // The writer's packs are 4 times this computer's target. Nothing tells the joiner their size before the first
-    // reply; then the budget made for 7 connections of the real packs is what bounds the count.
-    const size_t peer = 4 * 64 * 1024;
-    DevicePull learn = devicePull("peer4-learn", true, false, [](Device::Options &) {}, peer);
-    CHECK(learn.ok);
-    CHECK(learn.maxReply > 0);
-    const size_t budget = budgetFor(7, learn.maxReply);
-    DevicePull p = devicePull("peer4", true, false, [&](Device::Options &o) { o.fetchMemoryBudget = budget; }, peer);
+    // The writer's packs are 4 times this computer's target; their size is not known before the first replies.
+    const uint64_t guess = 64 * 1024 + kMaxPiece + kUnreadPackIndexAllowance;
+    const size_t budget = budgetFor(7, guess);
+    DevicePull p = devicePull("peer4", true, false, [&](Device::Options &o) { o.fetchMemoryBudget = budget; }, 4 * 64 * 1024);
     CHECK(p.ok);
     CHECK(p.same);
     CHECK_EQ(peakOf(p.sum), size_t(7));
     CHECK(p.sum.peakHeldBytes > 0);
     CHECK(double(p.sum.peakHeldBytes) <= double(budget) / kReplyMemoryFactor);
+    CHECK(double(p.liveDelta) <= double(budget));
+}
+
+TEST(small_packs_that_reply_first_do_not_open_the_budget_for_the_big_ones_behind_them) {
+    // This computer's target is 1.6 MB, so a pack it has not read is taken to be about 6.8 MB. The drive's packs are 4
+    // times that target (about 6.6 MB), and many small tail packs (150 KB) reply before any of them. A tiny reply says nothing
+    // about the rest: the count stays at the start count until four replies of unread packs are in, and the size
+    // never goes below the guess, so the bytes held never pass a budget made for 6 connections of it.
+    const size_t target = 1600 * 1024;
+    Rig rig("tails", 33 * 36, 200000, 4 * target);
+    rig.addTails(80, 150000);
+    Run run;
+    run.unknown = true;
+    run.readerTarget = target;
+    const uint64_t guess = target + kMaxPiece + kUnreadPackIndexAllowance;
+    run.budget = budgetFor(6, guess);
+    Pull p = pullWith(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK(p.peakHeldBytes > 0);
+    CHECK(double(p.peakHeldBytes) <= double(run.budget) / kReplyMemoryFactor);
+    CHECK_EQ(p.tuner->peak(), size_t(6));  // the count grows to what the budget allows, and no further (the first branch went to 12)
 }
 
 TEST(packs_a_peer_wrote_larger_than_this_computer_s_own_do_not_let_the_count_pass_the_budget) {

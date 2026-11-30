@@ -660,29 +660,81 @@ TEST(a_paused_publish_keeps_its_finished_packs_and_resumes_with_the_rest) {
     CHECK(sameTree(root / "a", root / "b"));
 }
 
+namespace {
+size_t filesOnDisk(const fs::path &root) {
+    size_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file() && it->path().filename().string().compare(0, 4, ".jd-") != 0) ++n;
+    return n;
+}
+// A bucket that counts the requests made for each pack, and calls `onNth` as the request for the `nth` distinct pack
+// begins (a pause asked for at that event: the packs after it are not asked for yet).
+class PauseAtPackStore : public ObjectStore {
+public:
+    explicit PauseAtPackStore(ObjectStore &inner) : inner_(inner) {}
+    size_t nth = 0;
+    std::function<void()> onNth;
+    std::mutex m;
+    std::map<std::string, int> requests;
+    std::set<std::string> keys() {
+        std::lock_guard<std::mutex> lock(m);
+        std::set<std::string> k;
+        for (const auto &kv : requests) k.insert(kv.first);
+        return k;
+    }
+    void note(const std::string &k) {
+        if (k.compare(0, 6, "packs/") != 0) return;
+        bool fire = false;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (requests.count(k) == 0 && requests.size() + 1 == nth) fire = true;
+            ++requests[k];
+        }
+        if (fire && onNth) onNth();
+    }
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { note(k); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { note(k); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    ObjectStore &inner_;
+};
+}  // namespace
+
+// One fetch connection: the pause comes as the request for the third pack begins, so the packs after it are not asked
+// for. The pull returns Paused, the files of the later packs are not in place, and the resumed pull asks for none of
+// the packs already read.
 TEST(a_paused_pull_installs_what_it_finished_and_resumes) {
     const fs::path root = freshDir("pause_pull");
     MemStore mem;
-    SlowStore store(mem, 1);
     makeFiles(root / "a", 40, 20000);
-    Device a(store, root / "a", root / "sa", smallPacks(4));
+    Device a(mem, root / "a", root / "sa", smallPacks(1));
     CHECK(a.publish().ok());
     fs::create_directories(root / "b");
-    Device b(store, root / "b", root / "sb", smallPacks(4));
-    int renamed = 0;
-    b.hooks.beforeRename = [&](const std::string &) {
-        if (++renamed == 3) b.requestPause();
-    };
+    PauseAtPackStore ps(mem);
+    Device b(ps, root / "b", root / "sb", smallPacks(1));
+    ps.nth = 3;
+    ps.onNth = [&] { b.requestPause(); };
     auto first = b.pull();
     CHECK(first.ok());
-    // (every pack was already asked for when the pause came, so what they held is all handed over now)
-    CHECK(first.value.fetched >= 3);
-    b.hooks.beforeRename = nullptr;
+    CHECK(first.value.paused);
+    CHECK(first.value.fetched >= 8 && first.value.fetched < 40);  // (packs hold about four files each)
+    CHECK(filesOnDisk(root / "b") == first.value.fetched);
+    const std::set<std::string> read = ps.keys();
+    CHECK(read.size() <= 4);  // the packs after the pause were not asked for
+    ps.onNth = nullptr;
     auto second = b.pull();
     CHECK(second.ok());
     CHECK(!second.value.paused);
     CHECK_EQ(first.value.fetched + second.value.fetched, uint64_t(40));  // nothing fetched twice
     CHECK(sameTree(root / "a", root / "b"));
+    for (const std::string &k : read) CHECK_EQ(ps.requests[k], 1);  // no pack read in the first call is asked for again
 }
 
 namespace {
@@ -745,6 +797,7 @@ struct PausedPull {
         const int n = 10;
         makeFiles(root / "a", n, 20000);
         Device::Options o = smallPacks(4);
+        o.fetchConnections = 4;  // explicit: with 4 connections 8 fetches are asked for at most, so fewer than all 10 packs
         o.packTarget = 4096;
         o.saveEvery = 64;
         Device a(mem, root / "a", root / "sa", o);
@@ -1312,12 +1365,6 @@ TEST(a_folder_store_takes_requests_from_four_threads_at_once) {
 }
 
 namespace {
-size_t filesOnDisk(const fs::path &root) {
-    size_t n = 0;
-    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
-        if (it->is_regular_file() && it->path().filename().string().compare(0, 4, ".jd-") != 0) ++n;
-    return n;
-}
 }  // namespace
 
 // A pull stopped in each phase (while fetching, after a file is finished but before its group is renamed, in the
@@ -1335,16 +1382,16 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
         CHECK(a.publish().ok());
         fs::create_directories(root / "b");
         size_t total = 40, inPlace = 0;
+        PauseAtPackStore ps(mem);
         {
-            Device b(mem, root / "b", root / "sb", o);
+            Device b(ps, root / "b", root / "sb", o);
             int groupsRestored = 0, renamed = 0;
             size_t started = 0;
             if (ph == 0) {
-                // The pause is asked for by the pull itself, at the first file of the SECOND group (the first
-                // file is renamed in place and its group saved by then), so the point is counted in events and
-                // does not depend on how fast the fetches run. The second group is handed over whole; no
-                // third group is.
-                b.hooks.beforeRename = [&](const std::string &) { if (++started == o.saveEvery + 1) b.requestPause(); };
+                // The pause is asked for as the request for the fifth pack begins, so the packs after it are not
+                // asked for: counted in events, whatever the speed of the fetches.
+                ps.nth = 5;
+                ps.onNth = [&] { b.requestPause(); };
             } else if (ph == 1) {
                 b.hooks.stopAfterGroupRestored = [&] { return ++groupsRestored == 3; };
             } else if (ph == 2) {
@@ -1353,17 +1400,17 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
                 b.hooks.stopBeforeSnapshot = [] { return true; };
             }
             auto r = b.pull();
-            if (ph == 0) CHECK(r.ok());  // (finished files are handed over on a pause; if every pack was already read, the pull is not even paused)
+            if (ph == 0) CHECK(r.ok() && r.value.paused);
             else CHECK(!r.ok());
             inPlace = filesOnDisk(root / "b");
             std::printf("  stopped %s with %zu of %zu files in place\n", phase[ph], inPlace, total);
             // In place at each stop (groups are 6 files, as saveEvery):
-            //   mid-fetch: groups 1 and 2 (12 files) at least, and every file finished by then; the rest is dropped
+            //   mid-fetch: every file finished by the pause (a few packs' worth), the packs after it are not asked for
             //   finished-not-renamed: groups 1 and 2 (12), group 3 is restored to temporary names only
             //   mid-rename: groups 1 and 2, and the first 2 files of group 3 (14)
             //   before-snapshot: all 40
             const size_t expected[] = {12, 12, 14, 40};
-            if (ph == 0) CHECK(inPlace >= expected[ph]);
+            if (ph == 0) CHECK(inPlace >= 6 && inPlace < total);  // finished files are kept; later packs were not read
             else CHECK_EQ(inPlace, expected[ph]);
         }
         jdtest::CountingStore cs(mem);
@@ -1372,6 +1419,8 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
         CHECK(r.ok());
         CHECK(r.value.fetched + inPlace <= total);  // nothing in place is fetched again
         for (const auto &kv : cs.asked) CHECK(kv.second <= 1);
+        if (ph == 0)  // no pack read before the pause is asked for again
+            for (const std::string &k : ps.keys()) CHECK(cs.asked.count(k) == 0);
         // and none of its bytes: with every file in place, nothing at all is downloaded (a file refetched and then
         // not renamed over the one in place would still show here)
         CHECK_EQ(r.value.fetched, uint64_t(total - inPlace));
