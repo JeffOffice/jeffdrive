@@ -1379,6 +1379,7 @@ Result<PublishSummary> Device::publish() {
     killed_ = false;
     bool rebuilt = false;
     Status st;
+    beginProgress(1);
     for (int attempt = 0; attempt < 2; ++attempt) {
         r.value = PublishSummary();
         ownDiverged_ = false;
@@ -1402,6 +1403,7 @@ Result<PublishSummary> Device::publish() {
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
     pause_ = false;
+    progress_.phase = 0;
     if (st.ok() && r.value.batchesWritten > 0) schedule_.localChange(clockMs());
     r.status = st;
     return r;
@@ -1581,6 +1583,7 @@ Result<PullSummary> Device::pull() {
     Result<PullSummary> r;
     const uint64_t req0 = store_->requests, got0 = store_->bytesGot, resc0 = store_->rescues();
     const bool justOpened = !opened_;
+    beginProgress(2);
     Status st = opened_ ? Status::good() : open();
     // After a poll that found something, the journals were just read: pull applies that, without asking again.
     const bool polled = pollFound_;
@@ -1596,6 +1599,7 @@ Result<PullSummary> Device::pull() {
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;
     pause_ = false;
+    progress_.phase = 0;
     r.status = st;
     return r;
 }
@@ -1714,6 +1718,8 @@ Status Device::publishInner(PublishSummary &sum) {
                 return stored.status;                      // the store failed
             }
             ++sum.filesStored;
+            ++progress_.filesDone;
+            progress_.bytesDone += facts.size;
             if (hooks.afterStore) hooks.afterStore(childRel);
             // Never journal a recipe for bytes that were not read from one
             // consistent file: if it moved while we read, the next round takes it.
@@ -1986,6 +1992,12 @@ Status Device::publishInner(PublishSummary &sum) {
         saveCache();
         if (unannouncedDirty_) saveUnannounced();
         ++sum.batchesWritten;
+        if (observer.published)
+            for (const Change &c : w.value.changes) {
+                if (!changedPaths.count(c.path)) continue;
+                if (c.kind == Change::Put) observer.published(c.path, c.base.none() ? Note::Added : Note::Changed);
+                else if (c.kind == Change::Delete && !c.base.none()) observer.published(c.path, Note::Deleted);
+            }
         for (const Change &c : w.value.changes) {
             if (c.kind == Change::Put) ++sum.putsJournaled;
             else if (c.kind == Change::Delete && !c.base.none()) ++sum.deletesJournaled;
@@ -2122,6 +2134,7 @@ Status Device::pullInner(PullSummary &sum) {
         if (stopped(path)) return finish(kStopped, true);
         snap_.files.erase(it);
         ++sum.deleted;
+        if (observer.applied) observer.applied(path, Note::Deleted, std::string(), std::string(), 0, 0);
         if (Status st = applied(); !st.ok()) return finish(st, false);
     }
 
@@ -2345,6 +2358,10 @@ Status Device::pullInner(PullSummary &sum) {
             stamp(e, now, clockMs());
             snap_.files[path] = std::move(e);
             ++sum.fetched;
+            ++progress_.filesDone;
+            progress_.bytesDone += fe.recipe().size;
+            if (observer.applied)
+                observer.applied(path, w.old ? Note::Changed : Note::Added, fe.batch ? fe.batch->deviceName : std::string(), fe.conflictCopy ? fe.conflictOf : std::string(), now.size, now.mtimeMs);
             ++renamed;
         }
         // The renames are made durable before the snapshot may say they happened.
@@ -2507,6 +2524,10 @@ Status Device::pullInner(PullSummary &sum) {
             room -= std::min(room, need);
             work.push_back(everything[i]);
         }
+    }
+    for (const Pending &w : work) {
+        ++progress_.filesTotal;
+        progress_.bytesTotal += w.fe->recipe().size;
     }
     std::vector<FileStore::Hint> hints;
     for (const auto &h : hintAt) hints.push_back({h.first, rankOf[h.second]});

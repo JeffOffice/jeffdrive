@@ -320,7 +320,40 @@ public:
     const std::string &name() const { return name_; }
     TestHooks hooks;
 
+    // Read-only news for a program that shows what the device is doing (the sync runner). Nothing here
+    // changes what publish() or pull() do. The numbers may be read from any thread while a pass runs;
+    // the callbacks are called on the thread that runs the pass, and must not call back into the device.
+    //   publish(): the files stored so far (filesDone, bytesDone); the totals stay 0 because the scan
+    //   finds and stores files in one walk, so the number to come is not known.
+    //   pull(): the plan is known before the first fetch, so the totals are set then.
+    struct Progress {
+        std::atomic<int> phase{0};  // 0 no pass, 1 publish, 2 pull
+        std::atomic<uint64_t> filesTotal{0}, filesDone{0}, bytesTotal{0}, bytesDone{0};
+    };
+    enum class Note { Added, Changed, Deleted };
+    struct Observer {
+        // publish(): a file's change is in a journal batch written to the bucket.
+        std::function<void(const std::string &path, Note kind)> published;
+        // pull(): a file was put in place (Added or Changed) or removed from the folder (Deleted).
+        // `byComputer` is the name of the computer that wrote the version ("" for a delete: a delete carries no
+        // name); `copyOf` is the path this file is a conflict copy of ("" if it is not a copy). `size` and
+        // `mtimeMs` are what the system says of the file just put in place (0 for a delete), so a caller can
+        // tell later whether the file was touched again since.
+        std::function<void(const std::string &path, Note kind, const std::string &byComputer, const std::string &copyOf,
+                           uint64_t size, int64_t mtimeMs)> applied;
+    };
+    Observer observer;
+    const Progress &progress() const { return progress_; }
+    // How many files the drive has, as of the batches this computer has read. Call it only from the thread
+    // that runs the passes, between passes.
+    uint64_t knownFileCount() { return drive_ ? currentState().files.size() : 0; }
+
 private:
+    void beginProgress(int phase) {
+        progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
+        progress_.phase = phase;
+    }
+    Progress progress_;
     struct Entry {
         int64_t mtimeMs = 0;
         bool executable = false;
