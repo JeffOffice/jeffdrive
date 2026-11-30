@@ -276,7 +276,7 @@ SLOW_TEST(ledger_three_computers_nothing_changing_for_a_simulated_month) {
     std::printf("  all three, 30 days: %s\n", total.text().c_str());
     std::printf("  LEDGER list %llu get %llu\n", (unsigned long long)total.list, (unsigned long long)(total.get + total.range + total.head));
     CHECK(total.list < 1000);
-    CHECK(total.get + total.range + total.head < 40000);
+    CHECK(total.get + total.range + total.head < 34000);
 }
 
 // ------------------------------------------------------- starting up and catching up

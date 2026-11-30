@@ -1200,6 +1200,8 @@ Status Device::open() {
     pollFound_ = false;
     rosterNext_ = 1;
     rosterHasSelf_ = false;
+    rosterFailStreak_ = 0;
+    probation_.clear();
     // The cache, then the bucket's own journal after it (refresh() below): batches of this computer's that
     // the snapshot lacks are folded into it either way. The writer is made again once the end is known.
     writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport, crypto()));
@@ -1293,45 +1295,87 @@ Status Device::open() {
 
 Status Device::refresh(bool findNew, bool ownToo, bool roster) {
     Status st = refreshInner(findNew, ownToo, roster);
+    settleProbation(roster && st.ok());
     saveCache();  // what was read before a failure is as good as the rest
     return st;
 }
 
 // The roster (roster.h): every entry added since this computer last looked, one small request per entry and
-// one that finds nothing when there is none. A missing, unreadable, or stale entry changes nothing here.
-Status Device::readRoster() {
+// one that finds nothing when there is none. The roster is a hint: nothing here fails a caller. A name found
+// only here is on probation (see settleProbation) until its journal has been read.
+void Device::readRoster() {
+    if (rosterUnusable_) return;
     for (size_t n = 0; n < kRosterEntriesPerRefresh; ++n) {
+        if (rosterNext_ > kRosterMaxEntries) {
+            rosterUnusable_ = true;
+            return;
+        }
         auto got = store_->getRange(rosterKey(rosterNext_), 0, kMaxRosterObjectBytes + 1);
         // "Not there", or Amazon's 403 for a key that is not there when the access key may not list.
-        if (got.status.code == Status::NotFound || got.status.code == Status::AccessRefused) return Status::good();
-        if (!got.ok()) return got.status;
+        if (got.status.code == Status::NotFound || got.status.code == Status::AccessRefused) {
+            rosterFailStreak_ = 0;
+            return;
+        }
+        if (!got.ok()) {
+            // Keep the place and ask again at the next poll; an entry that never reads is given up on.
+            if (++rosterFailStreak_ >= kRosterReadTries) {
+                rosterFailStreak_ = 0;
+                ++rosterNext_;
+            }
+            return;
+        }
+        rosterFailStreak_ = 0;
         const uint64_t number = rosterNext_++;
         if (got.value.size() > kMaxRosterObjectBytes) continue;
         auto d = decodeRosterEntry(got.value, number, crypto());
         if (!d.ok()) continue;  // damaged: the list of the journal folders finds that computer
-        if (d.value == id_) rosterHasSelf_ = true;
-        if (readSeq_.emplace(d.value, 0).second && d.value != id_) ++devicesFound_;
+        if (d.value == id_) {
+            rosterHasSelf_ = true;
+            readSeq_.emplace(d.value, 0);
+        } else if (!readSeq_.count(d.value) && !probation_.count(d.value)) {
+            probation_.emplace(d.value, kRosterProbationAsks);
+        }
     }
-    return Status::good();
+}
+
+// Names that only the roster gave are asked for a journal along with the known computers; one whose journal
+// has been read is known from then on (and counts as found), one that has none is asked again on the next
+// few polls, then dropped and never saved: only the list can bring it back. `asked`: the read finished.
+void Device::settleProbation(bool asked) {
+    for (auto it = probation_.begin(); it != probation_.end();) {
+        auto rs = readSeq_.find(it->first);
+        if (rs == readSeq_.end()) { ++it; continue; }  // not put to the question this time
+        if (rs->second > 0 || damaged_.count(it->first)) {
+            ++devicesFound_;
+            it = probation_.erase(it);
+            continue;
+        }
+        readSeq_.erase(rs);
+        if (asked && --it->second == 0) it = probation_.erase(it);
+        else ++it;
+    }
 }
 
 // Puts this computer in the roster, once, before its first batch of this run: at the next free number, never
-// over another's. Only a store failure is an error; a roster that cannot be kept up costs the others a list.
-Status Device::joinRoster() {
-    if (rosterHasSelf_) return Status::good();
+// over another's. Whatever goes wrong, the batch is still written: a roster that cannot be kept up costs the
+// others a list. A refused or failed write turns the roster off for the run; a join that cannot find a free
+// number is not tried again in this run.
+void Device::joinRoster() {
+    if (rosterHasSelf_ || rosterUnusable_ || rosterJoinGaveUp_) return;
     for (int tries = 0; tries < 16; ++tries) {
-        if (Status st = readRoster(); !st.ok()) return st;
-        if (rosterHasSelf_) return Status::good();
+        readRoster();
+        if (rosterHasSelf_ || rosterUnusable_) return;
+        if (rosterFailStreak_ > 0) return;  // the end of the roster is not known: ask again at the next batch
         const uint64_t number = rosterNext_;
         Status s = store_->putIfAbsent(rosterKey(number), encodeRosterEntry(id_, number, crypto()));
         if (s.ok()) {
             rosterHasSelf_ = true;
             rosterNext_ = number + 1;
-            return Status::good();
+            return;
         }
-        if (s.code != Status::Exists) return s;  // another computer took the number: read it, then take the next
+        if (s.code != Status::Exists) { rosterUnusable_ = true; return; }
     }
-    return Status::good();
+    rosterJoinGaveUp_ = true;
 }
 
 Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
@@ -1339,11 +1383,15 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
     if (findNew) {
         auto devs = reader.devices();
         if (!devs.ok()) return devs.status;
-        for (const DeviceId &d : devs.value)
+        for (const DeviceId &d : devs.value) {
+            probation_.erase(d);  // its journal is there: no longer a name on trust
             if (readSeq_.emplace(d, 0).second && d != id_) ++devicesFound_;
+        }
     }
-    if (roster)
-        if (Status st = readRoster(); !st.ok()) return st;
+    if (roster) {
+        readRoster();
+        for (const auto &p : probation_) readSeq_.emplace(p.first, 0);
+    }
     // Each known computer is asked for its next batch by name: one small request when there is none.
     JournalReader strict(*store_, crypto());  // no memory: a refused batch is checked with a list every time
     for (auto &known : readSeq_) {
@@ -1353,7 +1401,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
         JournalReader *rd = &reader;
         // Where "403" has been taken to mean "not there", the searches double as a check that it still does:
         // a batch that a list shows and a get refuses is an error, not "nothing new".
-        bool verify = findNew && probeMemory_.forbiddenMeansMissing;
+        bool verify = findNew && probeMemory_.forbiddenMeansMissing && !probation_.count(d);
         for (bool again = true; again;) {
             again = false;
             for (;;) {
@@ -2010,7 +2058,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             for (Change &c : units[at]) chunk.push_back(std::move(c));
             ++at;
         }
-        if (Status s = joinRoster(); !s.ok()) return s;  // just before the first batch of a computer the roster lacks
+        joinRoster();  // just before the first batch of a computer the roster lacks (never fails the publish)
         const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
         auto w = writer_->append(std::move(chunk), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + long(announce)));
         if (!w.ok()) {

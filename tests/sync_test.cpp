@@ -754,7 +754,7 @@ void stopAtAnyRequestOfAPull(int files) {
             CHECK(n > 6);  // (each pack is asked for once now, so a pull of this tree makes about 8 requests, not 10 or more)
             break;
         }
-        CHECK(!r.ok());
+        CHECK(!r.ok() || s.failing.failedOnRoster);  // a failed roster request is no failure of the round
         ++covered;
         s.failing.arm(0);
         s.recover();
@@ -781,7 +781,7 @@ TEST(sync_stopped_at_any_request_of_a_parallel_publish_loses_and_repeats_nothing
             CHECK(n > 10);
             break;
         }
-        CHECK(!r.ok());
+        CHECK(!r.ok() || s.failing.failedOnRoster);  // a failed roster request is no failure of the round
         ++covered;
         s.failing.arm(0);
         s.b.restart();
@@ -811,7 +811,7 @@ void stopAfterEachChangeOnDisk(int files) {
             CHECK(r.ok());
             break;
         }
-        CHECK(!r.ok());
+        CHECK(!r.ok() || s.failing.failedOnRoster);  // a failed roster request is no failure of the round
         ++covered;
         s.recover();
     }

@@ -225,30 +225,31 @@ public:
     void arm(int failAt) { seen = 0; failAt_ = failAt; }
     std::atomic<int> seen{0};       // requests since arm()
     std::atomic<bool> failed{false};  // the failure happened
-    jd::Status put(const std::string &k, const jd::Bytes &d) override { return hit() ? bad<jd::Status>() : inner_.put(k, d); }
+    std::atomic<bool> failedOnRoster{false};  // ... on a request for a roster key (a hint: no caller fails for it)
+    jd::Status put(const std::string &k, const jd::Bytes &d) override { return hit(k) ? bad<jd::Status>() : inner_.put(k, d); }
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override {
-        return hit() ? bad<jd::Status>() : inner_.putIfAbsent(k, d);
+        return hit(k) ? bad<jd::Status>() : inner_.putIfAbsent(k, d);
     }
-    jd::Result<jd::Bytes> get(const std::string &k) override { return hit() ? bad<jd::Result<jd::Bytes>>() : inner_.get(k); }
+    jd::Result<jd::Bytes> get(const std::string &k) override { return hit(k) ? bad<jd::Result<jd::Bytes>>() : inner_.get(k); }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
-        return hit() ? bad<jd::Result<jd::Bytes>>() : inner_.getRange(k, o, l);
+        return hit(k) ? bad<jd::Result<jd::Bytes>>() : inner_.getRange(k, o, l);
     }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override {
-        return hit() ? bad<jd::Result<jd::Tail>>() : inner_.getTail(k, l);
+        return hit(k) ? bad<jd::Result<jd::Tail>>() : inner_.getTail(k, l);
     }
-    jd::Result<bool> exists(const std::string &k) override { return hit() ? bad<jd::Result<bool>>() : inner_.exists(k); }
+    jd::Result<bool> exists(const std::string &k) override { return hit(k) ? bad<jd::Result<bool>>() : inner_.exists(k); }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
-        return hit() ? bad<jd::Result<std::vector<std::string>>>() : inner_.list(p, a, n);
+        return hit(p) ? bad<jd::Result<std::vector<std::string>>>() : inner_.list(p, a, n);
     }
     jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
-        return hit() ? bad<jd::Result<std::vector<std::string>>>() : inner_.listFolders(p, n);
+        return hit(p) ? bad<jd::Result<std::vector<std::string>>>() : inner_.listFolders(p, n);
     }
-    jd::Status remove(const std::string &k) override { return hit() ? bad<jd::Status>() : inner_.remove(k); }
+    jd::Status remove(const std::string &k) override { return hit(k) ? bad<jd::Status>() : inner_.remove(k); }
 
 private:
-    bool hit() {
+    bool hit(const std::string &key) {
         const int n = ++seen;
-        if (failAt_ != 0 && n == failAt_) { failed = true; return true; }
+        if (failAt_ != 0 && n == failAt_) { failed = true; failedOnRoster = key.compare(0, 7, "roster/") == 0; return true; }
         return false;
     }
     static void set(jd::Status &s) { s = jd::Status::error(jd::Status::IoError, "injected failure"); }

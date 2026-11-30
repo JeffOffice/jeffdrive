@@ -102,6 +102,7 @@ public:
     bool failed = false, cut = false;
     uint64_t puts = 0, removes = 0, requests = 0;
     int staleRoster = 0;  // roster reads that still answer "not there" (stale reads of the bucket)
+    bool ignoreCondition = false;  // a store that does not honor "put only if absent" for the roster
 
     Status put(const std::string &k, const Bytes &d) override {
         int a = before();
@@ -116,7 +117,7 @@ public:
         int a = before();
         ++puts;
         if (a == 1) return bad<Status>();
-        Status s = inner_.putIfAbsent(k, d);
+        Status s = ignoreCondition && k.compare(0, 7, "roster/") == 0 ? inner_.put(k, d) : inner_.putIfAbsent(k, d);
         if (a == 2) return bad<Status>();
         after();
         return s;
@@ -388,6 +389,11 @@ struct Sim {
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
              nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0;
     size_t maxCopies = 0;
+    // What the roster must achieve: after a computer has published (a step the fault model left alone, its
+    // name standing in the roster), each other computer's next undisturbed poll without a search must know it.
+    std::map<int, std::set<DeviceId>> owed;        // by computer index: computers it must now know
+    std::map<std::pair<int, DeviceId>, int> asksOfNameWithNoJournal;  // a name with no journal is dropped after a few asks
+    uint64_t nRosterOwed = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0, nRoster = 0;
     uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
     std::vector<std::string> tempForged;  // forged just before a join, taken away after it
@@ -951,6 +957,8 @@ struct Sim {
             InDevice(Sim &sim, Dev &dev) : s(sim) { s.inDevice = true; s.current = &dev; }
             ~InDevice() { s.inDevice = false; s.current = nullptr; }
         };
+        // A step with no fault of any kind: what the roster promises is only checked after such steps.
+        const bool clean = fault == Fault::None && d.refused.empty() && !d.listBreakArmed && !d.diskFail;
         auto doPublish = [&]() {
             uint64_t seqBefore = 0;
             const DeviceId idBefore = d.id;  // the id the computer had when this step began (a computer takes a new one if its own journal is damaged)
@@ -967,6 +975,7 @@ struct Sim {
                 checkDeletes(d, d.id == idBefore ? seqBefore : 0, d.id);
                 if (p.value.skipped == 0) commitLedger(d);
                 else ++nSkipped;
+                if (clean && !d.store->failed && !d.store->cut && p.value.batchesWritten > 0) noteOwed(d);
                 nKeeps += p.value.keepsJournaled;
             } else failure = "publish: " + p.status.message;
         };
@@ -986,6 +995,7 @@ struct Sim {
                         // A poll must have read every batch that is there for the computers it knows: afterward no one of
                         // them has a batch past the last one it read. (A damaged batch, or a computer the poll did not
                         // look for, is not a miss.)
+                        if (!find && clean && !d.store->failed && !d.store->cut && p.value.damagedJournalKeys.empty()) checkOwed(d);
                         if (p.value.damagedJournalKeys.empty()) {
                             JournalReader reader(truth, cr());
                             auto all = reader.devices();
@@ -1022,6 +1032,7 @@ struct Sim {
             fail("unexpected-failure", "", d.name + " " + failure, 1u << d.idx);
         if (!lost && !failure.empty()) logDev(d, "stopped: " + failure);
         const bool cut = lost || d.hookFired || d.store->cut;
+        if (!lost && failure.empty() && d.dev) countNamesWithNoJournal(d);
         disarm(d);
         if (cut && fault == Fault::Power) powerLost(d);
         else if (cut) powerLost(d);
@@ -1257,6 +1268,50 @@ struct Sim {
         ++nRot;
         log(~0u, "a stored pack rots at byte " + std::to_string(at) + ": " + key.substr(6, 12));
     }
+    // The computers the roster names to a reader that walks it from number 1 (it stops at the first missing number).
+    std::set<DeviceId> rosterNamed(uint64_t above = 0) {
+        std::set<DeviceId> out;
+        for (uint64_t n = 1;; ++n) {
+            auto it = mem.objects.find(rosterKey(n));
+            if (it == mem.objects.end()) break;
+            auto e = decodeRosterEntry(it->second, n, cr());
+            if (e.ok() && n > above) out.insert(e.value);
+        }
+        return out;
+    }
+    // After an entry is lost or overwritten, a name written at a number a reader has already passed is not
+    // seen by it: only entries above this number are promised.
+    uint64_t rosterHoleBelow = 0;
+    uint64_t rosterTop() {
+        uint64_t n = 0;
+        while (mem.objects.count(rosterKey(n + 1))) ++n;
+        return n;
+    }
+    bool hasBatches(const DeviceId &id) {
+        JournalReader reader(truth, cr());
+        auto top = reader.highestSequence(id);
+        return top.ok() && top.value > 0;
+    }
+    void noteOwed(Dev &d) {
+        if (!rosterNamed(rosterHoleBelow).count(d.dev->id()) || !hasBatches(d.dev->id())) return;
+        for (auto &q : devs)
+            if (q.get() != &d && !q->down) owed[q->idx].insert(d.dev->id());
+    }
+    void countNamesWithNoJournal(Dev &d) {
+        for (const DeviceId &n : rosterNamed())
+            if (n != d.dev->id() && !hasBatches(n)) ++asksOfNameWithNoJournal[{d.idx, n}];
+    }
+    void checkOwed(Dev &d) {
+        std::set<DeviceId> due;
+        due.swap(owed[d.idx]);
+        for (const DeviceId &p : due) {
+            uint64_t seq;
+            if (p == d.dev->id() || d.dev->knownSequence(p, seq)) { ++nRosterOwed; continue; }
+            auto it = asksOfNameWithNoJournal.find({d.idx, p});
+            if (it != asksOfNameWithNoJournal.end() && it->second >= int(kRosterProbationAsks)) continue;  // dropped before it had a journal: the list brings it
+            fail("roster-missed", "", d.name + " polled without a search, but does not know " + toHex(p).substr(0, 8) + ", which published and is named in the roster", 1u << d.idx);
+        }
+    }
     // The roster is only a hint, so anything may happen to it: an entry is removed (a lost write), a bit flips,
     // an entry is cut short, an entry names a computer that does not exist, junk stands at the next number, or
     // one computer's reads of it are stale for a few asks. Every computer must still find every other, by the
@@ -1266,8 +1321,23 @@ struct Sim {
         for (const auto &kv : mem.objects)
             if (kv.first.compare(0, 7, "roster/") == 0) keys.push_back(kv.first);
         ++nRoster;
-        const unsigned how = unsigned(rnd(6));
-        if (how == 5 || keys.empty()) {
+        const unsigned how = unsigned(rnd(7));
+        owed.clear();  // a damaged roster delays discovery to the next list
+        if (how == 0 || how == 6) rosterHoleBelow = std::max(rosterHoleBelow, rosterTop() + 1);
+        if (how == 6 && !keys.empty() && d.dev) {
+            // The computer starts again on a store that ignores "only if absent" and shows it no entries: its
+            // name goes over an entry that is there.
+            d.dev.reset();
+            d.checkKnown = true;
+            d.store->staleRoster = 1000;
+            d.store->ignoreCondition = true;
+            log(~0u, "a roster put overwrites an existing entry (" + d.name + " starts again)");
+            net(d, 'p', Fault::None);
+            d.store->staleRoster = 0;
+            d.store->ignoreCondition = false;
+            return;
+        }
+        if (how >= 5 || keys.empty()) {
             d.store->staleRoster = 1 + int(rnd(3));
             logDev(d, "its next reads of the roster are stale");
             net(d, "sprg"[rnd(4)], Fault::None);
@@ -2063,7 +2133,7 @@ RunResult run(const Options &options) {
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
-        << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
+        << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
     gDet.active = false;

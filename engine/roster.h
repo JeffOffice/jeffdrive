@@ -16,6 +16,15 @@ constexpr const char *kRosterPrefix = "roster/";
 constexpr size_t kRosterDigits = 8;
 // A reader takes at most this many entries in one refresh (the rest on the next).
 constexpr size_t kRosterEntriesPerRefresh = 256;
+// A reader walks at most this many entries in all; past that the roster is left alone for the run and
+// only the list of the journal folders finds computers.
+constexpr uint64_t kRosterMaxEntries = 4096;
+// A computer named only by the roster is asked for its journal this many times (the poll that found
+// the name counts as the first); if none appears the name is dropped, and only the list can bring it back.
+constexpr uint32_t kRosterProbationAsks = 3;
+// An entry whose read fails this many polls in a row is given up on (damaged), so one bad object cannot
+// stop the roster for good.
+constexpr uint32_t kRosterReadTries = 3;
 // A reader never fetches more than this of one entry; a longer object is damaged.
 constexpr uint64_t kMaxRosterObjectBytes = 1024;
 

@@ -452,7 +452,7 @@ void stoppedAtAnyRequest(int files) {
                 CHECK(n > 5);
                 break;
             }
-            CHECK(!r.ok());
+            CHECK(!r.ok() || s.failing.failedOnRoster);  // a failed roster request is no failure of the round
             ++covered;
         }
         checkAfterRecovery(s, 0);
@@ -477,7 +477,7 @@ TEST(device_stopped_between_batches_and_before_the_snapshot_repeats_nothing) {
             s.failing.arm(0);
             auto r = dev.publish();
             if (!stopped) { CHECK(r.ok()); break; }
-            CHECK(!r.ok());
+            CHECK(!r.ok() || s.failing.failedOnRoster);  // a failed roster request is no failure of the round
             ++covered;
         }
         checkAfterRecovery(s, 0);

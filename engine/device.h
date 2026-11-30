@@ -420,8 +420,9 @@ private:
     // added as they are written).
     Status refresh(bool findNew, bool ownToo, bool roster = true);
     Status refreshInner(bool findNew, bool ownToo, bool roster);
-    Status readRoster();
-    Status joinRoster();
+    void settleProbation(bool asked);
+    void readRoster();  // never fails: the roster is a hint
+    void joinRoster();
     const State &currentState();
     std::vector<std::string> damagedKeys() const;
 
@@ -492,7 +493,11 @@ private:
     uint64_t batchesReadOfOthers_ = 0;  // running counts, for poll()
     uint64_t devicesFound_ = 0;
     uint64_t rosterNext_ = 1;        // the roster number to ask for next (roster.h)
-    bool rosterHasSelf_ = false;     // this computer's own entry has been read or written
+    bool rosterHasSelf_ = false;
+    bool rosterUnusable_ = false;    // this run: a write was refused or the roster is too long; the list alone finds computers
+    bool rosterJoinGaveUp_ = false;  // this run: the join could not finish; it is not tried again
+    uint32_t rosterFailStreak_ = 0;  // polls in a row that the entry at rosterNext_ could not be read
+    std::map<DeviceId, uint32_t> probation_;  // computers only the roster names: asks left for their journal     // this computer's own entry has been read or written
     bool pollFound_ = false;       // a poll found something that no pull has applied yet
     std::map<DeviceId, std::string> damaged_;  // each device's damaged journal object, if the last read met one
     // The journal cache, in memory: batches read and not written to a cache file yet (encoded plain), what the

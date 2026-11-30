@@ -24,13 +24,25 @@ class HookStore : public ObjectStore {
 public:
     explicit HookStore(ObjectStore &in) : in_(in) {}
     std::function<void(const std::string &)> beforePutIfAbsent;
+    // Answers a write or a ranged read of a key in place of the store: return true after filling in the answer.
+    std::function<bool(const std::string &, Status &)> failPutIfAbsent;
+    std::function<bool(const std::string &, Result<Bytes> &)> answerRange;
+    int rosterPuts = 0, rosterRanges = 0;  // requests that named a roster key
     Status put(const std::string &k, const Bytes &d) override { return in_.put(k, d); }
     Status putIfAbsent(const std::string &k, const Bytes &d) override {
+        if (k.compare(0, 7, "roster/") == 0) ++rosterPuts;
         if (beforePutIfAbsent) beforePutIfAbsent(k);
+        Status forced;
+        if (failPutIfAbsent && failPutIfAbsent(k, forced)) return forced;
         return in_.putIfAbsent(k, d);
     }
     Result<Bytes> get(const std::string &k) override { return in_.get(k); }
-    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return in_.getRange(k, o, l); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        if (k.compare(0, 7, "roster/") == 0) ++rosterRanges;
+        Result<Bytes> forced;
+        if (answerRange && answerRange(k, forced)) return forced;
+        return in_.getRange(k, o, l);
+    }
     Result<Tail> getTail(const std::string &k, uint64_t l) override { return in_.getTail(k, l); }
     Result<bool> exists(const std::string &k) override { return in_.exists(k); }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return in_.list(p, a, n); }
@@ -229,7 +241,7 @@ TEST(a_damaged_roster_entry_is_skipped_and_the_list_still_finds_the_computer) {
     }
 }
 
-TEST(a_roster_that_names_a_computer_with_no_journal_costs_one_more_request_and_nothing_else) {
+TEST(a_roster_name_with_no_journal_costs_the_probation_asks_in_all_and_then_nothing) {
     const fs::path base = freshBase("roster_stale");
     MemStore mem;
     int64_t now = kStart;
@@ -239,25 +251,208 @@ TEST(a_roster_that_names_a_computer_with_no_journal_costs_one_more_request_and_n
     DeviceId ghost{};
     ghost[0] = 0x77;
     mem.objects[rosterKey(1)] = encodeRosterEntry(ghost, 1, nullptr);
-    now += kPollActiveMs;
-    auto p = appPoll(b, findDue);
-    CHECK(p.ok());
-    CHECK_EQ(p.value.newDevices, uint64_t(1));
-    CHECK_EQ(p.value.newBatches, uint64_t(0));
-    CHECK(b.dev->pull().ok());
-    const auto before = b.store->counts();
-    now += kPollActiveMs;
-    p = appPoll(b, findDue);
-    CHECK(p.ok() && !p.value.somethingNew);
-    CHECK_EQ((b.store->counts() - before).total(), uint64_t(2));  // the ghost's journal, the roster's next number
+    uint64_t extra = 0;
+    for (int i = 0; i < 8; ++i) {
+        now += kPollActiveMs;
+        const auto before = b.store->counts();
+        auto p = appPoll(b, findDue);
+        CHECK(p.ok());
+        CHECK(!p.value.somethingNew);  // a name with no journal is not news: no new schedule, no pull
+        CHECK_EQ(p.value.newDevices, uint64_t(0));
+        const auto d = b.store->counts() - before;
+        CHECK_EQ(d.list, uint64_t(0));
+        // The quiet cost is the next roster number; the first poll also read the entry itself.
+        const uint64_t base1 = i == 0 ? 2 : 1;
+        extra += d.total() - base1;
+        if (i >= int(kRosterProbationAsks)) CHECK_EQ(d.total(), uint64_t(1));
+    }
+    CHECK_EQ(extra, uint64_t(kRosterProbationAsks));
+    // Dropped names are not saved: a restart does not ask for the ghost either (the roster is read again, once).
+    b.dev.reset(new Device(*b.store, b.root, b.state, Device::Options()));
     Node a(base, "A", mem, &now);  // a real computer joins after the ghost
     a.write("real.txt", "r");
     CHECK(a.dev->sync().ok());
     now += kPollActiveMs;
-    p = appPoll(b, findDue);
+    auto p = appPoll(b, findDue);
     CHECK(p.ok() && p.value.somethingNew);
     CHECK(b.dev->pull().ok());
     CHECK(b.has("real.txt"));
+}
+
+TEST(a_roster_name_whose_journal_appears_on_a_later_probation_poll_is_kept) {
+    const fs::path base = freshBase("roster_late");
+    MemStore mem;
+    int64_t now = kStart;
+    Node b(base, "B", mem, &now);
+    bool findDue = false;
+    CHECK(appPoll(b, findDue).ok());
+    Node a(base, "A", mem, &now);
+    CHECK(a.dev->pull().ok());  // opened: it has its id
+    mem.objects[rosterKey(1)] = encodeRosterEntry(a.dev->id(), 1, nullptr);  // named, nothing written yet
+    now += kPollActiveMs;
+    auto p = appPoll(b, findDue);
+    CHECK(p.ok() && !p.value.somethingNew && p.value.newDevices == 0);
+    a.write("late.txt", "l");
+    CHECK(a.dev->sync().ok());  // it finds its own name: no second entry
+    CHECK_EQ(rosterKeys(mem).size(), size_t(1));
+    now += kPollActiveMs;
+    p = appPoll(b, findDue);
+    CHECK(p.ok() && p.value.somethingNew && p.value.newDevices == 1);
+    CHECK(b.dev->pull().ok());
+    CHECK(b.has("late.txt"));
+    const auto before = b.store->counts();
+    now += kPollActiveMs;
+    p = appPoll(b, findDue);
+    CHECK(p.ok() && !p.value.somethingNew);
+    CHECK_EQ((b.store->counts() - before).total(), uint64_t(2));  // A's next batch, the roster's next number
+}
+
+TEST(a_store_that_refuses_roster_writes_does_not_stop_a_publish_and_is_not_asked_again) {
+    for (int how = 0; how < 3; ++how) {
+        const fs::path base = freshBase("roster_refused" + std::to_string(how));
+        MemStore mem;
+        int64_t now = kStart;
+        Node a(base, "A", mem, &now);
+        const Status::Code code = how == 0 ? Status::AccessRefused : how == 1 ? Status::IoError : Status::Unavailable;
+        a.hook->failPutIfAbsent = [&](const std::string &k, Status &s) {
+            if (k.compare(0, 7, "roster/") != 0) return false;
+            s = Status::error(code, "refused");
+            return true;
+        };
+        a.write("one.txt", "1");
+        CHECK(a.dev->sync().ok());
+        CHECK_EQ(a.hook->rosterPuts, 1);
+        CHECK(!mem.objects.empty());
+        bool batch = false;
+        for (const auto &kv : mem.objects)
+            if (kv.first.compare(0, 8, "journal/") == 0) batch = true;
+        CHECK(batch);
+        a.write("two.txt", "2");
+        const int puts = a.hook->rosterPuts, reads = a.hook->rosterRanges;
+        CHECK(a.dev->sync().ok());
+        CHECK_EQ(a.hook->rosterPuts, puts);  // not asked again in this run
+        CHECK_EQ(a.hook->rosterRanges, reads);
+    }
+}
+
+TEST(a_failing_roster_read_does_not_fail_a_poll_or_an_open_and_is_tried_again_next_poll) {
+    const fs::path base = freshBase("roster_read_fails");
+    MemStore mem;
+    int64_t now = kStart;
+    Node b(base, "B", mem, &now);
+    bool findDue = false;
+    Node a(base, "A", mem, &now);
+    a.write("one.txt", "1");
+    CHECK(a.dev->sync().ok());
+    bool failing = true;
+    b.hook->answerRange = [&](const std::string &k, Result<Bytes> &r) {
+        if (!failing || k.compare(0, 7, "roster/") != 0) return false;
+        r.status = Status::error(Status::IoError, "outage");
+        return true;
+    };
+    auto first = appPoll(b, findDue);  // the opening poll, with a roster that cannot be read
+    CHECK(first.ok());
+    auto lst = appPoll(b, findDue = true);
+    CHECK(lst.ok() && lst.value.newDevices >= 0);
+    CHECK(b.dev->pull().ok());
+    CHECK(b.has("one.txt"));
+    a.write("two.txt", "2");
+    CHECK(a.dev->sync().ok());
+    now += kPollActiveMs;
+    const auto before = b.store->counts();
+    auto p = appPoll(b, findDue = false);
+    CHECK(p.ok() && p.value.newBatches > 0);  // the known computer's news comes through
+    CHECK_EQ((b.store->counts() - before).list, uint64_t(0));  // and the device was not opened again
+    CHECK(b.dev->pull().ok());
+    CHECK(b.has("two.txt"));
+    failing = false;  // the roster is read from where it was
+    p = appPoll(b, findDue);
+    CHECK(p.ok());
+    CHECK_EQ(b.hook->rosterRanges > 0, true);
+}
+
+TEST(a_roster_reply_that_is_not_an_entry_is_skipped_without_failing_anything) {
+    const fs::path base = freshBase("roster_big_reply");
+    MemStore mem;
+    int64_t now = kStart;
+    Node b(base, "B", mem, &now);
+    bool findDue = false;
+    CHECK(appPoll(b, findDue).ok());
+    Node a(base, "A", mem, &now);
+    a.write("x.txt", "x");
+    CHECK(a.dev->sync().ok());
+    // A store that ignores the range and answers with a large body.
+    b.hook->answerRange = [&](const std::string &k, Result<Bytes> &r) {
+        if (k.compare(0, 7, "roster/") != 0) return false;
+        auto whole = mem.get(k);
+        if (!whole.ok()) { r.status = whole.status; return true; }
+        r.value.assign(100000, 0x41);
+        return true;
+    };
+    now += kPollActiveMs;
+    auto p = appPoll(b, findDue);
+    CHECK(p.ok() && !p.value.somethingNew);
+    p = appPoll(b, findDue = true);  // the list still finds it
+    CHECK(p.ok() && p.value.newDevices == 1);
+}
+
+TEST(a_join_that_cannot_finish_is_tried_once_in_a_run) {
+    const fs::path base = freshBase("roster_gave_up");
+    MemStore mem;
+    int64_t now = kStart;
+    Node a(base, "A", mem, &now);
+    a.hook->failPutIfAbsent = [&](const std::string &k, Status &s) {
+        if (k.compare(0, 7, "roster/") != 0) return false;
+        s = Status::error(Status::Exists, "taken");  // always lost the race
+        return true;
+    };
+    a.write("one.txt", "1");
+    CHECK(a.dev->sync().ok());
+    CHECK_EQ(a.hook->rosterPuts, 16);
+    CHECK_EQ(a.hook->rosterRanges, 16 + 2);  // 16 tries, and the reads of the open and of the pull
+    a.write("two.txt", "2");
+    CHECK(a.dev->sync().ok());
+    CHECK_EQ(a.hook->rosterPuts, 16);  // not tried again
+    CHECK_EQ(a.hook->rosterRanges, 16 + 2 + 1);  // only the pull's one read of the next number
+}
+
+TEST(a_roster_longer_than_the_cap_is_walked_up_to_the_cap_and_then_left_alone) {
+    const fs::path base = freshBase("roster_cap");
+    MemStore mem;
+    int64_t now = kStart;
+    Node b(base, "B", mem, &now);
+    bool findDue = false;
+    CHECK(appPoll(b, findDue).ok());
+    for (uint64_t n = 1; n <= kRosterMaxEntries + 10; ++n) {
+        DeviceId junk{};
+        junk[0] = uint8_t(n);
+        junk[1] = uint8_t(n >> 8);
+        junk[2] = 0x55;
+        mem.objects[rosterKey(n)] = encodeRosterEntry(junk, n, nullptr);
+    }
+    const int start = b.hook->rosterRanges;
+    for (int polls = 0; polls < 40; ++polls) {
+        now += kPollActiveMs;
+        CHECK(appPoll(b, findDue).ok());
+    }
+    CHECK_EQ(b.hook->rosterRanges - start, int(kRosterMaxEntries));  // the cap and no more
+    const int at = b.hook->rosterRanges;
+    for (int i = 0; i < 5; ++i) {
+        now += kPollActiveMs;
+        CHECK(appPoll(b, findDue).ok());
+    }
+    CHECK_EQ(b.hook->rosterRanges, at);
+    // A new computer's one join walks to the cap (a refresh's worth at a time), and stops there.
+    Node a(base, "A", mem, &now);
+    a.write("a.txt", "a");
+    CHECK(a.dev->sync().ok());
+    const int puts = a.hook->rosterPuts;
+    CHECK_EQ(puts, 15);
+    CHECK_EQ(a.hook->rosterRanges, int(kRosterMaxEntries));
+    a.write("a2.txt", "a2");
+    CHECK(a.dev->sync().ok());
+    CHECK_EQ(a.hook->rosterPuts, puts);
+    CHECK_EQ(a.hook->rosterRanges, int(kRosterMaxEntries));
 }
 
 TEST(on_an_encrypted_drive_the_roster_holds_no_name_and_opens_only_where_it_was_written) {
