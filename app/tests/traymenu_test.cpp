@@ -1,0 +1,162 @@
+#include "testmain.h"
+
+#include "synccontroller.h"
+#include "traymenu.h"
+
+#include <QAction>
+#include <QMenu>
+#include <QSignalSpy>
+#include <QTest>
+
+using jd::SyncController;
+using jd::SyncStatus;
+using jd::TrayMenu;
+using S = SyncStatus::State;
+
+namespace {
+
+// The menu as plain lines: "-" is a separator, "> " lists a submenu's items, "(off)" marks one that cannot be chosen.
+QStringList describe(const QMenu *menu, const QString &indent = QString())
+{
+    QStringList lines;
+    for (const QAction *a : menu->actions()) {
+        if (a->isSeparator()) { lines << indent + "-"; continue; }
+        lines << indent + a->text() + (a->isEnabled() ? "" : " (off)");
+        if (a->menu()) lines << describe(a->menu(), indent + "    ");
+    }
+    return lines;
+}
+
+QAction *find(const QMenu *menu, const QString &text)
+{
+    for (QAction *a : menu->actions())
+        if (a->text() == text) return a;
+    return nullptr;
+}
+
+SyncStatus make(S state)
+{
+    SyncStatus s;
+    s.setUp = true;
+    s.state = state;
+    s.fileCount = 12480;
+    s.filesLeft = 214;
+    s.secondsLeft = 360;
+    s.problemCount = 1;
+    return s;
+}
+
+QStringList common(const QString &status, const QString &pauseLine, bool statusOn = false)
+{
+    QStringList l;
+    l << status + (statusOn ? "" : " (off)") << "-" << "Open JeffDrive Folder" << "Open JeffDrive" << "Recently Changed" << "    Nothing yet (off)" << "-";
+    if (pauseLine.isEmpty()) l << "Pause Syncing" << "    For 1 Hour" << "    Until Tomorrow" << "    Until I Resume";
+    else l << pauseLine;
+    l << "Settings" << "-" << "Quit JeffDrive";
+    return l;
+}
+
+}
+
+class TrayMenuTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void menuForEveryState()
+    {
+        SyncController c;
+        c.setFolder("/some/folder");
+        TrayMenu m(&c);
+        c.setStatus(make(S::UpToDate));
+        QCOMPARE(describe(m.menu()), common(QString::fromUtf8("Up to date · 12,480 files"), QString()));
+        c.setStatus(make(S::Syncing));
+        QCOMPARE(describe(m.menu()), common(QString::fromUtf8("Syncing 214 files · about 6 minutes left"), QString()));
+        c.setStatus(make(S::NeedsYou));
+        QCOMPARE(describe(m.menu()), common("1 problem needs you", QString(), true));
+        c.setStatus(make(S::Paused));
+        QCOMPARE(describe(m.menu()), common("Paused", "Resume Syncing"));
+        c.setStatus(make(S::NotConnected));
+        QCOMPARE(describe(m.menu()), common("Not connected", QString()));
+    }
+    void menuBeforeSetUp()
+    {
+        SyncController c;
+        TrayMenu m(&c);
+        const QStringList expect = {"JeffDrive is not set up yet (off)", "-", "Open JeffDrive Folder (off)", "Open JeffDrive", "Recently Changed (off)", "    Nothing yet (off)", "-",
+                                    "Pause Syncing (off)", "    For 1 Hour", "    Until Tomorrow", "    Until I Resume", "Settings", "-", "Quit JeffDrive"};
+        QCOMPARE(describe(m.menu()), expect);
+    }
+    void problemLineOpensTheStatusPage()
+    {
+        SyncController c;
+        TrayMenu m(&c);
+        c.setStatus(make(S::NeedsYou));
+        QSignalSpy spy(&m, &TrayMenu::showStatusRequested);
+        m.menu()->actions().first()->trigger();
+        QCOMPARE(spy.count(), 1);
+    }
+    void otherStatusLinesDoNothing()
+    {
+        SyncController c;
+        TrayMenu m(&c);
+        c.setStatus(make(S::UpToDate));
+        QVERIFY(!m.menu()->actions().first()->isEnabled());
+    }
+    void recentlyChangedListsTheLastTenAndShowsOneInItsFolder()
+    {
+        SyncController c;
+        c.setFolder("/some/folder");
+        TrayMenu m(&c);
+        c.setStatus(make(S::UpToDate));
+        QStringList files;
+        for (int i = 0; i < 14; ++i) files << QString("/some/folder/Docs/File %1.txt").arg(i);
+        c.setRecentFiles(files);
+        QMenu *recent = find(m.menu(), "Recently Changed")->menu();
+        QCOMPARE(recent->actions().size(), 10);
+        QCOMPARE(recent->actions().first()->text(), QString("File 0.txt"));
+        QSignalSpy spy(&m, &TrayMenu::showInFolderRequested);
+        recent->actions().at(2)->trigger();
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.first().first().toString(), files.at(2));
+    }
+    void pauseChoicesChangeTheModel()
+    {
+        QDateTime now(QDate(2026, 11, 30), QTime(9, 0));
+        SyncController c([&now] { return now; });
+        TrayMenu m(&c);
+        c.setStatus(make(S::UpToDate));
+        QMenu *pause = find(m.menu(), "Pause Syncing")->menu();
+        find(pause, "For 1 Hour")->trigger();
+        QCOMPARE(c.status().state, S::Paused);
+        QCOMPARE(c.status().pausedUntil, QDateTime(QDate(2026, 11, 30), QTime(10, 0)));
+        // now the menu offers Resume
+        QVERIFY(find(m.menu(), "Pause Syncing") == nullptr);
+        find(m.menu(), "Resume Syncing")->trigger();
+        QCOMPARE(c.status().state, S::UpToDate);
+        pause = find(m.menu(), "Pause Syncing")->menu();
+        find(pause, "Until Tomorrow")->trigger();
+        QCOMPARE(c.status().pausedUntil, QDateTime(QDate(2026, 12, 1), QTime(6, 0)));
+        find(m.menu(), "Resume Syncing")->trigger();
+        find(find(m.menu(), "Pause Syncing")->menu(), "Until I Resume")->trigger();
+        QCOMPARE(c.status().state, S::Paused);
+        QVERIFY(!c.status().pausedUntil.isValid());
+    }
+    void commandsSendTheirSignals()
+    {
+        SyncController c;
+        c.setFolder("/some/folder");
+        TrayMenu m(&c);
+        c.setStatus(make(S::UpToDate));
+        QSignalSpy folder(&m, &TrayMenu::openFolderRequested), window(&m, &TrayMenu::openWindowRequested), settings(&m, &TrayMenu::showSettingsRequested), quit(&m, &TrayMenu::quitRequested);
+        find(m.menu(), "Open JeffDrive Folder")->trigger();
+        find(m.menu(), "Open JeffDrive")->trigger();
+        find(m.menu(), "Settings")->trigger();
+        find(m.menu(), "Quit JeffDrive")->trigger();
+        QCOMPARE(folder.count(), 1);
+        QCOMPARE(window.count(), 1);
+        QCOMPARE(settings.count(), 1);
+        QCOMPARE(quit.count(), 1);
+    }
+};
+
+JD_TEST(TrayMenuTests);
+#include "traymenu_test.moc"
