@@ -12,6 +12,7 @@
 // Never reported: the engine's own temporary files (names beginning ".jd-")
 // and the state folder.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -23,6 +24,10 @@ namespace jd {
 
 // How often the scanning watcher walks the tree.
 constexpr int64_t kScanPeriodMs = 30 * 1000;
+// A file the scan finds changed is held back until it has stopped changing for this long.
+constexpr int64_t kScanSettleMs = 1000;
+// The scan looks at its interrupt flag once for this many entries.
+constexpr int kScanCheckEvery = 256;
 
 struct WatchOptions {
     std::filesystem::path root;
@@ -33,7 +38,15 @@ struct WatchOptions {
     // "no room for more watches" (-1: never), and as if the system's event queue overflowed whenever this
     // returns true (it is asked each time the queue is read).
     int failWatchAt = -1;
+    // (Also loses what was queued, as a real overflow does.)
     std::function<bool()> forceOverflow;
+    // The scanning watcher: how long a changed file must have been still to be reported (by its own modification
+    // time, and by two looks that far apart). Tests may give the wall clock (ms since 1970) and a function called
+    // each time the walk reaches its check (every scanCheckEvery entries).
+    int64_t settleMs = kScanSettleMs;
+    std::function<int64_t()> wallClockMs;
+    int scanCheckEvery = kScanCheckEvery;
+    std::function<void()> onScanStep;
 };
 
 struct WatchedPath {
@@ -75,12 +88,15 @@ public:
     // Blocks for at most `timeoutMs` real milliseconds, or until the system has something queued or wake() is
     // called. A wake() made before the wait is not lost. Returns nothing: look at pending() after service().
     virtual void wait(int64_t timeoutMs) = 0;
-    virtual void wake() = 0;  // any thread
+    virtual void wake() = 0;  // any thread; also cuts a scan that is under way short (it starts afresh next time)
     // True when this is the scanning kind (by choice, by system, or after the native one ran out of watches),
     // which notices changes only every scan period. The app may tell the user.
     virtual bool scanning() const = 0;
     // True if the native kind gave up for lack of watches and this is the scan that replaced it.
     virtual bool ranOutOfWatches() const = 0;
+    // True while the watched folder itself is gone (deleted, moved away, unmounted). service() looks for it
+    // again each time and reports everything changed when it is back; until then nothing can be reported.
+    virtual bool rootLost() const { return false; }
 };
 
 // The scanning kind, on every system.

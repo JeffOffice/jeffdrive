@@ -1,6 +1,7 @@
 // The folder watchers: what they report for changes made in a real folder, and what they leave out.
 // The native one (inotify on Linux) is run for real, with bounded waits that end as soon as the answer is
 // in; the scanning one is driven with a pretend clock, so no test sleeps for a scan period.
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <thread>
@@ -61,6 +62,15 @@ WatchOptions optionsFor(const fs::path &root) {
     return o;
 }
 
+int64_t wallMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// For a scanning watcher that should find every file at rest: the wall clock is an hour on.
+void filesAreOld(WatchOptions &o) {
+    o.wallClockMs = [] { return wallMs() + 3600 * 1000; };
+}
+
 // Makes the changes of the test in `root` one step at a time, calling `look` after each with the names the step
 // should show; the same steps are run against both kinds of watcher.
 template <class Look>
@@ -87,6 +97,7 @@ void changeSteps(const fs::path &root, Look look) {
 
 }  // namespace
 
+#ifdef __linux__
 TEST(watcher_native_sees_create_modify_rename_delete) {
     const fs::path root = watchDir("w_native_steps");
     auto w = makeFolderWatcher(optionsFor(root));
@@ -107,10 +118,13 @@ TEST(watcher_native_sees_create_modify_rename_delete) {
     });
 }
 
+#endif
+
 TEST(watcher_scanning_sees_the_same_changes) {
     const fs::path root = watchDir("w_scan_steps");
     WatchOptions o = optionsFor(root);
     o.scanPeriodMs = 1000;
+    filesAreOld(o);
     auto w = makeScanningWatcher(o);
     CHECK(w->start());
     CHECK(w->scanning());
@@ -133,6 +147,7 @@ TEST(watcher_scanning_waits_for_its_period) {
     const fs::path root = watchDir("w_scan_period");
     WatchOptions o = optionsFor(root);
     o.scanPeriodMs = 30000;
+    filesAreOld(o);
     auto w = makeScanningWatcher(o);
     CHECK(w->start());
     w->service(1000);
@@ -150,6 +165,7 @@ TEST(watcher_scanning_waits_for_its_period) {
     CHECK_EQ(w->nextServiceMs(), int64_t(91000));
 }
 
+#ifdef __linux__
 TEST(watcher_new_folder_race_files_made_before_the_watch) {
     const fs::path root = watchDir("w_race");
     auto w = makeFolderWatcher(optionsFor(root));
@@ -229,8 +245,15 @@ TEST(watcher_out_of_watches_when_a_new_folder_appears) {
     CHECK(pumpUntil(*w, seen, [](const WatchChanges &c) { return c.rescanAll; }));
 }
 
+#endif
+
 TEST(watcher_never_reports_temporary_names_or_the_state_folder) {
-    for (int kind = 0; kind < 2; ++kind) {
+    #ifdef __linux__
+    const int firstKind = 0;
+#else
+    const int firstKind = 1;  // only the scanning watcher exists here
+#endif
+    for (int kind = firstKind; kind < 2; ++kind) {
         const fs::path root = watchDir(kind == 0 ? "w_ignore_native" : "w_ignore_scan");
         const fs::path state = root / ".state";
         fs::create_directories(state);
@@ -238,6 +261,7 @@ TEST(watcher_never_reports_temporary_names_or_the_state_folder) {
         WatchOptions o = optionsFor(root);
         o.stateFolder = state;
         o.scanPeriodMs = 1000;
+        filesAreOld(o);
         auto w = kind == 0 ? makeFolderWatcher(o) : makeScanningWatcher(o);
         CHECK(w->start());
         w->service(0);
@@ -282,4 +306,223 @@ TEST(watcher_wake_ends_a_wait_and_is_not_lost) {
         CHECK(steadyMs() - t1 < 5000);
         t.join();
     }
+}
+
+#ifdef __linux__
+namespace {
+int openFds() {
+    int n = 0;
+    for (auto &e : fs::directory_iterator("/proc/self/fd")) {
+        (void)e;
+        ++n;
+    }
+    return n;
+}
+}  // namespace
+
+TEST(watcher_overflow_walks_the_tree_again_so_new_folders_are_watched) {
+    const fs::path root = watchDir("w_overflow_rewalk");
+    WatchOptions o = optionsFor(root);
+    bool overflow = false;
+    o.forceOverflow = [&] {
+        const bool was = overflow;
+        overflow = false;
+        return was;
+    };
+    auto w = makeFolderWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    // Folders are made while the queue overflows: their events are lost, and so is the news of the folders.
+    fs::create_directories(root / "n1" / "n2");
+    overflow = true;
+    w->service(1);
+    CHECK(w->take().rescanAll);
+    // A file saved in one of them afterward is still reported, by name.
+    put(root / "n1" / "n2" / "saved.txt", "saved");
+    WatchChanges seen;
+    CHECK(pumpUntil(*w, seen, [](const WatchChanges &c) {
+        for (const WatchedPath &p : c.paths)
+            if (p.path == "n1/n2/saved.txt") return true;
+        return false;
+    }));
+}
+
+TEST(watcher_root_removed_and_made_again_is_watched_again) {
+    const fs::path root = watchDir("w_root_lost");
+    fs::create_directories(root / "sub");
+    auto w = makeFolderWatcher(optionsFor(root));
+    CHECK(w->start());
+    CHECK(!w->rootLost());
+    fs::remove_all(root);
+    WatchChanges seen;
+    CHECK(pumpUntil(*w, seen, [&](const WatchChanges &) { return w->rootLost(); }));
+    fs::create_directories(root / "sub");
+    CHECK(pumpUntil(*w, seen, [&](const WatchChanges &) { return !w->rootLost(); }));
+    CHECK(pumpUntil(*w, seen, [](const WatchChanges &c) { return c.rescanAll; }));
+    // The watches stand again, in the root and in the folders under it.
+    seen = WatchChanges();
+    put(root / "again.txt", "again");
+    put(root / "sub" / "deeper.txt", "deeper");
+    CHECK(pumpUntil(*w, seen, [](const WatchChanges &c) {
+        bool a = false, b = false;
+        for (const WatchedPath &p : c.paths) {
+            a = a || p.path == "again.txt";
+            b = b || p.path == "sub/deeper.txt";
+        }
+        return a && b;
+    }));
+}
+
+TEST(watcher_restart_after_the_fallback_is_native_again_and_leaks_nothing) {
+    const fs::path root = watchDir("w_restart");
+    WatchOptions o = optionsFor(root);
+    o.failWatchAt = 1;  // only the root gets a watch
+    auto w = makeFolderWatcher(o);
+    auto cycle = [&] {
+        CHECK(w->start());
+        CHECK(!w->scanning());
+        fs::create_directories(root / "new");
+        WatchChanges seen;
+        CHECK(pumpUntil(*w, seen, [&](const WatchChanges &) { return w->scanning(); }));
+        w->stop();
+        fs::remove_all(root / "new");
+    };
+    cycle();
+    const int fds = openFds();
+    for (int i = 0; i < 50; ++i) cycle();
+    CHECK_EQ(openFds(), fds);
+    // Left alone, it is a native watcher again.
+    CHECK(w->start());
+    CHECK(!w->scanning());
+    CHECK(!w->ranOutOfWatches());
+    put(root / "x.txt", "x");
+    WatchChanges seen;
+    CHECK(pumpUntil(*w, seen, [](const WatchChanges &c) { return c.covers("x.txt"); }));
+    w->stop();
+}
+
+TEST(watcher_wake_is_safe_during_hand_over_and_restart) {
+    const fs::path root = watchDir("w_wake_race");
+    WatchOptions o = optionsFor(root);
+    o.failWatchAt = 1;
+    auto w = makeFolderWatcher(o);
+    std::atomic<bool> done{false};
+    std::vector<std::thread> hammers;
+    for (int i = 0; i < 3; ++i)
+        hammers.emplace_back([&] {
+            while (!done.load()) w->wake();
+        });
+    for (int i = 0; i < 40; ++i) {
+        CHECK(w->start());
+        fs::create_directories(root / "new");
+        WatchChanges seen;
+        CHECK(pumpUntil(*w, seen, [&](const WatchChanges &) { return w->scanning(); }));
+        w->stop();
+        fs::remove_all(root / "new");
+    }
+    done = true;
+    for (std::thread &t : hammers) t.join();
+}
+#endif
+
+TEST(watcher_state_folder_is_left_out_when_the_root_is_given_through_a_symlink) {
+    const fs::path real = watchDir("w_link_real");
+    const fs::path link = fs::path(JD_TEST_TMP) / "w_link_root";
+    std::error_code ec;
+    fs::remove(link, ec);
+    fs::create_directory_symlink(real, link, ec);
+    if (ec) return;  // no symlinks here
+    fs::create_directories(real / ".state");
+#ifdef __linux__
+    const int firstKind = 0;
+#else
+    const int firstKind = 1;
+#endif
+    for (int kind = firstKind; kind < 2; ++kind) {
+        WatchOptions o = optionsFor(link);
+        o.stateFolder = real / ".state";  // the same folder, by its real name
+        o.scanPeriodMs = 1000;
+        filesAreOld(o);
+        auto w = kind == 0 ? makeFolderWatcher(o) : makeScanningWatcher(o);
+        CHECK(w->start());
+        w->service(0);
+        put(real / ".state" / "snapshot", "state");
+        put(real / ".jd-0123abcd-1", "temp");
+        put(real / "real.txt", "real");
+        WatchChanges seen;
+        int64_t now = 0;
+        CHECK(pumpUntil(*w, seen, [&](const WatchChanges &c) {
+            if (kind == 1) w->service(now += 1000);
+            return c.covers("real.txt");
+        }));
+        for (const WatchedPath &p : seen.paths) {
+            CHECK(p.path.find(".jd-") == std::string::npos);
+            CHECK(p.path.find(".state") == std::string::npos);
+        }
+    }
+    fs::remove(link, ec);
+}
+
+TEST(watcher_scanning_waits_for_a_growing_file_to_stop) {
+    const fs::path root = watchDir("w_scan_growing");
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    o.settleMs = 1000;  // the files are new by the real wall clock: they have just been written
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    put(root / "big.bin", "a");
+    w->service(1000);  // the first look: it is new, and young
+    CHECK(!w->pending());
+    put(root / "big.bin", "ab");  // still being written
+    w->service(2000);
+    CHECK(!w->pending());
+    put(root / "big.bin", "abc");
+    w->service(3000);
+    CHECK(!w->pending());
+    // Two looks a settle time apart that agree: it is at rest.
+    w->service(4000);
+    CHECK(w->pending());
+    CHECK(w->take().covers("big.bin"));
+    // A file whose own modification time is old needs no wait.
+    put(root / "old.txt", "old");
+    fs::last_write_time(root / "old.txt", fs::file_time_type::clock::now() - std::chrono::hours(1));
+    w->service(5000);
+    CHECK(w->take().covers("old.txt"));
+}
+
+TEST(watcher_scanning_scan_can_be_interrupted_and_loses_nothing) {
+    const fs::path root = watchDir("w_scan_interrupt");
+    for (int d = 0; d < 10; ++d)
+        for (int f = 0; f < 10; ++f) put(root / ("d" + std::to_string(d)) / ("f" + std::to_string(f)), "x");
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    o.scanCheckEvery = 10;
+    filesAreOld(o);
+    int steps = 0;
+    FolderWatcher *wp = nullptr;
+    bool cut = false;
+    o.onScanStep = [&] {
+        ++steps;
+        if (cut && steps == 3) wp->wake();
+    };
+    auto w = makeScanningWatcher(o);
+    wp = w.get();
+    CHECK(w->start());
+    w->service(0);
+    put(root / "d9" / "new.txt", "new");
+    put(root / "d0" / "new.txt", "new");
+    steps = 0;
+    cut = true;
+    w->service(1000);
+    CHECK_EQ(steps, 3);  // 120 entries are 12 checks: it stopped at the third
+    CHECK(!w->pending());
+    // The next scan starts afresh and finds both.
+    cut = false;
+    steps = 0;
+    w->service(1001);
+    CHECK(steps >= 10);
+    WatchChanges c = w->take();
+    CHECK(c.covers("d9/new.txt"));
+    CHECK(c.covers("d0/new.txt"));
 }

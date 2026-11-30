@@ -1,5 +1,6 @@
 // Pieces shared by the watcher implementations. Not for other code.
 #pragma once
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <set>

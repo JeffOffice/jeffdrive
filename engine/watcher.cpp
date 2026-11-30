@@ -1,5 +1,7 @@
 #include "watcher.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <unordered_map>
 #include "platform.h"
@@ -34,87 +36,214 @@ uint64_t mix(uint64_t h, uint64_t v) {
     return h * 0xff51afd7ed558ccdull;
 }
 
+int64_t systemWallMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 class ScanningWatcher : public FolderWatcher {
 public:
-    ScanningWatcher(const WatchOptions &o, bool ranOut) : opt_(o), ranOut_(ranOut) {
-        rel_ = relativeUnder(opt_.root, opt_.stateFolder);
+    ScanningWatcher(const WatchOptions &o, bool ranOut) : opt_(o), root_(o.root), ranOut_(ranOut) {
+        rel_ = relativeUnder(root_, opt_.stateFolder);
     }
     bool start() override {
         std::error_code ec;
         if (!fs::is_directory(opt_.root, ec)) return false;
-        before_ = scan();
+        setRoot();
+        interrupt_ = false;
+        known_.clear();
+        held_.clear();
+        heldDue_ = INT64_MAX;
+        Scan s;
+        scan(0, true, s);
+        before_ = std::move(s.sigs);
+        known_ = std::move(s.known);
         armed_ = false;
+        rootLost_ = false;
         return true;
     }
-    void stop() override {}
+    void stop() override { interrupt_ = true; }
     void service(int64_t nowMs) override {
+        interrupt_ = false;
         if (!armed_) {
             next_ = nowMs + opt_.scanPeriodMs;
             armed_ = true;
             return;
         }
-        if (nowMs < next_) return;
+        if (nowMs < next_) {
+            if (!held_.empty() && nowMs >= heldDue_) recheckHeld(nowMs);
+            return;
+        }
+        std::error_code ec;
+        rootLost_ = !fs::is_directory(root_, ec);
+        Scan s;
+        if (!scan(nowMs, false, s)) return;  // cut short: nothing was kept, the next service scans afresh
         next_ = nowMs + opt_.scanPeriodMs;
-        Sigs now = scan();
-        for (const auto &kv : now) {
+        for (const auto &kv : s.sigs) {
             auto it = before_.find(kv.first);
             if (it == before_.end() || it->second != kv.second) changes_.add(kv.first, true);
         }
         for (const auto &kv : before_)
-            if (!now.count(kv.first)) changes_.add(kv.first, false);
-        before_ = std::move(now);
+            if (!s.sigs.count(kv.first)) changes_.add(kv.first, false);
+        before_ = std::move(s.sigs);
+        known_ = std::move(s.known);
+        held_ = std::move(s.held);
+        heldDue_ = INT64_MAX;
+        for (const auto &kv : held_) heldDue_ = std::min(heldDue_, kv.second.lookMs + opt_.settleMs);
     }
     WatchChanges take() override { return changes_.take(); }
     bool pending() const override { return changes_.any(); }
-    int64_t nextServiceMs() const override { return armed_ ? next_ : INT64_MAX; }
+    int64_t nextServiceMs() const override { return armed_ ? std::min(next_, heldDue_) : INT64_MAX; }
     void wait(int64_t timeoutMs) override { waker_.wait(timeoutMs); }
-    void wake() override { waker_.wake(); }
+    void wake() override {
+        interrupt_ = true;
+        waker_.wake();
+    }
     bool scanning() const override { return true; }
     bool ranOutOfWatches() const override { return ranOut_; }
+    bool rootLost() const override { return rootLost_; }
     // For the native watcher that handed over to this one: everything may have changed since its last look.
     void markAllChanged() { changes_.rescanAll(); }
 
 private:
+    struct Entry {
+        FileFacts::Kind kind = FileFacts::Missing;
+        uint64_t size = 0;
+        int64_t mtimeMs = 0;
+        bool operator==(const Entry &o) const { return kind == o.kind && size == o.size && mtimeMs == o.mtimeMs; }
+    };
+    struct Held {
+        Entry entry;
+        int64_t lookMs = 0;  // when it was last seen with exactly this size and time
+    };
     using Sigs = std::map<std::string, uint64_t>;  // each folder: a sum over its entries (name, kind, size, time)
-
-    Sigs scan() const {
+    struct Scan {
         Sigs sigs;
+        std::map<std::string, Entry> known;
+        std::map<std::string, Held> held;
+    };
+
+    void setRoot() {
+        std::error_code ec;
+        root_ = fs::weakly_canonical(opt_.root, ec);
+        if (ec) root_ = opt_.root;
+        fs::path st = opt_.stateFolder;
+        if (!st.empty()) {
+            fs::path c = fs::weakly_canonical(st, ec);
+            if (!ec) st = c;
+        }
+        rel_ = relativeUnder(root_, st);
+    }
+    static uint64_t entryHash(const std::string &name, const Entry &e) {
+        uint64_t h = std::hash<std::string>()(name);
+        h = mix(h, uint64_t(e.kind));
+        h = mix(h, e.size);
+        return mix(h, uint64_t(e.mtimeMs));
+    }
+    int64_t wallMs() const { return opt_.wallClockMs ? opt_.wallClockMs() : systemWallMs(); }
+    // A file written within the settle time may still be being written.
+    bool young(const Entry &e) const { return wallMs() - e.mtimeMs < opt_.settleMs; }
+
+    // False if cut short by wake() or stop() (`out` is then not to be used). The first walk, at start(), is not cut.
+    bool scan(int64_t nowMs, bool baseline, Scan &out) const {
         std::vector<std::string> pending{std::string()};
+        const int every = opt_.scanCheckEvery > 0 ? opt_.scanCheckEvery : 1;
+        int seen = 0;
         while (!pending.empty()) {
             const std::string rel = std::move(pending.back());
             pending.pop_back();
-            const fs::path dir = rel.empty() ? opt_.root : opt_.root / fs::u8path(rel);
+            const fs::path dir = rel.empty() ? root_ : root_ / fs::u8path(rel);
             std::error_code ec;
             fs::directory_iterator it(dir, ec), end;
             uint64_t sum = 0;
             if (!ec)
                 for (; it != end; it.increment(ec)) {
+                    if (!baseline && ++seen % every == 0) {
+                        if (opt_.onScanStep) opt_.onScanStep();
+                        if (interrupt_.load()) return false;
+                    }
                     const std::string name = it->path().filename().u8string();
                     if (watcherIgnoredName(name)) continue;
                     const std::string childRel = rel.empty() ? name : rel + "/" + name;
                     if (!rel_.empty() && childRel == rel_) continue;
                     const FileFacts f = fileFacts(it->path());
                     if (f.kind == FileFacts::Missing) continue;
-                    uint64_t h = std::hash<std::string>()(name);
-                    h = mix(h, uint64_t(f.kind));
-                    h = mix(h, f.size);
-                    h = mix(h, uint64_t(f.mtimeMs));
-                    sum += h;
-                    if (f.kind == FileFacts::Folder) pending.push_back(childRel);
+                    Entry cur;
+                    cur.kind = f.kind;
+                    cur.size = f.size;
+                    cur.mtimeMs = f.mtimeMs;
+                    Entry eff = cur;
+                    bool include = true;
+                    if (!baseline && cur.kind == FileFacts::File) {
+                        auto k = known_.find(childRel);
+                        const bool changed = k == known_.end() || !(k->second == cur);
+                        if (changed && (k == known_.end() || k->second.kind == FileFacts::File) && young(cur)) {
+                            auto h = held_.find(childRel);
+                            if (h != held_.end() && h->second.entry == cur && nowMs - h->second.lookMs >= opt_.settleMs) {
+                                // Seen the same twice, a settle time apart: it is at rest.
+                            } else {
+                                out.held[childRel] = (h != held_.end() && h->second.entry == cur) ? h->second : Held{cur, nowMs};
+                                if (k != known_.end()) eff = k->second;
+                                else include = false;
+                            }
+                        }
+                    }
+                    if (!include) continue;
+                    out.known[childRel] = eff;
+                    sum += entryHash(name, eff);
+                    if (eff.kind == FileFacts::Folder) pending.push_back(childRel);
                 }
-            sigs[rel] = sum;
+            out.sigs[rel] = sum;
         }
-        return sigs;
+        return true;
+    }
+
+    // The files held back: look at each again, and let go of those that stood still.
+    void recheckHeld(int64_t nowMs) {
+        for (auto it = held_.begin(); it != held_.end();) {
+            const std::string path = it->first;
+            const FileFacts f = fileFacts(root_ / fs::u8path(path));
+            Entry cur;
+            cur.kind = f.kind;
+            cur.size = f.size;
+            cur.mtimeMs = f.mtimeMs;
+            if (f.kind != FileFacts::File) {
+                it = held_.erase(it);  // gone (or something else now): the next scan says
+            } else if (!(cur == it->second.entry)) {
+                it->second = Held{cur, nowMs};
+                ++it;
+            } else if (nowMs - it->second.lookMs >= opt_.settleMs) {
+                const size_t slash = path.rfind('/');
+                const std::string parent = slash == std::string::npos ? std::string() : path.substr(0, slash);
+                const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+                uint64_t &sig = before_[parent];
+                auto k = known_.find(path);
+                if (k != known_.end()) sig -= entryHash(name, k->second);
+                sig += entryHash(name, cur);
+                known_[path] = cur;
+                changes_.add(parent, true);
+                it = held_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        heldDue_ = INT64_MAX;
+        for (const auto &kv : held_) heldDue_ = std::min(heldDue_, kv.second.lookMs + opt_.settleMs);
     }
 
     WatchOptions opt_;
+    fs::path root_;    // the root by its real name
     std::string rel_;  // the state folder under the root, if it is there
     bool ranOut_;
     bool armed_ = false;
+    bool rootLost_ = false;
     int64_t next_ = 0;
+    int64_t heldDue_ = INT64_MAX;
     Sigs before_;
+    std::map<std::string, Entry> known_;  // each entry as last reported
+    std::map<std::string, Held> held_;    // changed files not yet at rest
     ChangeSet changes_;
     Waker waker_;
+    std::atomic<bool> interrupt_{false};
 };
 
 }  // namespace

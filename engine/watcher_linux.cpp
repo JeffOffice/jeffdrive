@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <set>
 #include <vector>
 #include "platform.h"
 #include "watcher_internal.h"
@@ -21,46 +23,71 @@ constexpr uint32_t kMask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | 
 
 class InotifyWatcher : public FolderWatcher {
 public:
-    explicit InotifyWatcher(const WatchOptions &o) : opt_(o) { stateRel_ = relativeUnder(opt_.root, opt_.stateFolder); }
-    ~InotifyWatcher() override { stop(); }
+    // The wake pipe lives as long as the object, so wake() from another thread never meets a closed or reused
+    // descriptor; only fallback_ needs the lock, because the service thread replaces it.
+    explicit InotifyWatcher(const WatchOptions &o) : opt_(o), root_(o.root) {
+        stateRel_ = relativeUnder(root_, opt_.stateFolder);
+        if (::pipe2(pipe_, O_NONBLOCK | O_CLOEXEC) != 0) pipe_[0] = pipe_[1] = -1;
+    }
+    ~InotifyWatcher() override {
+        stop();
+        if (pipe_[0] >= 0) ::close(pipe_[0]);
+        if (pipe_[1] >= 0) ::close(pipe_[1]);
+    }
 
     bool start() override {
+        stop();
         std::error_code ec;
         if (!fs::is_directory(opt_.root, ec)) return false;
-        if (pipe_[0] < 0 && ::pipe2(pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
-            pipe_[0] = pipe_[1] = -1;
-            return handOver();
-        }
+        setRoot();
+        if (pipe_[0] < 0) return handOver();
         fd_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (fd_ < 0) return handOver();
-        if (!addTree(std::string(), false)) return handOver();
+        if (!addTree(std::string(), false, nullptr)) return handOver();
         return true;
     }
+    // Back to a clean state: the next start() begins with inotify again.
     void stop() override {
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
         wds_.clear();
-        if (pipe_[0] >= 0) ::close(pipe_[0]);
-        if (pipe_[1] >= 0) ::close(pipe_[1]);
-        pipe_[0] = pipe_[1] = -1;
-        if (fallback_) fallback_->stop();
+        moved_.clear();
+        watchesMade_ = 0;
+        rootLost_ = false;
+        overflowed_ = false;
+        changes_.take();
+        std::unique_ptr<FolderWatcher> old;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            old = std::move(fallback_);
+        }
+        if (old) old->stop();
     }
     void service(int64_t nowMs) override {
         if (fallback_) return fallback_->service(nowMs);
+        nowMs_ = nowMs;
         if (fd_ < 0) return;
-        if (opt_.forceOverflow && opt_.forceOverflow()) changes_.rescanAll();
+        if (rootLost_ && !recover()) return;
+        const bool lose = opt_.forceOverflow && opt_.forceOverflow();
+        if (lose) overflowed_ = true;
         alignas(inotify_event) char buf[16384];
         for (;;) {
             const ssize_t n = ::read(fd_, buf, sizeof buf);
             if (n <= 0) break;
-            handle(buf, size_t(n));
+            if (!lose) handle(buf, size_t(n));
             if (fallback_) return;
         }
         settleMoves();
+        if (rootLost_) recover();
+        if (fallback_) return;
+        if (overflowed_) rewalk();
     }
     WatchChanges take() override { return fallback_ ? fallback_->take() : changes_.take(); }
     bool pending() const override { return fallback_ ? fallback_->pending() : changes_.any(); }
-    int64_t nextServiceMs() const override { return fallback_ ? fallback_->nextServiceMs() : INT64_MAX; }
+    int64_t nextServiceMs() const override {
+        if (fallback_) return fallback_->nextServiceMs();
+        return rootLost_ ? nowMs_ + 1000 : INT64_MAX;  // a lost root is looked for again every second
+    }
     void wait(int64_t timeoutMs) override {
         if (fallback_) return fallback_->wait(timeoutMs);
         if (fd_ < 0 || pipe_[0] < 0) return;
@@ -73,7 +100,10 @@ public:
         }
     }
     void wake() override {
-        if (fallback_) return fallback_->wake();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (fallback_) return fallback_->wake();
+        }
         const int w = pipe_[1];
         if (w >= 0) {
             const char c = 1;
@@ -83,19 +113,24 @@ public:
     }
     bool scanning() const override { return fallback_ != nullptr; }
     bool ranOutOfWatches() const override { return fallback_ != nullptr; }
+    bool rootLost() const override { return fallback_ ? fallback_->rootLost() : rootLost_; }
 
 private:
     // Watches this folder and every folder under it. `report`: the entries found are changes (the folder is new,
     // so files may have been made in it before the watch stood). False if the system has no more watches.
-    bool addTree(const std::string &rel, bool report) {
+    // `have`: the folders that already have a watch (a second walk), which are not new watches to count.
+    bool addTree(const std::string &rel, bool report, const std::set<std::string> *have) {
         std::vector<std::string> pending{rel};
         while (!pending.empty()) {
             const std::string r = std::move(pending.back());
             pending.pop_back();
             if (!stateRel_.empty() && r == stateRel_) continue;
-            const fs::path dir = r.empty() ? opt_.root : opt_.root / fs::u8path(r);
-            if (opt_.failWatchAt >= 0 && watchesMade_ >= opt_.failWatchAt) return false;
-            ++watchesMade_;
+            const fs::path dir = r.empty() ? root_ : root_ / fs::u8path(r);
+            const bool had = have && have->count(r);
+            if (!had) {
+                if (opt_.failWatchAt >= 0 && watchesMade_ >= opt_.failWatchAt) return false;
+                ++watchesMade_;
+            }
             const int wd = ::inotify_add_watch(fd_, dir.c_str(), kMask);
             if (wd < 0) {
                 if (errno == ENOSPC || errno == ENOMEM) return false;
@@ -120,22 +155,32 @@ private:
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
         wds_.clear();
-        fallback_ = makeScanningWatcherAfterNativeGaveUp(opt_);
-        return fallback_->start();
+        auto fb = makeScanningWatcherAfterNativeGaveUp(opt_);
+        FolderWatcher *raw = fb.get();
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            fallback_ = std::move(fb);
+        }
+        return raw->start();
     }
     void handle(const char *buf, size_t n) {
         for (size_t at = 0; at < n;) {
             const inotify_event *e = reinterpret_cast<const inotify_event *>(buf + at);
             at += sizeof(inotify_event) + e->len;
             if (e->mask & IN_Q_OVERFLOW) {
-                changes_.rescanAll();
-                continue;
-            }
-            if (e->mask & IN_IGNORED) {
-                wds_.erase(e->wd);
+                overflowed_ = true;
                 continue;
             }
             auto w = wds_.find(e->wd);
+            if (e->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
+                // The root itself gone (or moved, or unmounted): nothing under it can be told of any more.
+                if (w != wds_.end() && w->second.empty() && !rootLost_) {
+                    rootLost_ = true;
+                    changes_.rescanAll();
+                }
+                if (e->mask & IN_IGNORED) wds_.erase(e->wd);
+                continue;
+            }
             if (w == wds_.end()) continue;
             const std::string dir = w->second;
             if (e->len == 0) continue;  // about the folder itself: its parent reports it
@@ -159,7 +204,7 @@ private:
                 }
                 changes_.add(rel, false);
                 // Files may have been made in it before its watch stood: look in it once.
-                if (!addTree(rel, true)) {
+                if (!addTree(rel, true, nullptr)) {
                     handOver();
                     return;
                 }
@@ -167,6 +212,34 @@ private:
             }
             changes_.add(rel, false);
         }
+    }
+    // The queue overflowed, so events were lost: folders may have been made that have no watch yet. Watch
+    // every folder there is (those that have a watch are left as they are), and say everything may have changed.
+    void rewalk() {
+        overflowed_ = false;
+        std::set<std::string> have;
+        for (const auto &kv : wds_) have.insert(kv.second);
+        if (!addTree(std::string(), false, &have)) {
+            handOver();
+            return;
+        }
+        changes_.rescanAll();
+    }
+    // The root was lost: once it is there again, watch it afresh. False while it is not.
+    bool recover() {
+        std::error_code ec;
+        if (!fs::is_directory(root_, ec)) return false;
+        for (const auto &kv : wds_) ::inotify_rm_watch(fd_, kv.first);
+        wds_.clear();
+        moved_.clear();
+        overflowed_ = false;
+        rootLost_ = false;
+        if (!addTree(std::string(), false, nullptr)) {
+            handOver();
+            return false;
+        }
+        changes_.rescanAll();
+        return true;
     }
     // A folder moved out of the tree (its pair never came): drop its watches.
     void settleMoves() {
@@ -193,8 +266,25 @@ private:
         }
     }
 
+    void setRoot() {
+        std::error_code ec;
+        root_ = fs::weakly_canonical(opt_.root, ec);
+        if (ec) root_ = opt_.root;
+        fs::path st = opt_.stateFolder;
+        if (!st.empty()) {
+            fs::path c = fs::weakly_canonical(st, ec);
+            if (!ec) st = c;
+        }
+        stateRel_ = relativeUnder(root_, st);
+    }
+
     WatchOptions opt_;
+    fs::path root_;  // the root by its real name
     std::string stateRel_;
+    bool rootLost_ = false;
+    int64_t nowMs_ = 0;
+    bool overflowed_ = false;
+    std::mutex m_;  // guards fallback_ against wake() on another thread
     int fd_ = -1;
     int pipe_[2] = {-1, -1};
     int watchesMade_ = 0;
