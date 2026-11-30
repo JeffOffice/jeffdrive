@@ -33,6 +33,11 @@ void StragglerWatch::Flight::setTotal(uint64_t total) {
     total_ = total;
 }
 
+uint64_t StragglerWatch::Flight::total() const {
+    std::lock_guard<std::mutex> lock(w_.m_);
+    return total_;
+}
+
 void StragglerWatch::Flight::restart() {
     std::lock_guard<std::mutex> lock(w_.m_);
     startS_ = w_.now_();

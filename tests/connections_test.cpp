@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -218,9 +219,11 @@ struct Rig {
         }
         return j;
     }
-    bool same() {
-        for (const std::string &n : names)
-            if (readFile(src / n) != readFile(out / n)) return false;
+    bool same(const std::vector<size_t> &only = {}) {
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (!only.empty() && std::find(only.begin(), only.end(), i) == only.end()) continue;
+            if (readFile(src / names[i]) != readFile(out / names[i])) return false;
+        }
         return true;
     }
     ~Rig() {
@@ -1040,6 +1043,7 @@ TEST(a_download_speed_limit_set_by_the_user_stops_growth) {
 namespace {
 
 constexpr uint64_t kPackBytes = uint64_t(4) << 20;
+constexpr uint64_t kOverlap = 16 * 1024;  // how far back a read asked again begins (S3Options::resumeOverlap)
 
 struct ModelHttp : HttpClient {
     explicit ModelHttp(jdtest::FakeS3 &s3) : s3_(s3) {}
@@ -1055,7 +1059,10 @@ struct ModelHttp : HttpClient {
     std::atomic<int> rescued{0}, sent{0}, active{0}, timeouts{0}, maxActive{0};
     std::map<std::string, int> putsApplied;  // pack key -> times the put reached the service
     std::vector<RescueInfo> infos;
+    std::vector<std::string> rescuedUrls;  // the url of each abandoned request, as infos
     std::vector<std::string> resumeRanges;  // the Range header of every request that carried a prefix
+    struct Asked { std::string url, range; bool resume; };
+    std::vector<Asked> asked;  // every ranged pack read, in order
     std::atomic<int> flightsSeen{0}, noFlight{0};
 
     double now() {
@@ -1081,6 +1088,7 @@ struct ModelHttp : HttpClient {
             ordinal = size_t(it - urls_.begin()) + 1;
             tryNo = ++tries_[req.url];
             if (req.prefix) for (const auto &h : req.headers) if (h.first == "range") resumeRanges.push_back(h.second);
+            if (req.method == "GET") for (const auto &h : req.headers) if (h.first == "range") asked.push_back({req.url, h.second, req.prefix != nullptr});
         }
         join();
         HttpResult out;
@@ -1119,6 +1127,7 @@ struct ModelHttp : HttpClient {
                 {
                     std::lock_guard<std::mutex> lock(m_);
                     infos.push_back(out.rescue);
+                    rescuedUrls.push_back(req.url);
                 }
                 ++rescued;
                 leave(true);
@@ -1214,6 +1223,7 @@ struct CrawlRun {
     std::atomic<bool> *pause = nullptr;
     std::function<void()> onRescued;
     bool secondPull = false;  // after a first one that was paused, pull again with the pause cleared
+    std::vector<size_t> only;  // restore only these files (none: all)
 };
 
 struct CrawlPull {
@@ -1226,10 +1236,12 @@ struct CrawlPull {
     bool same = false;
     std::vector<RescueInfo> infos;
     std::vector<std::string> resumeRanges;
+    std::vector<ModelHttp::Asked> asked;
+    std::vector<std::string> rescuedUrls;
     int flights = 0, noFlight = 0;
 };
 
-CrawlPull crawlPull(CrawlRig &rig, CrawlRun &run) {
+CrawlPull crawlPull(Rig &rig, CrawlRun &run) {
     CrawlPull out;
     jdtest::FakeS3 s3;
     for (const auto &kv : rig.mem.objects) s3.objects[kv.first] = kv.second;
@@ -1259,11 +1271,11 @@ CrawlPull crawlPull(CrawlRig &rig, CrawlRun &run) {
     ro.busy = 2;
     const size_t liveBefore = gLiveBytes.load();
     gPeakBytes = liveBefore;
-    out.status = fsr.restoreStream(rig.jobs(), {}, ro, nullptr);
+    out.status = fsr.restoreStream(rig.jobs(run.only), {}, ro, nullptr);
     out.first = out.status;
     if (run.secondPull) {
         if (run.pause) run.pause->store(false);
-        out.status = fsr.restoreStream(rig.jobs(), {}, ro, nullptr);
+        out.status = fsr.restoreStream(rig.jobs(run.only), {}, ro, nullptr);
     }
     out.liveDelta = gPeakBytes.load() > liveBefore ? gPeakBytes.load() - liveBefore : 0;
     out.seconds = model.now();
@@ -1275,9 +1287,11 @@ CrawlPull crawlPull(CrawlRig &rig, CrawlRun &run) {
     out.sleeps = sleeps;
     out.storeRescues = store.rescues();
     out.storeRequests = store.requestsSent();
-    out.same = rig.same();
+    out.same = run.only.empty() ? rig.same() : rig.same(run.only);
     out.infos = model.infos;
     out.resumeRanges = model.resumeRanges;
+    out.asked = model.asked;
+    out.rescuedUrls = model.rescuedUrls;
     out.flights = model.flightsSeen;
     out.noFlight = model.noFlight;
     CHECK(s3.problems.empty());
@@ -1321,6 +1335,31 @@ TEST(a_get_that_crawls_among_fast_ones_is_asked_again_and_the_pull_ends_near_the
         CHECK(p.infos[0].left >= (uint64_t(1) << 20));
     }
     CHECK_EQ(p.resumeRanges.size(), size_t(1));  // only the rest was asked for, from a little before what had arrived
+}
+
+TEST(a_stretch_in_the_middle_of_a_pack_that_crawls_is_asked_again_from_the_exact_byte_and_each_file_is_right) {
+    // Four files of 2 MiB to a pack: the third file of a pack is a stretch that does not begin at the pack's start.
+    Rig rig("crawl-mid", 24, size_t(2) << 20, size_t(8) << 20);
+    CrawlRun run;
+    run.only = {2, 6, 10, 14, 18, 22};
+    run.rateFor = crawling(3, 400e3, 20e3);
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK_EQ(p.rescued, 1);
+    CHECK_EQ(p.timeouts, 0);
+    CHECK_EQ(p.resumeRanges.size(), size_t(1));
+    CHECK_EQ(p.rescuedUrls.size(), size_t(1));
+    if (p.rescuedUrls.size() != 1 || p.infos.size() != 1) return;
+    std::string first;
+    for (const auto &a : p.asked) if (a.url == p.rescuedUrls[0] && !a.resume) first = a.range;
+    unsigned long long ra = 0, rb = 0;
+    CHECK(std::sscanf(first.c_str(), "bytes=%llu-%llu", &ra, &rb) == 2);
+    const uint64_t a = ra, b = rb;
+    CHECK(a > 0);  // the crawling request began inside the pack
+    const uint64_t held = p.infos[0].done;
+    CHECK(held > kOverlap);
+    CHECK(p.resumeRanges[0] == "bytes=" + std::to_string(a + held - kOverlap) + "-" + std::to_string(b));
 }
 
 TEST(a_line_that_is_slow_for_every_connection_rescues_nothing) {
@@ -1490,6 +1529,239 @@ TEST(a_rest_that_does_not_fit_is_dropped_and_the_whole_range_is_asked_for_again_
         CHECK(http.ranges[2] == http.ranges[0]);  // the third asks for what the first asked for
         CHECK(http.ranges[1] != http.ranges[0]);
     }
+}
+
+namespace {
+
+// One object behind the honest fake S3, with a script for how each try of a read ends: the whole reply, abandoned
+// after some bytes of its body, or abandoned before its status line came. A try that carries a prefix is received as
+// the client receives it (the same BodyInput: overlap compared, then appended).
+struct Try {
+    long bytes = -1;        // -1: the reply arrives whole; else it is abandoned after this many bytes of its body
+    bool noStatus = false;  // abandoned before the status line: nothing of the reply came (a try with a prefix)
+};
+
+struct Wire : HttpClient {
+    jdtest::FakeS3 &s3;
+    std::function<Try(int)> plan = [](int) { return Try{}; };  // by try number, from 1
+    std::function<void(int, const HttpRequest &)> before;      // the service changes before it answers
+    std::function<void(int, HttpResult &)> after;              // what the service sent is changed on the way
+    int n = 0;
+    uint64_t wire = 0;  // body bytes that crossed the line
+    std::vector<std::string> ranges, ifMatch;
+    std::vector<bool> prefixed;
+    std::vector<int> statuses;
+    std::vector<uint64_t> totals;  // what each try's flight was told to expect
+    explicit Wire(jdtest::FakeS3 &x) : s3(x) {}
+    HttpResult perform(const HttpRequest &r) override {
+        const int k = ++n;
+        std::string range, match;
+        for (const auto &h : r.headers) {
+            if (h.first == "range") range = h.second;
+            if (h.first == "if-match") match = h.second;
+        }
+        ranges.push_back(range);
+        ifMatch.push_back(match);
+        prefixed.push_back(r.prefix != nullptr);
+        totals.push_back(r.flight ? r.flight->total() : 0);
+        const Try t = plan(k);
+        if (t.noStatus && r.prefix) {
+            HttpResult out;
+            out.error = HttpError::Rescued;
+            out.response.body = std::move(*r.prefix);
+            statuses.push_back(0);
+            return out;
+        }
+        if (before) before(k, r);
+        HttpResult full = s3.perform(r);
+        if (after) after(k, full);
+        statuses.push_back(full.response.status);
+        if (full.response.status / 100 != 2) {
+            if (r.prefix) *r.prefix = Bytes();  // the client took it
+            return full;
+        }
+        HttpResult out;
+        out.response = std::move(full.response);
+        Bytes reply = std::move(out.response.body);
+        out.response.body.clear();
+        BodyInput in;
+        in.response = &out.response;
+        in.cap = r.maxBody;
+        if (r.prefix) {
+            out.response.body = std::move(*r.prefix);
+            in.prefixSize = out.response.body.size();
+            in.overlap = std::min<uint64_t>(r.overlap, in.prefixSize);
+        }
+        const size_t take = t.bytes < 0 ? reply.size() : std::min<size_t>(reply.size(), size_t(t.bytes));
+        in.take(reply.data(), take);
+        if (in.mismatch) {
+            HttpResult bad;
+            bad.error = HttpError::Other;
+            bad.resumeMismatch = true;
+            return bad;
+        }
+        wire += take;
+        if (t.bytes >= 0) out.error = HttpError::Rescued;
+        return out;
+    }
+};
+
+// A store over a Wire, one object "packs/p1".
+struct OneObject {
+    jdtest::FakeS3 s3;
+    Wire wire{s3};
+    int slept = 0;
+    std::unique_ptr<S3Store> store;
+    explicit OneObject(const Bytes &obj, int maxAttempts = 1) {
+        s3.objects["packs/p1"] = obj;
+        S3Options o;
+        o.maxAttempts = maxAttempts;
+        o.sleep = [this](int) { ++slept; };
+        o.now = [] { return int64_t(1369353600); };
+        auto opened = S3Store::open(crawlSettings(), jdtest::refTo(wire), o);
+        CHECK(opened.ok());
+        if (opened.ok()) store = std::move(opened.value);
+    }
+    Result<Bytes> read(uint64_t from, uint64_t len) { return store->getRange("packs/p1", from, len); }
+};
+
+Bytes slice(const Bytes &b, uint64_t from, uint64_t len) { return Bytes(b.begin() + long(from), b.begin() + long(from + len)); }
+
+}  // namespace
+
+TEST(a_resume_rescued_before_its_status_line_keeps_what_is_held_and_asks_from_the_same_point) {
+    const Bytes obj = randomBytes(80, size_t(3) << 20);
+    OneObject c(obj);
+    const uint64_t kept = 1500000;
+    c.wire.plan = [&](int k) { return k == 1 ? Try{long(kept), false} : k == 2 ? Try{-1, true} : Try{}; };
+    auto r = c.read(0, obj.size());
+    CHECK(r.ok());
+    CHECK(r.value == obj);
+    CHECK_EQ(c.wire.n, 3);
+    CHECK_EQ(c.store->rescues(), uint64_t(2));
+    CHECK_EQ(c.slept, 0);
+    CHECK(c.wire.prefixed == (std::vector<bool>{false, true, true}));
+    CHECK(c.wire.ranges[1] == "bytes=" + std::to_string(kept - kOverlap) + "-" + std::to_string(obj.size() - 1));
+    CHECK(c.wire.ranges[2] == c.wire.ranges[1]);  // the same point, not the whole range
+    CHECK_EQ(c.wire.wire, obj.size() + kOverlap);  // what was held is not fetched again
+}
+
+TEST(a_resume_from_the_middle_of_an_object_asks_for_the_exact_rest_and_the_bytes_agree) {
+    const Bytes obj = randomBytes(81, size_t(4) << 20);
+    OneObject c(obj);
+    const uint64_t from = (uint64_t(1) << 20) + 123, len = 1500000, kept = 700000;
+    c.wire.plan = [&](int k) { return k == 1 ? Try{long(kept), false} : Try{}; };
+    auto r = c.read(from, len);
+    CHECK(r.ok());
+    CHECK(r.value == slice(obj, from, len));
+    CHECK_EQ(c.wire.n, 2);
+    CHECK(c.wire.ranges[0] == "bytes=" + std::to_string(from) + "-" + std::to_string(from + len - 1));
+    CHECK(c.wire.ranges[1] == "bytes=" + std::to_string(from + kept - kOverlap) + "-" + std::to_string(from + len - 1));
+    CHECK(c.wire.ifMatch[1] == jdtest::FakeS3::etagOf(obj));
+    CHECK_EQ(c.wire.wire, len + kOverlap);
+    // The flight of the rest is told what the rest brings, not the whole range asked for at first.
+    CHECK_EQ(c.wire.totals[0], len);
+    CHECK_EQ(c.wire.totals[1], len - (kept - kOverlap));
+}
+
+TEST(a_held_part_shorter_than_the_overlap_is_compared_whole_and_resumed_from_the_range_start) {
+    const Bytes obj = randomBytes(82, size_t(3) << 20);
+    OneObject c(obj);
+    const uint64_t from = 777777, len = 1 << 20, kept = 5000;
+    c.wire.plan = [&](int k) { return k == 1 ? Try{long(kept), false} : Try{}; };
+    auto r = c.read(from, len);
+    CHECK(r.ok());
+    CHECK(r.value == slice(obj, from, len));
+    CHECK(c.wire.ranges[1] == "bytes=" + std::to_string(from) + "-" + std::to_string(from + len - 1));
+    CHECK_EQ(c.wire.wire, len + kept);  // the whole held part comes again, as the overlap
+}
+
+TEST(a_rescue_that_comes_while_the_overlap_is_still_being_compared_changes_nothing_held) {
+    const Bytes obj = randomBytes(83, size_t(3) << 20);
+    OneObject c(obj);
+    const uint64_t kept = 900000, inside = 8000;
+    c.wire.plan = [&](int k) { return k == 1 ? Try{long(kept), false} : k == 2 ? Try{long(inside), false} : Try{}; };
+    auto r = c.read(0, obj.size());
+    CHECK(r.ok());
+    CHECK(r.value == obj);
+    CHECK_EQ(c.wire.n, 3);
+    CHECK_EQ(c.store->rescues(), uint64_t(2));
+    CHECK(c.wire.ranges[2] == c.wire.ranges[1]);
+    CHECK_EQ(c.wire.wire, kept + inside + (obj.size() - (kept - kOverlap)));
+}
+
+TEST(a_service_that_ignores_the_range_at_offset_zero_still_gives_a_resume_that_fits) {
+    const Bytes obj = randomBytes(84, size_t(3) << 20);
+    OneObject c(obj);
+    c.wire.plan = [&](int k) { return k == 1 ? Try{1000000, false} : Try{}; };
+    c.wire.after = [&](int k, HttpResult &full) {
+        if (k != 1) return;
+        full.response.status = 200;  // the first reply is the whole object, with no Content-Range
+        for (auto it = full.response.headers.begin(); it != full.response.headers.end();)
+            it = it->first == "content-range" ? full.response.headers.erase(it) : it + 1;
+    };
+    auto r = c.read(0, obj.size());
+    CHECK(r.ok());
+    CHECK(r.value == obj);
+    CHECK_EQ(c.wire.n, 2);
+    CHECK(c.wire.ranges[1] == "bytes=" + std::to_string(1000000 - kOverlap) + "-");  // open: the first reply named no end
+    CHECK_EQ(c.wire.wire, obj.size() + kOverlap);
+}
+
+TEST(a_rest_with_the_wrong_tag_range_total_or_end_is_dropped_and_the_whole_range_asked_without_a_try) {
+    for (int how = 0; how < 5; ++how) {  // a 206 with another ETag; a shorter Content-Range; a real 412; another total; a first 200 and a short end
+        Bytes obj = randomBytes(85, size_t(3) << 20);
+        OneObject c(obj);
+        Bytes changed = obj;
+        c.wire.plan = [&](int k) { return k == 1 ? Try{500000, false} : Try{}; };
+        c.wire.before = [&](int k, const HttpRequest &) {
+            if (k == 2 && how == 2) c.s3.objects["packs/p1"][100] ^= 1, changed = c.s3.objects["packs/p1"];  // the object changes under it
+        };
+        c.wire.after = [&](int k, HttpResult &full) {
+            auto set = [&](const std::string &name, const std::string &v) {
+                for (auto &h : full.response.headers) if (h.first == name) h.second = v;
+            };
+            const uint64_t size = obj.size();
+            if (k == 1 && how == 4) {  // the first reply is a 200 with a length
+                full.response.status = 200;
+                for (auto it = full.response.headers.begin(); it != full.response.headers.end();)
+                    it = it->first == "content-range" ? full.response.headers.erase(it) : it + 1;
+            }
+            if (k != 2) return;
+            if (how == 0) set("etag", "\"another\"");
+            if (how == 1 || how == 4) {  // ends 1000 bytes early, and says so
+                const uint64_t a = 500000 - kOverlap;
+                full.response.body.resize(size - 1000 - a);
+                set("content-range", "bytes " + std::to_string(a) + "-" + std::to_string(size - 1001) + "/" + std::to_string(size));
+                set("content-length", std::to_string(full.response.body.size()));
+            }
+            if (how == 3) set("content-range", "bytes " + std::to_string(500000 - kOverlap) + "-" + std::to_string(size - 1) + "/" + std::to_string(size + 10));
+        };
+        auto r = c.read(0, obj.size());
+        CHECK(r.ok());
+        CHECK(r.value == (how == 2 ? changed : obj));
+        CHECK_EQ(c.wire.n, 3);
+        CHECK(c.wire.prefixed == (std::vector<bool>{false, true, false}));
+        CHECK(c.wire.ranges[2] == c.wire.ranges[0]);
+        CHECK_EQ(c.store->rescues(), uint64_t(1));
+        CHECK_EQ(c.slept, 0);                          // no back-off
+        CHECK_EQ(c.store->requestsSent(), uint64_t(3));  // with one try allowed, it was not a try
+        if (how == 2) CHECK_EQ(c.wire.statuses[1], 412);  // a real refusal by the fake's If-Match
+    }
+}
+
+TEST(a_rest_cut_short_and_asked_again_still_has_the_first_replys_headers) {
+    const Bytes obj = randomBytes(86, size_t(3) << 20);
+    OneObject c(obj, 3);
+    c.wire.plan = [&](int k) { return k == 1 ? Try{500000, false} : Try{}; };
+    c.wire.after = [&](int k, HttpResult &full) {
+        if (k == 2) full.response.body.resize(full.response.body.size() - 100);  // its headers promise 100 bytes more
+    };
+    auto r = c.read(0, obj.size());
+    CHECK(r.ok());
+    CHECK(r.value == obj);
+    CHECK_EQ(c.wire.n, 3);
+    CHECK_EQ(c.slept, 1);  // a reply cut short is a try
 }
 
 TEST(a_failure_is_still_a_retry_and_a_rescue_is_not) {

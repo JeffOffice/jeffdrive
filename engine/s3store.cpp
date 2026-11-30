@@ -429,8 +429,14 @@ struct S3Store::Impl {
         HttpHeaders firstHeaders;
         int firstStatus = 0;
         std::string firstEtag;
-        uint64_t resumeFrom = 0, firstEnd = 0;
-        bool firstHasEnd = false, resuming = false;
+        uint64_t resumeFrom = 0, firstEnd = 0, firstTotal = 0;
+        bool firstHasEnd = false, firstHasLast = false, resuming = false;
+        // Whether a reply to the asking again is exactly the rest of what the first one described.
+        auto continues = [&](const HttpResponse &rp) {
+            uint64_t a = 0, b = 0, total = 0;
+            return rp.status == 206 && parseContentRange(rp.header("content-range"), a, b, total) && a == resumeFrom &&
+                   (!firstHasLast || (b == firstEnd && total == firstTotal)) && rp.header("etag") == firstEtag;
+        };
         for (int attempt = 1; attempt <= std::max(1, opt.maxAttempts); ++attempt) {
             out.attempts = attempt;
             if (attempt > 1 && !skipBackoff) {
@@ -458,10 +464,13 @@ struct S3Store::Impl {
             std::unique_ptr<StragglerWatch::Flight> flight;
             if (watch && q.rescue != Rescue::None && rescued < watch->rule().maxRescues && !limitedNow()) {
                 const bool put = q.rescue == Rescue::Put;
-                flight = watch->begin(put ? FlightKind::Put : FlightKind::Get, put ? body.size() : q.expect, rescued, [this] { return limitedNow(); });
+                // The bytes this try will bring: for a rest, what is left of the first reply's range (0: the reply says).
+                const uint64_t expect = resuming ? (firstHasLast ? firstEnd + 1 - resumeFrom : 0) : q.expect;
+                flight = watch->begin(put ? FlightKind::Put : FlightKind::Get, put ? body.size() : expect, rescued, [this] { return limitedNow(); });
                 h.flight = flight.get();
             }
             ++sent;
+            const size_t held = prefix.size();  // the transport takes the prefix into the reply's body
             HttpResult res = http->perform(h);
             flight.reset();
             if (q.movable) *q.movable = std::move(h.body);
@@ -473,20 +482,22 @@ struct S3Store::Impl {
                 uint64_t a = 0, b = 0, total = 0;
                 if (resuming) {
                     // The reply was the rest of the range, in the same buffer after the first part: keep it if it says so.
-                    const bool same = res.response.status == 206 && parseContentRange(res.response.header("content-range"), a, b, total) &&
-                                      a == resumeFrom && res.response.header("etag") == firstEtag;
-                    if (same) prefix = std::move(res.response.body);
+                    // Abandoned before its status line came, it appended nothing: the first part is still all there.
+                    const bool untouched = res.response.status == 0 && res.response.body.size() == held;
+                    if (untouched || continues(res.response)) prefix = std::move(res.response.body);
                     else { prefix = Bytes(); resuming = false; }
                 } else if (q.method == "GET" && q.resumable && (res.response.status == 200 || res.response.status == 206) && !res.response.body.empty()) {
                     // The first part of a plain byte range, with a tag to hold the object to: the rest is asked for alone.
                     const std::string etag = res.response.header("etag");
                     bool good = !etag.empty() && etag.size() < 200;
-                    bool hasEnd = false;
+                    bool hasEnd = false, hasLast = false;
                     if (res.response.status == 206) {
                         good = good && parseContentRange(res.response.header("content-range"), a, b, total) && a == q.from;
-                        hasEnd = true;
+                        hasEnd = hasLast = true;
                     } else {
                         good = good && q.from == 0;
+                        uint64_t len = 0;
+                        if (numeric(res.response.header("content-length"), len) && len > 0) { hasLast = true; b = len - 1; total = len; }
                     }
                     if (good) {
                         prefix = std::move(res.response.body);
@@ -494,7 +505,9 @@ struct S3Store::Impl {
                         firstStatus = res.response.status;
                         firstEtag = etag;
                         firstHasEnd = hasEnd;
+                        firstHasLast = hasLast;
                         firstEnd = b;
+                        firstTotal = total;
                         resuming = true;
                     }
                 }
@@ -503,13 +516,10 @@ struct S3Store::Impl {
             if (resuming) {
                 // A reply that is not exactly the rest of the range (the object changed, a service that ignores the
                 // header or the range): what is held is let go and the range is asked for whole.
-                uint64_t a = 0, b = 0, total = 0;
-                const bool rest = res.error == HttpError::None && res.response.status == 206 && !res.response.truncated &&
-                                  parseContentRange(res.response.header("content-range"), a, b, total) && a == resumeFrom &&
-                                  (!firstHasEnd || b == firstEnd) && res.response.header("etag") == firstEtag;
+                const bool rest = res.error == HttpError::None && !res.response.truncated && continues(res.response);
                 if (rest) {
                     res.response.status = firstStatus;
-                    res.response.headers = std::move(firstHeaders);
+                    res.response.headers = firstHeaders;  // kept: a reply cut short asks again with the state still set
                 } else {
                     prefix = Bytes();
                     resuming = false;

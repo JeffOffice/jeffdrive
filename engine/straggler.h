@@ -65,6 +65,8 @@ public:
         // The try begins again from nothing (the client asked again on its own, on a new connection).
         void restart();
         RescueInfo info() const;
+        // The bytes this try is expected to bring (0: not known yet).
+        uint64_t total() const;
 
     private:
         friend class StragglerWatch;

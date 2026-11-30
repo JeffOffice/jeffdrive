@@ -426,6 +426,34 @@ TEST(http_client_stops_a_crawling_download_keeps_what_came_and_builds_the_rest_i
     CHECK(rest.connections >= 1);  // the crawling connection was closed, not kept: the second try opened a new one
 }
 
+TEST(http_client_counts_what_is_left_from_the_reply_not_from_the_size_asked_for) {
+    // A read of 4 MB near the end of an object: the reply says 600,000 bytes. Its headers are in, and the body is late
+    // (seven seconds of the pretend clock go by, in which the neighbours run at full speed). Little is left of it, so
+    // it is left to finish, though 4 MB were asked for.
+    Crawl w;
+    const std::string body = w.all.substr(0, 600000);
+    LoopServer srv([&](int fd, const std::string &) {
+        if (!sendAll(fd, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-599999/600000\r\nETag: \"t1\"\r\nContent-Length: 600000\r\n\r\n")) return;
+        for (int i = 0; i < 7; ++i) {
+            w.clock = w.clock.load() + 1.0;
+            w.peerDone += 400000;
+            w.p1->progress(w.peerDone);
+            w.p2->progress(w.peerDone);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // libcurl reports its progress at least once a second
+        sendAll(fd, body);
+    });
+    auto c = makeCurlClient();
+    auto mine = w.watch.begin(FlightKind::Get, uint64_t(4) << 20, 0);
+    HttpRequest r = get(srv.url());
+    r.maxBody = 50u << 20;
+    r.flight = mine.get();
+    HttpResult res = c->perform(r);
+    CHECK(res.error == HttpError::None);
+    CHECK_EQ(res.response.status, 206);
+    CHECK(std::string(res.response.body.begin(), res.response.body.end()) == body);
+}
+
 TEST(http_client_refuses_a_rest_that_does_not_continue_what_it_holds) {
     Crawl w;
     w.corruptOverlap = true;

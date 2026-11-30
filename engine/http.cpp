@@ -67,8 +67,25 @@ struct Transfer {
     uint64_t bodyBytes = 0, bodyBytesFirst2S = 0;
     BodyInput in{};
     StragglerWatch::Flight *flight = nullptr;
-    bool isPut = false, rescued = false, reserved = false;
+    bool isPut = false, rescued = false, reserved = false, totalKnown = false;
 };
+
+// How many bytes this reply's body will bring, by its own headers: Content-Length, else the length its Content-Range gives.
+bool replyBodyLength(const HttpResponse &r, uint64_t &n) {
+    auto digits = [](const std::string &s, uint64_t &v) {
+        if (s.empty() || s.size() > 18 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+        v = std::stoull(s);
+        return true;
+    };
+    if (digits(r.header("content-length"), n)) return true;
+    const std::string cr = r.header("content-range");  // "bytes a-b/total"
+    const size_t dash = cr.find('-'), slash = cr.find('/');
+    uint64_t a = 0, b = 0;
+    if (cr.compare(0, 6, "bytes ") != 0 || dash == std::string::npos || slash == std::string::npos || dash > slash) return false;
+    if (!digits(cr.substr(6, dash - 6), a) || !digits(cr.substr(dash + 1, slash - dash - 1), b) || b < a) return false;
+    n = b - a + 1;
+    return true;
+}
 
 // Bytes are let through a few KB at a time, so a limit is kept to within a fraction of a second.
 constexpr size_t kLimitedChunk = 16 * 1024;
@@ -108,13 +125,10 @@ size_t onBody(char *data, size_t size, size_t n, void *user) {
     if (!t->reserved && got) {
         t->reserved = true;
         reserveFor(*t->response, t->cap, t->in.overlap);
-        if (t->flight && !t->isPut) {
-            const std::string len = t->response->header("content-length");
-            uint64_t n = 0;
-            if (!len.empty() && len.size() <= 18 && len.find_first_not_of("0123456789") == std::string::npos) {
-                for (char c : len) n = n * 10 + uint64_t(c - '0');
-                t->flight->setTotal(n);
-            }
+        uint64_t n = 0;
+        if (t->flight && !t->isPut && !t->totalKnown && replyBodyLength(*t->response, n)) {
+            t->totalKnown = true;
+            t->flight->setTotal(n);
         }
     }
     const size_t took = t->in.take(reinterpret_cast<const uint8_t *>(data), got);
@@ -165,6 +179,13 @@ int onSeek(void *user, curl_off_t offset, int origin) {
 int onProgress(void *user, curl_off_t, curl_off_t dlnow, curl_off_t, curl_off_t ulnow) {
     auto *t = static_cast<Transfer *>(user);
     const curl_off_t done = t->isPut ? ulnow : dlnow;
+    // Once the headers are in, what is left is what the reply says, not what was asked for (a range clipped by the
+    // end of the object): known before the first byte of the body, which may be a long time coming.
+    uint64_t n = 0;
+    if (!t->isPut && !t->totalKnown && !t->response->headers.empty() && replyBodyLength(*t->response, n)) {
+        t->totalKnown = true;
+        t->flight->setTotal(n);
+    }
     if (done < 0 || !t->flight->progress(uint64_t(done))) return 0;
     t->rescued = true;
     return 1;
@@ -270,6 +291,7 @@ public:
             t.in.response = &out.response;
             t.in.seen = 0;
             t.reserved = false;
+            t.totalKnown = false;
             if (req.flight) req.flight->restart();
             t.uploaded = 0;
             t.firstReadS = -1;
