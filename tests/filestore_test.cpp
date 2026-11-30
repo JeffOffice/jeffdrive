@@ -1034,6 +1034,50 @@ TEST(restore_stream_holds_back_files_it_may_not_open_and_makes_them_in_a_later_p
     }
 }
 
+// A thread turned away from the one open place must not make the store's own count of open files read one too many
+// (Nov 30: peakOpen was 2 with cap 1, about 1 run in 40, while the hooks saw never more than one real file open).
+// The first turn-away is stretched, and the first open is held until it has begun, so the two overlap every run.
+TEST(a_refused_open_does_not_raise_the_files_open_the_store_reports) {
+    ParRig rig("s4c", 40, 20000, 400 * 1024);
+    CountingPool pool(makeThreadPool(4));
+    FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, &pool);
+    std::mutex m;
+    std::condition_variable cv;
+    size_t now = 0, most = 0;
+    bool refused = false, waited = false, stretched = false;
+    FileStore::Probe probe;
+    probe.tempOpened = [&] {
+        std::unique_lock<std::mutex> lock(m);
+        most = std::max(most, ++now);
+        if (!waited) {
+            waited = true;
+            cv.wait_for(lock, std::chrono::seconds(2), [&] { return refused; });
+        }
+    };
+    probe.tempClosed = [&] {
+        std::lock_guard<std::mutex> lock(m);
+        --now;
+    };
+    probe.slotRefused = [&] {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            refused = true;
+            cv.notify_all();
+            if (stretched) return;
+            stretched = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    };
+    fsr.setProbe(probe);
+    FileStore::RestoreOptions o;
+    o.maxOpen = 1;
+    for (const Status &s : fsr.restoreStream(rig.jobs(), {}, o, nullptr)) CHECK(s.ok());
+    CHECK(rig.same());
+    CHECK(refused);
+    CHECK(most == 1);
+    CHECK(fsr.stats().peakOpen == 1);
+}
+
 // ---- a file keeps what was written into it, for the next call of the same pull
 
 namespace {

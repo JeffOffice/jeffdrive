@@ -856,7 +856,16 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         size_t bytes = 0;  // what the reply holds in memory until it is let go
     };
     // Writes one verified piece to everyone who wants it.
-    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, &wake, lastingCap, transientOk, &transientM, &closeTemp](const Want &w, const uint8_t *bytes, size_t n) {
+    // Takes one of the places for a file kept open, or says there is none. The count is raised only when a place is
+    // really taken (a plain add that is turned away and taken back would show a thread's refusal as one more file
+    // open to the peak, which then read one over the cap while no more than the cap were ever open).
+    auto takeSlot = [&openNow, lastingCap]() {
+        size_t seen = openNow.load();
+        while (seen < lastingCap)
+            if (openNow.compare_exchange_weak(seen, seen + 1)) return true;
+        return false;
+    };
+    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, &wake, lastingCap, transientOk, &transientM, &closeTemp, takeSlot](const Want &w, const uint8_t *bytes, size_t n) {
         using Tick = std::chrono::steady_clock;
         for (const Dest &d : w.dests) {
             JobFile &jf = files[d.job];
@@ -877,8 +886,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                     if (transientOk && !lasting) {
                         transient = true;
                         shortOpen.lock();
-                    } else if (openNow.fetch_add(1) >= lastingCap) {
-                        --openNow;
+                    } else if (!takeSlot()) {
+                        if (probe_.slotRefused) probe_.slotRefused();
                         if (!transientOk) {
                             jf.dead = jf.held = true;
                             continue;

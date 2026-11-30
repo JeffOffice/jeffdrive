@@ -92,6 +92,8 @@ public:
         std::function<bool(const std::string &)> closeFault;
         // Called each time a temporary file is opened for writing pieces, and each time it is closed again.
         std::function<void()> tempOpened, tempClosed;
+        // Called each time a file is turned away from a place to stay open in (the places are all taken).
+        std::function<void()> slotRefused;
         // Called each time a fetch takes a place for its reply (which it holds until the reply is written): how many
         // places are taken now, counting this one, and how many there are at this moment (connections + 2).
         std::function<void(size_t taken, size_t places)> replyHeld;
