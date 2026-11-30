@@ -43,8 +43,18 @@ AppShell::~AppShell()
     if (m_tray) m_tray->hide();
 }
 
+void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder)
+{
+    const std::optional<DriveConfig> config = loadDriveConfig(settings, env);
+    if (!config) return;
+    m_controller.setFolder(config->folder);
+    m_bridge = RunnerBridge::open(&m_controller, *config, stateFolder);
+    if (m_bridge) m_bridge->start();
+}
+
 void AppShell::quit()
 {
+    if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
     m_window.allowClose();
     QCoreApplication::quit();
 }

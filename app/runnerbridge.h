@@ -1,0 +1,61 @@
+#pragma once
+// The real sync runner, seen from the app. It owns the store, the Device, and
+// the SyncRunner, turns the runner's status (delivered on the runner's thread)
+// into queued calls on this one, and feeds the controller. Pause, Resume, and
+// Quit go the other way.
+
+#include "driveconfig.h"
+#include "syncstatus.h"
+
+#include <QDateTime>
+#include <QObject>
+#include <QString>
+#include <memory>
+
+#include "device.h"
+#include "drivecrypto.h"
+#include "store.h"
+#include "syncrunner.h"
+
+namespace jd {
+
+class SyncController;
+
+class RunnerBridge : public QObject {
+    Q_OBJECT
+public:
+    struct Setup {
+        std::unique_ptr<ObjectStore> store;
+        QString folder;
+        QString stateFolder;
+        Device::Options device;      // displayName is set from the computer's name
+        QString computerName;
+        RunnerOptions runner;        // folder, stateFolder, and onStatus are filled in here
+    };
+
+    // Takes over `controller` (its state comes from the runner from now on). Does not start the runner.
+    RunnerBridge(SyncController *controller, Setup setup, QObject *parent = nullptr);
+    ~RunnerBridge() override;   // stops the runner
+
+    // Opens the store the config names and makes a bridge over it. Null, with the controller showing "needs you" or
+    // "not connected", when the store or the drive's key cannot be opened.
+    static std::unique_ptr<RunnerBridge> open(SyncController *controller, const DriveConfig &config, const QString &stateFolder);
+
+    void start();
+    // Stops the runner (it asks the pass in progress to pause) and returns once its thread has ended.
+    void quit();
+    SyncRunner &runner() { return *m_runner; }
+
+    // The runner's words as the app says them. `runnerNowMs` is the runner's clock now, `now` the app's.
+    static SyncStatus toStatus(const RunnerStatus &st, qint64 runnerNowMs, const QDateTime &now);
+
+private:
+    void apply(const RunnerStatus &st);
+    SyncController *m_controller;
+    QString m_folder;
+    std::unique_ptr<ObjectStore> m_store;   // (before the runner: the device uses it)
+    std::shared_ptr<RunnerClock> m_clock;
+    std::unique_ptr<SyncRunner> m_runner;
+};
+
+} // namespace jd

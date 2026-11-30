@@ -36,20 +36,30 @@ void SyncController::setRecentFiles(const QStringList &files)
 void SyncController::pause(PauseChoice choice)
 {
     if (!m_status.setUp) return;
+    QDateTime until;
+    const QDateTime t = now();
+    switch (choice) {
+    case PauseChoice::OneHour: until = t.addSecs(3600); break;
+    case PauseChoice::UntilTomorrow: until = QDateTime(t.date().addDays(1), QTime(6, 0)); break;
+    case PauseChoice::UntilResumed: break;
+    }
+    if (m_driven) {   // the runner pauses, and says so in the next status
+        Q_EMIT pauseRequested(until);
+        return;
+    }
     if (m_status.state != SyncStatus::State::Paused) m_beforePause = m_status;
     SyncStatus s = m_status;
     s.state = SyncStatus::State::Paused;
-    const QDateTime t = now();
-    switch (choice) {
-    case PauseChoice::OneHour: s.pausedUntil = t.addSecs(3600); break;
-    case PauseChoice::UntilTomorrow: s.pausedUntil = QDateTime(t.date().addDays(1), QTime(6, 0)); break;
-    case PauseChoice::UntilResumed: s.pausedUntil = QDateTime(); break;
-    }
+    s.pausedUntil = until;
     setStatus(s);
 }
 
 void SyncController::resume()
 {
+    if (m_driven) {
+        Q_EMIT resumeRequested();
+        return;
+    }
     if (m_status.state != SyncStatus::State::Paused) return;
     SyncStatus s = m_beforePause;
     s.setUp = m_status.setUp;
@@ -60,12 +70,14 @@ void SyncController::resume()
 
 void SyncController::checkPauseExpired()
 {
+    if (m_driven) return;   // the runner ends a timed pause itself
     if (m_status.state == SyncStatus::State::Paused && m_status.pausedUntil.isValid() && now() >= m_status.pausedUntil) resume();
 }
 
 bool SyncController::applyDemoState(const QString &name)
 {
     using State = SyncStatus::State;
+    if (m_driven) return false;   // a real drive is running
     SyncStatus s;
     s.setUp = true;
     if (name == QLatin1String("uptodate")) { s.state = State::UpToDate; s.fileCount = 12480; }

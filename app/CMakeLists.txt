@@ -4,7 +4,10 @@ set(CMAKE_AUTORCC ON)
 
 add_library(jdapp STATIC
   appshell.cpp
+  driveconfig.cpp
+  drivestore.cpp
   look.cpp
+  runnerbridge.cpp
   mainwindow.cpp
   singleinstance.cpp
   statuspage.cpp
@@ -14,7 +17,9 @@ add_library(jdapp STATIC
   traymenu.cpp
   app.qrc)
 target_include_directories(jdapp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(jdapp PUBLIC jdlook Qt6::Widgets Qt6::Svg Qt6::Network)
+# The engine has a function named emit(), which Qt's keyword macros would break; the app writes Q_EMIT and Q_SIGNALS.
+target_compile_definitions(jdapp PUBLIC QT_NO_KEYWORDS)
+target_link_libraries(jdapp PUBLIC driveengine jdlook Qt6::Widgets Qt6::Svg Qt6::Network)
 if(MSVC)
   target_compile_options(jdapp PRIVATE /W4)
 else()
@@ -29,13 +34,15 @@ add_executable(jeffdriveapptests
   tests/main.cpp
   tests/syncstatus_test.cpp
   tests/synccontroller_test.cpp
+  tests/driveconfig_test.cpp
+  tests/runnerbridge_test.cpp
   tests/traymenu_test.cpp
   tests/trayicons_test.cpp
   tests/mainwindow_test.cpp
   tests/singleinstance_test.cpp
   tests/look_test.cpp
   tests/shots_test.cpp)
-target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
 target_compile_definitions(jeffdriveapptests PRIVATE JD_VERSION="${PROJECT_VERSION}")
 add_test(NAME jeffdriveapptests COMMAND jeffdriveapptests)

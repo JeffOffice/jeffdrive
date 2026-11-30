@@ -1,5 +1,6 @@
 #include "testmain.h"
 
+#include "teststore.h"
 #include "mainwindow.h"
 #include "synccontroller.h"
 #include "traymenu.h"
@@ -61,6 +62,53 @@ private Q_SLOTS:
                 menu->ensurePolished();
                 menu->resize(menu->sizeHint());
                 QVERIFY(menu->grab().save(QStringLiteral("%1/tray-menu-%2-%3.png").arg(m_dir, s.second, theme == 1 ? "light" : "dark")));
+            }
+        }
+    }
+    // The Status page and the tray menu in states a real runner is in (over a bucket in memory), not made-up ones.
+    void realStates()
+    {
+        using namespace jdtest;
+        const QString names[] = {"uptodate", "syncing", "paused", "notconnected", "needsyou"};
+        for (const int theme : {1, 2}) {
+            jp::applyUiTheme(theme);
+            for (const QString &name : names) {
+                Rig r;
+                QTRY_VERIFY_WITH_TIMEOUT(r.state() == S::UpToDate, kWait);
+                writeFile(nameOf(r.folder(), "Letters/Zoning appeal.docx"), randomBytes(5000, 1));
+                writeFile(nameOf(r.folder(), "Budget 2027.xlsx"), randomBytes(5000, 2));
+                QTRY_VERIFY_WITH_TIMEOUT(r.recentHas("Budget 2027.xlsx") && r.recentHas("Letters/Zoning appeal.docx") && r.state() == S::UpToDate, kWait);
+                if (name == "syncing") {
+                    r.flags->putDelayMs = 300;
+                    for (int i = 0; i < 40; ++i) writeFile(nameOf(r.folder(), QString("Photos/IMG_%1.jpg").arg(2200 + i)), randomBytes(4000, unsigned(10 + i)));
+                    QTRY_VERIFY_WITH_TIMEOUT(r.state() == S::Syncing && r.controller.status().filesLeft > 0, kWait);
+                } else if (name == "paused") {
+                    r.controller.pause(SyncController::PauseChoice::OneHour);
+                    QTRY_VERIFY_WITH_TIMEOUT(r.state() == S::Paused, kWait);
+                } else if (name == "notconnected") {
+                    r.flags->down = true;
+                    writeFile(nameOf(r.folder(), "again.txt"), "x");
+                    QTRY_VERIFY_WITH_TIMEOUT(r.state() == S::NotConnected, kWait);
+                } else if (name == "needsyou") {
+                    QVERIFY(QDir(r.folder()).removeRecursively());
+                    QTRY_VERIFY_WITH_TIMEOUT((r.bridge->runner().recheck(), r.state() == S::NeedsYou), kWait);
+                }
+                const QString tail = QStringLiteral("%1-%2.png").arg(name, theme == 1 ? "light" : "dark");
+                {
+                    jd::MainWindow w(&r.controller, true);
+                    w.resize(900, 620);
+                    w.show();
+                    QVERIFY(QTest::qWaitForWindowExposed(&w));
+                    QVERIFY(w.grab().save(m_dir + "/real-status-" + tail));
+                }
+                {
+                    jd::TrayMenu m(&r.controller);
+                    QMenu *menu = m.menu();
+                    menu->ensurePolished();
+                    menu->resize(menu->sizeHint());
+                    QVERIFY(menu->grab().save(m_dir + "/real-tray-" + tail));
+                }
+                r.bridge->quit();
             }
         }
     }

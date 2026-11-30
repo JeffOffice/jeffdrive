@@ -41,12 +41,20 @@ public:
     // Ends a timed pause whose time has come; the timer calls it, and so do tests.
     void checkPauseExpired();
 
+    // True once a runner feeds this controller: the status then comes only from setStatus(), and pause() and
+    // resume() are sent out as requests (pauseRequested, resumeRequested) instead of changing it.
+    void setDriven(bool driven) { m_driven = driven; }
+    bool driven() const { return m_driven; }
+
     // JD_DEMO_STATE: "uptodate", "syncing", "paused", "needsyou", "notconnected".
     // Returns false for any other name and changes nothing.
     bool applyDemoState(const QString &name);
 
 Q_SIGNALS:
     void changed();
+    // Driven mode: the person chose to pause (until when; invalid: until resumed), or to resume.
+    void pauseRequested(const QDateTime &until);
+    void resumeRequested();
 
 private:
     Clock m_clock;
@@ -55,6 +63,7 @@ private:
     QString m_folder;
     QStringList m_recent;
     QTimer *m_timer;
+    bool m_driven = false;
 };
 
 } // namespace jd

@@ -25,11 +25,14 @@ int main(int argc, char *argv[])
     jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
     QObject::connect(&instance, &jd::SingleInstance::showRequested, shell.window(), &jd::MainWindow::bringForward);
 
-    // Developer switches, not for people: a made-up state until the real sync
-    // runner exists, and a quit after some milliseconds for scripted runs.
+    // Developer switches, not for people: a made-up state for screenshots (the
+    // real drive is then not started), and a quit after some milliseconds for scripted runs.
     const QString demo = qEnvironmentVariable("JD_DEMO_STATE");
-    if (!demo.isEmpty() && !shell.controller()->applyDemoState(demo))
-        qWarning("JD_DEMO_STATE: unknown state \"%s\"", qPrintable(demo));
+    if (!demo.isEmpty()) {
+        if (!shell.controller()->applyDemoState(demo)) qWarning("JD_DEMO_STATE: unknown state \"%s\"", qPrintable(demo));
+    } else {
+        shell.startDrive([](const QString &key, const QVariant &fallback) { return jp::Settings::get().value(key, fallback); });
+    }
     bool ok = false;
     const int quitAfter = qEnvironmentVariable("JD_QUIT_AFTER_MS").toInt(&ok);
     if (ok) QTimer::singleShot(quitAfter, &shell, &jd::AppShell::quit);
