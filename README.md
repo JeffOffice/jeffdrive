@@ -6,6 +6,16 @@ JeffDrive is part of the [JeffOffice](https://www.jeffoffice.com) family. It is 
 
 **Nothing here can be downloaded or run yet.** JeffDrive is being designed and built in the open. The design, what version 1 will do, and how each step is measured are in [docs/design.md](docs/design.md).
 
+## Building the app
+
+The engine (`engine/`) needs no Qt. The desktop app (`app/`) needs Qt 6 (Core, Gui, Widgets, Svg, Network, and Test for its tests) and takes the JeffOffice look from one pinned commit of the [JeffOffice source](https://github.com/JeffOffice/jeffoffice) (`cmake/jdlook.cmake`). It is built whenever cmake finds Qt 6, and `-DJD_BUILD_APP=OFF` builds the engine alone.
+
+    cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/Qt/6.8.3/gcc_64
+    ninja -C build jeffdrive jeffdriveapptests
+    QT_QPA_PLATFORM=offscreen build/app/jeffdriveapptests
+
+By default cmake fetches the pinned JeffOffice commit with git. To build with no network, pass `-DJD_JEFFOFFICE_DIR=<folder>`, a folder holding that commit's files (for example from `git archive <commit> | tar -x -C <folder>`). `tools/check.sh` reads `JD_QT` and `JD_JEFFOFFICE_DIR` from the environment and runs the app's tests after the engine's.
+
 ## License
 
 JeffDrive is free software under the GNU General Public License, version 3 ([LICENSE](LICENSE)). Copyright © 2026 JeffOffice LLC.

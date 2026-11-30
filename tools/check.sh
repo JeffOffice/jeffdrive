@@ -14,7 +14,15 @@ if command -v systemd-run >/dev/null 2>&1; then cap="systemd-run --user --scope 
 launcher=""
 if command -v ccache >/dev/null 2>&1; then launcher="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; fi
 
-cmake -S "$root" -B "$dir/b" -G Ninja -DCMAKE_BUILD_TYPE=Release $launcher >"$dir/build.log" 2>&1
+# The app needs Qt 6 (JD_QT, or ~/Qt/6.8.3/gcc_64 when that exists; otherwise
+# whatever cmake finds) and the JeffOffice source (JD_JEFFOFFICE_DIR, else it is
+# fetched with git; see cmake/jdlook.cmake). Without Qt only the engine is built.
+qt=""
+if [ -n "$JD_QT" ]; then qt="-DCMAKE_PREFIX_PATH=$JD_QT"; elif [ -d "$HOME/Qt/6.8.3/gcc_64" ]; then qt="-DCMAKE_PREFIX_PATH=$HOME/Qt/6.8.3/gcc_64"; fi
+jo=""
+if [ -n "$JD_JEFFOFFICE_DIR" ]; then jo="-DJD_JEFFOFFICE_DIR=$JD_JEFFOFFICE_DIR"; fi
+
+cmake -S "$root" -B "$dir/b" -G Ninja -DCMAKE_BUILD_TYPE=Release $launcher $qt $jo >"$dir/build.log" 2>&1
 code=$?
 if [ $code -eq 0 ]; then
     $cap ninja -C "$dir/b" -j8 >>"$dir/build.log" 2>&1
@@ -38,6 +46,17 @@ fi
 code=$(cat "$dir/code" 2>/dev/null)
 [ -n "$code" ] || code=1
 tail -n 12 "$log"
+# The app's tests, when the app was built (they run on the offscreen platform).
+if [ -x "$dir/b/app/jeffdriveapptests" ]; then
+    {
+        (cd "$dir/b" && QT_QPA_PLATFORM=offscreen timeout -k 10 600 ./app/jeffdriveapptests 2>&1; echo $? >"$dir/appcode")
+    } | head -c 50000000 >"$dir/app.log"
+    appcode=$(cat "$dir/appcode" 2>/dev/null)
+    [ -n "$appcode" ] || appcode=1
+    grep -E "^FAIL|^Totals" "$dir/app.log" | tail -n 14
+    echo "app tests: exit $appcode"
+    [ "$appcode" -eq 0 ] || code=$appcode
+fi
 secs=$(( $(date +%s) - start ))
 if [ "$code" -eq 0 ]; then echo "check: OK in $secs s"; else echo "check: FAILED (exit $code) after $secs s"; fi
 rm -rf "$dir/b"
