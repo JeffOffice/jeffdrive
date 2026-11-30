@@ -1353,17 +1353,18 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
                 b.hooks.stopBeforeSnapshot = [] { return true; };
             }
             auto r = b.pull();
-            if (ph == 0) CHECK(r.ok() && r.value.paused);
+            if (ph == 0) CHECK(r.ok());  // (finished files are handed over on a pause; if every pack was already read, the pull is not even paused)
             else CHECK(!r.ok());
             inPlace = filesOnDisk(root / "b");
             std::printf("  stopped %s with %zu of %zu files in place\n", phase[ph], inPlace, total);
             // In place at each stop (groups are 6 files, as saveEvery):
-            //   mid-fetch: groups 1 and 2 (12 files), group 3 and the fetches in flight are dropped
+            //   mid-fetch: groups 1 and 2 (12 files) at least, and every file finished by then; the rest is dropped
             //   finished-not-renamed: groups 1 and 2 (12), group 3 is restored to temporary names only
             //   mid-rename: groups 1 and 2, and the first 2 files of group 3 (14)
             //   before-snapshot: all 40
             const size_t expected[] = {12, 12, 14, 40};
-            CHECK_EQ(inPlace, expected[ph]);
+            if (ph == 0) CHECK(inPlace >= expected[ph]);
+            else CHECK_EQ(inPlace, expected[ph]);
         }
         jdtest::CountingStore cs(mem);
         Device b2(cs, root / "b", root / "sb", o);
