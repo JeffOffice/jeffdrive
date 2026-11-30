@@ -133,6 +133,7 @@ public:
         gGetLog.add(request, r);
         return r;
     }
+    bool downloadLimited() const override { return inner_->downloadLimited(); }
 
 private:
     std::unique_ptr<HttpClient> inner_;
@@ -566,8 +567,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             for (size_t n = 0; n < fl.seconds.size() && n <= size_t(histMax); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(histMax) ? "," : "");
             std::printf("; new connections %llu\n", (unsigned long long)(gConnections.load() - connBeforePull));
         }
-        std::printf("  pull memory: %llu fetches; at most %llu requests in flight, %llu replies held, %llu busy threads, %llu files open and unfinished\n", (unsigned long long)r.value.fetches,
-                    (unsigned long long)r.value.peakFetching, (unsigned long long)r.value.peakHeld, (unsigned long long)r.value.peakBusy, (unsigned long long)r.value.peakOpen);
+        std::printf("  pull memory: %llu fetches; at most %llu requests in flight, %llu replies held (%.0f MB of reply bytes at the most), %llu busy threads, %llu files open and unfinished\n", (unsigned long long)r.value.fetches,
+                    (unsigned long long)r.value.peakFetching, (unsigned long long)r.value.peakHeld, double(r.value.peakHeldBytes) / 1048576.0, (unsigned long long)r.value.peakBusy, (unsigned long long)r.value.peakOpen);
         if (r.value.fetched != uint64_t(tree.files)) { std::printf("  FAIL: fetched %llu of %d files\n", (unsigned long long)r.value.fetched, tree.files); ++bad; }
     }
     {
