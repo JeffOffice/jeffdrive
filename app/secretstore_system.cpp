@@ -114,6 +114,13 @@ private:
     CFTypeRef m_ref;
 };
 
+// Clears bytes in a way the compiler may not drop.
+void clearBytes(UInt8 *p, size_t n)
+{
+    volatile UInt8 *v = p;
+    while (n--) *v++ = 0;
+}
+
 class KeychainStore : public SecretStore {
 public:
     SecretRead read(const QString &name) override
@@ -131,20 +138,48 @@ public:
         CFDataRef data = static_cast<CFDataRef>(found);
         r.found = true;
         r.value = QString::fromUtf8(reinterpret_cast<const char *>(CFDataGetBytePtr(data)), int(CFDataGetLength(data)));
+        // (the copy the Keychain made for this call is ours: its bytes are cleared before it is let go)
+        if (const CFIndex n = CFDataGetLength(data); n > 0) clearBytes(const_cast<UInt8 *>(CFDataGetBytePtr(data)), size_t(n));
         return r;
     }
     SecretError write(const QString &name, const QString &value) override
     {
-        const SecretError removed = remove(name);
-        if (removed != SecretError::None) return removed;
-        const QByteArray bytes = value.toUtf8();
-        CFRef data(CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(bytes.constData()), CFIndex(bytes.size())));
+        // Replaces in place: the old secret is never removed first, so a failed write leaves it as it was.
+        QByteArray bytes = value.toUtf8();
+        CFMutableDataRef raw = CFDataCreateMutable(kCFAllocatorDefault, CFIndex(bytes.size()));
+        CFDataAppendBytes(raw, reinterpret_cast<const UInt8 *>(bytes.constData()), CFIndex(bytes.size()));
+        CFRef data(raw);
         CFRef query(makeQuery(name, false));
-        CFMutableDictionaryRef add = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, static_cast<CFDictionaryRef>(query.get()));
-        CFDictionarySetValue(add, kSecValueData, data.get());
-        const OSStatus st = SecItemAdd(add, nullptr);
-        CFRelease(add);
+        CFMutableDictionaryRef change = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(change, kSecValueData, data.get());
+        OSStatus st = SecItemUpdate(static_cast<CFDictionaryRef>(query.get()), change);
+        CFRelease(change);
+        if (st == errSecItemNotFound) {
+            CFMutableDictionaryRef add = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, static_cast<CFDictionaryRef>(query.get()));
+            CFDictionarySetValue(add, kSecValueData, data.get());
+            st = SecItemAdd(add, nullptr);
+            CFRelease(add);
+        }
+        if (CFDataGetLength(raw) > 0) clearBytes(CFDataGetMutableBytePtr(raw), size_t(CFDataGetLength(raw)));   // (the copy made here)
+        bytes.fill('\0');
         return st == errSecSuccess ? SecretError::None : error(st);
+    }
+    // Looks without asking the person anything: a locked Keychain answers "interaction not allowed" instead of showing a prompt.
+    StoreProbe probe() override
+    {
+        CFMutableDictionaryRef q = static_cast<CFMutableDictionaryRef>(const_cast<void *>(makeQuery(QStringLiteral("drive/probe"), true)));
+        CFRef query(q);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CFDictionarySetValue(q, kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
+#pragma clang diagnostic pop
+        CFTypeRef found = nullptr;
+        const OSStatus st = SecItemCopyMatching(q, &found);
+        if (found) CFRelease(found);
+        if (st == errSecSuccess || st == errSecItemNotFound) return StoreProbe::Available;
+        if (st == errSecInteractionNotAllowed || st == errSecAuthFailed || st == errSecUserCanceled) return StoreProbe::Locked;
+        if (st == errSecNotAvailable || st == errSecNoSuchKeychain) return StoreProbe::None;
+        return StoreProbe::Unknown;
     }
     SecretError remove(const QString &name) override
     {
@@ -177,8 +212,8 @@ private:
     {
         switch (st) {
         case errSecNotAvailable:
-        case errSecNoSuchKeychain:
-        case errSecInteractionNotAllowed: return SecretError::NoStoreAvailable;
+        case errSecNoSuchKeychain: return SecretError::NoStoreAvailable;
+        case errSecInteractionNotAllowed:   // locked, and no prompt may be shown (or the person could not be asked): the store is there
         case errSecUserCanceled:
         case errSecAuthFailed:
         case errSecMissingEntitlement: return SecretError::Denied;
