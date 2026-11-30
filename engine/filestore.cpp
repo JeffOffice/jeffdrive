@@ -1022,8 +1022,10 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             appliedNow = c;
             slots->resize(c + 2);
             fetchGate->resize(c);
+            // Under the lock, so two changes are reported in the order they were made (a report that overtook another
+            // would leave the listener with the older count).
+            if (probe_.connectionsChanged) probe_.connectionsChanged(c);
         }
-        if (probe_.connectionsChanged) probe_.connectionsChanged(c);
         if (topUpNow) topUpNow();
     };
     TransferPool *processPool = pool ? opt.process : nullptr;

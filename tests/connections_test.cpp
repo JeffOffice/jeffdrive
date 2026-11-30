@@ -104,6 +104,7 @@ public:
     std::atomic<uint64_t> maxReply{0};
     std::function<size_t()> limit = [] { return size_t(1); };
     bool meet = false;
+    int guardSeconds = kHangGuardSeconds;  // how long a meet wait may last before it is counted as a timeout
     std::function<void(size_t ordinal)> onRequest;  // called with 1, 2, ... as each request begins
     std::function<bool(size_t ordinal)> failAt;     // true: that request fails
     std::vector<std::pair<size_t, int>> insideAtStart;  // (ordinal, requests inside when it began)
@@ -153,7 +154,7 @@ private:
                     const size_t want = s_.limit();
                     return size_t(s_.active) >= want || s_.started_ + (want - size_t(s_.active)) > s_.packs_;
                 };
-                if (!s_.cv_.wait_for(lock, std::chrono::seconds(kHangGuardSeconds), full)) ++s_.timeouts;
+                if (!s_.cv_.wait_for(lock, std::chrono::seconds(s_.guardSeconds), full)) ++s_.timeouts;
             }
             // A request numbered before the raise may wake only after it (it waits to meet the others), when later requests
             // are inside too: only what was seen before the raise is a sample of the old count.
@@ -282,6 +283,10 @@ struct Run {
     bool meet = false;
     std::atomic<bool> *pause = nullptr;
     std::function<void()> applying;
+    std::function<void(ConnectionTuner &, size_t call)> onApplying;  // each time the engine begins to put a count into force (1, 2, ...)
+    std::function<void(size_t call)> afterReport;  // runs after the harness has taken it
+    std::function<void(size_t call)> holdReport;  // runs before the harness takes a reported count (call = its order of report)
+    int guardSeconds = kHangGuardSeconds;
     std::function<bool(size_t)> failAt;
     std::vector<size_t> second;  // when set, a second call over these files (in the same pull: one tuner)
     size_t secondFrom = 0;       // how many entries of `held` the first call made
@@ -310,6 +315,7 @@ Pull pullWith(Rig &rig, Run &run) {
     std::atomic<size_t> applied{run.start};  // the count the engine has put into force (a change takes hold after a reply)
     store.limit = [&applied] { return applied.load(); };
     store.meet = run.meet;
+    store.guardSeconds = run.guardSeconds;
     store.failAt = run.failAt;
     std::mutex m;
     store.onRequest = [&](size_t n) {
@@ -332,6 +338,7 @@ Pull pullWith(Rig &rig, Run &run) {
         for (size_t i = 0; i < bySize.size(); ++i) hints.push_back({bySize[i].second, i});
     }
     FileStore::Probe probe;
+    size_t reports = 0;
     probe.replyHeld = [&](size_t taken, size_t has) {
         std::lock_guard<std::mutex> lock(m);
         out.held.push_back({taken, has});
@@ -346,10 +353,21 @@ Pull pullWith(Rig &rig, Run &run) {
             std::lock_guard<std::mutex> lock(m);
             out.changes.push_back(n);
         }
+        size_t call;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            call = ++reports;
+        }
+        if (run.holdReport) run.holdReport(call);
         applied = n;
         store.poke();
+        if (run.afterReport) run.afterReport(call);
     };
-    probe.applyingCount = run.applying;
+    std::atomic<size_t> applyingCalls{0};
+    probe.applyingCount = [&] {
+        if (run.applying) run.applying();
+        if (run.onApplying) run.onApplying(*t, ++applyingCalls);
+    };
     fsr.setProbe(probe);
     FileStore::RestoreOptions o;
     o.pool = fetch.get();
@@ -749,6 +767,40 @@ TEST(replies_held_stay_within_the_count_in_use_through_a_grow_and_a_shrink) {
     CHECK(sampled >= 20);
     CHECK(mostAfterShrink <= 3);  // once the old requests had ended, no more than the new count ran together
     CHECK_EQ(p.tuner->current(), size_t(8));
+    CHECK_EQ(p.entered, p.released);
+}
+
+// Two changes of the count reported out of order: the first report is held up after the engine has put its count into
+// force, the second change is made and reported meanwhile, and the held report is let go last. The harness's idea of
+// the count must still end as the engine's own: a meet that waits for more requests than the engine will ever ask
+// for would stall until the hang guard (here 5 s, counted as a timeout, which pullWith checks is zero).
+TEST(count_reports_cannot_cross_and_leave_the_line_waiting_for_a_count_not_in_force) {
+    Rig rig("f", 120, 50000);
+    Run run;
+    run.meet = true;
+    run.guardSeconds = 5;
+    std::mutex m;
+    std::condition_variable cv;
+    bool second = false;
+    run.onApplying = [](ConnectionTuner &t, size_t call) {
+        if (call == 1) t.force(10);
+        if (call == 2) t.force(3);
+    };
+    run.holdReport = [&](size_t call) {
+        if (call != 1) return;
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait_for(lock, std::chrono::seconds(3), [&] { return second; });  // a way out when the second cannot come first
+    };
+    run.afterReport = [&](size_t call) {
+        if (call != 2) return;
+        std::lock_guard<std::mutex> lock(m);
+        second = true;
+        cv.notify_all();
+    };
+    Pull p = pullWith(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK(p.changes.size() >= 2);
     CHECK_EQ(p.entered, p.released);
 }
 
