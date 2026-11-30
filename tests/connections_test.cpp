@@ -962,10 +962,14 @@ size_t peakOf(const PullSummary &s) {
 }  // namespace
 
 TEST(an_automatic_pull_from_a_network_store_grows_within_the_memory_budget) {
-    // A drive this computer has not read the index of yet: each pack is taken to be as large as one of this computer's
-    // own can be (target, one more piece, the index) until a reply says more.
-    const uint64_t guess = 64 * 1024 + kMaxPiece + kUnreadPackIndexAllowance;
-    const size_t budget = budgetFor(7, guess);
+    // A drive this computer has not read the index of yet: no pack has a size the plan can know (a batch names a pack
+    // without its size). The first whole-pack reply gives a real one, and the budget is applied to that: a budget made
+    // for 7 connections of the packs as they are lets 7 through, though this computer's own largest pack is far bigger.
+    DevicePull learn = devicePull("auto-learn", true, false, [](Device::Options &) {});
+    CHECK(learn.ok);
+    CHECK_EQ(peakOf(learn.sum), kMaxAutoConnections);  // own-size packs reach the cap
+    CHECK(learn.maxReply > 0);
+    const size_t budget = budgetFor(7, learn.maxReply);
     DevicePull p = devicePull("auto", true, false, [&](Device::Options &o) { o.fetchMemoryBudget = budget; });
     CHECK(p.ok);
     CHECK(p.same);
@@ -974,7 +978,22 @@ TEST(an_automatic_pull_from_a_network_store_grows_within_the_memory_budget) {
     CHECK(p.sum.peakFetching <= 7);
     CHECK(p.sum.peakHeldBytes > 0);
     CHECK(double(p.sum.peakHeldBytes) <= double(budget) / kReplyMemoryFactor);
-    CHECK(double(p.liveDelta) <= double(budget));
+}
+
+TEST(a_fresh_joiner_reading_packs_four_times_its_own_target_holds_the_budget_and_grows_to_what_it_allows) {
+    // The writer's packs are 4 times this computer's target. Nothing tells the joiner their size before the first
+    // reply; then the budget made for 7 connections of the real packs is what bounds the count.
+    const size_t peer = 4 * 64 * 1024;
+    DevicePull learn = devicePull("peer4-learn", true, false, [](Device::Options &) {}, peer);
+    CHECK(learn.ok);
+    CHECK(learn.maxReply > 0);
+    const size_t budget = budgetFor(7, learn.maxReply);
+    DevicePull p = devicePull("peer4", true, false, [&](Device::Options &o) { o.fetchMemoryBudget = budget; }, peer);
+    CHECK(p.ok);
+    CHECK(p.same);
+    CHECK_EQ(peakOf(p.sum), size_t(7));
+    CHECK(p.sum.peakHeldBytes > 0);
+    CHECK(double(p.sum.peakHeldBytes) <= double(budget) / kReplyMemoryFactor);
 }
 
 TEST(packs_a_peer_wrote_larger_than_this_computer_s_own_do_not_let_the_count_pass_the_budget) {

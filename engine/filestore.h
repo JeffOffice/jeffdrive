@@ -210,6 +210,8 @@ private:
     PackWriter writer_;
     const std::atomic<bool> *pause_ = nullptr;
     Wake *wake_ = nullptr;
+    // The largest whole-pack reply of a pack whose size the plan did not know, over this object's life (a pull).
+    std::atomic<uint64_t> wholeReplyMax_{0};
     Probe probe_;
     Stats stats_;
     Cutter cutter_;

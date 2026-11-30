@@ -736,6 +736,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         bool discover = false;  // a whole pack whose index is not known: `pieces` is not used
         size_t rank = 0;
         std::vector<size_t> touched;  // the jobs with pieces in it
+        bool unknownSize = false;     // a whole pack whose size the plan does not know (no index read yet)
     };
     std::vector<Fetch> fetches;
     auto touchedBy = [](Fetch &f) {
@@ -797,23 +798,38 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     }
     std::stable_sort(fetches.begin(), fetches.end(), [](const Fetch &a, const Fetch &b) { return a.rank < b.rank; });
     // Replies in memory are bounded by what this pass really asks for: the largest fetch of the plan (the bytes of the
-    // stretch or the pack as the index knows them; a pack whose index is not known is taken to be as big as this
-    // computer's own packs, until a reply says otherwise: each reply bigger than the largest so far lowers the cap
-    // again) decides how many connections the budget allows. The count the pull started with is never lowered.
+    // stretch or the pack as the index knows them) decides how many connections the budget allows. A pack whose index
+    // is not known has no size the plan can know (a batch names a pack without its size): until a whole-pack reply of
+    // this pull has given a real size, it is taken to be as big as this computer's own packs can be, and the count is
+    // held at the one the pull started with; after that it is taken to be as big as the largest whole-pack reply so far.
+    // Each reply bigger than the largest so far lowers the cap again. The count the pull started with is never lowered.
     std::atomic<uint64_t> largestFetch{0};
+    uint64_t largestKnown = 0;
+    std::atomic<bool> guessing{false};
+    std::mutex capM;
     auto capForLargest = [&](uint64_t largest) { return std::min(pool->workers(), connectionsInBudget(largest, opt.memoryBudget)); };
     if (tuner) {
-        uint64_t largest = 0;
-        for (const Fetch &f : fetches) {
+        bool anyUnknown = false;
+        for (Fetch &f : fetches) {
             uint64_t n = f.end - f.start;
             if (f.discover || f.whole) {
                 n = f.discover ? 0 : index_.packSizeEstimate(*f.key);
-                if (n == 0) n = uint64_t(packTarget_) + kMaxPiece + kUnreadPackIndexAllowance;
+                if (n == 0) {
+                    f.unknownSize = anyUnknown = true;
+                    continue;
+                }
             }
-            largest = std::max(largest, std::min<uint64_t>(n, kMaxPackObjectBytes));
+            largestKnown = std::max(largestKnown, std::min<uint64_t>(n, kMaxPackObjectBytes));
+        }
+        uint64_t largest = largestKnown;
+        if (anyUnknown) {
+            const uint64_t seen = wholeReplyMax_.load();
+            guessing = seen == 0;
+            const uint64_t unknown = seen != 0 ? seen : uint64_t(packTarget_) + kMaxPiece + kUnreadPackIndexAllowance;
+            largest = std::max(largest, std::min<uint64_t>(unknown, kMaxPackObjectBytes));
         }
         largestFetch = largest;
-        tuner->setPassCap(capForLargest(largest));
+        tuner->setPassCap(guessing ? 0 : capForLargest(largest));  // (0: the count the pull started with)
     }
     // The count in use: the tuner's, and never more than the plan has fetches for (the start count always stands).
     auto connectionsNow = [&]() -> size_t {
@@ -1009,7 +1025,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     TransferPool *processPool = pool ? opt.process : nullptr;
     // Runs on a fetch thread: the request (a wait, not work); then the reply goes to a busy thread (the process
     // pool, or this thread when there is none, under the gate) and this thread is free to ask again.
-    auto fetchAndOpen = [this, request, process, gate, slots, fetchGate, tuner, &largestFetch, &capForLargest, &applyCount, &askedCount, &fetches, &heldBytes, &peakHeldBytes, &trimWanted, &appliedNow, processPool, &fetchNow, &heldNow, &busyNow, &peakFetching, &peakHeld, &peakBusy, &rise](const Fetch &f, std::shared_ptr<Box> box) {
+    auto fetchAndOpen = [this, request, process, gate, slots, fetchGate, tuner, &largestFetch, &largestKnown, &guessing, &capM, &capForLargest, &applyCount, &askedCount, &fetches, &heldBytes, &peakHeldBytes, &trimWanted, &appliedNow, processPool, &fetchNow, &heldNow, &busyNow, &peakFetching, &peakHeld, &peakBusy, &rise](const Fetch &f, std::shared_ptr<Box> box) {
         gGetReadyS = steadySeconds();  // for the speed tool's per-get records
         const Gate::Place place = slots->enter();
         if (!place.ok) {  // the pass is being abandoned
@@ -1045,11 +1061,21 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
         if (fetchGate) fetchGate->leave();
         if (tuner && box->got.ok()) {
-            uint64_t seen = largestFetch.load();
             const uint64_t size = box->got.value.size();
-            if (size > seen) {  // a reply bigger than the plan thought: the cap is worked out again from it
-                while (size > seen && !largestFetch.compare_exchange_weak(seen, size)) {}
-                tuner->setPassCap(capForLargest(largestFetch.load()));
+            {
+                std::lock_guard<std::mutex> lock(capM);
+                const uint64_t before = largestFetch.load();
+                bool changed = false;
+                if (f.unknownSize) {  // a real size for a pack the plan could only guess at
+                    uint64_t seen = wholeReplyMax_.load();
+                    while (size > seen && !wholeReplyMax_.compare_exchange_weak(seen, size)) {}
+                    if (guessing.exchange(false)) {
+                        largestFetch = largestKnown;
+                        changed = true;
+                    }
+                }
+                if (size > largestFetch.load()) largestFetch = size;  // a reply bigger than the plan thought
+                if (changed || largestFetch.load() != before) tuner->setPassCap(guessing ? 0 : capForLargest(largestFetch.load()));
             }
             tuner->completed(fetches.size() - std::min(fetches.size(), askedCount.load()));
             applyCount();
