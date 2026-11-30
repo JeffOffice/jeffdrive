@@ -449,13 +449,19 @@ TEST(watcher_state_folder_is_left_out_when_the_root_is_given_through_a_symlink) 
         w->service(0);
         put(real / ".state" / "snapshot", "state");
         put(real / ".jd-0123abcd-1", "temp");
-        put(real / "real.txt", "real");
+        const std::string name = "real" + std::to_string(kind) + ".txt";  // new for each kind: the folder is shared
+        put(real / name, "real");
         WatchChanges seen;
         int64_t now = 0;
-        CHECK(pumpUntil(*w, seen, [&](const WatchChanges &c) {
+        const bool got = pumpUntil(*w, seen, [&](const WatchChanges &c) {
             if (kind == 1) w->service(now += 1000);
-            return c.covers("real.txt");
-        }));
+            return c.covers(name);
+        });
+        CHECK(got);
+        if (!got) {
+            std::cout << "   kind " << kind << " saw " << seen.paths.size() << " paths, all " << seen.rescanAll << "\n";
+            for (const WatchedPath &p : seen.paths) std::cout << "   [" << p.path << "] " << p.folder << "\n";
+        }
         for (const WatchedPath &p : seen.paths) {
             CHECK(p.path.find(".jd-") == std::string::npos);
             CHECK(p.path.find(".state") == std::string::npos);
