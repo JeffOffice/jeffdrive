@@ -225,18 +225,27 @@ private:
             if (!header("if-none-match").empty() && honorsIfNoneMatch && objects.count(key))
                 return reply(412, errorXml("PreconditionFailed"));
             objects[key] = req.payload();
-            return okReply(200, "");
+            jd::HttpResult done = okReply(200, "");
+            for (auto &h : done.response.headers) if (h.first == "etag") h.second = etagOf(req.payload());
+            return done;
         }
         if (req.method == "DELETE") { objects.erase(key); return okReply(204, ""); }
         auto it = objects.find(key);
         if (it == objects.end()) return req.method == "HEAD" ? reply(404) : okReply(404, errorXml("NoSuchKey"));
         const jd::Bytes &o = it->second;
+        // The object's own tag (a hash of its bytes); a read that carries If-Match is answered only if it still holds.
+        const std::string tag = etagOf(o);
+        auto tagged = [&](jd::HttpResult r) {
+            for (auto &h : r.response.headers) if (h.first == "etag") h.second = tag;
+            return r;
+        };
+        if (!header("if-match").empty() && header("if-match") != tag) return reply(412, errorXml("PreconditionFailed"));
         if (req.method == "HEAD") {
             jd::HttpResult r = reply(200, "", {{"content-length", std::to_string(o.size())}});
-            return r;
+            return tagged(r);
         }
         std::string range = header("range");
-        if (range.empty()) return okReply(200, std::string(o.begin(), o.end()));
+        if (range.empty()) return tagged(okReply(200, std::string(o.begin(), o.end())));
         uint64_t a, b;
         std::string spec = range.substr(6);
         if (spec[0] == '-') {
@@ -253,7 +262,7 @@ private:
             b = std::min<uint64_t>(b, o.size() - 1);
         }
         std::string body(o.begin() + long(a), o.begin() + long(b + 1));
-        return okReply(206, body, {{"content-range", "bytes " + std::to_string(a) + "-" + std::to_string(b) + "/" + std::to_string(o.size())}});
+        return tagged(okReply(206, body, {{"content-range", "bytes " + std::to_string(a) + "-" + std::to_string(b) + "/" + std::to_string(o.size())}}));
     }
 
 private:
