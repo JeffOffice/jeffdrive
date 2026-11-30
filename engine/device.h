@@ -44,6 +44,7 @@ struct PublishSummary {
     uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back
     uint64_t bytesUploaded = 0;
     uint64_t storeRequests = 0;  // every request made to the store
+    uint64_t rescues = 0;        // of them, packs written that crawled, were abandoned, and asked for again (not failures)
     // Stopped at a safe point by requestPause(): packs already uploaded stay uploaded (the next call
     // does not send them again), and nothing was journaled.
     bool paused = false;
@@ -82,6 +83,7 @@ struct PullSummary {
     uint64_t noRoom = 0;  // files not fetched this round: they would leave too little room on the disk
     uint64_t bytesDownloaded = 0;
     uint64_t storeRequests = 0;
+    uint64_t rescues = 0;  // packs read that crawled, were abandoned, and asked for again (not failures)
     // Pieces (and their bytes) taken from this computer's own old copy of the same path instead of downloaded, and
     // such pieces that did not check out against their fingerprint (they were downloaded instead).
     uint64_t reusedPieces = 0, reusedBytes = 0, reuseFailed = 0;

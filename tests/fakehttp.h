@@ -44,6 +44,7 @@ inline std::unique_ptr<jd::HttpClient> refTo(jd::HttpClient &target) {
         explicit Ref(jd::HttpClient &x) : t(x) {}
         jd::HttpResult perform(const jd::HttpRequest &r) override { return t.perform(r); }
         bool downloadLimited() const override { return t.downloadLimited(); }
+        bool uploadLimited() const override { return t.uploadLimited(); }
     };
     return std::make_unique<Ref>(target);
 }

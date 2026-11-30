@@ -43,10 +43,12 @@ struct PutLog {
     std::mutex m;
     std::vector<PutRecord> puts;
     std::map<std::string, uint64_t> others;
+    std::vector<RescueInfo> rescues;  // puts abandoned for crawling (each is asked again, and then has its own record)
     void add(const HttpRequest &q, const HttpResult &r) {
         const bool pack = q.method == "PUT" && (q.url.find("/packs/") != std::string::npos || q.url.find("/rawline/") != std::string::npos);
         std::lock_guard<std::mutex> lock(m);
         if (!pack) { ++others[q.method]; return; }
+        if (r.error == HttpError::Rescued) { rescues.push_back(r.rescue); return; }
         const HttpTiming &t = r.timing;
         PutRecord p;
         p.key = q.url.substr(q.url.rfind('/') + 1);
@@ -64,12 +66,14 @@ struct PutLog {
         p.bytes = q.payload().size();
         puts.push_back(std::move(p));
     }
-    std::vector<PutRecord> take(std::map<std::string, uint64_t> *otherOut = nullptr) {
+    std::vector<PutRecord> take(std::map<std::string, uint64_t> *otherOut = nullptr, std::vector<RescueInfo> *rescueOut = nullptr) {
         std::lock_guard<std::mutex> lock(m);
         std::vector<PutRecord> v;
         v.swap(puts);
         if (otherOut) *otherOut = others;
         others.clear();
+        if (rescueOut) *rescueOut = rescues;
+        rescues.clear();
         return v;
     }
 };
@@ -81,10 +85,12 @@ struct GetLog {
     std::mutex m;
     std::vector<GetRecord> gets;
     std::map<std::string, uint64_t> others;
+    std::vector<RescueInfo> rescues;  // gets abandoned for crawling (each is asked again, and then has its own record)
     void add(const HttpRequest &q, const HttpResult &r) {
         const bool where = q.url.find("/packs/") != std::string::npos || q.url.find("/rawline/") != std::string::npos;
         const uint64_t n = r.timing.bodyBytes;
         std::lock_guard<std::mutex> lock(m);
+        if (q.method == "GET" && where && r.error == HttpError::Rescued) { rescues.push_back(r.rescue); return; }
         if (q.method != "GET" || !where || n < (1u << 20)) { if (q.method != "PUT" || !where) ++others[q.method == "GET" && where ? "GET small" : q.method]; return; }
         const HttpTiming &t = r.timing;
         GetRecord g;
@@ -110,12 +116,14 @@ struct GetLog {
         g.bytesFirst2S = t.bodyBytesFirst2S;
         gets.push_back(std::move(g));
     }
-    std::vector<GetRecord> take(std::map<std::string, uint64_t> *otherOut = nullptr) {
+    std::vector<GetRecord> take(std::map<std::string, uint64_t> *otherOut = nullptr, std::vector<RescueInfo> *rescueOut = nullptr) {
         std::lock_guard<std::mutex> lock(m);
         std::vector<GetRecord> v;
         v.swap(gets);
         if (otherOut) *otherOut = others;
         others.clear();
+        if (rescueOut) *rescueOut = rescues;
+        rescues.clear();
         return v;
     }
 };
@@ -134,18 +142,30 @@ public:
         return r;
     }
     bool downloadLimited() const override { return inner_->downloadLimited(); }
+    bool uploadLimited() const override { return inner_->uploadLimited(); }
 
 private:
     std::unique_ptr<HttpClient> inner_;
 };
 
 // The lines for one phase's puts: the summary, the requests that were not pack puts, and (verbose) one line per put.
-void printPuts(const char *what, std::vector<PutRecord> recs, const std::map<std::string, uint64_t> &others, bool verbose) {
+// Requests abandoned for crawling in a phase: how many, and with --speed-verbose each one's age and rate when it was
+// abandoned, beside the median rate of the others of its kind (the seconds saved cannot be known).
+void printRescues(const std::vector<RescueInfo> &rescues, bool verbose) {
+    std::printf("    rescued (abandoned for crawling and asked again): %zu\n", rescues.size());
+    if (!verbose) return;
+    for (const RescueInfo &i : rescues)
+        std::printf("      %s: after %.1f s at %.2f MB/s, the %zu others at a median of %.2f MB/s; %.1f of %.1f MB left\n", i.kind == FlightKind::Get ? "get" : "put", i.ageS,
+                    i.rate / 1048576.0, i.peers, i.peerRate / 1048576.0, double(i.left) / 1048576.0, double(i.left + i.done) / 1048576.0);
+}
+
+void printPuts(const char *what, std::vector<PutRecord> recs, const std::map<std::string, uint64_t> &others, const std::vector<RescueInfo> &rescues, bool verbose) {
     std::printf("  %s, per put:\n%s", what, formatSummary(summarize(recs), "    ").c_str());
     std::printf("    other requests in the phase:");
     if (others.empty()) std::printf(" none");
     for (const auto &kv : others) std::printf(" %s %llu", kv.first.c_str(), (unsigned long long)kv.second);
     std::printf("\n");
+    printRescues(rescues, verbose);
     if (verbose && !recs.empty()) {
         double zero = recs[0].startS;
         for (const auto &r : recs) zero = std::min(zero, r.startS);
@@ -153,12 +173,13 @@ void printPuts(const char *what, std::vector<PutRecord> recs, const std::map<std
     }
 }
 
-void printGets(const char *what, std::vector<GetRecord> recs, const std::map<std::string, uint64_t> &others, bool verbose) {
+void printGets(const char *what, std::vector<GetRecord> recs, const std::map<std::string, uint64_t> &others, const std::vector<RescueInfo> &rescues, bool verbose) {
     std::printf("  %s, per get:\n%s", what, formatGetSummary(summarizeGets(recs), "    ").c_str());
     std::printf("    other requests in the phase:");
     if (others.empty()) std::printf(" none");
     for (const auto &kv : others) std::printf(" %s %llu", kv.first.c_str(), (unsigned long long)kv.second);
     std::printf("\n");
+    printRescues(rescues, verbose);
     if (verbose && !recs.empty()) {
         double zero = recs[0].startS;
         for (const auto &r : recs) zero = std::min(zero, r.startS);
@@ -414,6 +435,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     std::vector<PutRecord> rawPuts, pubPuts;
     std::map<std::string, uint64_t> rawPutOthers, pubOthers, rawGetOthers, pullGetOthers;
     std::vector<GetRecord> rawGets;
+    std::vector<RescueInfo> rawPutRescues, pubRescues, rawGetRescues;
+    std::vector<RescueInfo> pullGetRescues;
     const int fetchLine = fetchConnections > 0 ? fetchConnections : lineWorkers;
     jdspeed::RawSet rawSet;
     rawSet.totalBytes = uint64_t(totalMb) << 20;
@@ -450,7 +473,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         gPutLog.take();
         const double secs = jdspeed::rawPutSet(rawLine, rawSet, lineWorkers, delayMs, err);
         std::map<std::string, uint64_t> rawOthers;
-        rawPuts = gPutLog.take(&rawOthers);
+        rawPuts = gPutLog.take(&rawOthers, &rawPutRescues);
         rawPutOthers = rawOthers;
         if (secs < 0) { std::printf("  raw parallel put failed: %s\n", err.c_str()); return 1; }
         rawPutPar = totalMb / secs;
@@ -485,7 +508,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         auto r = a.publish();
         const double secs = since(t0);
         if (!r.ok()) { std::printf("  publish failed: %s\n", r.status.message.c_str()); return 1; }
-        pubPuts = gPutLog.take(&pubOthers);
+        pubPuts = gPutLog.take(&pubOthers, &pubRescues);
         pubCounts = delayed.takeCounts();
         pubHist = delayed.takePutFlight();
         pubSlot = r.value.packSlotWait;
@@ -501,7 +524,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         std::string err;
         gGetLog.take();
         const double secs = jdspeed::rawGetSet(*s3, rawSet, fetchLine, delayMs, err);
-        rawGets = gGetLog.take(&rawGetOthers);
+        rawGets = gGetLog.take(&rawGetOthers, &rawGetRescues);
         if (secs < 0) { std::printf("  raw parallel get failed: %s\n", err.c_str()); return 1; }
         rawGetPar = totalMb / secs;
         std::printf("  raw get x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", fetchLine, rawGetPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
@@ -520,7 +543,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         Device b(*store, base / "b", base / "sb", o);
         auto r = b.pull();
         const double secs = since(t0);
-        std::vector<GetRecord> pullGets = gGetLog.take(&pullGetOthers);
+        std::vector<GetRecord> pullGets = gGetLog.take(&pullGetOthers, &pullGetRescues);
         if (!r.ok()) { std::printf("  pull failed: %s\n", r.status.message.c_str()); return 1; }
         pullCounts = delayed.takeCounts();
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
@@ -543,12 +566,12 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             for (size_t n = 0; n < pubHist.size() && n <= size_t(lineWorkers); ++n) std::printf(" %zu: %.1f%s", n, pubHist[n], n < size_t(lineWorkers) ? "," : "");
             std::printf("\n  publish waits: cutting thread waited for a free slot %.1f s, and %.1f s at the end for the last packs (of %.1f s)\n", pubSlot, pubFlush, pubSecs);
             std::printf("  pack ahead per worker: %d (0 is the engine's own, 2)\n", packAhead);
-            printPuts("raw put", rawPuts, rawPutOthers, verbose);
-            printPuts("publish", pubPuts, pubOthers, verbose);
+            printPuts("raw put", rawPuts, rawPutOthers, rawPutRescues, verbose);
+            printPuts("publish", pubPuts, pubOthers, pubRescues, verbose);
             std::printf("  pull fetches: %s; receive buffer %s\n", pullWhole ? "whole objects with a plain GET (--pull-whole-objects)" : "the engine's own (Range GETs of the wanted stretch)",
                         recvBufferKb > 0 ? (std::to_string(recvBufferKb) + " KB").c_str() : "libcurl's own");
-            printGets("raw get", rawGets, rawGetOthers, verbose);
-            printGets("pull", pullGets, pullGetOthers, verbose);
+            printGets("raw get", rawGets, rawGetOthers, rawGetRescues, verbose);
+            printGets("pull", pullGets, pullGetOthers, pullGetRescues, verbose);
         }
         std::printf("  packs written %llu, largest pack %.1f MB stored\n", (unsigned long long)pubCounts.distinctPacks, double(pubCounts.largestPut) / 1048576.0);
         std::printf("  requests: publish %llu journal, %llu pack (%llu packs); pull %llu journal, %llu pack for %llu packs (%llu of them tails), %llu lists, %llu other\n",

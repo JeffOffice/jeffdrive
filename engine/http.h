@@ -18,6 +18,7 @@
 #include "ratelimit.h"
 #include "secret.h"
 #include "store.h"
+#include "straggler.h"
 
 namespace jd {
 
@@ -39,6 +40,16 @@ struct HttpRequest {
     // and password (when given) belong to the caller and outlive the call.
     std::string proxyUrl;
     const SecretText *proxyUser = nullptr, *proxyPassword = nullptr;
+    // A request that may be abandoned for crawling (straggler.h): the client tells the flight how many bytes have moved
+    // and stops the transfer, closing its connection, when the flight says so (the answer is then HttpError::Rescued,
+    // with whatever had arrived). The flight is the caller's and outlives the call. Null: never abandoned.
+    StragglerWatch::Flight *flight = nullptr;
+    // Asking again for the rest of a body that was abandoned: the bytes already received, lent by the caller. The client
+    // moves them into the reply's body (one buffer, never two), and the server's first `overlap` bytes must equal the
+    // prefix's last `overlap` bytes (they are dropped); if they do not, the transfer stops with resumeMismatch set.
+    // maxBody counts the prefix. The prefix is gone from the caller after the call, whatever the answer.
+    Bytes *prefix = nullptr;
+    uint64_t overlap = 0;
 };
 
 struct HttpResponse {
@@ -52,7 +63,9 @@ struct HttpResponse {
 
 // Why no answer came. TlsFailed (a certificate that does not check out, no
 // common protocol) is never retried: asking again cannot make it true.
-enum class HttpError { None, Connect, Timeout, TlsFailed, Other };
+// Rescued: the request was abandoned for crawling; the response holds what had arrived (status, headers, the part of the
+// body), and the caller asks again. It is not a failure.
+enum class HttpError { None, Connect, Timeout, TlsFailed, Other, Rescued };
 
 // What libcurl and the clock say about one request, for the speed tool (measurement only; nothing reads it
 // to decide anything). Times are seconds on the steady clock (startS, endS) or since the request began.
@@ -73,6 +86,8 @@ struct HttpResult {
     bool tlsHandshake = false;  // with TlsFailed: the secure handshake was refused (not a certificate that failed the check)
     uint32_t connections = 0;   // new connections this request had to open (0: a kept one was reused); for counting
     HttpTiming timing;  // of the last try
+    RescueInfo rescue;  // with Rescued: what the rule saw
+    bool resumeMismatch = false;  // the bytes asked again for did not continue the prefix (nothing is kept)
     HttpResponse response;
 };
 
@@ -82,6 +97,19 @@ public:
     virtual HttpResult perform(const HttpRequest &request) = 0;
     // True while a download speed limit is set on this client.
     virtual bool downloadLimited() const { return false; }
+    virtual bool uploadLimited() const { return false; }
+};
+
+// Where a reply's body bytes go (the client and the test models use this one rule): appended to response.body up to
+// `cap` bytes in all (the prefix counts); with a prefix, the first `overlap` bytes are checked against its tail and not
+// added. Returns how many of the `n` bytes were taken; fewer means stop the transfer (the cap was passed, setting
+// truncated, or the overlap did not match, setting mismatch).
+struct BodyInput {
+    HttpResponse *response = nullptr;
+    uint64_t cap = 0;
+    uint64_t prefixSize = 0, overlap = 0, seen = 0;  // seen: overlap bytes checked so far
+    bool mismatch = false;
+    size_t take(const uint8_t *data, size_t n);
 };
 
 // Keeps at most `cap` bytes of the response body, setting `truncated` if more

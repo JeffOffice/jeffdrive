@@ -29,6 +29,30 @@ bool isLoopbackHost(const std::string &host) {
     return h == "127.0.0.1" || h == "::1" || h == "[::1]" || h == "localhost";
 }
 
+size_t BodyInput::take(const uint8_t *data, size_t n) {
+    size_t at = 0;
+    if (seen < overlap) {
+        const size_t k = size_t(std::min<uint64_t>(overlap - seen, n));
+        const uint8_t *want = response->body.data() + (prefixSize - overlap + seen);
+        if (!std::equal(data, data + k, want)) {
+            mismatch = true;
+            return 0;
+        }
+        seen += k;
+        at = k;
+    }
+    const uint64_t room = cap - std::min<uint64_t>(cap, response->body.size());
+    const size_t rest = n - at;
+    if (rest > room) {
+        // One byte past the cap is enough to know; returning less than we were given makes curl stop the transfer.
+        response->body.insert(response->body.end(), data + at, data + at + size_t(room));
+        response->truncated = true;
+        return at + size_t(room);
+    }
+    response->body.insert(response->body.end(), data + at, data + n);
+    return n;
+}
+
 namespace {
 
 struct Transfer {
@@ -41,6 +65,9 @@ struct Transfer {
     double startS = 0;       // steadySeconds() just before the request
     double bodyCallbackS = 0;  // seconds inside onBody
     uint64_t bodyBytes = 0, bodyBytesFirst2S = 0;
+    BodyInput in{};
+    StragglerWatch::Flight *flight = nullptr;
+    bool isPut = false, rescued = false, reserved = false;
 };
 
 // Bytes are let through a few KB at a time, so a limit is kept to within a fraction of a second.
@@ -49,7 +76,7 @@ constexpr size_t kLimitedChunk = 16 * 1024;
 // A body that says how long it is gets one buffer of that size, so it is not grown by doubling (a reply of
 // 16 MB would hold 32 MB, and 48 at the moment it moves). The size is a claim of the server: never more than
 // the most the request keeps.
-void reserveFor(HttpResponse &r, uint64_t cap) {
+void reserveFor(HttpResponse &r, uint64_t cap, uint64_t overlap) {
     const std::string len = r.header("content-length");
     uint64_t n = 0;
     if (len.empty() || len.size() > 18) return;
@@ -57,8 +84,8 @@ void reserveFor(HttpResponse &r, uint64_t cap) {
         if (c < '0' || c > '9') return;
         n = n * 10 + uint64_t(c - '0');
     }
-    n = std::min<uint64_t>(n, cap);
-    if (n > 0) r.body.reserve(size_t(n));
+    n = std::min<uint64_t>(n - std::min(n, overlap) + r.body.size(), cap);  // a prefix already in the body is part of it; the overlap is not added
+    if (n > r.body.capacity()) r.body.reserve(size_t(n));
 }
 
 size_t onBody(char *data, size_t size, size_t n, void *user) {
@@ -78,17 +105,20 @@ size_t onBody(char *data, size_t size, size_t n, void *user) {
     } stamp{t, enterS, got};
     if (t->down && got) t->down->take(got);  // waiting here lets the connection back up: the server slows down
     gBodyBytesArrived.fetch_add(got, std::memory_order_relaxed);
-    if (t->response->body.capacity() == 0 && got) reserveFor(*t->response, t->cap);
-    uint64_t room = t->cap - std::min<uint64_t>(t->cap, t->response->body.size());
-    if (got > room) {
-        // One byte past the cap is enough to know; returning less than we were
-        // given makes curl stop the transfer.
-        t->response->body.insert(t->response->body.end(), data, data + size_t(room));
-        t->response->truncated = true;
-        return 0;
+    if (!t->reserved && got) {
+        t->reserved = true;
+        reserveFor(*t->response, t->cap, t->in.overlap);
+        if (t->flight && !t->isPut) {
+            const std::string len = t->response->header("content-length");
+            uint64_t n = 0;
+            if (!len.empty() && len.size() <= 18 && len.find_first_not_of("0123456789") == std::string::npos) {
+                for (char c : len) n = n * 10 + uint64_t(c - '0');
+                t->flight->setTotal(n);
+            }
+        }
     }
-    t->response->body.insert(t->response->body.end(), data, data + got);
-    return got;
+    const size_t took = t->in.take(reinterpret_cast<const uint8_t *>(data), got);
+    return took == got ? got : 0;
 }
 
 size_t onHeader(char *data, size_t size, size_t n, void *user) {
@@ -131,6 +161,15 @@ int onSeek(void *user, curl_off_t offset, int origin) {
     return CURL_SEEKFUNC_OK;
 }
 
+// Libcurl asks this often while a transfer runs; the flight decides, from the bytes moved, whether to stop it.
+int onProgress(void *user, curl_off_t, curl_off_t dlnow, curl_off_t, curl_off_t ulnow) {
+    auto *t = static_cast<Transfer *>(user);
+    const curl_off_t done = t->isPut ? ulnow : dlnow;
+    if (done < 0 || !t->flight->progress(uint64_t(done))) return 0;
+    t->rescued = true;
+    return 1;
+}
+
 class CurlClient : public HttpClient {
 public:
     explicit CurlClient(std::shared_ptr<TransferLimits> limits) : limits_(std::move(limits)) {
@@ -142,11 +181,21 @@ public:
     }
 
     bool downloadLimited() const override { return limits_ && limits_->download.rate() != 0; }
+    bool uploadLimited() const override { return limits_ && limits_->upload.rate() != 0; }
     HttpResult perform(const HttpRequest &req) override {
         HttpResult out;
         CURL *c = take();
         if (!c) { out.error = HttpError::Other; out.message = "cannot start the network library"; return out; }
         Transfer t{&out.response, req.maxBody, &req.payload()};
+        t.in.response = &out.response;
+        t.in.cap = req.maxBody;
+        t.flight = req.flight;
+        t.isPut = req.method == "PUT" || req.method == "POST";
+        if (req.prefix) {
+            out.response.body = std::move(*req.prefix);
+            t.in.prefixSize = out.response.body.size();
+            t.in.overlap = std::min<uint64_t>(req.overlap, t.in.prefixSize);
+        }
         if (limits_) {
             t.up = &limits_->upload;
             t.down = &limits_->download;
@@ -178,6 +227,11 @@ public:
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(req.connectTimeoutSec));
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, long(req.stallTimeoutSec));
+        if (req.flight) {
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, &t);
+        }
         curl_easy_setopt(c, CURLOPT_MAXREDIRS, 0L);
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, hs);
         curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
@@ -209,7 +263,14 @@ public:
         long fresh = 1;
         curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &fresh);
         if (fresh == 0 && (rc == CURLE_SEND_ERROR || rc == CURLE_RECV_ERROR || rc == CURLE_GOT_NOTHING)) {
+            Bytes keep = std::move(out.response.body);  // a prefix (nothing else can have arrived before the failure)
+            keep.resize(size_t(t.in.prefixSize));
             out = HttpResult();
+            out.response.body = std::move(keep);
+            t.in.response = &out.response;
+            t.in.seen = 0;
+            t.reserved = false;
+            if (req.flight) req.flight->restart();
             t.uploaded = 0;
             t.firstReadS = -1;
             t.bodyCallbackS = 0;
@@ -231,6 +292,20 @@ public:
         if (rc == CURLE_OK) give(c);
         else curl_easy_cleanup(c);
         out.response.status = int(status);
+        if (rc == CURLE_ABORTED_BY_CALLBACK && t.rescued) {
+            // Abandoned for crawling: the connection was closed above; what arrived is kept for the caller.
+            out.error = HttpError::Rescued;
+            out.message = "the request crawled and was abandoned";
+            out.rescue = req.flight->info();
+            return out;
+        }
+        if (rc == CURLE_WRITE_ERROR && t.in.mismatch) {
+            out.response = HttpResponse();
+            out.error = HttpError::Other;
+            out.resumeMismatch = true;
+            out.message = "the bytes asked for again did not continue the first part";
+            return out;
+        }
         if (rc == CURLE_WRITE_ERROR && out.response.truncated) rc = CURLE_OK;  // our own cap stopped it
         if (rc != CURLE_OK) {
             out.response = HttpResponse();

@@ -21,6 +21,7 @@
 #include "http.h"
 #include "secret.h"
 #include "store.h"
+#include "straggler.h"
 
 namespace jd {
 
@@ -51,6 +52,13 @@ struct S3Options {
     bool trustConditionalPut = true;
     int connectTimeoutSec = 15;
     int stallTimeoutSec = 30;
+    // A read or write of pack data that crawls while the others of its kind run at full speed is abandoned and asked
+    // again on a new connection (straggler.h; never with a speed limit in force). Not a retry: it uses no attempt
+    // and does not wait. The clock is the steady clock unless a test gives its own (seconds).
+    bool rescueStragglers = true;
+    RescueRule rescueRule;
+    std::function<double()> rescueClock;
+    uint64_t resumeOverlap = 16 * 1024;  // a read asked for again starts this far back and must match the bytes it already holds
     // An explicit proxy for every request ("http://host:port"); empty for none. The environment's own
     // proxy variables are never read. The user and password, if the proxy asks, are wiped when the last
     // owner (the store, or the caller's own copy) lets go; shared so that the options stay copyable.
@@ -150,6 +158,8 @@ public:
 
     // Requests sent so far, retries included (for tests and the budget later).
     uint64_t requestsSent() const;
+    // Requests abandoned for crawling and asked again (not counted as retries, though each is in requestsSent()).
+    uint64_t rescues() const override;
 
 private:
     Result<std::vector<std::string>> listWith(const std::string &prefix, const std::string &startAfter, size_t limit,

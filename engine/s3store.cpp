@@ -385,8 +385,11 @@ struct S3Store::Impl {
     std::unique_ptr<HttpClient> http;
     S3Options opt;
     std::atomic<uint64_t> sent{0};
+    std::unique_ptr<StragglerWatch> watch;  // null: nothing is ever abandoned
+    std::atomic<uint64_t> rescueCount{0};
     std::atomic<bool> refusedCondition{false};  // the service rejected If-None-Match: remembered for the store's lifetime
 
+    enum class Rescue { None, Get, Put };
     struct Req {
         std::string method;
         std::string key;  // the caller's key; "" for the bucket itself (list)
@@ -396,6 +399,11 @@ struct S3Store::Impl {
         Bytes *movable = nullptr;  // the same bytes as `body`, lent to the network layer and given back (one copy in memory)
         uint64_t maxBody = 0;
         bool conditional = false;  // carries If-None-Match: a refusal of that header is an answer, not an outage
+        // May be abandoned for crawling and asked again (straggler.h): the reads and writes of pack data only.
+        Rescue rescue = Rescue::None;
+        uint64_t expect = 0;       // GET: body bytes expected (0: the reply says)
+        bool resumable = false;    // GET: a plain byte range [from, ...), so the rest can be asked for alone
+        uint64_t from = 0;
     };
     struct Sent {
         Status status;  // not Ok: nothing usable came back (Unavailable, or a fatal transport error)
@@ -412,22 +420,116 @@ struct S3Store::Impl {
         const Bytes &body = q.body ? *q.body : empty;
         const std::string payloadHash = sha256Hex(body);
         std::string lastWhy = "no answer";
+        // A rescue (straggler.h) is not a try: it uses none of the attempts and waits for nothing.
+        int rescued = 0;
+        bool skipBackoff = false;
+        // A GET asked again for the rest: the bytes already received (the one buffer the reply is built in), and the
+        // first reply's status and headers, which describe the whole range asked for.
+        Bytes prefix;
+        HttpHeaders firstHeaders;
+        int firstStatus = 0;
+        std::string firstEtag;
+        uint64_t resumeFrom = 0, firstEnd = 0;
+        bool firstHasEnd = false, resuming = false;
         for (int attempt = 1; attempt <= std::max(1, opt.maxAttempts); ++attempt) {
             out.attempts = attempt;
-            if (attempt > 1) {
+            if (attempt > 1 && !skipBackoff) {
                 int delay = int(std::min<int64_t>(opt.maxDelayMs, int64_t(opt.baseDelayMs) << std::min(attempt - 2, 20)));
                 int ms = delay / 2 + int(randombytes_uniform(uint32_t(delay / 2 + 1)));
                 if (opt.sleep) opt.sleep(ms);
                 else std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             }
-            HttpRequest h = build(q, payloadHash, q.movable ? empty : body);
+            skipBackoff = false;
+            Req q2 = q;
+            uint64_t overlap = 0;
+            if (resuming) {
+                overlap = std::min<uint64_t>(prefix.size(), opt.resumeOverlap);
+                resumeFrom = q.from + prefix.size() - overlap;
+                const std::string range = "bytes=" + std::to_string(resumeFrom) + "-" + (firstHasEnd ? std::to_string(firstEnd) : "");
+                bool had = false;
+                for (auto &h : q2.extra)
+                    if (h.first == "range") { h.second = range; had = true; }
+                if (!had) q2.extra.emplace_back("range", range);
+                q2.extra.emplace_back("if-match", firstEtag);
+            }
+            HttpRequest h = build(q2, payloadHash, q.movable ? empty : body);
             if (q.movable) { h.body = std::move(*q.movable); h.bodyRef = nullptr; }
+            if (resuming) { h.prefix = &prefix; h.overlap = overlap; }
+            std::unique_ptr<StragglerWatch::Flight> flight;
+            if (watch && q.rescue != Rescue::None && rescued < watch->rule().maxRescues && !limitedNow()) {
+                const bool put = q.rescue == Rescue::Put;
+                flight = watch->begin(put ? FlightKind::Put : FlightKind::Get, put ? body.size() : q.expect, rescued, [this] { return limitedNow(); });
+                h.flight = flight.get();
+            }
             ++sent;
             HttpResult res = http->perform(h);
+            flight.reset();
             if (q.movable) *q.movable = std::move(h.body);
+            if (res.error == HttpError::Rescued) {
+                ++rescued;
+                ++rescueCount;
+                --attempt;
+                skipBackoff = true;
+                uint64_t a = 0, b = 0, total = 0;
+                if (resuming) {
+                    // The reply was the rest of the range, in the same buffer after the first part: keep it if it says so.
+                    const bool same = res.response.status == 206 && parseContentRange(res.response.header("content-range"), a, b, total) &&
+                                      a == resumeFrom && res.response.header("etag") == firstEtag;
+                    if (same) prefix = std::move(res.response.body);
+                    else { prefix = Bytes(); resuming = false; }
+                } else if (q.method == "GET" && q.resumable && (res.response.status == 200 || res.response.status == 206) && !res.response.body.empty()) {
+                    // The first part of a plain byte range, with a tag to hold the object to: the rest is asked for alone.
+                    const std::string etag = res.response.header("etag");
+                    bool good = !etag.empty() && etag.size() < 200;
+                    bool hasEnd = false;
+                    if (res.response.status == 206) {
+                        good = good && parseContentRange(res.response.header("content-range"), a, b, total) && a == q.from;
+                        hasEnd = true;
+                    } else {
+                        good = good && q.from == 0;
+                    }
+                    if (good) {
+                        prefix = std::move(res.response.body);
+                        firstHeaders = std::move(res.response.headers);
+                        firstStatus = res.response.status;
+                        firstEtag = etag;
+                        firstHasEnd = hasEnd;
+                        firstEnd = b;
+                        resuming = true;
+                    }
+                }
+                continue;
+            }
+            if (resuming) {
+                // A reply that is not exactly the rest of the range (the object changed, a service that ignores the
+                // header or the range): what is held is let go and the range is asked for whole.
+                uint64_t a = 0, b = 0, total = 0;
+                const bool rest = res.error == HttpError::None && res.response.status == 206 && !res.response.truncated &&
+                                  parseContentRange(res.response.header("content-range"), a, b, total) && a == resumeFrom &&
+                                  (!firstHasEnd || b == firstEnd) && res.response.header("etag") == firstEtag;
+                if (rest) {
+                    res.response.status = firstStatus;
+                    res.response.headers = std::move(firstHeaders);
+                } else {
+                    prefix = Bytes();
+                    resuming = false;
+                    if (res.error == HttpError::None && !retryableStatus(res.response.status)) {
+                        --attempt;
+                        skipBackoff = true;
+                        continue;
+                    }
+                }
+            }
             if (res.error == HttpError::TlsFailed) {
                 out.status = fail(Status::IoError, "the secure connection to the service failed its check (certificate or protocol)");
                 return out;
+            }
+            if (res.resumeMismatch) {
+                prefix = Bytes();
+                resuming = false;
+                --attempt;
+                skipBackoff = true;
+                continue;
             }
             if (res.error != HttpError::None) {
                 lastWhy = res.error == HttpError::Timeout ? "timed out" : res.error == HttpError::Connect ? "cannot connect" : "connection failed";
@@ -456,6 +558,8 @@ struct S3Store::Impl {
                                                    std::to_string(out.attempts) + " tries");
         return out;
     }
+
+    bool limitedNow() const { return http->downloadLimited() || http->uploadLimited(); }
 
     // The host (with its port) and the object's path (not encoded) for a key; "" is the bucket itself.
     void locate(const std::string &key, std::string &host, std::string &path) const {
@@ -608,6 +712,8 @@ struct S3Store::Impl {
         q.method = "PUT";
         q.key = key;
         q.body = &data;
+        // A pack is named by its content, so a second put of it is the same object: it may be asked again.
+        if (!onlyIfAbsent && packKey(key)) q.rescue = Rescue::Put;
         Sent r = send(q);
         if (!r.status.ok()) return r.status;
         int st = r.r.status;
@@ -617,6 +723,8 @@ struct S3Store::Impl {
         }
         return failure(r.r);
     }
+
+    static bool packKey(const std::string &key) { return key.compare(0, 6, "packs/") == 0; }
 
     // ranged: a read of bytes [offset, offset+length) (a 206 with Content-Range).
     // Otherwise the whole object, at most wholeCap bytes (0: the store's limit).
@@ -636,6 +744,12 @@ struct S3Store::Impl {
             q.extra.emplace_back("range", "bytes=" + std::to_string(offset) + "-" + (open ? "" : std::to_string(offset + length - 1)));
         }
         q.maxBody = cap;
+        if (packKey(key)) {
+            q.rescue = Rescue::Get;
+            q.resumable = true;
+            q.from = ranged ? offset : 0;
+            q.expect = ranged && cap == length ? length : 0;
+        }
         Sent r = send(q);
         if (!r.status.ok()) { out.status = r.status; return out; }
         HttpResponse &h = r.r;
@@ -720,6 +834,7 @@ Result<std::unique_ptr<S3Store>> S3Store::open(S3Settings settings, std::unique_
     impl->http = std::move(http);
     impl->opt = std::move(options);
     if (impl->opt.keysPerPage == 0 || impl->opt.keysPerPage > 1000) impl->opt.keysPerPage = 1000;
+    if (impl->opt.rescueStragglers) impl->watch = std::make_unique<StragglerWatch>(impl->opt.rescueRule, impl->opt.rescueClock);
     r.value.reset(new S3Store(std::move(impl)));
     return r;
 }
@@ -727,6 +842,7 @@ Result<std::unique_ptr<S3Store>> S3Store::open(S3Settings settings, std::unique_
 S3Store::S3Store(std::unique_ptr<Impl> impl) : d_(std::move(impl)) {}
 S3Store::~S3Store() = default;
 uint64_t S3Store::requestsSent() const { return d_->sent; }
+uint64_t S3Store::rescues() const { return d_->rescueCount; }
 
 Status S3Store::put(const std::string &key, const Bytes &data) { return d_->putWith(key, data, false); }
 Status S3Store::putIfAbsent(const std::string &key, const Bytes &data) { return d_->putWith(key, data, true); }

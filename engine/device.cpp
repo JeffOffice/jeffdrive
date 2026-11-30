@@ -47,6 +47,7 @@ public:
     Status remove(const std::string &k) override { ++requests; return inner_.remove(k); }
     bool isNetwork() const override { return inner_.isNetwork(); }
     bool downloadLimited() const override { return inner_.downloadLimited(); }
+    uint64_t rescues() const override { return inner_.rescues(); }
 
 private:
     Result<Bytes> got(Result<Bytes> r) {
@@ -1374,7 +1375,7 @@ const State &Device::currentState() {
 
 Result<PublishSummary> Device::publish() {
     Result<PublishSummary> r;
-    const uint64_t req0 = store_->requests, put0 = store_->bytesPut;
+    const uint64_t req0 = store_->requests, put0 = store_->bytesPut, resc0 = store_->rescues();
     killed_ = false;
     bool rebuilt = false;
     Status st;
@@ -1397,6 +1398,7 @@ Result<PublishSummary> Device::publish() {
     if (st.ok()) maybeWriteCheckpoint(r.value.checkpointsWritten, r.value.checkpointsTooLarge);
     r.value.cacheRebuilt = rebuilt;
     r.value.storeRequests = store_->requests - req0;
+    r.value.rescues = store_->rescues() - resc0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesUploaded = store_->bytesPut - put0;
     pause_ = false;
@@ -1577,7 +1579,7 @@ void Device::saveBadList() {
 
 Result<PullSummary> Device::pull() {
     Result<PullSummary> r;
-    const uint64_t req0 = store_->requests, got0 = store_->bytesGot;
+    const uint64_t req0 = store_->requests, got0 = store_->bytesGot, resc0 = store_->rescues();
     const bool justOpened = !opened_;
     Status st = opened_ ? Status::good() : open();
     // After a poll that found something, the journals were just read: pull applies that, without asking again.
@@ -1590,6 +1592,7 @@ Result<PullSummary> Device::pull() {
     savePackIndex();
     if (st.ok()) maybeWriteCheckpoint(r.value.checkpointsWritten, r.value.checkpointsTooLarge);
     r.value.storeRequests = store_->requests - req0;
+    r.value.rescues = store_->rescues() - resc0;
     r.value.damagedJournalKeys = damagedKeys();
     r.value.bytesDownloaded = store_->bytesGot - got0;
     pause_ = false;

@@ -41,6 +41,7 @@ add_library(driveengine STATIC
   engine/pollschedule.cpp
   engine/ratelimit.cpp
   engine/s3store.cpp
+  engine/straggler.cpp
   engine/partupload.cpp
   engine/buckettest.cpp
   engine/sigv4.cpp

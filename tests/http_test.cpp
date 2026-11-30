@@ -343,4 +343,148 @@ SLOW_TEST(http_client_gives_up_on_a_stalled_transfer) {
     CHECK(res.error == HttpError::Timeout);
     CHECK(secs < 8);
 }
+
+// ---- a request that crawls: the client reports the bytes to the request's flight and stops when told to
+
+namespace {
+
+std::string patterned(size_t n) {
+    std::string s(n, 'x');
+    for (size_t i = 0; i < n; ++i) s[i] = char((i * 7 + i / 251) & 0xff);
+    return s;
+}
+
+// The clock the rule reads is the server's: each chunk it sends is one second, so the rule sees a transfer at 60 KB/s
+// beside two that move 400 KB/s. Nothing waits for real time.
+struct Crawl {
+    static constexpr size_t kBody = 3000000;
+    std::string all = patterned(kBody);
+    std::atomic<double> clock{0};
+    StragglerWatch watch{RescueRule{}, [this] { return clock.load(); }};
+    std::unique_ptr<StragglerWatch::Flight> p1 = watch.begin(FlightKind::Get, kBody, 0), p2 = watch.begin(FlightKind::Get, kBody, 0);
+    uint64_t peerDone = 0;
+    std::atomic<int> requests{0};
+    std::atomic<bool> corruptOverlap{false};
+    // What the server does with a request: the whole body, or the rest from a Range, 60,000 bytes a "second".
+    void serve(int fd, const std::string &req) {
+        ++requests;
+        size_t from = 0;
+        const size_t r = req.find("Range: bytes=");
+        const bool ranged = r != std::string::npos;
+        if (ranged) from = size_t(std::atoll(req.c_str() + r + 13));
+        std::string body = all.substr(from);
+        if (ranged && corruptOverlap) body[0] = char(body[0] ^ 1);
+        std::string head = ranged ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(from) + "-" + std::to_string(kBody - 1) + "/" + std::to_string(kBody) + "\r\n"
+                                  : "HTTP/1.1 200 OK\r\n";
+        if (!sendAll(fd, head + "ETag: \"t1\"\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n")) return;
+        for (size_t at = 0; at < body.size(); at += 60000) {
+            if (!sendAll(fd, body.substr(at, 60000))) return;
+            if (ranged) continue;  // the second try runs at full speed: the clock stands still
+            clock = clock.load() + 1.0;
+            peerDone += 400000;
+            p1->progress(peerDone);
+            p2->progress(peerDone);
+        }
+    }
+};
+
+}  // namespace
+
+TEST(http_client_stops_a_crawling_download_keeps_what_came_and_builds_the_rest_in_the_same_buffer) {
+    Crawl w;
+    LoopServer srv([&w](int fd, const std::string &req) { w.serve(fd, req); });
+    auto c = makeCurlClient();
+    auto mine = w.watch.begin(FlightKind::Get, 0, 0);
+    HttpRequest r = get(srv.url());
+    r.maxBody = 50u << 20;
+    r.flight = mine.get();
+    HttpResult first = c->perform(r);
+    mine.reset();
+    CHECK(first.error == HttpError::Rescued);
+    CHECK_EQ(first.response.status, 200);
+    CHECK_EQ(first.response.header("etag"), std::string("\"t1\""));
+    CHECK(first.rescue.rate < first.rescue.peerRate * 0.2);
+    CHECK(first.rescue.ageS >= 5.0);
+    const size_t got = first.response.body.size();
+    CHECK(got > 0 && got < Crawl::kBody);
+    CHECK(std::string(first.response.body.begin(), first.response.body.end()) == w.all.substr(0, got));  // what came is the start
+    Bytes prefix = std::move(first.response.body);
+    const uint8_t *buffer = prefix.data();
+    const size_t overlap = std::min<size_t>(prefix.size(), 16384);
+    HttpRequest again = get(srv.url());
+    again.maxBody = 50u << 20;
+    again.headers.emplace_back("Range", "bytes=" + std::to_string(got - overlap) + "-");
+    again.prefix = &prefix;
+    again.overlap = overlap;
+    HttpResult rest = c->perform(again);
+    CHECK(rest.error == HttpError::None);
+    CHECK_EQ(rest.response.status, 206);
+    CHECK_EQ(rest.response.body.size(), Crawl::kBody);
+    CHECK(std::string(rest.response.body.begin(), rest.response.body.end()) == w.all);
+    CHECK(rest.response.body.data() == buffer);  // one buffer for the reply, the prefix's own
+    CHECK_EQ(w.requests.load(), 2);
+    CHECK(rest.connections >= 1);  // the crawling connection was closed, not kept: the second try opened a new one
+}
+
+TEST(http_client_refuses_a_rest_that_does_not_continue_what_it_holds) {
+    Crawl w;
+    w.corruptOverlap = true;
+    LoopServer srv([&w](int fd, const std::string &req) { w.serve(fd, req); });
+    auto c = makeCurlClient();
+    Bytes prefix(w.all.begin(), w.all.begin() + 100000);
+    HttpRequest again = get(srv.url());
+    again.maxBody = 50u << 20;
+    again.headers.emplace_back("Range", "bytes=84000-");
+    again.prefix = &prefix;
+    again.overlap = 16000;
+    HttpResult rest = c->perform(again);
+    CHECK(rest.error == HttpError::Other);
+    CHECK(rest.resumeMismatch);
+    CHECK(rest.response.body.empty());
+}
+
+TEST(http_client_stops_a_crawling_upload_before_the_body_is_all_sent) {
+    // A server that takes the head of the request and then reads no more, so the body backs up in the buffers.
+    const size_t n = size_t(48) << 20;
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(lfd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0);
+    listen(lfd, 4);
+    socklen_t len = sizeof a;
+    getsockname(lfd, reinterpret_cast<sockaddr *>(&a), &len);
+    std::atomic<bool> closedByClient{false};
+    std::thread server([&] {
+        pollfd p{lfd, POLLIN, 0};
+        if (poll(&p, 1, 10000) <= 0) return;
+        int c = ::accept(lfd, nullptr, nullptr);
+        char buf[4096];
+        ::read(c, buf, sizeof buf);
+        for (int i = 0; i < 200 && !closedByClient; ++i) poll(nullptr, 0, 50);  // reads no more, until the test is over
+        ::close(c);
+    });
+    std::atomic<double> clock{0};
+    StragglerWatch watch(RescueRule{}, [&] { return clock.load(); });
+    auto p1 = watch.begin(FlightKind::Put, n, 0), p2 = watch.begin(FlightKind::Put, n, 0);
+    auto mine = watch.begin(FlightKind::Put, n, 0);
+    for (int i = 1; i <= 8; ++i) {  // the others move 20 MB a second
+        clock = double(i);
+        p1->progress(uint64_t(i) * 20000000);
+        p2->progress(uint64_t(i) * 20000000);
+    }
+    auto c = makeCurlClient();
+    HttpRequest r;
+    r.method = "PUT";
+    r.url = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port)) + "/packs/x";
+    r.body.assign(n, 'p');
+    r.flight = mine.get();
+    HttpResult res = c->perform(r);
+    closedByClient = true;
+    server.join();
+    ::close(lfd);
+    CHECK(res.error == HttpError::Rescued);
+    CHECK(res.rescue.kind == FlightKind::Put);
+    CHECK(res.rescue.left >= (uint64_t(1) << 20));
+}
 #endif

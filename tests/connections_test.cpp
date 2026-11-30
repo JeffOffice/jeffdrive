@@ -1029,3 +1029,711 @@ TEST(a_download_speed_limit_set_by_the_user_stops_growth) {
     CHECK(peakOf(p.sum) <= 4);
     CHECK(p.sum.peakFetching <= 4);
 }
+
+// ---- a request that crawls (straggler.h)
+//
+// The real S3Store code (its retry loop, the rescue and the resume) runs over a pretend line: ModelHttp wraps an honest
+// in-memory S3 and moves every pack transfer along a clock of its own, one tick at a time, reporting the bytes to the
+// request's flight as libcurl's progress callback does. Time passes only when every transfer in flight has asked for
+// the next tick, so a run is the same each time, whatever the machine does, and nothing sleeps.
+
+namespace {
+
+constexpr uint64_t kPackBytes = uint64_t(4) << 20;
+
+struct ModelHttp : HttpClient {
+    explicit ModelHttp(jdtest::FakeS3 &s3) : s3_(s3) {}
+    // What a line does. `want`: transfers that must be inside before the first tick (the first `want` to begin wait).
+    size_t want = 1;
+    double tickS = 1.0;
+    // Bytes per second of a try: `ordinal` counts the distinct packs in the order they began (1, 2, ...), `tryNo` the
+    // times this pack was asked for.
+    std::function<double(bool put, size_t ordinal, int tryNo)> rateFor = [](bool, size_t, int) { return 400e3; };
+    bool limited = false;
+    std::function<void()> onRescued;  // called on the thread whose request was abandoned
+    // What happened (guarded by m_ when read while running).
+    std::atomic<int> rescued{0}, sent{0}, active{0}, timeouts{0}, maxActive{0};
+    std::map<std::string, int> putsApplied;  // pack key -> times the put reached the service
+    std::vector<RescueInfo> infos;
+    std::vector<std::string> resumeRanges;  // the Range header of every request that carried a prefix
+    std::atomic<int> flightsSeen{0}, noFlight{0};
+
+    double now() {
+        std::lock_guard<std::mutex> lock(m_);
+        return t_;
+    }
+    bool downloadLimited() const override { return limited; }
+    HttpResult perform(const HttpRequest &req) override {
+        const bool pack = req.url.find("/packs/") != std::string::npos && (req.method == "GET" || req.method == "PUT");
+        if (!pack) return viaS3(req);
+        if (req.flight) ++flightsSeen;
+        else ++noFlight;
+        ++sent;
+        const bool put = req.method == "PUT";
+        HttpResult full = put ? HttpResult() : viaS3(req);
+        const uint64_t size = put ? req.payload().size() : full.response.body.size();
+        size_t ordinal = 0;
+        int tryNo = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            auto it = std::find(urls_.begin(), urls_.end(), req.url);
+            if (it == urls_.end()) { urls_.push_back(req.url); it = urls_.end() - 1; }
+            ordinal = size_t(it - urls_.begin()) + 1;
+            tryNo = ++tries_[req.url];
+            if (req.prefix) for (const auto &h : req.headers) if (h.first == "range") resumeRanges.push_back(h.second);
+        }
+        join();
+        HttpResult out;
+        out.response = std::move(full.response);
+        Bytes reply = std::move(out.response.body);
+        out.response.body.clear();
+        BodyInput in;
+        in.response = &out.response;
+        in.cap = req.maxBody;
+        if (req.prefix) {
+            out.response.body = std::move(*req.prefix);
+            in.prefixSize = out.response.body.size();
+            in.overlap = std::min<uint64_t>(req.overlap, in.prefixSize);
+        }
+        if (!put) out.response.body.reserve(size_t(std::min<uint64_t>(req.maxBody, out.response.body.size() + size - in.overlap)));  // as the client does
+        if (req.flight && !put) req.flight->setTotal(size);
+        const double rate = rateFor(put, ordinal, tryNo);
+        uint64_t moved = 0, ticks = 0;
+        while (moved < size) {
+            tick();
+            const uint64_t to = std::min<uint64_t>(size, uint64_t(rate * tickS * double(++ticks)));
+            if (!put && to > moved) {
+                const size_t took = in.take(reply.data() + moved, size_t(to - moved));
+                if (took != size_t(to - moved) && in.mismatch) {
+                    HttpResult bad;
+                    bad.error = HttpError::Other;
+                    bad.resumeMismatch = true;
+                    leave(false);
+                    return bad;
+                }
+            }
+            moved = to;
+            if (req.flight && req.flight->progress(moved) && moved < size) {
+                out.error = HttpError::Rescued;
+                out.rescue = req.flight->info();
+                {
+                    std::lock_guard<std::mutex> lock(m_);
+                    infos.push_back(out.rescue);
+                }
+                ++rescued;
+                leave(true);
+                if (onRescued) onRescued();
+                return out;
+            }
+        }
+        leave(false);
+        if (put) {
+            { std::lock_guard<std::mutex> lock(m_); ++putsApplied[req.url.substr(req.url.rfind('/') + 1)]; }
+            return viaS3(req);
+        }
+        out.timing.bodyBytes = moved;
+        return out;
+    }
+
+private:
+    HttpResult viaS3(const HttpRequest &req) {
+        std::lock_guard<std::mutex> lock(s3m_);
+        HttpResult r = s3_.perform(req);
+        return r;
+    }
+    // A transfer joins the clock. A request asked again right after one was abandoned keeps the place of the old one.
+    void join() {
+        std::unique_lock<std::mutex> lock(m_);
+        if (hold_) { hold_ = false; return; }
+        ++active;
+        int a = active.load();
+        if (a > maxActive) maxActive = a;
+        cv_.notify_all();
+        if (++begun_ <= want && !cv_.wait_for(lock, std::chrono::seconds(kHangGuardSeconds), [&] { return size_t(active.load()) >= want; })) ++timeouts;
+    }
+    void tick() {
+        std::unique_lock<std::mutex> lock(m_);
+        ++waiting_;
+        if (size_t(waiting_) >= size_t(active.load())) {
+            advance();
+        } else {
+            const uint64_t g = gen_;
+            if (!cv_.wait_for(lock, std::chrono::seconds(kHangGuardSeconds), [&] { return gen_ != g; })) { ++timeouts; --waiting_; }
+        }
+    }
+    void advance() {
+        t_ += tickS;
+        waiting_ = 0;
+        ++gen_;
+        cv_.notify_all();
+    }
+    void leave(bool keepPlace) {
+        std::lock_guard<std::mutex> lock(m_);
+        if (keepPlace) { hold_ = true; return; }
+        --active;
+        if (active.load() > 0 && waiting_ >= active.load()) advance();
+    }
+    jdtest::FakeS3 &s3_;
+    std::mutex m_, s3m_;
+    std::condition_variable cv_;
+    double t_ = 0;
+    int waiting_ = 0;
+    uint64_t gen_ = 0;
+    size_t begun_ = 0;
+    static thread_local bool hold_;
+    std::vector<std::string> urls_;
+    std::map<std::string, int> tries_;
+};
+thread_local bool ModelHttp::hold_ = false;
+
+}  // namespace
+
+namespace {
+
+S3Settings crawlSettings() {
+    S3Settings s;
+    s.endpoint = "https://s3.example.com";
+    s.region = "us-east-1";
+    s.bucket = "bkt";
+    s.accessKeyId = SecretText("AKIATESTONLY");
+    s.secretKey = SecretText("test-secret");
+    return s;
+}
+
+// Files of one pack each, so a pull asks for `files` packs at once with `files` connections.
+struct CrawlRig : Rig {
+    explicit CrawlRig(const std::string &tag, int files = 6) : Rig(tag, files, size_t(kPackBytes), size_t(kPackBytes)) {}
+};
+
+struct CrawlRun {
+    size_t connections = 6;
+    std::function<double(bool, size_t, int)> rateFor;
+    bool limited = false;
+    bool rescue = true;
+    int maxAttempts = 5;
+    std::atomic<bool> *pause = nullptr;
+    std::function<void()> onRescued;
+    bool secondPull = false;  // after a first one that was paused, pull again with the pause cleared
+};
+
+struct CrawlPull {
+    std::vector<Status> status, first;
+    double seconds = 0;
+    int rescued = 0, requestsSent = 0, active = 0, timeouts = 0, sleeps = 0, maxActive = 0;
+    uint64_t storeRescues = 0, storeRequests = 0;
+    size_t liveDelta = 0;
+    uint64_t maxReply = 0;
+    bool same = false;
+    std::vector<RescueInfo> infos;
+    std::vector<std::string> resumeRanges;
+    int flights = 0, noFlight = 0;
+};
+
+CrawlPull crawlPull(CrawlRig &rig, CrawlRun &run) {
+    CrawlPull out;
+    jdtest::FakeS3 s3;
+    for (const auto &kv : rig.mem.objects) s3.objects[kv.first] = kv.second;
+    ModelHttp model(s3);
+    model.want = run.connections;
+    if (run.rateFor) model.rateFor = run.rateFor;
+    model.limited = run.limited;
+    model.onRescued = run.onRescued;
+    std::atomic<int> sleeps{0};
+    S3Options o;
+    o.sleep = [&](int) { ++sleeps; };
+    o.now = [] { return int64_t(1369353600); };
+    o.maxAttempts = run.maxAttempts;
+    o.rescueStragglers = run.rescue;
+    o.rescueClock = [&model] { return model.now(); };
+    auto opened = S3Store::open(crawlSettings(), jdtest::refTo(model), o);
+    CHECK(opened.ok());
+    if (!opened.ok()) return out;
+    S3Store &store = *opened.value;
+    auto fetch = makeThreadPool(int(run.connections)), process = makeThreadPool(2);
+    FileStore fsr(store, rig.index, size_t(kPackBytes), nullptr, fetch.get());
+    if (run.pause) fsr.setPause(run.pause);
+    FileStore::RestoreOptions ro;
+    ro.pool = fetch.get();
+    ro.process = process.get();
+    ro.connections = run.connections;
+    ro.busy = 2;
+    const size_t liveBefore = gLiveBytes.load();
+    gPeakBytes = liveBefore;
+    out.status = fsr.restoreStream(rig.jobs(), {}, ro, nullptr);
+    out.first = out.status;
+    if (run.secondPull) {
+        if (run.pause) run.pause->store(false);
+        out.status = fsr.restoreStream(rig.jobs(), {}, ro, nullptr);
+    }
+    out.liveDelta = gPeakBytes.load() > liveBefore ? gPeakBytes.load() - liveBefore : 0;
+    out.seconds = model.now();
+    out.rescued = model.rescued;
+    out.requestsSent = model.sent;
+    out.active = model.active;
+    out.timeouts = model.timeouts;
+    out.maxActive = model.maxActive;
+    out.sleeps = sleeps;
+    out.storeRescues = store.rescues();
+    out.storeRequests = store.requestsSent();
+    out.same = rig.same();
+    out.infos = model.infos;
+    out.resumeRanges = model.resumeRanges;
+    out.flights = model.flightsSeen;
+    out.noFlight = model.noFlight;
+    CHECK(s3.problems.empty());
+    return out;
+}
+
+// The pack with this ordinal crawls on its first try.
+std::function<double(bool, size_t, int)> crawling(size_t ordinal, double fast, double slow, int tries = 1) {
+    return [=](bool, size_t o, int tryNo) { return o == ordinal && tryNo <= tries ? slow : fast; };
+}
+
+}  // namespace
+
+TEST(a_get_that_crawls_among_fast_ones_is_asked_again_and_the_pull_ends_near_the_time_without_it) {
+    CrawlRig quickRig("crawl-base");
+    CrawlRun quick;
+    CrawlPull base = crawlPull(quickRig, quick);
+    CHECK(allOk(base.status));
+    CHECK(base.same);
+    CHECK_EQ(base.rescued, 0);
+    CHECK_EQ(base.timeouts, 0);
+    CHECK_EQ(base.active, 0);
+    CHECK(base.seconds > 9.0 && base.seconds < 12.0);  // a pack of 4 MB at 400 KB/s
+    CrawlRig rig("crawl-get");
+    CrawlRun run;
+    run.rateFor = crawling(3, 400e3, 20e3);  // the third pack runs at 20 KB/s, a twentieth of its neighbours
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK_EQ(p.timeouts, 0);
+    CHECK_EQ(p.active, 0);
+    CHECK_EQ(p.rescued, 1);
+    CHECK_EQ(p.storeRescues, uint64_t(1));
+    CHECK_EQ(p.sleeps, 0);  // no back-off
+    CHECK_EQ(p.requestsSent, base.requestsSent + 1);
+    CHECK(p.seconds < base.seconds * 1.6);  // asked again at 5 s, the rest at full speed; left alone it would take 200 s
+    CHECK_EQ(p.infos.size(), size_t(1));
+    if (!p.infos.empty()) {
+        CHECK(p.infos[0].ageS >= 5.0 && p.infos[0].ageS < 6.5);
+        CHECK(p.infos[0].rate < p.infos[0].peerRate * 0.2);
+        CHECK(p.infos[0].left >= (uint64_t(1) << 20));
+    }
+    CHECK_EQ(p.resumeRanges.size(), size_t(1));  // only the rest was asked for, from a little before what had arrived
+}
+
+TEST(a_line_that_is_slow_for_every_connection_rescues_nothing) {
+    CrawlRig rig("crawl-slow");
+    CrawlRun run;
+    run.rateFor = [](bool, size_t, int) { return 60e3; };
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK_EQ(p.rescued, 0);
+    CHECK(p.seconds > 60.0);
+}
+
+TEST(a_download_speed_limit_rescues_nothing_though_one_connection_is_the_slowest) {
+    CrawlRig rig("crawl-limited");
+    CrawlRun run;
+    run.limited = true;
+    run.rateFor = crawling(3, 400e3, 20e3);
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK_EQ(p.rescued, 0);
+    CHECK_EQ(p.flights, 0);  // not even watched
+    CHECK(p.seconds > 150.0);
+}
+
+TEST(with_fewer_than_three_requests_in_flight_nothing_is_rescued) {
+    for (size_t n : {size_t(1), size_t(2)}) {
+        CrawlRig rig("crawl-few", int(n));
+        CrawlRun run;
+        run.connections = n;
+        run.rateFor = crawling(1, 400e3, 20e3);
+        CrawlPull p = crawlPull(rig, run);
+        CHECK(allOk(p.status));
+        CHECK(p.same);
+        CHECK_EQ(p.rescued, 0);
+    }
+}
+
+TEST(three_requests_in_flight_are_enough_to_rescue_the_one_that_crawls) {
+    CrawlRig rig("crawl-three", 3);
+    CrawlRun run;
+    run.connections = 3;
+    run.rateFor = crawling(2, 400e3, 20e3);
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK_EQ(p.rescued, 1);
+    CHECK(p.seconds < 20.0);
+}
+
+TEST(a_pack_is_rescued_at_most_twice_and_then_left_to_finish) {
+    CrawlRig rig("crawl-budget");
+    CrawlRun run;
+    run.rateFor = crawling(3, 400e3, 20e3, 99);  // every try of the third pack crawls
+    run.maxAttempts = 1;  // a rescue is not a try: with one try allowed, the pull still ends
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);  // the rest asked for twice, over the bytes already there, gives the same bytes
+    CHECK_EQ(p.rescued, 2);
+    CHECK_EQ(p.sleeps, 0);
+    CHECK_EQ(p.resumeRanges.size(), size_t(2));
+}
+
+TEST(a_rescue_does_not_use_the_stores_attempts) {
+    // One try allowed: the first reply is abandoned after 1,000,000 bytes, the second (the rest) completes.
+    Bytes obj = randomBytes(77, size_t(3) << 20);
+    jdtest::FakeS3 s3;
+    s3.objects["packs/p1"] = obj;
+    struct Once : HttpClient {
+        jdtest::FakeS3 &s3;
+        int n = 0;
+        const uint8_t *firstBuffer = nullptr, *handedBack = nullptr;
+        explicit Once(jdtest::FakeS3 &x) : s3(x) {}
+        HttpResult perform(const HttpRequest &r) override {
+            HttpResult full = s3.perform(r);
+            if (++n == 1) {
+                full.error = HttpError::Rescued;
+                full.response.body.resize(1000000);
+                firstBuffer = full.response.body.data();
+                return full;
+            }
+            if (r.prefix) {
+                handedBack = r.prefix->data();
+                HttpResponse resp = std::move(full.response);
+                Bytes rest = std::move(resp.body);
+                resp.body = std::move(*r.prefix);
+                BodyInput in;
+                in.response = &resp;
+                in.cap = r.maxBody;
+                in.prefixSize = resp.body.size();
+                in.overlap = std::min<uint64_t>(r.overlap, in.prefixSize);
+                CHECK_EQ(in.take(rest.data(), rest.size()), rest.size());
+                full.response = std::move(resp);
+            }
+            return full;
+        }
+    } http(s3);
+    int slept = 0;
+    S3Options o;
+    o.maxAttempts = 1;
+    o.sleep = [&](int) { ++slept; };
+    o.now = [] { return int64_t(1369353600); };
+    auto st = S3Store::open(crawlSettings(), jdtest::refTo(http), o);
+    CHECK(st.ok());
+    auto r = st.value->getRange("packs/p1", 0, obj.size());
+    CHECK(r.ok());
+    CHECK(r.value == obj);
+    CHECK(http.firstBuffer != nullptr && http.handedBack == http.firstBuffer);  // the first part is lent on, not copied
+    CHECK(r.value.data() == http.firstBuffer);                                    // and the reply is built in it
+    CHECK_EQ(st.value->rescues(), uint64_t(1));
+    CHECK_EQ(slept, 0);
+    CHECK_EQ(st.value->requestsSent(), uint64_t(2));
+}
+
+TEST(a_rest_that_does_not_fit_is_dropped_and_the_whole_range_is_asked_for_again_without_using_an_attempt) {
+    for (int how = 0; how < 3; ++how) {  // the client says the bytes differ; the service answers 412; it answers with the whole object
+        Bytes obj = randomBytes(78, size_t(3) << 20);
+        jdtest::FakeS3 s3;
+        s3.objects["packs/p1"] = obj;
+        struct Script : HttpClient {
+            jdtest::FakeS3 &s3;
+            int how, n = 0;
+            std::vector<std::string> ranges;
+            std::vector<bool> prefixed;
+            Script(jdtest::FakeS3 &x, int h) : s3(x), how(h) {}
+            HttpResult perform(const HttpRequest &r) override {
+                std::string range;
+                for (const auto &h : r.headers) if (h.first == "range") range = h.second;
+                ranges.push_back(range);
+                prefixed.push_back(r.prefix != nullptr);
+                HttpResult full = s3.perform(r);
+                if (++n == 1) {
+                    full.error = HttpError::Rescued;
+                    full.response.body.resize(500000);
+                    return full;
+                }
+                if (n == 2) {
+                    if (r.prefix) *r.prefix = Bytes();  // the client took it
+                    if (how == 0) { HttpResult bad; bad.error = HttpError::Other; bad.resumeMismatch = true; return bad; }
+                    if (how == 1) return jdtest::reply(412);
+                    HttpResult whole = s3.perform(r);  // a service that ignores the range: 200 with everything
+                    whole.response.status = 200;
+                    whole.response.body = s3.objects["packs/p1"];
+                    whole.response.headers.clear();
+                    whole.response.headers.emplace_back("etag", "\"fake\"");
+                    whole.response.headers.emplace_back("content-length", std::to_string(whole.response.body.size()));
+                    return whole;
+                }
+                return full;
+            }
+        } http(s3, how);
+        int slept = 0;
+        S3Options o;
+        o.maxAttempts = 1;
+        o.sleep = [&](int) { ++slept; };
+        o.now = [] { return int64_t(1369353600); };
+        auto st = S3Store::open(crawlSettings(), jdtest::refTo(http), o);
+        CHECK(st.ok());
+        auto r = st.value->getRange("packs/p1", 0, obj.size());
+        CHECK(r.ok());
+        CHECK(r.value == obj);
+        CHECK_EQ(st.value->rescues(), uint64_t(1));
+        CHECK_EQ(slept, 0);
+        CHECK_EQ(http.n, 3);
+        CHECK(http.prefixed == (std::vector<bool>{false, true, false}));
+        CHECK(http.ranges[2] == http.ranges[0]);  // the third asks for what the first asked for
+        CHECK(http.ranges[1] != http.ranges[0]);
+    }
+}
+
+TEST(a_failure_is_still_a_retry_and_a_rescue_is_not) {
+    jdtest::FakeS3 s3;
+    s3.objects["packs/p1"] = Bytes(100, 7);
+    int n = 0;
+    s3.intercept = [&](const HttpRequest &) -> std::optional<HttpResult> {
+        if (++n == 1) return jdtest::reply(503);
+        return std::nullopt;
+    };
+    int slept = 0;
+    S3Options o;
+    o.sleep = [&](int) { ++slept; };
+    o.now = [] { return int64_t(1369353600); };
+    auto st = S3Store::open(crawlSettings(), jdtest::refTo(s3), o);
+    CHECK(st.ok());
+    auto r = st.value->getRange("packs/p1", 0, 100);
+    CHECK(r.ok());
+    CHECK_EQ(slept, 1);
+    CHECK_EQ(st.value->rescues(), uint64_t(0));
+}
+
+TEST(only_the_plain_puts_and_gets_of_packs_are_watched) {
+    jdtest::FakeS3 s3;
+    std::map<std::string, bool> watched;  // "METHOD key" -> carried a flight
+    s3.intercept = [&](const HttpRequest &r) -> std::optional<HttpResult> {
+        watched[r.method + " " + r.url.substr(r.url.find("/bkt/") + 5)] = r.flight != nullptr;
+        return std::nullopt;
+    };
+    S3Options o;
+    o.now = [] { return int64_t(1369353600); };
+    auto st = S3Store::open(crawlSettings(), jdtest::refTo(s3), o);
+    CHECK(st.ok());
+    S3Store &s = *st.value;
+    const Bytes b(1000, 1);
+    CHECK(s.put("packs/aa", b).ok());
+    CHECK(s.putIfAbsent("packs/bb", b).ok());
+    CHECK(s.putIfAbsent("journal/x", b).ok());
+    CHECK(s.put("journal/y", b).ok());
+    CHECK(s.get("packs/aa").ok());
+    CHECK(s.get("journal/y").ok());
+    CHECK(s.put("packs/cc", b).ok());
+    CHECK(s.getTail("packs/cc", 10).ok());
+    CHECK(s.exists("packs/aa").ok());
+    CHECK(watched["PUT packs/aa"]);
+    CHECK(!watched["PUT packs/bb"]);  // a put that must not replace is never asked again blindly
+    CHECK(!watched["PUT journal/x"]);
+    CHECK(!watched["PUT journal/y"]);
+    CHECK(watched["GET packs/aa"]);
+    CHECK(!watched["GET journal/y"]);
+    CHECK(!watched["HEAD packs/aa"]);
+    CHECK(!watched["GET packs/cc"]);  // the tail of a pack is a small read
+}
+
+TEST(a_put_that_crawls_is_asked_again_and_the_pack_is_stored_once_with_the_right_bytes) {
+    constexpr int kPacks = 6;
+    std::vector<Bytes> pieces;
+    for (int i = 0; i < kPacks; ++i) pieces.push_back(randomBytes(900 + uint64_t(i), size_t(kPackBytes)));
+    MemStore reference;  // what the same pieces make when sent without trouble
+    {
+        PieceIndex idx;
+        PackWriter w(reference, idx, size_t(kPackBytes));
+        for (const Bytes &b : pieces) CHECK(w.add(b.data(), b.size()).ok());
+        CHECK(w.flush().ok());
+        CHECK_EQ(packsIn(reference), size_t(kPacks));
+    }
+    for (int crawlingPut = 0; crawlingPut < 2; ++crawlingPut) {
+        jdtest::FakeS3 s3;
+        ModelHttp model(s3);
+        model.want = kPacks;
+        if (crawlingPut) model.rateFor = crawling(3, 400e3, 20e3);
+        std::atomic<int> sleeps{0};
+        S3Options o;
+        o.sleep = [&](int) { ++sleeps; };
+        o.now = [] { return int64_t(1369353600); };
+        o.rescueClock = [&model] { return model.now(); };
+        auto st = S3Store::open(crawlSettings(), jdtest::refTo(model), o);
+        CHECK(st.ok());
+        auto pool = makeThreadPool(kPacks);
+        PieceIndex idx;
+        PackWriter w(*st.value, idx, size_t(kPackBytes), nullptr, pool.get());
+        for (const Bytes &b : pieces) CHECK(w.add(b.data(), b.size()).ok());
+        CHECK(w.flush().ok());
+        CHECK_EQ(w.packsPut(), size_t(kPacks));
+        CHECK_EQ(model.timeouts.load(), 0);
+        CHECK_EQ(model.active.load(), 0);
+        CHECK_EQ(model.rescued.load(), crawlingPut);
+        CHECK_EQ(st.value->rescues(), uint64_t(crawlingPut));
+        CHECK_EQ(sleeps.load(), 0);
+        CHECK_EQ(s3.objects.size(), size_t(kPacks));
+        for (const auto &kv : reference.objects) {
+            auto it = s3.objects.find(kv.first);
+            CHECK(it != s3.objects.end());
+            if (it != s3.objects.end()) CHECK(it->second == kv.second);
+            CHECK_EQ(model.putsApplied[kv.first.substr(kv.first.rfind('/') + 1)], 1);  // the abandoned put stored nothing
+        }
+        if (crawlingPut) {
+            CHECK(model.now() < 20.0);  // left alone, the pack would take 200 s
+            CHECK_EQ(model.infos.size(), size_t(1));
+            if (!model.infos.empty()) CHECK(model.infos[0].kind == FlightKind::Put);
+        }
+    }
+}
+
+TEST(a_rescue_while_the_pull_is_paused_leaves_nothing_running_and_the_next_pull_finishes) {
+    CrawlRig rig("crawl-pause");
+    std::atomic<bool> pause{false};
+    CrawlRun run;
+    run.pause = &pause;
+    run.rateFor = crawling(3, 400e3, 20e3);
+    run.onRescued = [&] { pause = true; };  // the user pauses at the moment the request is abandoned
+    run.secondPull = true;
+    CrawlPull p = crawlPull(rig, run);
+    CHECK_EQ(p.timeouts, 0);
+    CHECK_EQ(p.active, 0);
+    CHECK_EQ(p.rescued, 1);
+    for (const Status &s : p.first) CHECK(s.ok() || s.code == Status::Paused);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+}
+
+TEST(a_pull_with_a_rescue_holds_no_more_bytes_than_one_without) {
+    CrawlRig baseRig("crawl-mem-base");
+    CrawlRun quick;
+    CrawlPull base = crawlPull(baseRig, quick);
+    CrawlRig rig("crawl-mem");
+    CrawlRun run;
+    run.rateFor = crawling(3, 400e3, 20e3, 2);
+    CrawlPull p = crawlPull(rig, run);
+    CHECK(allOk(p.status));
+    CHECK(p.same);
+    CHECK_EQ(p.rescued, 2);
+    // (The honest S3 of the model copies the range it serves once more while it answers, so one pack of slack; that the
+    // engine's own buffer is not copied is shown by the test below, which follows the buffer itself.)
+    CHECK(p.liveDelta <= base.liveDelta + size_t(kPackBytes) + (size_t(64) << 10));
+}
+
+TEST(a_pull_over_a_store_that_is_not_a_network_has_no_watch_at_all) {
+    // The deferred pool and the simulation read and write through memory and folder stores: the rule lives in
+    // S3Store and the libcurl client, which they never reach, so they have nothing to turn off.
+    Rig rig("crawl-local", 3, 100000, 64 * 1024);
+    auto deferred = makeDeferredPool(3);
+    FileStore fsr(rig.mem, rig.index, 64 * 1024, nullptr, deferred.get());
+    auto st = fsr.restoreMany(rig.jobs(), {});
+    CHECK(allOk(st));
+    CHECK(rig.same());
+    CHECK_EQ(rig.mem.rescues(), uint64_t(0));
+    LineStore line(rig.mem, rig.packs);
+    line.network = false;
+    CHECK(!line.isNetwork());
+    CHECK_EQ(line.rescues(), uint64_t(0));
+}
+
+namespace {
+// The rule alone, on a clock the test moves.
+struct RuleRig {
+    double t = 0;
+    StragglerWatch w;
+    explicit RuleRig(RescueRule r = {}) : w(r, [this] { return t; }) {}
+    struct F {
+        std::unique_ptr<StragglerWatch::Flight> f;
+        uint64_t done = 0;
+        double rate;
+        bool abandoned = false;
+    };
+    F add(double rate, FlightKind k = FlightKind::Get, uint64_t total = uint64_t(16) << 20, int used = 0, std::function<bool()> lim = nullptr) {
+        F x;
+        x.f = w.begin(k, total, used, std::move(lim));
+        x.rate = rate;
+        return x;
+    }
+    // One second passes; every flight moves its rate; returns after `seconds`.
+    void run(std::vector<F *> fs, int seconds) {
+        for (int i = 0; i < seconds; ++i) {
+            t += 1.0;
+            for (F *x : fs) {
+                if (x->abandoned) continue;
+                x->done += uint64_t(x->rate);
+                if (x->f->progress(x->done)) x->abandoned = true;
+            }
+        }
+    }
+};
+}  // namespace
+
+TEST(the_rule_names_a_request_below_a_fifth_of_its_peers_after_five_seconds) {
+    RuleRig r;
+    auto a = r.add(400e3), b = r.add(400e3), c = r.add(400e3), slow = r.add(70e3);
+    r.run({&a, &b, &c, &slow}, 4);
+    CHECK(!slow.abandoned);  // too young
+    r.run({&a, &b, &c, &slow}, 1);
+    CHECK(slow.abandoned);
+    CHECK(!a.abandoned && !b.abandoned && !c.abandoned);
+    RescueInfo i = slow.f->info();
+    CHECK(i.ageS >= 5.0);
+    CHECK(i.rate < 80e3 && i.peerRate > 390e3 && i.peers == 3);
+    // Not much below the others is not a crawl.
+    RuleRig q;
+    auto d = q.add(400e3), e = q.add(400e3), f = q.add(400e3), mid = q.add(100e3);
+    q.run({&d, &e, &f, &mid}, 12);
+    CHECK(!mid.abandoned);
+}
+
+TEST(the_rule_needs_two_peers_a_meaningful_rest_and_a_budget_left) {
+    {
+        RuleRig r;  // one peer only
+        auto a = r.add(400e3), slow = r.add(10e3);
+        r.run({&a, &slow}, 9);
+        CHECK(!slow.abandoned);
+    }
+    {
+        RuleRig r;  // under 1 MB left
+        auto a = r.add(400e3), b = r.add(400e3), slow = r.add(10e3, FlightKind::Get, (uint64_t(1) << 20) + 30000);
+        r.run({&a, &b, &slow}, 9);
+        CHECK(!slow.abandoned);
+    }
+    {
+        RuleRig r;  // already rescued twice
+        auto a = r.add(400e3), b = r.add(400e3), slow = r.add(10e3, FlightKind::Get, uint64_t(16) << 20, 2);
+        r.run({&a, &b, &slow}, 9);
+        CHECK(!slow.abandoned);
+    }
+    {
+        RuleRig r;  // a speed limit in force
+        bool limited = false;
+        auto a = r.add(400e3), b = r.add(400e3), slow = r.add(10e3, FlightKind::Get, uint64_t(16) << 20, 0, [&] { return limited; });
+        limited = true;
+        r.run({&a, &b, &slow}, 9);
+        CHECK(!slow.abandoned);
+    }
+    {
+        RuleRig r;  // peers of the other kind are no comparison
+        auto a = r.add(400e3, FlightKind::Put), b = r.add(400e3, FlightKind::Put), slow = r.add(10e3);
+        r.run({&a, &b, &slow}, 9);
+        CHECK(!slow.abandoned);
+    }
+    {
+        RuleRig r;  // a peer that only just began has nothing to compare
+        auto a = r.add(400e3), slow = r.add(10e3);
+        r.run({&a, &slow}, 6);
+        auto b = r.add(400e3), c = r.add(400e3);
+        r.run({&a, &b, &c, &slow}, 1);
+        CHECK(!slow.abandoned);
+        r.run({&a, &b, &c, &slow}, 3);
+        CHECK(slow.abandoned);
+    }
+}

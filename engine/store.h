@@ -82,6 +82,9 @@ public:
     virtual bool isNetwork() const { return false; }
     // True while the user has set a download speed limit on this store (asked again during a pull).
     virtual bool downloadLimited() const { return false; }
+    // Requests abandoned because they crawled and asked again (straggler.h) since the store was opened; a store
+    // with no network never has any.
+    virtual uint64_t rescues() const { return 0; }
 };
 
 // The folders under `prefix` among `keys` (sorted, all beginning with the
