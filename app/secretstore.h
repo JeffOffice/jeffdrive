@@ -7,12 +7,18 @@
 #include <QString>
 #include <QStringList>
 #include <memory>
+#include <vector>
 
 namespace jd {
 
 // NoStoreAvailable: there is no password store to ask (a Linux session with no Secret Service, a locked-down
 // system). Denied: there is one and it refused (the person said no, or it is locked and stayed locked).
 enum class SecretError { None, NoStoreAvailable, Denied, Other };
+
+// What a look at the store, with no prompt and nothing created, found. Available: it can be used now. Locked: it is there
+// and a use may ask the person to unlock it (or to make its first password). None: there is none to ask. Unknown: it
+// could not be told.
+enum class StoreProbe { Available, Locked, None, Unknown };
 
 struct SecretRead {
     SecretError error = SecretError::None;
@@ -28,6 +34,12 @@ public:
     virtual SecretRead read(const QString &name) = 0;
     virtual SecretError write(const QString &name, const QString &value) = 0;   // replaces
     virtual SecretError remove(const QString &name) = 0;                        // a name that is not there is not an error
+    // Several names in ONE conversation with the store: one session, one unlock, at most one prompt for the whole batch. The
+    // answer has one entry for each name, in order; a store that fails or is refused fails them all the same way, at once.
+    // (The default asks one name at a time and stops at the first store-level failure; the system stores do better.)
+    virtual std::vector<SecretRead> readMany(const QStringList &names);
+    // Looks at the store without creating anything and without asking the person anything.
+    virtual StoreProbe probe();
 };
 
 // For tests (and for a program that is run with no store on purpose): everything in memory, gone with the object.
@@ -36,6 +48,7 @@ public:
     SecretRead read(const QString &name) override;
     SecretError write(const QString &name, const QString &value) override;
     SecretError remove(const QString &name) override;
+    StoreProbe probe() override;
     // Every call answers `error` from now on, and changes nothing, until it is set to None again.
     void failWith(SecretError error);
     QStringList names() const;

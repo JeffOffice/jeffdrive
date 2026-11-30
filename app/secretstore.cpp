@@ -4,6 +4,44 @@
 
 namespace jd {
 
+std::vector<SecretRead> SecretStore::readMany(const QStringList &names)
+{
+    std::vector<SecretRead> out;
+    out.reserve(size_t(names.size()));
+    for (const QString &n : names) {
+        SecretRead r = read(n);
+        if (r.error == SecretError::NoStoreAvailable || r.error == SecretError::Denied) {   // the store as a whole said no: ask no more
+            out.assign(size_t(names.size()), SecretRead());
+            for (SecretRead &x : out) x.error = r.error;
+            return out;
+        }
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+StoreProbe SecretStore::probe()
+{
+    const SecretRead r = read(QStringLiteral("drive/probe"));
+    switch (r.error) {
+    case SecretError::None: return StoreProbe::Available;
+    case SecretError::NoStoreAvailable: return StoreProbe::None;
+    case SecretError::Denied: return StoreProbe::Locked;
+    default: return StoreProbe::Unknown;
+    }
+}
+
+StoreProbe MemorySecretStore::probe()
+{
+    QMutexLocker lock(&m_lock);
+    switch (m_failure) {
+    case SecretError::None: return StoreProbe::Available;
+    case SecretError::NoStoreAvailable: return StoreProbe::None;
+    case SecretError::Denied: return StoreProbe::Locked;
+    default: return StoreProbe::Unknown;
+    }
+}
+
 SecretRead MemorySecretStore::read(const QString &name)
 {
     QMutexLocker lock(&m_lock);

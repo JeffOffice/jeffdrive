@@ -15,6 +15,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #elif defined(JD_HAVE_DBUS)
+#include "secretstore_dbus.h"
+
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -220,6 +222,15 @@ const QDBusArgument &operator>>(const QDBusArgument &a, DbusSecret &s)
     return a;
 }
 
+QString collectionAfterCreate(const QString &created, const QDBusVariant &promptResult)
+{
+    auto usable = [](const QString &p) { return !p.isEmpty() && p != QLatin1String("/"); };
+    if (usable(created)) return created;
+    const QVariant v = promptResult.variant();
+    const QString made = v.value<QDBusObjectPath>().path();   // (the prompt's answer is an object path)
+    return usable(made) ? made : QString();
+}
+
 namespace {
 
 using Attributes = QMap<QString, QString>;
@@ -246,11 +257,13 @@ class PromptWaiter : public QObject {
     Q_OBJECT
 public:
     bool dismissed = true;
+    QDBusVariant result;   // what the prompt made (a collection's path, for the prompt of CreateCollection)
     QEventLoop loop;
 public Q_SLOTS:
-    void completed(bool wasDismissed, const QDBusVariant &)
+    void completed(bool wasDismissed, const QDBusVariant &made)
     {
         dismissed = wasDismissed;
+        result = made;
         loop.quit();
     }
 };
@@ -280,6 +293,8 @@ public:
     SecretError begin()
     {
         if (!m_bus.isConnected()) return SecretError::NoStoreAvailable;
+        // The "plain" algorithm: the secrets cross the per-user session bus unencrypted. Only processes of the same user can listen
+        // there, which is the reach the password store itself already has. Negotiating an encrypted session is a planned follow-up.
         QDBusMessage reply = call(QLatin1String(kServicePath), kServiceIface, "OpenSession", {QStringLiteral("plain"), QVariant::fromValue(QDBusVariant(QString()))});
         if (SecretError e = failure(reply); e != SecretError::None) return e;
         if (reply.arguments().size() < 2) return SecretError::Other;
@@ -292,9 +307,11 @@ public:
             props.insert(QStringLiteral("org.freedesktop.Secret.Collection.Label"), QStringLiteral("JeffDrive"));
             reply = call(QLatin1String(kServicePath), kServiceIface, "CreateCollection", {props, QStringLiteral("default")});
             if (SecretError e = failure(reply); e != SecretError::None) return e;
-            m_collection = reply.arguments().value(0).value<QDBusObjectPath>().path();
-            if (SecretError e = prompt(reply.arguments().value(1).value<QDBusObjectPath>().path()); e != SecretError::None) return e;
-            if (m_collection.isEmpty() || m_collection == QLatin1String("/")) return SecretError::NoStoreAvailable;
+            const QString created = reply.arguments().value(0).value<QDBusObjectPath>().path();
+            QDBusVariant made;
+            if (SecretError e = prompt(reply.arguments().value(1).value<QDBusObjectPath>().path(), &made); e != SecretError::None) return e;
+            m_collection = collectionAfterCreate(created, made);   // with a prompt, the path comes in the prompt's answer
+            if (m_collection.isEmpty()) return SecretError::NoStoreAvailable;
         }
         return unlock(m_collection);
     }
@@ -324,10 +341,43 @@ public:
             r.error = e;
             return r;
         }
-        const DbusSecret s = qdbus_cast<DbusSecret>(reply.arguments().value(0));
+        DbusSecret s = qdbus_cast<DbusSecret>(reply.arguments().value(0));
         r.found = true;
         r.value = QString::fromUtf8(s.value);
+        s.value.fill('\0');
         return r;
+    }
+
+    // Several names, one session: the first answer that says the store as a whole refused or is gone is the answer for all.
+    std::vector<SecretRead> readMany(const QStringList &names)
+    {
+        std::vector<SecretRead> out;
+        for (const QString &n : names) {
+            SecretRead r = read(n);
+            if (r.error == SecretError::NoStoreAvailable || r.error == SecretError::Denied) {
+                out.assign(size_t(names.size()), SecretRead());
+                for (SecretRead &x : out) x.error = r.error;
+                return out;
+            }
+            out.push_back(std::move(r));
+        }
+        return out;
+    }
+
+    // Asks nothing of the person and makes nothing: is there a default collection, and is it locked?
+    StoreProbe probe()
+    {
+        if (!m_bus.isConnected()) return StoreProbe::None;
+        QDBusMessage reply = call(QLatin1String(kServicePath), kServiceIface, "ReadAlias", {QStringLiteral("default")});
+        if (const SecretError e = failure(reply); e != SecretError::None)
+            return e == SecretError::NoStoreAvailable ? StoreProbe::None : e == SecretError::Denied ? StoreProbe::Locked : StoreProbe::Unknown;
+        const QString path = reply.arguments().value(0).value<QDBusObjectPath>().path();
+        if (path.isEmpty() || path == QLatin1String("/")) return StoreProbe::Locked;   // none yet: the first use asks for a password to make one
+        QDBusMessage props = QDBusMessage::createMethodCall(QLatin1String(kBus), path, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+        props.setArguments({QLatin1String(kCollectionIface), QStringLiteral("Locked")});
+        const QDBusMessage locked = m_bus.call(props, QDBus::Block, kCallMs);
+        if (locked.type() == QDBusMessage::ErrorMessage) return StoreProbe::Unknown;
+        return locked.arguments().value(0).value<QDBusVariant>().variant().toBool() ? StoreProbe::Locked : StoreProbe::Available;
     }
 
     SecretError remove(const QString &name)
@@ -373,7 +423,7 @@ private:
     }
 
     // "/" is "no prompt needed".
-    SecretError prompt(const QString &path)
+    SecretError prompt(const QString &path, QDBusVariant *result = nullptr)
     {
         if (path.isEmpty() || path == QLatin1String("/")) return SecretError::None;
         PromptWaiter waiter;
@@ -383,6 +433,7 @@ private:
         if (SecretError e = failure(reply); e != SecretError::None) return e == SecretError::NoStoreAvailable ? e : SecretError::Denied;
         QTimer::singleShot(kPromptMs, &waiter.loop, &QEventLoop::quit);
         waiter.loop.exec();
+        if (result) *result = waiter.result;
         return waiter.dismissed ? SecretError::Denied : SecretError::None;
     }
 
@@ -431,6 +482,21 @@ public:
             return r;
         }
         return c.read(name);
+    }
+    std::vector<SecretRead> readMany(const QStringList &names) override
+    {
+        Conversation c(m_bus);
+        if (SecretError e = c.begin(); e != SecretError::None) {
+            std::vector<SecretRead> out(size_t(names.size()));
+            for (SecretRead &r : out) r.error = e;
+            return out;
+        }
+        return c.readMany(names);
+    }
+    StoreProbe probe() override
+    {
+        Conversation c(m_bus);
+        return c.probe();
     }
     SecretError write(const QString &name, const QString &value) override
     {
