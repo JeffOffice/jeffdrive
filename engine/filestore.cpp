@@ -12,6 +12,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "platform.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace jd {
 namespace fs = std::filesystem;
@@ -25,7 +28,7 @@ Status localIo(const std::string &what) { return Status::error(Status::LocalIo, 
 }  // namespace
 
 FileStore::FileStore(ObjectStore &store, PieceIndex &index, size_t packTarget, const DriveCrypto *crypto, TransferPool *pool)
-    : store_(store), index_(index), crypto_(crypto), pool_(pool), writer_(store, index, packTarget, crypto, pool),
+    : store_(store), index_(index), crypto_(crypto), pool_(pool), packTarget_(packTarget), writer_(store, index, packTarget, crypto, pool),
       cutter_([this](const uint8_t *d, size_t n) { onPiece(d, n); }), buffer_(kReadChunk) {}
 
 void FileStore::onPiece(const uint8_t *data, size_t size) {
@@ -217,20 +220,53 @@ struct JobFile {
     std::vector<char> done;  // per piece: written and verified into the file
     std::atomic<bool> writeFailed{false}, syncFailed{false};
 };
+// Hands the allocator's free memory back to the system (the buffers of replies that are gone), where it can be asked to.
+void giveMemoryBack() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+// A reply is one big buffer taken by whichever fetch thread asked and freed by another. Left to the allocator's
+// habit (the size that is mapped on its own grows as big buffers are freed), such buffers end up in the arenas of
+// the fetch threads, each keeping the most it has held, so a pull at 12 connections holds far more than 14 replies
+// and gives none of it back. A fixed size of 1 MB and over is mapped for each buffer and handed back when it is freed.
+void mapBigBuffersOnTheirOwn() {
+#if defined(__GLIBC__)
+    static std::once_flag once;
+    std::call_once(once, [] { mallopt(M_MMAP_THRESHOLD, 1 << 20); });
+#endif
+}
 // A counting gate: how many threads may be opening, checking, and writing at once.
 struct Gate {
     explicit Gate(size_t n) : free(std::ptrdiff_t(n)), size(n) {}
-    // Gives back how many places are taken counting this one, and how many there are, as they stand under the lock.
-    std::pair<size_t, size_t> enter() {
+    // What a thread that asked for a place is told: whether it has one (not when the gate was closed), how many places
+    // are taken counting this one (really: after a shrink there may be more than there are places, until they leave),
+    // and how many there are, as they stand under the lock.
+    struct Place {
+        bool ok;
+        size_t taken, places;
+    };
+    Place enter() {
         std::unique_lock<std::mutex> lock(m);
-        cv.wait(lock, [&] { return free > 0; });
+        cv.wait(lock, [&] { return free > 0 || closed; });
+        if (closed) return {false, 0, size};
         --free;
-        return {size - size_t(std::max<std::ptrdiff_t>(0, free)), size};
+        return {true, size_t(++used), size};
+    }
+    // Nobody waits any more and nobody enters again: whoever is waiting is let go without a place (a pass that is
+    // being abandoned must not leave a thread asleep here, for the caller waits for every thread it started).
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            closed = true;
+        }
+        cv.notify_all();
     }
     void leave() {
         {
             std::lock_guard<std::mutex> lock(m);
             ++free;
+            --used;
         }
         cv.notify_one();
     }
@@ -248,6 +284,8 @@ struct Gate {
     std::condition_variable cv;
     std::ptrdiff_t free;
     size_t size;
+    std::ptrdiff_t used = 0;  // places taken now
+    bool closed = false;
 };
 struct Guard {
     std::function<void()> f;
@@ -366,17 +404,17 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     }};
     std::atomic<uint64_t> writeNs{0}, syncNs{0};
     std::atomic<size_t> fetchNow{0}, heldNow{0}, busyNow{0}, openNow{0};
-    std::atomic<uint64_t> peakFetching{0}, peakHeld{0}, peakBusy{0}, peakOpen{0};
+    std::atomic<uint64_t> peakFetching{0}, peakHeld{0}, peakBusy{0}, peakOpen{0}, peakHeldBytes{0};
     auto rise = [](std::atomic<uint64_t> &peak, size_t now) {
         uint64_t seen = peak.load();
         while (now > seen && !peak.compare_exchange_weak(seen, now)) {}
     };
     TransferPool *pool = opt.pool ? opt.pool : pool_;
+    if (pool) mapBigBuffersOnTheirOwn();
     // A tuner changes the count while the pass runs; the pool must have the threads for the most it may ask for.
     ConnectionTuner *tuner = pool && opt.tuner ? opt.tuner.get() : nullptr;
-    if (tuner) tuner->limitCap(pool->workers());
+    if (tuner) tuner->setPassCap(pool->workers());
     const size_t connections = std::max<size_t>(1, tuner ? tuner->current() : opt.connections ? opt.connections : pool ? pool->workers() : 1);
-    auto connectionsNow = [&]() -> size_t { return tuner ? tuner->current() : connections; };
     auto gate = std::make_shared<Gate>(std::max<size_t>(1, opt.busy ? opt.busy : connections));
     const size_t maxOpen = std::max<size_t>(1, opt.maxOpen);
     // Files held open and unfinished at most `lastingCap`; the one slot left over serves a file that may not stay
@@ -755,6 +793,30 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         fetches.back().rank = discoverRank[k];
     }
     std::stable_sort(fetches.begin(), fetches.end(), [](const Fetch &a, const Fetch &b) { return a.rank < b.rank; });
+    // Replies in memory are bounded by what this pass really asks for: the largest fetch of the plan (the bytes of the
+    // stretch or the pack as the index knows them; a pack whose index is not known is taken to be as big as this
+    // computer's own packs, until a reply says otherwise: each reply bigger than the largest so far lowers the cap
+    // again) decides how many connections the budget allows. The count the pull started with is never lowered.
+    std::atomic<uint64_t> largestFetch{0};
+    auto capForLargest = [&](uint64_t largest) { return std::min(pool->workers(), connectionsInBudget(largest, opt.memoryBudget)); };
+    if (tuner) {
+        uint64_t largest = 0;
+        for (const Fetch &f : fetches) {
+            uint64_t n = f.end - f.start;
+            if (f.discover || f.whole) {
+                n = f.discover ? 0 : index_.packSizeEstimate(*f.key);
+                if (n == 0) n = uint64_t(packTarget_) + kMaxPiece + kUnreadPackIndexAllowance;
+            }
+            largest = std::max(largest, std::min<uint64_t>(n, kMaxPackObjectBytes));
+        }
+        largestFetch = largest;
+        tuner->setPassCap(capForLargest(largest));
+    }
+    // The count in use: the tuner's, and never more than the plan has fetches for (the start count always stands).
+    auto connectionsNow = [&]() -> size_t {
+        if (!tuner) return connections;
+        return std::max<size_t>(1, std::min(tuner->current(), std::max<size_t>(fetches.size(), std::max<size_t>(1, opt.connections))));
+    };
     // For the planner: how many fetches each file is spread over (a file in one fetch is made and finished
     // by one worker and never waits open), and how many of those are in flight or taken in.
     std::vector<uint32_t> spread(jobs.size(), 0), began(jobs.size(), 0), taken(jobs.size(), 0);
@@ -776,6 +838,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         bool skipped = false;  // a pause came before the request was made
         TransferPool::Ticket proc = 0;  // the busy thread opening the reply, when it is not the fetch thread
         bool hasProc = false;
+        size_t bytes = 0;  // what the reply holds in memory until it is let go
     };
     // Writes one verified piece to everyone who wants it.
     auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, lastingCap, transientOk, &transientM, &closeTemp](const Want &w, const uint8_t *bytes, size_t n) {
@@ -908,20 +971,28 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     };
     // Memory: a fetch takes one of connections + 2 slots before it asks and gives it back when its reply is
     // written, so at most that many replies exist at once (the 2 are replies being opened while every connection is asking).
-    auto slots = std::make_shared<Gate>(connections + 2);
+    const size_t startCount = connectionsNow();
+    auto slots = std::make_shared<Gate>(startCount + 2);
     // With a tuner, the fetch threads outnumber the count in use: this holds the requests to the count.
-    std::shared_ptr<Gate> fetchGate = tuner ? std::make_shared<Gate>(connections) : nullptr;
+    std::shared_ptr<Gate> fetchGate = tuner ? std::make_shared<Gate>(startCount) : nullptr;
     std::atomic<size_t> askedCount{0};
     std::mutex applyM;
-    size_t applied = connections;
+    size_t applied = startCount;
+    std::atomic<size_t> appliedNow{startCount};
+    std::atomic<bool> trimWanted{false};  // the count went down: memory is given back once the replies of the old count are gone
+    std::atomic<size_t> heldBytes{0};
     std::function<void()> topUpNow;  // set below: asks for fetches at once when the count has gone up
     // After a fetch has ended: puts a changed count into force (the places for replies and the requests at once).
     auto applyCount = [&] {
-        const size_t c = tuner->current();
+        if (probe_.applyingCount) probe_.applyingCount();
+        size_t c;
         {
             std::lock_guard<std::mutex> lock(applyM);
+            c = connectionsNow();  // read under the lock: a count read before it may be one that has been replaced meanwhile
             if (c == applied) return;
+            if (c < applied) trimWanted = true;
             applied = c;
+            appliedNow = c;
             slots->resize(c + 2);
             fetchGate->resize(c);
         }
@@ -931,19 +1002,32 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     TransferPool *processPool = pool ? opt.process : nullptr;
     // Runs on a fetch thread: the request (a wait, not work); then the reply goes to a busy thread (the process
     // pool, or this thread when there is none, under the gate) and this thread is free to ask again.
-    auto fetchAndOpen = [this, request, process, gate, slots, fetchGate, tuner, &applyCount, &askedCount, &fetches, processPool, &fetchNow, &heldNow, &busyNow, &peakFetching, &peakHeld, &peakBusy, &rise](const Fetch &f, std::shared_ptr<Box> box) {
+    auto fetchAndOpen = [this, request, process, gate, slots, fetchGate, tuner, &largestFetch, &capForLargest, &applyCount, &askedCount, &fetches, &heldBytes, &peakHeldBytes, &trimWanted, &appliedNow, processPool, &fetchNow, &heldNow, &busyNow, &peakFetching, &peakHeld, &peakBusy, &rise](const Fetch &f, std::shared_ptr<Box> box) {
         gGetReadyS = steadySeconds();  // for the speed tool's per-get records
-        const auto place = slots->enter();
-        if (probe_.replyHeld) probe_.replyHeld(place.first, place.second);
+        const Gate::Place place = slots->enter();
+        if (!place.ok) {  // the pass is being abandoned
+            box->got.status = Status::error(Status::IoError, "a pack could not be fetched");
+            return;
+        }
+        if (probe_.replyHeld) probe_.replyHeld(place.taken, place.places);
         rise(peakHeld, ++heldNow);
-        auto work = [=, &heldNow, &busyNow, &peakBusy, &rise] {
+        auto work = [=, &heldNow, &busyNow, &peakBusy, &rise, &heldBytes, &trimWanted, &appliedNow] {
             rise(peakBusy, ++busyNow);
             process(f, *box);
             --busyNow;
+            heldBytes -= box->bytes;
             --heldNow;
             slots->leave();
+            if (probe_.replyReleased) probe_.replyReleased();
+            if (trimWanted.load() && heldNow.load() <= appliedNow.load() && trimWanted.exchange(false)) giveMemoryBack();
         };
-        if (fetchGate) fetchGate->enter();
+        if (fetchGate && !fetchGate->enter().ok) {
+            --heldNow;
+            slots->leave();
+            if (probe_.replyReleased) probe_.replyReleased();
+            box->got.status = Status::error(Status::IoError, "a pack could not be fetched");
+            return;
+        }
         try {
             rise(peakFetching, ++fetchNow);
             box->got = request(f);
@@ -954,14 +1038,23 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
         if (fetchGate) fetchGate->leave();
         if (tuner && box->got.ok()) {
-            tuner->completed(box->got.value.size(), fetches.size() - std::min(fetches.size(), askedCount.load()));
+            uint64_t seen = largestFetch.load();
+            const uint64_t size = box->got.value.size();
+            if (size > seen) {  // a reply bigger than the plan thought: the cap is worked out again from it
+                while (size > seen && !largestFetch.compare_exchange_weak(seen, size)) {}
+                tuner->setPassCap(capForLargest(largestFetch.load()));
+            }
+            tuner->completed(fetches.size() - std::min(fetches.size(), askedCount.load()));
             applyCount();
         }
         if (!box->got.ok()) {
             --heldNow;
             slots->leave();
+            if (probe_.replyReleased) probe_.replyReleased();
             return;
         }
+        box->bytes = box->got.value.size();
+        rise(peakHeldBytes, heldBytes += box->bytes);
         if (processPool) {
             box->proc = processPool->submit(work);
             box->hasProc = true;
@@ -1026,6 +1119,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     Guard drain{[&] {
         if (std::uncaught_exceptions() <= unwinding) return;
         closing = true;
+        slots->close();  // a fetch thread asleep for a place is let go: the replies that would free one are dropped below
+        if (fetchGate) fetchGate->close();
         std::deque<Flying> rest;
         {
             std::lock_guard<std::mutex> lock(planM);
@@ -1187,6 +1282,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // in, what was never asked for is not fetched.
     if (aborted) {
         closing = true;
+        slots->close();
+        if (fetchGate) fetchGate->close();
         std::deque<Flying> rest;
         {
             std::lock_guard<std::mutex> lock(planM);
@@ -1246,6 +1343,8 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     stats_.sync += double(syncNs.load()) / 1e9;
     stats_.peakFetching = std::max(stats_.peakFetching, peakFetching.load());
     stats_.peakHeld = std::max(stats_.peakHeld, peakHeld.load());
+    stats_.peakHeldBytes = std::max(stats_.peakHeldBytes, peakHeldBytes.load());
+    if (tuner && tuner->peak() > opt.connections) giveMemoryBack();  // the pass went above the start count: its buffers are not kept
     stats_.peakBusy = std::max(stats_.peakBusy, peakBusy.load());
     stats_.peakOpen = std::max(stats_.peakOpen, peakOpen.load());
     return status;

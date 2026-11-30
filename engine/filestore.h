@@ -15,6 +15,11 @@
 
 namespace jd {
 
+// What a pack takes beyond its pieces (the index and trailer), allowed for in the guess at the size of a pack whose
+// index has not been read: this computer's pack target, one more piece, and this.
+constexpr uint64_t kUnreadPackIndexAllowance = 1u << 20;
+
+
 // A pack is fetched whole when what is wanted of it times this is at least its size (at least half).
 constexpr size_t kWholePackShare = 2;
 
@@ -75,6 +80,11 @@ public:
         std::function<void(size_t taken, size_t places)> replyHeld;
         // Called each time the number of fetches in flight a pass allows changes to `count` (a tuner stepped).
         std::function<void(size_t count)> connectionsChanged;
+        // A test point: called on a fetch thread each time it is about to put a changed count into force, before it
+        // takes the lock that does so, with nothing held.
+        std::function<void()> applyingCount;
+        // Called each time a place for a reply is given back (the reply is written and let go, or the fetch failed).
+        std::function<void()> replyReleased;
     };
     void setProbe(Probe probe) { probe_ = std::move(probe); }
     // Over all calls of restoreMany(): seconds the calling thread waited for the oldest fetch, seconds the workers
@@ -85,6 +95,8 @@ public:
         // Largest over all calls: requests at once, replies held at once (fetched, not yet written), threads
         // opening, checking, and writing at once, and files open and unfinished at once.
         uint64_t peakFetching = 0, peakHeld = 0, peakBusy = 0, peakOpen = 0;
+        // The most bytes the replies held (fetched, not yet written and let go) came to at once.
+        uint64_t peakHeldBytes = 0;
         // Pieces (and their bytes) taken from local files instead of fetched, and local pieces that did not check out.
         uint64_t reusedPieces = 0, reusedBytes = 0, reuseFailed = 0;
     };
@@ -136,6 +148,9 @@ public:
         // many workers as the tuner's cap). Replies held are then at most the current count + 2: after a step down
         // the replies already held are written, and no new one is taken until fewer than that are held.
         std::shared_ptr<ConnectionTuner> tuner;
+        // With a tuner: replies held at once (the count in use + 2, each as big as the largest fetch of the pass, times
+        // kReplyMemoryFactor) stay within this many bytes, however many connections the tuner would like.
+        size_t memoryBudget = kDefaultFetchMemoryBudget;
         size_t busy = 0;
         size_t maxOpen = kMaxOpenFiles;
         size_t groupSize = 200;
@@ -176,6 +191,7 @@ private:
     PieceIndex &index_;
     const DriveCrypto *crypto_;
     TransferPool *pool_;
+    size_t packTarget_;
     PackWriter writer_;
     const std::atomic<bool> *pause_ = nullptr;
     Probe probe_;

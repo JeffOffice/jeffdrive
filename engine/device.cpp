@@ -319,13 +319,14 @@ FileStore::RestoreOptions Device::fetchSettings() {
     } else {
         // Left to the engine (no number asked for), on a network store with no speed limit, the pull measures and
         // may add connections: the threads that wait for the replies are made for the most it may ask.
+        // (The budget is applied to each pass, from what the pass really fetches: the threads are only waiting.)
         size_t cap = connections;
-        if (options_.fetchConnections <= 0 && store_ && store_->isNetwork())
-            cap = std::min<size_t>(kMaxTransfers, std::max(connections, connectionsInBudget(options_.packTarget, options_.fetchMemoryBudget)));
+        if (options_.fetchConnections <= 0 && store_ && store_->isNetwork()) cap = std::min<size_t>(kMaxTransfers, std::max(connections, kMaxAutoConnections));
         if (!fetchPool_) fetchPool_ = makeThreadPool(int(cap));
         o.pool = fetchPool_.get();
         o.process = base;
         o.connections = std::min(connections, fetchPool_->workers());
+        o.memoryBudget = options_.fetchMemoryBudget;
         if (cap > o.connections && options_.fetchConnections <= 0) {
             ConnectionTuner::Config c;
             c.start = o.connections;
@@ -333,6 +334,7 @@ FileStore::RestoreOptions Device::fetchSettings() {
             Counted *net = store_.get();
             c.mayGrow = [net] { return net->isNetwork() && !net->downloadLimited(); };
             if (hooks.steadyNow) c.now = hooks.steadyNow;
+            if (hooks.arrivedBytes) c.arrived = hooks.arrivedBytes;
             o.tuner = std::make_shared<ConnectionTuner>(c);
         }
     }
@@ -2627,6 +2629,7 @@ Status Device::pullInner(PullSummary &sum) {
     sum.peakHeld = fstore.stats().peakHeld;
     sum.peakBusy = fstore.stats().peakBusy;
     sum.peakOpen = fstore.stats().peakOpen;
+    sum.peakHeldBytes = fstore.stats().peakHeldBytes;
     if (streamOptions.tuner) sum.connectionSeconds = streamOptions.tuner->timeline();
 
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return finish(kStopped, true);

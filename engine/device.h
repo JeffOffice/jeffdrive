@@ -88,6 +88,8 @@ struct PullSummary {
     // The most at once during the pull: fetch requests in flight, replies held in memory, threads opening and
     // writing pieces, and files open and unfinished; and the fetches made (a pack, or a stretch of ranges, each).
     uint64_t peakFetching = 0, peakHeld = 0, peakBusy = 0, peakOpen = 0, fetches = 0;
+    // The most bytes the replies held came to at once during the pull (peakHeld counts them).
+    uint64_t peakHeldBytes = 0;
     // When the number of download connections was chosen by measuring: how many were in use and for how many
     // seconds each, in order. Empty when the number was fixed (or the pull had nothing to fetch).
     std::vector<std::pair<size_t, double>> connectionSeconds;
@@ -182,8 +184,9 @@ public:
         int fetchConnections = 0;
         // With fetchConnections 0 (automatic) on a store that reaches a network, with no download speed limit and with the
         // device's own threads, a pull adds download connections while that raises what arrives (see ConnectionTuner),
-        // up to kMaxAutoConnections, and never so many that (connections + 2) x packTarget passes this many bytes of
-        // replies in memory. The default has room for kMaxAutoConnections with today's 16 MB packs (224 MB).
+        // up to kMaxAutoConnections, and never so many that (connections + 2) x the largest fetch of a pass (its real
+        // bytes, from the plan) x kReplyMemoryFactor passes this many bytes. The default has room for kMaxAutoConnections
+        // with today's 16 MB packs (384 MB). The count the pull starts with is never lowered by it.
         size_t fetchMemoryBudget = kDefaultFetchMemoryBudget;
         // The number of processor cores the rule counts; 0 asks the computer. For tests.
         unsigned cores = 0;
@@ -243,6 +246,8 @@ public:
         std::function<void()> pieceOpened;
         // pull(): replaces the steady clock (seconds) the download connections are measured against.
         std::function<double()> steadyNow;
+        // pull(): replaces the count of response body bytes that have arrived (all downloads) the connections are measured by.
+        std::function<uint64_t()> arrivedBytes;
         // pull(): called when the number of download connections in use changes (the new number).
         std::function<void(size_t)> connectionsChanged;
     };
