@@ -1,0 +1,220 @@
+#pragma once
+// The logic under the setup screens, with no screens: the seven steps (Start, Storage, Test, Encryption, Recovery key,
+// Folder, Done) as a state machine, and everything each step decides. A screen reads the state, calls the setters, and
+// presses back(), next(), and cancel(); it holds no rule of its own. Slow work (the network, the deliberately slow
+// passphrase key) runs on threads of the model's own, and the answers come back on this object's thread.
+//
+// Until finish, nothing is written anywhere: no setting, no secret, no object in the bucket. The recovery key is made in
+// memory, and the drive's key object goes to the bucket only when the last step is pressed.
+
+#include "bucketoutcome.h"
+#include "crypto.h"
+#include "driveconfig.h"
+#include "secretstore.h"
+#include "storagepresets.h"
+#include "store.h"
+
+#include <QList>
+#include <QObject>
+#include <QSettings>
+#include <QString>
+#include <QStringList>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace jd {
+
+enum class SetupStep { Start, Storage, Test, Encryption, RecoveryKey, Folder, Done };
+enum class SetupIntent { None, NewDrive, ExistingDrive };
+enum class PasswordStore { Checking, Ready, NoStore, Denied, Other };
+// What the bucket holds, found out after the test.
+enum class BucketHolds { Unknown, Nothing, OtherFiles, PlainDrive, EncryptedDrive };
+enum class PassphraseStrength { Empty, TooShort, Weak, Good, Strong };
+
+struct PassphraseCheck {
+    PassphraseStrength strength = PassphraseStrength::Empty;
+    QString hint;               // "Strong. Four or more unrelated words work well." and its kin
+    bool matches = false;       // typed twice, the same
+    QString mismatch;           // when the second one is not empty and differs
+    bool acceptable = false;    // long enough, and typed twice
+};
+
+struct FolderCheck {
+    bool ok = false;
+    QString problem;            // when not ok
+    QString note;               // when ok and the folder already holds files: what will happen to them
+};
+
+class SetupModel : public QObject {
+    Q_OBJECT
+public:
+    struct Services {
+        std::shared_ptr<SecretStore> secrets;   // the password store (required)
+        QSettings *settings = nullptr;          // where the drive's settings go at the end (required, not owned)
+        QString stateFolder;                    // this computer's record of the drive; DriveConfig::defaultStateFolder() when empty
+        QString homeFolder;                     // the person's home folder; QDir::homePath() when empty
+        QString hostName;                       // the computer's own name; the system's when empty
+        QStringList otherDriveFolders;          // folders of drives this computer already syncs
+        PassphraseParams passphraseParams;      // the cost of the passphrase key (the default is the real one)
+        // The store a config names (default: jd::makeStore).
+        std::function<std::unique_ptr<ObjectStore>(const DriveConfig &, QString *)> makeStore;
+        // The bucket test (default: BucketCheck::run). Called on a thread of the model's; `cancelled` goes true on cancel.
+        std::function<BucketOutcome(const BucketRequest &, const std::function<void(int, int)> &progress, const std::atomic<bool> &cancelled)> check;
+        // Called with the finished config once everything is saved (the program starts the runner here).
+        std::function<void(const DriveConfig &)> startDrive;
+        // Called, on the thread that does it, as each slow piece of work starts ("probe", "check", "derive", "unlock",
+        // "finish"). For tests that the window's thread is never the one.
+        std::function<void(const char *what)> trace;
+    };
+    explicit SetupModel(Services services, QObject *parent = nullptr);
+    ~SetupModel() override;   // cancels what runs and waits for it
+
+    // ---- where it is
+    SetupStep step() const { return m_step; }
+    static QList<SetupStep> allSteps();              // the seven, as the list down the left shows them
+    bool stepApplies(SetupStep s) const;             // the Recovery key step is for a new encrypted drive only
+    bool canGoBack() const;
+    bool canContinue() const;                        // the Continue (or Test This Bucket, or Finish) button is enabled
+    bool busy() const { return m_busy > 0 || m_testRunning; }   // work the person is waiting for
+    QString problem() const;                         // the one sentence about what stopped the person here ("" for none)
+    void back();
+    void next();
+    void cancel();                                   // ends the setup; nothing was written
+    bool cancelled() const { return m_cancelled; }
+
+    // ---- Start
+    SetupIntent intent() const { return m_intent; }
+    void setIntent(SetupIntent intent);
+    PasswordStore passwordStore() const { return m_passwordStore; }
+
+    // ---- Storage
+    Service service() const { return m_service; }
+    void setService(Service service);
+    StorageInput input() const { return m_input; }
+    void setInput(const StorageInput &input);
+    StorageCheck storageCheck() const;               // what is wrong with the boxes now
+
+    // ---- Test
+    bool testRunning() const { return m_testRunning; }
+    bool testDone() const { return m_testDone; }
+    BucketOutcome testOutcome() const { return m_outcome; }
+    QList<BucketRow> testRows() const;               // the Test screen's rows, with the bucket's own row last
+    BucketHolds bucketHolds() const { return m_holds; }
+    bool joiningExisting() const { return m_joining; }   // the bucket holds a drive: this computer is added to it
+    QString notice() const { return m_notice; }          // a sentence that goes with the choice above ("" for none)
+    void retryTest();
+
+    // ---- Encryption
+    bool encryptionOn() const { return m_encryptionOn; }
+    void setEncryptionOn(bool on);                   // off: "Set up without encryption"
+    static QString noEncryptionWarning();
+    QString passphrase() const { return m_passphrase; }
+    void setPassphrase(const QString &p);
+    void setPassphraseAgain(const QString &p);
+    PassphraseCheck passphraseCheck() const;
+    // an existing encrypted drive: the passphrase above, or "I forgot it; use my recovery key"
+    bool usingRecoveryKey() const { return m_useRecovery; }
+    void setUsingRecoveryKey(bool on);
+    void setRecoveryKeyEntry(const QString &text);
+
+    // ---- Recovery key (a new encrypted drive)
+    QString recoveryKey() const { return m_recoveryText; }      // "XXXX-XXXX-...", 54 characters in groups of four
+    QStringList recoveryKeyLines() const;                       // the same in two lines
+    QString recoveryKeyDocument() const;                        // what is saved and printed: the key and what it is for
+    QString recoveryKeyFileName() const { return QStringLiteral("JeffDrive recovery key.txt"); }
+    void requestSaveRecoveryKey() { Q_EMIT saveRecoveryKeyRequested(recoveryKeyFileName(), recoveryKeyDocument()); }
+    void requestPrintRecoveryKey() { Q_EMIT printRecoveryKeyRequested(recoveryKeyDocument()); }
+    void requestCopyRecoveryKey() { Q_EMIT copyRecoveryKeyRequested(m_recoveryText); }
+    bool saveRecoveryKeyTo(const QString &path);                // writes the document (for the screen's file dialog); counts as saved
+    void recoveryKeyPrinted() { markRecoveryKeyUsed(); }        // the screen did print it
+    void recoveryKeyCopied() { markRecoveryKeyUsed(); }         // the screen did copy it
+    bool recoveryKeyUsed() const { return m_recoveryUsed; }
+    void setRecoveryKeyConfirmed(bool kept);                    // "I have printed or saved my recovery key"
+    bool recoveryKeyConfirmed() const { return m_recoveryConfirmed; }
+
+    // ---- Folder
+    QString defaultFolder() const;
+    QString folder() const { return m_folder; }
+    void setFolder(const QString &folder);
+    FolderCheck folderCheck() const;
+    QString computerName() const { return m_computerName; }
+    void setComputerName(const QString &name);
+    static QString defaultComputerName(const QString &hostName);
+
+    // ---- Done
+    DriveConfig result() const { return m_result; }
+
+Q_SIGNALS:
+    void changed();                              // anything a screen shows may have changed
+    void stepChanged(jd::SetupStep step);
+    void testProgress(int done, int total);
+    void saveRecoveryKeyRequested(const QString &fileName, const QString &contents);
+    void printRecoveryKeyRequested(const QString &contents);
+    void copyRecoveryKeyRequested(const QString &text);
+    void finished(const jd::DriveConfig &config);
+    void cancelledSetup();
+
+private:
+    struct Job;
+    void goTo(SetupStep s);
+    SetupStep previousStep() const;
+    SetupStep nextStep() const;
+    void setProblem(const QString &p);
+    void markRecoveryKeyUsed();
+    void checkPasswordStore();
+    void startTest();
+    void startUnlock();
+    void startDerive();
+    void startFinish();
+    bool writeSettings(const DriveConfig &config);
+    void run(std::function<void()> work);
+    void post(std::function<void()> deliver);
+    DriveConfig draftConfig() const;
+    QString prefixInUse() const { return m_prefix; }
+
+    Services m_s;
+    SetupStep m_step = SetupStep::Start;
+    SetupIntent m_intent = SetupIntent::None;
+    PasswordStore m_passwordStore = PasswordStore::Checking;
+    QString m_problem;
+    bool m_cancelled = false, m_done = false;
+    int m_busy = 0;
+    std::atomic<bool> m_cancelFlag{false};
+
+    Service m_service = Service::CloudflareR2;
+    StorageInput m_input;
+
+    bool m_testRunning = false, m_testDone = false;
+    std::shared_ptr<std::atomic<bool>> m_testFlag;   // tells the test that runs now to stop
+    bool m_testValid = false;                         // the test's answer fits what is typed
+    BucketOutcome m_outcome;
+    BucketHolds m_holds = BucketHolds::Unknown;
+    bool m_joining = false;
+    QString m_notice, m_prefix;
+    int m_testGeneration = 0;
+
+    bool m_encryptionOn = true;
+    QString m_passphrase, m_passphraseAgain, m_recoveryEntry;
+    bool m_useRecovery = false;
+    // what the unlock or the derivation made, held in memory until finish
+    std::shared_ptr<void> m_secretHold;
+    QString m_recoveryText;
+    bool m_recoveryUsed = false, m_recoveryConfirmed = false;
+
+    QString m_folder, m_computerName;
+    bool m_folderSet = false, m_nameSet = false;
+    DriveConfig m_result;
+
+    std::mutex m_threadsLock;
+    std::vector<std::thread> m_threads;
+};
+
+} // namespace jd
+
+Q_DECLARE_METATYPE(jd::DriveConfig)
+Q_DECLARE_METATYPE(jd::SetupStep)

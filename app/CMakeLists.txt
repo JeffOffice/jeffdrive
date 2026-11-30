@@ -10,6 +10,7 @@ add_library(jdapp STATIC
   look.cpp
   runnerbridge.cpp
   secretstore.cpp
+  setupmodel.cpp
   secretstore_system.cpp
   storagepresets.cpp
   mainwindow.cpp
@@ -57,6 +58,8 @@ add_executable(jeffdriveapptests
   tests/secretstore_test.cpp
   tests/storagepresets_test.cpp
   tests/bucketcheck_test.cpp
+  tests/setupmodel_test.cpp
+  tests/setupmodel_check_test.cpp
   tests/shots_test.cpp)
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
