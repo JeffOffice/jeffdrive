@@ -45,11 +45,18 @@ add_library(driveengine STATIC
   engine/partupload.cpp
   engine/buckettest.cpp
   engine/sigv4.cpp
-  engine/transferpool.cpp)
+  engine/transferpool.cpp
+  engine/watcher.cpp)
 if(WIN32)
   target_sources(driveengine PRIVATE engine/platform_win.cpp)
 else()
   target_sources(driveengine PRIVATE engine/platform_posix.cpp)
+endif()
+# The native folder watcher of each system; the others use the scanning one.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(driveengine PRIVATE engine/watcher_linux.cpp)
+else()
+  target_sources(driveengine PRIVATE engine/watcher_other.cpp)
 endif()
 target_include_directories(driveengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine)
 target_link_libraries(driveengine PUBLIC drivesodium PRIVATE CURL::libcurl)
@@ -85,6 +92,7 @@ add_executable(drivetests
   tests/startup_test.cpp
   tests/checkpoint_test.cpp
   tests/pollschedule_test.cpp
+  tests/watcher_test.cpp
   tests/transfer_test.cpp
   tests/connections_test.cpp
   tests/speedline_test.cpp

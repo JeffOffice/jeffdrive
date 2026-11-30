@@ -1,0 +1,95 @@
+// Noticing that something in the drive's folder changed, without reading any
+// file. A watcher says which paths changed (coalesced) and nothing else; the
+// device decides what that means. One watcher is used from one thread (the
+// sync runner's); only wake() may be called from any thread.
+//
+// Two kinds exist. The native one asks the system to tell it (inotify on
+// Linux; the Windows and macOS ones are a later step and slot in beside
+// watcher_linux.cpp: see makeFolderWatcher). The scanning one looks at the
+// tree on a period, and is both the fallback (the system ran out of watches)
+// and, for now, the only watcher on Windows and macOS.
+//
+// Never reported: the engine's own temporary files (names beginning ".jd-")
+// and the state folder.
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace jd {
+
+// How often the scanning watcher walks the tree.
+constexpr int64_t kScanPeriodMs = 30 * 1000;
+
+struct WatchOptions {
+    std::filesystem::path root;
+    // Kept out of the events when it is inside `root` (the state folder of a device); may be empty.
+    std::filesystem::path stateFolder;
+    int64_t scanPeriodMs = kScanPeriodMs;
+    // Tests only. The native watcher behaves as if the system refused its Nth watch (0 is the first) with
+    // "no room for more watches" (-1: never), and as if the system's event queue overflowed whenever this
+    // returns true (it is asked each time the queue is read).
+    int failWatchAt = -1;
+    std::function<bool()> forceOverflow;
+};
+
+struct WatchedPath {
+    // Relative to the root, "/" between parts. `folder`: something under this folder changed, and the
+    // watcher does not know which names (a scan found the folder different, or a folder appeared with
+    // contents); otherwise the entry at `path` itself changed (a file or a folder, made, written, moved, or gone).
+    std::string path;
+    bool folder = false;
+    bool operator<(const WatchedPath &o) const { return path != o.path ? path < o.path : folder < o.folder; }
+    bool operator==(const WatchedPath &o) const { return path == o.path && folder == o.folder; }
+};
+
+struct WatchChanges {
+    // The watcher lost track (its queue overflowed, or it changed from one kind to the other): everything
+    // may have changed.
+    bool rescanAll = false;
+    std::vector<WatchedPath> paths;  // sorted, no repeats
+    bool any() const { return rescanAll || !paths.empty(); }
+    // True if a change to `path` (a file, say) is covered by these: named itself, or under a named folder.
+    bool covers(const std::string &path) const;
+};
+
+class FolderWatcher {
+public:
+    virtual ~FolderWatcher() = default;
+    // Begins watching. False if the root cannot be watched at all (it is missing, say). Changes made after
+    // start() returns are reported; what was there before is not.
+    virtual bool start() = 0;
+    virtual void stop() = 0;
+    // Reads what the system has queued and does any periodic work that is due at `nowMs` (any steady
+    // origin; the same clock every call). Never blocks.
+    virtual void service(int64_t nowMs) = 0;
+    // The changes found by service() since the last take(), which are then forgotten.
+    virtual WatchChanges take() = 0;
+    virtual bool pending() const = 0;
+    // When service() has work of its own to do (a scan), in the clock service() is given; INT64_MAX when it
+    // only needs to be called after wait() says something happened.
+    virtual int64_t nextServiceMs() const = 0;
+    // Blocks for at most `timeoutMs` real milliseconds, or until the system has something queued or wake() is
+    // called. A wake() made before the wait is not lost. Returns nothing: look at pending() after service().
+    virtual void wait(int64_t timeoutMs) = 0;
+    virtual void wake() = 0;  // any thread
+    // True when this is the scanning kind (by choice, by system, or after the native one ran out of watches),
+    // which notices changes only every scan period. The app may tell the user.
+    virtual bool scanning() const = 0;
+    // True if the native kind gave up for lack of watches and this is the scan that replaced it.
+    virtual bool ranOutOfWatches() const = 0;
+};
+
+// The scanning kind, on every system.
+std::unique_ptr<FolderWatcher> makeScanningWatcher(const WatchOptions &options);
+// The best kind this system has: native where it exists, scanning otherwise. One per system, in
+// watcher_linux.cpp or watcher_other.cpp.
+std::unique_ptr<FolderWatcher> makeFolderWatcher(const WatchOptions &options);
+
+// The engine's own temporary names, shared by the watchers.
+inline bool watcherIgnoredName(const std::string &name) { return name.compare(0, 4, ".jd-") == 0; }
+
+}  // namespace jd
