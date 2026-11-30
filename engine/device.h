@@ -268,7 +268,9 @@ public:
     // publish() calls it when it has not been called, and again after any
     // failure.
     Status open();
-    Result<PublishSummary> publish();
+    // `leaveOut`: relative paths to leave alone in this call, as if unchanged since the last one (not as if
+    // gone): a known one keeps its entry, a new one is not added. The caller holds back files still being written.
+    Result<PublishSummary> publish(const std::set<std::string> &leaveOut = {});
     // Reads every device's new batches and makes the folder match the drive.
     // One rule above the rest: a file is replaced or deleted only if, by size,
     // modification time, and executable flag, it is exactly what the snapshot
@@ -401,7 +403,7 @@ private:
     // flag agree and, when the facts are not trusted, a fresh cut of the file
     // gives the recorded recipe. `rechecked` is counted up if the file was read.
     bool unchangedOnDisk(const std::filesystem::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked = nullptr) const;
-    Status publishInner(PublishSummary &sum);
+    Status publishInner(PublishSummary &sum, const std::set<std::string> &leaveOut);
     Status verifyInner(VerifySummary &sum);
     // The newest checkpoint against this computer's own folded state (read from the journals in full).
     Status verifyCheckpoint(VerifySummary &sum);

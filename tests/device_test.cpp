@@ -847,6 +847,60 @@ TEST(device_publish_never_journals_a_delete_for_what_the_system_refuses_to_show)
     CHECK_EQ(stateOf(mem).files.size(), size_t(3));
 }
 
+TEST(device_publish_leaves_out_the_paths_it_is_told_to_and_keeps_their_old_entries) {
+    Rig a("dev_leave_out");
+    MemStore mem;
+    Device da(mem, a.root, a.state, smallReserve());
+    writeFile(a.root / "busy.txt", randomBytes(1, 500));
+    writeFile(a.root / "gone.txt", randomBytes(2, 600));
+    writeFile(a.root / "other.txt", randomBytes(3, 700));
+    CHECK(da.publish().ok());
+    const State before = stateOf(mem);
+    CHECK_EQ(before.files.size(), size_t(3));
+    // A known path changed, a known path vanished, a new path appeared, and one ordinary file changed.
+    writeFile(a.root / "busy.txt", randomBytes(4, 900));
+    fs::remove(a.root / "gone.txt");
+    writeFile(a.root / "new.txt", randomBytes(5, 400));
+    writeFile(a.root / "other.txt", randomBytes(6, 800));
+    auto r = da.publish({"busy.txt", "gone.txt", "new.txt"});
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(1));  // other.txt only
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    State mid = stateOf(mem);
+    CHECK_EQ(mid.files.size(), size_t(3));
+    CHECK(mid.files.count("busy.txt") && mid.files.count("gone.txt") && !mid.files.count("new.txt"));
+    CHECK_EQ(mid.files.at("busy.txt").size, before.files.at("busy.txt").size);  // still the old version
+    CHECK(mid.files.at("busy.txt").version == before.files.at("busy.txt").version);
+    CHECK_EQ(mid.files.at("other.txt").size, uint64_t(800));
+    // Left out is not "unchanged for good": the next call without the set takes all three.
+    r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.putsJournaled, uint64_t(2));
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+    State after = stateOf(mem);
+    CHECK_EQ(after.files.size(), size_t(3));
+    CHECK_EQ(after.files.at("busy.txt").size, uint64_t(900));
+    CHECK(after.files.count("new.txt") && !after.files.count("gone.txt"));
+}
+
+TEST(device_publish_with_an_empty_leave_out_set_is_the_ordinary_publish) {
+    Rig a("dev_leave_none"), b("dev_leave_none_b");
+    MemStore ma, mb;
+    Device da(ma, a.root, a.state, smallReserve());
+    Device db(mb, b.root, b.state, smallReserve());
+    for (Rig *r : {&a, &b}) {
+        writeFile(r->root / "x.txt", randomBytes(1, 500));
+        writeFile(r->root / "d/y.txt", randomBytes(2, 600));
+    }
+    auto ra = da.publish(std::set<std::string>());
+    auto rb = db.publish();
+    CHECK(ra.ok() && rb.ok());
+    CHECK_EQ(ra.value.putsJournaled, rb.value.putsJournaled);
+    CHECK_EQ(ra.value.filesStored, rb.value.filesStored);
+    CHECK_EQ(ra.value.skipped, rb.value.skipped);
+    CHECK_EQ(stateOf(ma).files.size(), size_t(2));
+}
+
 TEST(device_pull_never_replaces_or_deletes_what_the_system_refuses_to_show) {
     Rig a("dev_unk_a"), b("dev_unk_b");
     MemStore mem;

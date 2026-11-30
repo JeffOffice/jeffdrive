@@ -1373,7 +1373,7 @@ const State &Device::currentState() {
     return state_cache_;
 }
 
-Result<PublishSummary> Device::publish() {
+Result<PublishSummary> Device::publish(const std::set<std::string> &leaveOut) {
     Result<PublishSummary> r;
     const uint64_t req0 = store_->requests, put0 = store_->bytesPut, resc0 = store_->rescues();
     killed_ = false;
@@ -1384,7 +1384,7 @@ Result<PublishSummary> Device::publish() {
         r.value = PublishSummary();
         ownDiverged_ = false;
         st = opened_ ? Status::good() : open();
-        if (st.ok()) st = publishInner(r.value);
+        if (st.ok()) st = publishInner(r.value, leaveOut);
         // After any failure the next call starts again from the disk and the
         // journal: a request that failed may still have done its work.
         if (!st.ok()) opened_ = false;
@@ -1604,7 +1604,7 @@ Result<PullSummary> Device::pull() {
     return r;
 }
 
-Status Device::publishInner(PublishSummary &sum) {
+Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &leaveOut) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
@@ -1673,6 +1673,10 @@ Status Device::publishInner(PublishSummary &sum) {
                 continue;
             }
             ++children;
+            if (!leaveOut.empty() && leaveOut.count(childRel)) {
+                seenOther.insert(childRel);  // held back by the caller: not looked at, not gone
+                continue;
+            }
             ++sum.filesScanned;
             seenFiles.insert(childRel);
             auto known = snap_.files.find(childRel);
@@ -1792,7 +1796,7 @@ Status Device::publishInner(PublishSummary &sum) {
     // What the snapshot has and the disk no longer shows may be gone.
     std::vector<std::string> goneFiles, goneFolders, newLeaves;
     for (const auto &kv : snap_.files)
-        if (!seenFiles.count(kv.first) && !seenOther.count(kv.first) && !isBlocked(kv.first)) goneFiles.push_back(kv.first);
+        if (!seenFiles.count(kv.first) && !seenOther.count(kv.first) && !leaveOut.count(kv.first) && !isBlocked(kv.first)) goneFiles.push_back(kv.first);
     for (const std::string &f : snap_.folders)
         if (!dirs.count(f) && !isBlocked(f)) goneFolders.push_back(f);
     for (const std::string &f : leaves)
