@@ -196,6 +196,7 @@ private:
     bool writeSettings(const DriveConfig &config);
     void run(std::function<void()> work);
     void post(std::function<void()> deliver);
+    static void postVia(const std::shared_ptr<Alive> &alive, std::function<void()> deliver);
     DriveConfig draftConfig() const;
     QString prefixInUse() const { return m_prefix; }
 
@@ -237,7 +238,12 @@ private:
     DriveConfig m_result;
 
     std::mutex m_threadsLock;
-    std::vector<std::thread> m_threads;
+    struct Worker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<Worker> m_threads;
+    std::shared_ptr<const Services> m_shared;   // what the model's threads use of the services (a copy that outlives the model)
     std::thread m_finishThread;
 };
 

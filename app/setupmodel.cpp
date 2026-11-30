@@ -334,6 +334,7 @@ SetupModel::SetupModel(Services services, QObject *parent) : QObject(parent), m_
         QSettings &st = *m_s.settings;
         m_hasDrive = st.contains(QStringLiteral("drive/folder")) || st.contains(QStringLiteral("drive/endpoint")) || st.contains(QStringLiteral("drive/bucket"));
     }
+    m_shared = std::make_shared<const Services>(m_s);
     m_alive = std::make_shared<Alive>();
     m_alive->model = this;
     probePasswordStore();
@@ -349,13 +350,20 @@ SetupModel::~SetupModel()
     m_cancelled = true;
     if (m_testFlag) m_testFlag->store(true);
     if (m_finishThread.joinable()) m_finishThread.join();   // takes its work back first (each call it waits for is time-bounded)
-    std::vector<std::thread> threads;
+    std::vector<Worker> threads;
     {
         std::lock_guard<std::mutex> g(m_threadsLock);
         threads.swap(m_threads);
     }
-    for (std::thread &t : threads)
-        if (t.joinable()) t.join();
+    // The test, the key derivation, and the unlock cannot be interrupted (a dead network, a deliberately slow key). They are waited
+    // for a few seconds, and one that is still not done is let go: it holds nothing of this object and finds nobody when it ends.
+    const auto until = Clock::now() + std::chrono::milliseconds(std::max(0, m_s.cancelGraceMs));
+    for (Worker &w : threads) {
+        while (!w.done->load() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!w.thread.joinable()) continue;
+        if (w.done->load()) w.thread.join();
+        else w.thread.detach();
+    }
     clearSecrets();
 }
 
@@ -372,17 +380,32 @@ void SetupModel::clearSecrets()
     m_secretHold.reset();
 }
 
+// A thread of the model's own: it holds no pointer to the model that it uses (it reaches it only through postVia, which finds nobody
+// once the model is gone), so the destructor can give up on one that is stuck.
 void SetupModel::run(std::function<void()> work)
 {
+    auto done = std::make_shared<std::atomic<bool>>(false);
     std::lock_guard<std::mutex> g(m_threadsLock);
-    m_threads.emplace_back(std::move(work));
+    m_threads.push_back({std::thread([work = std::move(work), done] {
+                             work();
+                             done->store(true);
+                         }),
+                         done});
+}
+
+void SetupModel::postVia(const std::shared_ptr<Alive> &alive, std::function<void()> deliver)
+{
+    std::lock_guard<std::mutex> g(alive->m);
+    SetupModel *model = alive->model;
+    if (!model) return;
+    QMetaObject::invokeMethod(model, [model, deliver = std::move(deliver)] {
+        if (!model->m_cancelled) deliver();
+    }, Qt::QueuedConnection);
 }
 
 void SetupModel::post(std::function<void()> deliver)
 {
-    QMetaObject::invokeMethod(this, [this, deliver = std::move(deliver)] {
-        if (!m_cancelled) deliver();
-    }, Qt::QueuedConnection);
+    postVia(m_alive, std::move(deliver));
 }
 
 QList<SetupStep> SetupModel::allSteps()
@@ -643,9 +666,9 @@ void SetupModel::retryTest()
 void SetupModel::joinInstead()
 {
     if (!m_joinOffered || m_finishing || m_cancelled || m_done) return;
-    m_intent = SetupIntent::ExistingDrive;
     m_testValid = false;
-    goTo(SetupStep::Test);   // the test finds the other computer's drive, and this computer is added to it
+    goTo(SetupStep::Test);   // the test finds the other computer's drive, and this computer is added to it; if there is none (both
+                             // stepped back), it finds an empty bucket and the person goes on with a new drive
     startTest();
 }
 
@@ -670,17 +693,17 @@ void SetupModel::startTest()
     config.prefix.clear();
     Q_EMIT changed();
 
-    run([this, generation, flag, request, config] {
-        if (m_s.trace) m_s.trace("check");
-        BucketOutcome outcome = m_s.check(request,
-                                          [this, generation, flag](int done, int total) {
-                                              post([this, generation, flag, done, total] {
+    run([this, sv = m_shared, alive = m_alive, generation, flag, request, config] {
+        if (sv->trace) sv->trace("check");
+        BucketOutcome outcome = sv->check(request,
+                                          [this, alive, generation, flag](int done, int total) {
+                                              postVia(alive, [this, generation, flag, done, total] {
                                                   if (generation == m_testGeneration && !flag->load()) Q_EMIT testProgress(done, total);
                                               });
                                           },
                                           *flag);
         if (outcome.cancelled || flag->load() || !outcome.usable) {
-            post([this, generation, flag, outcome] {
+            postVia(alive, [this, generation, flag, outcome] {
                 if (generation != m_testGeneration || flag->load()) return;
                 m_testRunning = false;
                 if (!outcome.cancelled) {
@@ -697,7 +720,7 @@ void SetupModel::startTest()
             return;
         }
         // The test passed: what does the bucket hold? (the drive's own area first, then a folder of its own)
-        if (m_s.trace) m_s.trace("probe");
+        if (sv->trace) sv->trace("probe");
         BucketHolds holds = BucketHolds::Unknown;
         QString prefix;
         QString error;
@@ -705,7 +728,7 @@ void SetupModel::startTest()
             DriveConfig c = config;
             c.prefix = pfx;
             QString e;
-            std::unique_ptr<ObjectStore> store = m_s.makeStore(c, &e);
+            std::unique_ptr<ObjectStore> store = sv->makeStore(c, &e);
             if (!store) {
                 error = say("JeffDrive could not look inside the bucket. Check the connection and try again.");
                 return BucketHolds::Unknown;
@@ -741,7 +764,7 @@ void SetupModel::startTest()
             else if (inside != BucketHolds::Nothing) holds = inside;
             prefix = QString::fromLatin1(kOwnFolder);
         }
-        post([this, generation, flag, outcome, holds, prefix, error] {
+        postVia(alive, [this, generation, flag, outcome, holds, prefix, error] {
             if (generation != m_testGeneration || flag->load()) return;
             m_outcome = outcome;
             m_testRunning = false;
@@ -874,13 +897,13 @@ void SetupModel::startDerive()
     std::string passphrase = m_passphrase.toStdString();
     const PassphraseParams params = m_s.passphraseParams;
     Q_EMIT changed();
-    run([this, generation, passphrase = std::move(passphrase), params]() mutable {
-        if (m_s.trace) m_s.trace("derive");
+    run([this, sv = m_shared, alive = m_alive, generation, passphrase = std::move(passphrase), params]() mutable {
+        if (sv->trace) sv->trace("derive");
         auto hold = std::make_shared<Hold>();
         hold->encrypted = true;
         hold->key = createEncryptedDrive(hold->staging, passphrase, params);
         std::fill(passphrase.begin(), passphrase.end(), '\0');
-        post([this, hold, generation] {
+        postVia(alive, [this, hold, generation] {
             --m_busy;
             if (generation != m_inputGeneration) return;   // the storage changed meanwhile: this key was made for the old one
             if (!hold->key.ok()) {
@@ -903,15 +926,15 @@ void SetupModel::startUnlock()
     std::string secret = (recovery ? m_recoveryEntry : m_passphrase).toStdString();
     DriveConfig config = draftConfig();
     Q_EMIT changed();
-    run([this, generation, recovery, secret = std::move(secret), config]() mutable {
-        if (m_s.trace) m_s.trace("unlock");
+    run([this, sv = m_shared, alive = m_alive, generation, recovery, secret = std::move(secret), config]() mutable {
+        if (sv->trace) sv->trace("unlock");
         QString error;
-        std::unique_ptr<ObjectStore> store = m_s.makeStore(config, &error);
+        std::unique_ptr<ObjectStore> store = sv->makeStore(config, &error);
         auto hold = std::make_shared<Hold>();
         hold->encrypted = true;
         if (store) hold->key = recovery ? openWithRecoveryKey(*store, secret) : openWithPassphrase(*store, secret);
         std::fill(secret.begin(), secret.end(), '\0');
-        post([this, hold, generation, recovery, haveStore = bool(store)] {
+        postVia(alive, [this, hold, generation, recovery, haveStore = bool(store)] {
             --m_busy;
             if (generation != m_inputGeneration) return;
             if (!haveStore || hold->key.error == KeyError::Store) {
@@ -1283,19 +1306,18 @@ void SetupModel::startFinish()
                     if (!back.ok() || back.value != bytes) return fail(saveFailed);
                     if (stopped()) return false;
                 }
-                // Another computer may have made a drive at the same moment, with a key object of its own. Both look at the keys
-                // again and apply the same rule to what they see: the smallest name is the drive. The other one takes its
-                // own objects back and joins.
+                // Another computer may be making a drive at the same moment, with a key object of its own. Both write, and then both
+                // look at the keys again, and the rule is the same for both: an object that is not mine means I step back. If I
+                // looked before the other one wrote, the other one writes after my object is there and so sees it and steps
+                // back, which leaves one drive; if each sees the other, both step back, and the person is told to try again.
                 Result<std::vector<std::string>> again;
                 if (!listKeys("keys/", 100, again)) return stopped() ? false : fail(noBucket);
                 if (!again.ok()) return fail(noBucket);
                 if (stopped()) return false;
-                std::set<std::string> all(again.value.begin(), again.value.end());
-                all.insert(ownKeys.begin(), ownKeys.end());
-                const bool rival = std::any_of(all.begin(), all.end(), [&](const std::string &k) { return std::find(ownKeys.begin(), ownKeys.end(), k) == ownKeys.end(); });
-                if (rival && std::find(ownKeys.begin(), ownKeys.end(), *all.begin()) == ownKeys.end()) {
+                const bool rival = std::any_of(again.value.begin(), again.value.end(), [&](const std::string &k) { return std::find(ownKeys.begin(), ownKeys.end(), k) == ownKeys.end(); });
+                if (rival) {
                     out.joinOffered = true;
-                    return fail(say("Another computer just created a drive in this bucket at the same time, so nothing was set up here. Join that drive instead."));
+                    return fail(say("Another computer was setting up this drive at the same moment, so nothing was set up here. Try again, and if the drive exists by then, join it."));
                 }
             }
             // 4. the folder (the ones made here are remembered, to be taken back)

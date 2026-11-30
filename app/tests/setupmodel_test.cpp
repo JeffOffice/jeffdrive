@@ -7,6 +7,7 @@
 #include "setupmodel.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QDirIterator>
 #include <QFile>
 #include <QSettings>
@@ -87,6 +88,23 @@ struct StoreHooks {
     std::vector<std::string> removed, putNames;
     std::vector<QThread *> removeThreads;
     bool putSeen = false, rivalDone = false, afterPutStalled = false;
+    bool rivalAfterRelist = false;                         // the rival's object arrives just AFTER the first list that follows a put
+    std::atomic<bool> stallBeforePut{false}, releasePut{false};   // hold the first put (the drive's key object) until releasePut
+    std::atomic<int> putStalled{0};
+    bool putHeld = false;
+    std::atomic<bool> holdRelistAnswer{false}, releaseRelist{false};   // keep the answer of the first list after a put until released
+    std::atomic<int> relistHeld{0};
+    bool relistDone = false;
+    void holdPut()
+    {
+        {
+            std::lock_guard<std::mutex> g(lock);
+            if (!stallBeforePut.load() || putHeld) return;
+            putHeld = true;
+        }
+        ++putStalled;
+        while (!releasePut.load()) QThread::msleep(1);
+    }
     void hold()
     {
         ++stalled;
@@ -104,6 +122,7 @@ public:
     }
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override
     {
+        h_->holdPut();
         noteWrite(k);
         return inner_->putIfAbsent(k, d);
     }
@@ -117,7 +136,7 @@ public:
         bool stallNow = nth == h_->stallList.load();
         {
             std::lock_guard<std::mutex> g(h_->lock);
-            if (h_->putSeen && !h_->rivalDone && !h_->rival.empty()) {
+            if (h_->putSeen && !h_->rivalDone && !h_->rival.empty() && !h_->rivalAfterRelist) {
                 h_->rivalDone = true;
                 inner_->put(h_->rival, jd::Bytes{1, 2, 3});
             }
@@ -127,7 +146,24 @@ public:
             }
         }
         if (stallNow) h_->hold();
-        return inner_->list(prefix, after, n);
+        auto result = inner_->list(prefix, after, n);
+        bool holdAnswer = false;
+        {
+            std::lock_guard<std::mutex> g(h_->lock);
+            if (h_->putSeen && h_->holdRelistAnswer.load() && !h_->relistDone) holdAnswer = h_->relistDone = true;
+        }
+        if (holdAnswer) {   // (the answer is already made: what it says is what this computer will act on)
+            ++h_->relistHeld;
+            while (!h_->releaseRelist.load()) QThread::msleep(1);
+        }
+        {
+            std::lock_guard<std::mutex> g(h_->lock);
+            if (h_->putSeen && !h_->rivalDone && !h_->rival.empty() && h_->rivalAfterRelist) {
+                h_->rivalDone = true;
+                inner_->put(h_->rival, jd::Bytes{1, 2, 3});   // (after this look: this computer did not see it)
+            }
+        }
+        return result;
     }
     jd::Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t n) override { return inner_->listFolders(prefix, n); }
     jd::Status remove(const std::string &k) override
@@ -234,7 +270,8 @@ struct SetupRig {
             return usable();
         };
     }
-    QString bucketDir() const { return dir.filePath("bucket"); }
+    QString sharedBucket;                     // when set, this rig uses another rig's bucket (two computers, one bucket)
+    QString bucketDir() const { return sharedBucket.isEmpty() ? dir.filePath("bucket") : sharedBucket; }
     QString homeDir() const { return dir.filePath("home"); }
     QString settingsFile() const { return dir.filePath("settings.ini"); }
     QString stateDir() const { return dir.filePath("state"); }
@@ -512,9 +549,10 @@ struct ReadOnlySettings {
 // one lists the keys again.
 const char kSmallerKey[] = "keys/000000000001-0000000000000000";
 const char kLargerKey[] = "keys/000000000001-ffffffffffffffff";
-const QString kRivalSentence = "Another computer just created a drive in this bucket at the same time, so nothing was set up here. Join that drive instead.";
+const QString kRivalSentence = "Another computer was setting up this drive at the same moment, so nothing was set up here. Try again, and if the drive exists by then, join it.";
 
-void rivalAtTheKeyListing(bool encrypted, const char *rivalName, bool thisOneWins)
+// Any object under keys/ that is not this computer's own makes this computer step back, whatever its name.
+void rivalAtTheKeyListing(bool encrypted, const char *rivalName)
 {
     SetupRig r;
     r.hooks = std::make_shared<StoreHooks>();
@@ -524,14 +562,6 @@ void rivalAtTheKeyListing(bool encrypted, const char *rivalName, bool thisOneWin
     m->next();
     QTRY_VERIFY_WITH_TIMEOUT(!m->busy(), kWait);
     const QStringList files = r.bucketFiles();
-    if (thisOneWins) {
-        QCOMPARE(m->step(), Step::Done);
-        QCOMPARE(files.size(), 2);
-        QVERIFY(files.contains(rivalName));   // the other one's object is left as it was
-        QCOMPARE(r.secrets->names().size(), encrypted ? 3 : 2);
-        QVERIFY(!m->canJoinInstead());
-        return;
-    }
     QCOMPARE(m->step(), Step::Folder);
     QCOMPARE(m->problem(), kRivalSentence);
     QVERIFY(m->canJoinInstead());
@@ -540,11 +570,31 @@ void rivalAtTheKeyListing(bool encrypted, const char *rivalName, bool thisOneWin
     QVERIFY(r.settings->allKeys().isEmpty());
     QVERIFY(!QDir(r.homeDir() + "/JeffDrive").exists());
     QVERIFY(r.started.empty());
+    // joining: the test looks at the bucket again; the other computer's object is there but no drive can be opened with it here
     m->joinInstead();
     QCOMPARE(m->step(), Step::Test);
-    QCOMPARE(m->intent(), SetupIntent::ExistingDrive);
     QVERIFY(!m->canJoinInstead());
 }
+
+// Two computers, one bucket, both at the point of writing their key object: each is held there, then let go.
+struct TwoComputers {
+    SetupRig l, w;
+    std::unique_ptr<SetupModel> ml, mw;
+    explicit TwoComputers(bool encrypted)
+    {
+        w.sharedBucket = l.bucketDir();
+        l.hooks = std::make_shared<StoreHooks>();
+        w.hooks = std::make_shared<StoreHooks>();
+        ml = l.make();
+        mw = w.make();
+        readyAll(encrypted);
+    }
+    void readyAll(bool encrypted)
+    {
+        encrypted ? readyToFinish(l, *ml) : readyToFinishPlain(l, *ml);
+        encrypted ? readyToFinish(w, *mw) : readyToFinishPlain(w, *mw);
+    }
+};
 
 } // namespace
 
@@ -1493,11 +1543,131 @@ private Q_SLOTS:
         QCOMPARE(r.secrets->names(), (QStringList{"drive/accessKey", "drive/secretKey"}));
     }
 
+    // ---- B4: the destructor does not wait for work that cannot be interrupted
+    void theModelIsGoneWithinSecondsEvenIfTheTestTheKeyOrTheUnlockIsStuck()
+    {
+        for (const char *stuckAt : {"check", "derive", "unlock"}) {
+            SetupRig drive;   // (a drive that already exists, for the unlock)
+            if (QByteArray(stuckAt) == "unlock") {
+                auto first = drive.make();
+                STEP(newEncryptedDrive(drive, *first));
+            }
+            SetupRig r;
+            r.sharedBucket = drive.bucketDir();
+            std::atomic<bool> release{false};
+            std::atomic<int> stuck{0};
+            r.traceHook = [&](const char *what) {
+                if (QByteArray(what) != stuckAt) return;
+                ++stuck;
+                for (int i = 0; i < 6000 && !release.load(); ++i) QThread::msleep(1);   // (a failsafe, so that a broken destructor cannot hang the run)
+            };
+            auto m = r.make();
+            if (QByteArray(stuckAt) == "check") {
+                STEP(chooseNew(*m));
+                STEP(enterStorage(*m));
+                m->next();   // the test starts, and does not end
+            } else if (QByteArray(stuckAt) == "derive") {
+                STEP(chooseThrough(*m));
+                m->next();
+                typePassphrase(*m, kPassphrase);
+                m->next();   // the key is being made, and the work does not end
+            } else {
+                STEP(chooseNew(*m));
+                STEP(enterStorage(*m));
+                STEP(testBucket(*m));
+                QTRY_VERIFY_WITH_TIMEOUT(m->canContinue() && m->joiningExisting(), kWait);
+                m->next();
+                m->setPassphrase(kPassphrase);
+                m->next();   // the drive is being unlocked, and the work does not end
+            }
+            QTRY_COMPARE_WITH_TIMEOUT(stuck.load(), 1, kWait);
+            QElapsedTimer timer;
+            timer.start();
+            m.reset();
+            QVERIFY2(timer.elapsed() < 3500, stuckAt);   // (the grace of this rig is 300 ms; a destructor that joins waits for the failsafe)
+            release = true;
+            QThread::msleep(300);   // the thread that was let go ends on its own; the rig stays until it has
+        }
+    }
+
     // ---- A3: two computers make a new drive at once
-    void theSmallerKeyObjectWinsAndTheLoserTakesItsOwnBackEncrypted() { rivalAtTheKeyListing(true, kSmallerKey, false); }
-    void theSmallerKeyObjectWinsAndTheLoserTakesItsOwnBackPlain() { rivalAtTheKeyListing(false, kSmallerKey, false); }
-    void aLargerRivalObjectLeavesThisComputerTheWinnerEncrypted() { rivalAtTheKeyListing(true, kLargerKey, true); }
-    void aLargerRivalObjectLeavesThisComputerTheWinnerPlain() { rivalAtTheKeyListing(false, kLargerKey, true); }
+    void aRivalObjectWithASmallerNameMakesThisComputerStepBackEncrypted() { rivalAtTheKeyListing(true, kSmallerKey); }
+    void aRivalObjectWithASmallerNameMakesThisComputerStepBackPlain() { rivalAtTheKeyListing(false, kSmallerKey); }
+    void aRivalObjectWithALargerNameMakesThisComputerStepBackEncrypted() { rivalAtTheKeyListing(true, kLargerKey); }
+    void aRivalObjectWithALargerNameMakesThisComputerStepBackPlain() { rivalAtTheKeyListing(false, kLargerKey); }
+    void aRivalThatWritesAfterThisComputersLastLookLeavesThisComputerTheWinner()
+    {
+        for (bool encrypted : {true, false}) {
+            SetupRig r;
+            r.hooks = std::make_shared<StoreHooks>();
+            r.hooks->rival = kSmallerKey;   // even a smaller name: this computer saw nobody, and the other one will see it
+            r.hooks->rivalAfterRelist = true;
+            auto m = r.make();
+            STEP(encrypted ? readyToFinish(r, *m) : readyToFinishPlain(r, *m));
+            m->next();
+            QTRY_COMPARE_WITH_TIMEOUT(m->step(), Step::Done, kWait);
+            QCOMPARE(r.bucketFiles().size(), 2);
+            QVERIFY(!m->canJoinInstead());
+        }
+    }
+    void ofTwoRealComputersThatLookAtDifferentTimesExactlyOneKeepsTheDrive()
+    {
+        for (bool encrypted : {true, false}) {
+            TwoComputers t(encrypted);
+            if (QTest::currentTestFailed()) return;
+            t.w.hooks->stallBeforePut = true;   // the other computer has checked the bucket and is about to write
+            t.mw->next();
+            QTRY_COMPARE_WITH_TIMEOUT(t.w.hooks->putStalled.load(), 1, kWait);
+            t.ml->next();   // this one writes and looks before the other one has written anything
+            QTRY_COMPARE_WITH_TIMEOUT(t.ml->step(), Step::Done, kWait);
+            t.w.hooks->releasePut = true;   // now the other one writes, looks, and finds this one's object
+            QTRY_VERIFY_WITH_TIMEOUT(!t.mw->busy(), kWait);
+            QCOMPARE(t.mw->step(), Step::Folder);
+            QCOMPARE(t.mw->problem(), kRivalSentence);
+            QVERIFY(t.mw->canJoinInstead());
+            QCOMPARE(t.l.bucketFiles().size(), 1);   // only this computer's object is left
+            QVERIFY(t.w.secrets->names().isEmpty());
+            QVERIFY(!QDir(t.w.homeDir() + "/JeffDrive").exists());
+        }
+    }
+    void ofTwoRealComputersThatSeeEachOtherBothStepBackAndSayWhy()
+    {
+        for (bool encrypted : {true, false}) {
+            TwoComputers t(encrypted);
+            if (QTest::currentTestFailed()) return;
+            for (auto *h : {t.l.hooks.get(), t.w.hooks.get()}) {
+                h->stallBeforePut = true;
+                h->stallListAfterPut = true;   // (held before it looks again, so that both objects are in the bucket)
+                h->holdRelistAnswer = true;    // (and held after, so that neither takes its object back before the other has looked)
+            }
+            t.ml->next();
+            t.mw->next();
+            QTRY_COMPARE_WITH_TIMEOUT(t.l.hooks->putStalled.load() + t.w.hooks->putStalled.load(), 2, kWait);   // both have checked, neither has written
+            t.l.hooks->releasePut = true;
+            t.w.hooks->releasePut = true;
+            QTRY_COMPARE_WITH_TIMEOUT(t.l.hooks->stalled.load() + t.w.hooks->stalled.load(), 2, kWait);   // both have written, neither has looked again
+            QCOMPARE(t.l.bucketFiles().size(), 2);
+            t.l.hooks->release = true;
+            t.w.hooks->release = true;
+            QTRY_COMPARE_WITH_TIMEOUT(t.l.hooks->relistHeld.load() + t.w.hooks->relistHeld.load(), 2, kWait);   // both have looked, neither has acted
+            t.l.hooks->releaseRelist = true;
+            t.w.hooks->releaseRelist = true;
+            QTRY_VERIFY_WITH_TIMEOUT(!t.ml->busy() && !t.mw->busy(), kWait);
+            for (SetupModel *m : {t.ml.get(), t.mw.get()}) {
+                QCOMPARE(m->step(), Step::Folder);
+                QCOMPARE(m->problem(), kRivalSentence);
+                QVERIFY(m->canJoinInstead());
+            }
+            QVERIFY(t.l.bucketFiles().isEmpty());   // each took back its own, and only its own
+            // nothing exists now: joining leads to an empty bucket, and from there the new-drive path works
+            t.ml->joinInstead();
+            QTRY_VERIFY_WITH_TIMEOUT(t.ml->testDone(), kWait);
+            QCOMPARE(t.ml->bucketHolds(), jd::BucketHolds::Nothing);
+            QVERIFY(!t.ml->joiningExisting());
+            QVERIFY(t.ml->canContinue());
+            QVERIFY(t.ml->problem().isEmpty());
+        }
+    }
 
     // ---- A4 and A5: a failure at the very end
     void aSettingsFailureRemovesOnlyThisRunsKeyObjectsAndEverythingElseItDid()
@@ -1508,7 +1678,8 @@ private Q_SLOTS:
         auto gate = std::make_shared<GateSecrets>(r.secrets);
         r.secretFront = gate;
         r.hooks = std::make_shared<StoreHooks>();
-        r.hooks->rival = kLargerKey;   // another computer's object, in the bucket by the time this one looks again
+        r.hooks->rival = kLargerKey;   // another computer's object, in the bucket after this one's last look (so this one keeps its drive)
+        r.hooks->rivalAfterRelist = true;
         auto m = r.make();
         STEP(readyToFinishPlain(r, *m));
         m->next();
