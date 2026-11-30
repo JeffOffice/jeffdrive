@@ -4,6 +4,8 @@
 # the container and its data at the end, even when something fails.
 #
 # Usage: tools/bucket-test.sh <garage|minio> [drivebucket options]
+#        tools/bucket-test.sh <garage|minio> --app-test <path to jeffdriveapptests>
+#   --app-test runs the app's own Test This Bucket checks (BucketCheckLiveTests) against the server instead of drivebucket.
 #        tools/bucket-test.sh hosted <env file>
 #   Options go to drivebucket (--speed, --limit-check: see tests/drivebucket.cpp); with --speed the
 #   server's in-memory disk is 12 GB instead of 3, and the data and the server stay in memory.
@@ -177,6 +179,16 @@ if [ "$svc" = minio ]; then
     rm -f "$work/curlrc"
 fi
 start=$(date +%s)
+if [ "$1" = --app-test ]; then
+    # The exit code of the test program itself, not of the pipe: a file carries it out.
+    {
+        JD_TEST_ONLY=BucketCheckLiveTests QT_QPA_PLATFORM=offscreen $cap timeout -k 10 600 "$2" 2>&1
+        echo $? >"$work/code"
+    } | head -c 20000000 | grep -E "^(PASS|FAIL|Totals|SKIP)|Loc:|Actual|Expected"
+    code=$(cat "$work/code" 2>/dev/null); [ -n "$code" ] || code=1
+    echo "bucket-test: $svc app test exit $code in $(( $(date +%s) - start )) s"
+    exit $code
+fi
 $cap timeout -k 10 1500 "$bin/drivebucket" "$@"
 code=$?
 if [ $# -eq 0 ] && [ $code -eq 0 ]; then

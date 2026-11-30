@@ -4,6 +4,7 @@ set(CMAKE_AUTORCC ON)
 
 add_library(jdapp STATIC
   appshell.cpp
+  bucketcheck.cpp
   driveconfig.cpp
   drivestore.cpp
   look.cpp
@@ -55,6 +56,7 @@ add_executable(jeffdriveapptests
   tests/look_test.cpp
   tests/secretstore_test.cpp
   tests/storagepresets_test.cpp
+  tests/bucketcheck_test.cpp
   tests/shots_test.cpp)
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
