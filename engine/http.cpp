@@ -46,6 +46,21 @@ struct Transfer {
 // Bytes are let through a few KB at a time, so a limit is kept to within a fraction of a second.
 constexpr size_t kLimitedChunk = 16 * 1024;
 
+// A body that says how long it is gets one buffer of that size, so it is not grown by doubling (a reply of
+// 16 MB would hold 32 MB, and 48 at the moment it moves). The size is a claim of the server: never more than
+// the most the request keeps.
+void reserveFor(HttpResponse &r, uint64_t cap) {
+    const std::string len = r.header("content-length");
+    uint64_t n = 0;
+    if (len.empty() || len.size() > 18) return;
+    for (char c : len) {
+        if (c < '0' || c > '9') return;
+        n = n * 10 + uint64_t(c - '0');
+    }
+    n = std::min<uint64_t>(n, cap);
+    if (n > 0) r.body.reserve(size_t(n));
+}
+
 size_t onBody(char *data, size_t size, size_t n, void *user) {
     auto *t = static_cast<Transfer *>(user);
     size_t got = size * n;
@@ -62,6 +77,8 @@ size_t onBody(char *data, size_t size, size_t n, void *user) {
         }
     } stamp{t, enterS, got};
     if (t->down && got) t->down->take(got);  // waiting here lets the connection back up: the server slows down
+    gBodyBytesArrived.fetch_add(got, std::memory_order_relaxed);
+    if (t->response->body.capacity() == 0 && got) reserveFor(*t->response, t->cap);
     uint64_t room = t->cap - std::min<uint64_t>(t->cap, t->response->body.size());
     if (got > room) {
         // One byte past the cap is enough to know; returning less than we were

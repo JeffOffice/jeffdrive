@@ -22,6 +22,10 @@ inline thread_local double gGetReadyS = 0;
 // the tool reads and clears it, so a request's record says how much of the idle before it was that.
 inline thread_local double gGetInlineProcS = 0;
 
+// Response body bytes that have reached this process, all downloads together, counted as each piece arrives (the
+// body callback adds). The pull's connection tuner takes spans of it against the engine clock.
+inline std::atomic<uint64_t> gBodyBytesArrived{0};
+
 // Experiment switches of the speed tool; the engine's own behaviour is unchanged unless they are set.
 // A pack that is wanted in one stretch is read with a plain whole-object GET, not a Range GET.
 inline std::atomic<bool> gPullWholeObjects{false};

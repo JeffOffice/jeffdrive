@@ -15,6 +15,7 @@
 #include <vector>
 #include "check.h"
 #include "http.h"
+#include "putprobe.h"
 
 using namespace jd;
 
@@ -173,6 +174,36 @@ TEST(http_client_stops_reading_at_the_cap) {
     CHECK_EQ(res.response.status, 200);
     CHECK(res.response.truncated);
     CHECK_EQ(res.response.body.size(), size_t(1000));
+}
+
+TEST(http_client_reads_a_reply_into_one_buffer_of_the_length_it_announced) {
+    const size_t n = 3000000;  // not a power of two: growing by doubling would end at 4194304
+    LoopServer srv([n](int fd, const std::string &) {
+        sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(n) + "\r\n\r\n");
+        sendAll(fd, std::string(n, 'x'));
+    });
+    auto c = makeCurlClient();
+    const uint64_t before = gBodyBytesArrived.load();
+    HttpRequest r = get(srv.url());
+    r.maxBody = 50u << 20;
+    HttpResult res = c->perform(r);
+    CHECK(res.error == HttpError::None);
+    CHECK_EQ(res.response.body.size(), n);
+    CHECK_EQ(res.response.body.capacity(), n);
+    CHECK_EQ(gBodyBytesArrived.load() - before, uint64_t(n));  // the bytes that arrived are counted as they come
+}
+
+TEST(http_client_never_reserves_more_than_the_request_keeps_for_a_length_it_was_told) {
+    LoopServer srv([](int fd, const std::string &) {
+        sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4000000000\r\n\r\n");
+        sendAll(fd, std::string(5000, 'x'));  // then nothing: the length was a lie
+    });
+    auto c = makeCurlClient();
+    HttpRequest r = get(srv.url());
+    r.maxBody = 100000;
+    r.stallTimeoutSec = 1;
+    HttpResult res = c->perform(r);
+    CHECK(res.response.body.capacity() <= size_t(100000));
 }
 
 TEST(http_client_never_follows_a_redirect) {
