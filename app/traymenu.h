@@ -24,6 +24,7 @@ Q_SIGNALS:
     void openWindowRequested();
     void showStatusRequested();   // the problem line
     void showSettingsRequested();
+    void retryRequested();        // "Try Again" after the drive could not start
     void showInFolderRequested(const QString &path);
     void quitRequested();
 

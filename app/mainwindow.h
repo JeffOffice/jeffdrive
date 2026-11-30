@@ -30,6 +30,7 @@ public:
 Q_SIGNALS:
     void quitRequested();
     void openFolderRequested();
+    void retryRequested();
 
 protected:
     void closeEvent(QCloseEvent *event) override;

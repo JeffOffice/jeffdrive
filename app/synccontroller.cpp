@@ -35,7 +35,7 @@ void SyncController::setRecentFiles(const QStringList &files)
 
 void SyncController::pause(PauseChoice choice)
 {
-    if (!m_status.setUp) return;
+    if (!m_status.setUp || m_status.state == SyncStatus::State::Starting || m_status.state == SyncStatus::State::CannotStart) return;
     QDateTime until;
     const QDateTime t = now();
     switch (choice) {

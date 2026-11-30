@@ -59,6 +59,10 @@ QString SyncStatus::sentence(const QLocale &locale) const
     }
     case State::NotConnected:
         return S::translate("jd::SyncStatus", "Not connected");
+    case State::Starting:
+        return S::translate("jd::SyncStatus", "Starting JeffDrive");
+    case State::CannotStart:
+        return S::translate("jd::SyncStatus", "JeffDrive could not start");
     }
     return {};
 }
@@ -72,6 +76,7 @@ QString SyncStatus::headline(const QLocale &locale) const
 QString SyncStatus::detail(const QDateTime &now, const QLocale &locale) const
 {
     if (setUp && state == State::NotConnected) return QCoreApplication::translate("jd::SyncStatus", "JeffDrive will sync when the connection is back.");
+    if (setUp && state == State::CannotStart) return reason;
     if (state != State::Paused || !pausedUntil.isValid()) return {};
     const QString time = locale.toString(pausedUntil.time(), QLocale::ShortFormat);
     if (pausedUntil.date() == now.date())

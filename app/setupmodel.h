@@ -32,7 +32,9 @@ namespace jd {
 
 enum class SetupStep { Start, Storage, Test, Encryption, RecoveryKey, Folder, Done };
 enum class SetupIntent { None, NewDrive, ExistingDrive };
-enum class PasswordStore { Checking, Ready, NoStore, Denied, Other };
+// Ready: it can be used now. Locked: it is there and will ask the person to unlock it when the keys are kept (it is not asked
+// before then). NoStore: there is none. Denied: it refused. Other: it could not be told.
+enum class PasswordStore { Checking, Ready, NoStore, Denied, Other, Locked };
 // What the bucket holds, found out after the test.
 enum class BucketHolds { Unknown, Nothing, OtherFiles, PlainDrive, EncryptedDrive };
 // What saving the recovery key to a file came to.
@@ -68,8 +70,9 @@ public:
         std::function<std::unique_ptr<ObjectStore>(const DriveConfig &, QString *)> makeStore;
         // The bucket test (default: BucketCheck::run). Called on a thread of the model's; `cancelled` goes true on cancel.
         std::function<BucketOutcome(const BucketRequest &, const std::function<void(int, int)> &progress, const std::atomic<bool> &cancelled)> check;
-        // Called with the finished config once everything is saved (the program starts the runner here).
-        std::function<void(const DriveConfig &)> startDrive;
+        // Called once everything is saved (the program starts the drive here, from the settings and the password store: no
+        // secret is passed on).
+        std::function<void()> startDrive;
         // Called, on the thread that does it, as each slow piece of work starts ("probe", "check", "derive", "unlock",
         // "finish"). For tests that the window's thread is never the one.
         std::function<void(const char *what)> trace;
@@ -172,7 +175,7 @@ Q_SIGNALS:
     void printRecoveryKeyRequested(const QString &contents);
     void copyRecoveryKeyRequested(const QString &text);
     void passwordStoreChecked(jd::PasswordStore state);
-    void finished(const jd::DriveConfig &config);
+    void finished();                             // everything is saved; result() says what, with no secret in it
     void cancelledSetup();
 
 private:

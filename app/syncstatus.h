@@ -9,7 +9,9 @@
 namespace jd {
 
 struct SyncStatus {
-    enum class State { UpToDate, Syncing, Paused, NeedsYou, NotConnected };
+    // Starting: the drive's keys are being fetched from the password store (the window is already up). CannotStart: they could not
+    // be (the store is locked and stayed so, or is not there); `reason` says why, and the person can try again.
+    enum class State { UpToDate, Syncing, Paused, NeedsYou, NotConnected, Starting, CannotStart };
 
     State state = State::UpToDate;
     bool setUp = false;          // a drive is set up on this computer
@@ -20,6 +22,7 @@ struct SyncStatus {
     qint64 secondsLeft = -1;     // negative: not known yet
     int problemCount = 0;        // things that need the person (needs you)
     QDateTime pausedUntil;       // invalid: until the person resumes
+    QString reason;              // CannotStart: the plain sentence about why
 
     // With no drive set up: "JeffDrive is not set up yet". Otherwise
     // "Up to date · 12,480 files", "Syncing 214 files · about 6 minutes left",
@@ -33,6 +36,7 @@ struct SyncStatus {
     QString detail(const QDateTime &now, const QLocale &locale = QLocale()) const;
     // The tray shows these two as the paused look, but only Paused is a pause
     // the person can end with Resume Syncing.
+    bool canRetry() const { return setUp && state == State::CannotStart; }
     bool looksPaused() const { return state == State::Paused || state == State::NotConnected; }
 };
 

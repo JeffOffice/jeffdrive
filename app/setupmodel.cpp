@@ -446,7 +446,7 @@ bool SetupModel::canContinue() const
 {
     if (m_cancelled || m_done) return false;
     switch (m_step) {
-    case SetupStep::Start: return !m_hasDrive && m_intent != SetupIntent::None && m_passwordStore == PasswordStore::Ready;
+    case SetupStep::Start: return !m_hasDrive && m_intent != SetupIntent::None && (m_passwordStore == PasswordStore::Ready || m_passwordStore == PasswordStore::Locked);
     case SetupStep::Storage: return storageCheck().ok();
     case SetupStep::Test: return m_testDone && !m_testRunning && m_outcome.usable && m_holds != BucketHolds::Unknown && !(m_intent == SetupIntent::ExistingDrive && !m_joining);
     case SetupStep::Encryption:
@@ -541,15 +541,15 @@ void SetupModel::probePasswordStore()
     m_passwordStore = PasswordStore::Checking;
     std::thread([secrets = m_s.secrets, trace = m_s.trace, alive = m_alive, generation] {
         if (trace) trace("store");
-        const SecretRead r = secrets->read(QStringLiteral("drive/probe"));
+        const StoreProbe probed = secrets->probe();   // no prompt, and no collection made
         std::lock_guard<std::mutex> g(alive->m);
         SetupModel *model = alive->model;
         if (!model) return;
-        QMetaObject::invokeMethod(model, [model, generation, e = r.error] {
+        QMetaObject::invokeMethod(model, [model, generation, probed] {
             if (generation != model->m_probeGeneration || model->m_cancelled) return;
-            model->m_passwordStore = e == SecretError::None ? PasswordStore::Ready
-                                     : e == SecretError::NoStoreAvailable ? PasswordStore::NoStore
-                                     : e == SecretError::Denied ? PasswordStore::Denied : PasswordStore::Other;
+            model->m_passwordStore = probed == StoreProbe::Available ? PasswordStore::Ready
+                                     : probed == StoreProbe::Locked ? PasswordStore::Locked
+                                     : probed == StoreProbe::None ? PasswordStore::NoStore : PasswordStore::Other;
             Q_EMIT model->passwordStoreChecked(model->m_passwordStore);
             Q_EMIT model->changed();
         }, Qt::QueuedConnection);
@@ -1211,16 +1211,20 @@ void SetupModel::startFinish()
             if (encrypted && hold) out.driveKey = packDriveKey(hold->key.drive.key, hold->key.drive.sequence);
             if (stopped()) return false;
             // 1. what the password store holds now under the names this will use (a failed or cancelled setup puts it back)
-            for (const char *name : {secretnames::kAccessKey, secretnames::kSecretKey, secretnames::kDriveKey}) {
-                SecretRead read;
-                const QString n = QLatin1String(name);
-                if (!call([secrets, n] { return secrets->read(n); }, read, nullptr)) return stopped() ? false : fail(stuckStore);
-                if (read.error != SecretError::None) return fail(secretFailure(read.error));
-                Note note;
-                note.name = n;
-                note.had = read.found;
-                note.value = read.value;
-                notes.push_back(note);
+            {   // (one conversation with the store for the three names: one unlock, at most one prompt)
+                const QStringList names = {QLatin1String(secretnames::kAccessKey), QLatin1String(secretnames::kSecretKey), QLatin1String(secretnames::kDriveKey)};
+                std::vector<SecretRead> reads;
+                if (!call([secrets, names] { return secrets->readMany(names); }, reads, nullptr)) return stopped() ? false : fail(stuckStore);
+                if (reads.size() != size_t(names.size())) return fail(secretFailure(SecretError::Other));
+                for (int i = 0; i < names.size(); ++i) {
+                    const SecretRead &read = reads[size_t(i)];
+                    if (read.error != SecretError::None) return fail(secretFailure(read.error));
+                    Note note;
+                    note.name = names.at(i);
+                    note.had = read.found;
+                    note.value = read.value;
+                    notes.push_back(note);
+                }
                 if (stopped()) return false;
             }
             // 2. the keys, into the password store (a store that fails here costs nothing: nothing else is written yet)
@@ -1387,18 +1391,16 @@ void SetupModel::startFinish()
                 setProblem(problem);
                 return;
             }
-            DriveConfig result = draftConfig();
-            result.driveKey = driveKey;
-            m_result = result;
+            m_result = draftConfig();   // (no secret goes on: the drive starts from the settings and the password store)
+            wipe(m_result.secretKey);
+            wipe(m_result.passphrase);
             m_done = true;
             m_secretHold.reset();
-            goTo(SetupStep::Done);
-            Q_EMIT finished(result);
-            if (m_s.startDrive) m_s.startDrive(result);
-            wipe(result.secretKey);
-            wipe(result.driveKey);
             wipe(driveKey);
             clearSecrets();
+            goTo(SetupStep::Done);
+            Q_EMIT finished();
+            if (m_s.startDrive) m_s.startDrive();
         });
     });
 }

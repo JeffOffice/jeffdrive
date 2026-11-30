@@ -43,7 +43,7 @@ std::optional<DriveConfig> loadDriveConfig(const QSettings &settings, const QPro
     return loadDriveConfig([&settings](const QString &key, const QVariant &fallback) { return settings.value(key, fallback); }, env, secrets);
 }
 
-std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QProcessEnvironment &env, SecretStore *secrets)
+DriveConfig loadDriveSettings(const SettingsReader &read, const QProcessEnvironment &env)
 {
     auto text = [&read](const char *key) { return read(QStringLiteral("drive/") + QLatin1String(key), QVariant()).toString(); };
     DriveConfig c;
@@ -59,28 +59,55 @@ std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QPr
     c.secretKey = env.value(QStringLiteral("JD_SECRET_KEY"));
     c.passphrase = env.value(QStringLiteral("JD_PASSPHRASE"));
     if (!c.passphrase.isEmpty()) c.encrypted = true;
-    if (secrets) {
-        auto fromStore = [&](const char *name, QString &into) {
-            if (!into.isEmpty()) return;
-            const SecretRead r = secrets->read(QLatin1String(name));
-            if (r.error != SecretError::None) c.secretError = r.error;
-            else if (r.found) into = r.value;
-        };
-        fromStore(secretnames::kAccessKey, c.accessKey);
-        fromStore(secretnames::kSecretKey, c.secretKey);
-        QString packed;
-        fromStore(secretnames::kDriveKey, packed);
-        if (!packed.isEmpty()) {
-            c.driveKey = QByteArray::fromBase64(packed.toLatin1());
-            c.encrypted = true;
+    return c;
+}
+
+bool driveIsPlaced(const DriveConfig &c)
+{
+    return !c.folder.isEmpty() && !c.endpoint.isEmpty() && !c.bucket.isEmpty();
+}
+
+void addStoreSecrets(DriveConfig &c, SecretStore *secrets)
+{
+    if (!secrets) return;
+    // Only what is still missing is asked for, and all of it in one conversation with the store: one unlock, at most one prompt.
+    QStringList names;
+    if (c.accessKey.isEmpty()) names << QLatin1String(secretnames::kAccessKey);
+    if (c.secretKey.isEmpty()) names << QLatin1String(secretnames::kSecretKey);
+    names << QLatin1String(secretnames::kDriveKey);
+    const std::vector<SecretRead> got = secrets->readMany(names);
+    QString packed;
+    for (int i = 0; i < names.size() && size_t(i) < got.size(); ++i) {
+        const SecretRead &r = got[size_t(i)];
+        if (r.error != SecretError::None) {
+            c.secretError = r.error;
+            continue;
         }
+        if (!r.found) continue;
+        if (names.at(i) == QLatin1String(secretnames::kAccessKey)) c.accessKey = r.value;
+        else if (names.at(i) == QLatin1String(secretnames::kSecretKey)) c.secretKey = r.value;
+        else packed = r.value;
     }
+    if (!packed.isEmpty()) {
+        c.driveKey = QByteArray::fromBase64(packed.toLatin1());
+        c.encrypted = true;
+    }
+}
+
+std::optional<DriveConfig> completeDriveConfig(DriveConfig c)
+{
     // (a store that could not be asked still gives a config, so the program can say "locked" rather than "not set up")
-    const bool placed = !c.folder.isEmpty() && !c.endpoint.isEmpty() && !c.bucket.isEmpty();
     const bool keysMissing = c.accessKey.isEmpty() || c.secretKey.isEmpty();
-    if (!placed || (keysMissing && c.secretError == SecretError::None)) return std::nullopt;
+    if (!driveIsPlaced(c) || (keysMissing && c.secretError == SecretError::None)) return std::nullopt;
     if (c.computerName.isEmpty()) c.computerName = QStringLiteral("This computer");
     return c;
+}
+
+std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QProcessEnvironment &env, SecretStore *secrets)
+{
+    DriveConfig c = loadDriveSettings(read, env);
+    addStoreSecrets(c, secrets);
+    return completeDriveConfig(std::move(c));
 }
 
 } // namespace jd

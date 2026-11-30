@@ -7,6 +7,9 @@
 #include <QFileInfo>
 #include <QUrl>
 
+#include <mutex>
+#include <thread>
+
 namespace jd {
 
 AppShell::AppShell(bool trayAvailable, QObject *parent)
@@ -23,6 +26,8 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_menu, &TrayMenu::showInFolderRequested, this, [](const QString &path) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
     });
+    connect(&m_menu, &TrayMenu::retryRequested, this, &AppShell::retryStart);
+    connect(&m_window, &MainWindow::retryRequested, this, &AppShell::retryStart);
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
 
@@ -38,22 +43,95 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     }
 }
 
+// What the thread that asks the password store finds when it comes back: the shell if it is still there. (The thread may be
+// stuck on a prompt nobody answers, so nothing waits for it; it holds the store and this token only.)
+struct AppShell::StartToken {
+    std::mutex m;
+    AppShell *shell = nullptr;
+};
+
 AppShell::~AppShell()
 {
+    if (m_token) {
+        std::lock_guard<std::mutex> g(m_token->m);
+        m_token->shell = nullptr;
+    }
     if (m_tray) m_tray->hide();
 }
 
-void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder, SecretStore *secrets)
+void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder, std::shared_ptr<SecretStore> secrets)
 {
-    const std::optional<DriveConfig> config = loadDriveConfig(settings, env, secrets);
-    if (!config) return;
-    startDrive(*config, stateFolder);
+    m_settings = settings;
+    m_env = env;
+    m_stateFolder = stateFolder;
+    m_secrets = std::move(secrets);
+    retryStart();
 }
 
-void AppShell::startDrive(const DriveConfig &config, const QString &stateFolder)
+void AppShell::retryStart()
+{
+    if (!m_settings || m_bridge) return;   // nothing to start from, or the drive is running already
+    const int generation = ++m_generation;
+    m_startFinished = false;
+    DriveConfig config = loadDriveSettings(m_settings, m_env);   // (the settings are read here, on this thread)
+    if (!driveIsPlaced(config)) {   // no drive on this computer
+        m_controller.setStatus(SyncStatus());
+        m_startFinished = true;
+        Q_EMIT startSettled();
+        return;
+    }
+    SyncStatus starting;
+    starting.setUp = true;
+    starting.state = SyncStatus::State::Starting;
+    m_controller.setFolder(config.folder);
+    m_controller.setStatus(starting);
+    if (!m_token) {
+        m_token = std::make_shared<StartToken>();
+        m_token->shell = this;
+    }
+    std::thread([config = std::move(config), secrets = m_secrets, token = m_token, generation]() mutable {
+        addStoreSecrets(config, secrets.get());   // may wait for the person; the window is not held
+        std::lock_guard<std::mutex> g(token->m);
+        AppShell *shell = token->shell;
+        if (!shell) return;
+        QMetaObject::invokeMethod(shell, [shell, generation, config = std::move(config)]() mutable { shell->settle(generation, std::move(config)); }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void AppShell::settle(int generation, DriveConfig config)
+{
+    if (generation != m_generation) return;   // an older start's answer
+    m_startFinished = true;
+    const SecretError storeError = config.secretError;
+    const bool keysMissing = config.accessKey.isEmpty() || config.secretKey.isEmpty();
+    if (storeError != SecretError::None && keysMissing) {   // the store could not be asked, and the keys are not from the environment
+        SyncStatus s;
+        s.setUp = true;
+        s.state = SyncStatus::State::CannotStart;
+        s.reason = storeError == SecretError::Denied
+                       ? QCoreApplication::translate("jd::AppShell", "The password store is locked. Unlock it, and then choose Try Again.")
+                   : storeError == SecretError::NoStoreAvailable
+                       ? QCoreApplication::translate("jd::AppShell", "This computer's password store is not available. Start it, and then choose Try Again.")
+                       : QCoreApplication::translate("jd::AppShell", "JeffDrive could not read its keys from the password store. Choose Try Again.");
+        m_controller.setStatus(s);
+        Q_EMIT startSettled();
+        return;
+    }
+    const std::optional<DriveConfig> done = completeDriveConfig(std::move(config));
+    if (!done) {   // the settings name a drive but its keys are gone: not set up
+        m_controller.setFolder(QString());
+        m_controller.setStatus(SyncStatus());
+        Q_EMIT startSettled();
+        return;
+    }
+    begin(*done);
+    Q_EMIT startSettled();
+}
+
+void AppShell::begin(const DriveConfig &config)
 {
     m_controller.setFolder(config.folder);
-    m_bridge = RunnerBridge::open(&m_controller, config, stateFolder);
+    m_bridge = RunnerBridge::open(&m_controller, config, m_stateFolder);
     if (m_bridge) m_bridge->start();
 }
 

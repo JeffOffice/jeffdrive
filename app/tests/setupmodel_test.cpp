@@ -217,7 +217,7 @@ struct SetupRig {
     std::mutex lock;
     std::vector<QThread *> slowThreads;       // where each piece of slow work ran
     std::atomic<int> checks{0}, finishedCalls{0};
-    std::vector<jd::DriveConfig> started;
+    std::vector<jd::DriveConfig> started;   // (one empty entry for each call of startDrive: it is told no secret)
     QStringList otherFolders;
     std::shared_ptr<jd::SecretStore> secretFront;     // what the model is given instead of `secrets`, when a test wants a wrapper
     std::function<void(const char *)> traceHook;      // called on the thread that does each slow piece of work
@@ -275,9 +275,9 @@ struct SetupRig {
             ++checks;
             return check(r, progress, cancelled);
         };
-        s.startDrive = [this](const jd::DriveConfig &c) {
+        s.startDrive = [this] {
             std::lock_guard<std::mutex> g(lock);
-            started.push_back(c);
+            started.push_back(jd::DriveConfig());
         };
         s.trace = [this](const char *what) {
             {
@@ -594,8 +594,11 @@ private Q_SLOTS:
         SetupRig d;
         d.secrets->failWith(jd::SecretError::Denied);
         auto n = d.make();
-        QTRY_COMPARE_WITH_TIMEOUT(n->passwordStore(), jd::PasswordStore::Denied, kWait);
-        QCOMPARE(n->problem(), QString("The password store would not let JeffDrive keep keys. Allow it when it asks, and try again."));
+        // (a locked store is not asked to unlock at the start: it asks when the keys are kept)
+        QTRY_COMPARE_WITH_TIMEOUT(n->passwordStore(), jd::PasswordStore::Locked, kWait);
+        QVERIFY(n->problem().isEmpty());
+        n->setIntent(SetupIntent::NewDrive);
+        QVERIFY(n->canContinue());
         SetupRig o;
         o.secrets->failWith(jd::SecretError::Other);
         auto p = o.make();
@@ -860,8 +863,11 @@ private Q_SLOTS:
         QCOMPARE(c.bucket, QString("jeff-drive"));
         QCOMPARE(c.computerName, QString("Desktop"));
         QVERIFY(c.encrypted);
-        QVERIFY(!r.started[0].driveKey.isEmpty());   // the program that starts the drive got the keys; the model keeps none
-        QVERIFY(!r.started[0].secretKey.isEmpty());
+        // the signal and the result carry no secret; the drive starts from the settings and the password store
+        QCOMPARE(done.at(0).size(), 0);
+        QVERIFY(m->result().secretKey.isEmpty());
+        QVERIFY(m->result().driveKey.isEmpty());
+        QVERIFY(m->result().passphrase.isEmpty());
         QVERIFY(QDir(c.folder).exists());
         // the bucket holds exactly the one key object
         const QStringList files = r.bucketFiles();
@@ -882,7 +888,7 @@ private Q_SLOTS:
         QVERIFY(loaded);
         QCOMPARE(loaded->accessKey, kAccess32);
         QCOMPARE(loaded->secretKey, kSecret64);
-        QCOMPARE(loaded->driveKey, r.started[0].driveKey);
+        QVERIFY(!loaded->driveKey.isEmpty());
         QVERIFY(loaded->encrypted);
         QVERIFY(!loaded->locked());
         // the slow work never ran on this thread
@@ -1003,7 +1009,11 @@ private Q_SLOTS:
         // the first computer syncs a file
         jd::SyncController c1;
         writeFile(r.homeDir() + "/First/hello.txt", content.toUtf8());
-        auto b1 = openBridge(jd::DriveConfig(r.started.at(0)), c1, r.dir.filePath("s1"));
+        r.settings->sync();
+        QSettings after(r.settingsFile(), QSettings::IniFormat);
+        const auto first = jd::loadDriveConfig(after, QProcessEnvironment(), r.secrets.get());
+        QVERIFY(first);
+        auto b1 = openBridge(*first, c1, r.dir.filePath("s1"));
         QVERIFY(b1);
         b1->start();
         QTRY_VERIFY_WITH_TIMEOUT(r.bucketFiles().size() > 3 && c1.status().state == S::UpToDate, kWait);
@@ -1616,6 +1626,33 @@ private Q_SLOTS:
         }
     }
 
+    // ---- B2: the start-up look at the store neither prompts nor makes anything
+    void theStartLooksAtThePasswordStoreWithAProbeOnly()
+    {
+        struct ProbeOnly : jd::SecretStore {
+            std::atomic<int> reads{0}, writes{0}, probes{0};
+            std::atomic<jd::StoreProbe> answer{jd::StoreProbe::Available};
+            jd::SecretRead read(const QString &) override { ++reads; return {}; }
+            jd::SecretError write(const QString &, const QString &) override { ++writes; return jd::SecretError::None; }
+            jd::SecretError remove(const QString &) override { ++writes; return jd::SecretError::None; }
+            jd::StoreProbe probe() override { ++probes; return answer.load(); }
+        };
+        SetupRig r;
+        auto store = std::make_shared<ProbeOnly>();
+        r.secretFront = store;
+        auto m = r.make();
+        QTRY_COMPARE_WITH_TIMEOUT(m->passwordStore(), jd::PasswordStore::Ready, kWait);
+        store->answer = jd::StoreProbe::Locked;
+        m->recheckPasswordStore();
+        QTRY_COMPARE_WITH_TIMEOUT(m->passwordStore(), jd::PasswordStore::Locked, kWait);
+        store->answer = jd::StoreProbe::None;
+        m->recheckPasswordStore();
+        QTRY_COMPARE_WITH_TIMEOUT(m->passwordStore(), jd::PasswordStore::NoStore, kWait);
+        QCOMPARE(store->probes.load(), 3);
+        QCOMPARE(store->reads.load(), 0);    // nothing was read (a read may unlock, and prompt)
+        QCOMPARE(store->writes.load(), 0);   // nothing was made
+    }
+
     // ---- A8: the password store may be asked again
     void thePasswordStoreCanBeAskedAgainAfterItSaidNo()
     {
@@ -1625,7 +1662,7 @@ private Q_SLOTS:
             auto m = r.make();
             QTRY_VERIFY_WITH_TIMEOUT(m->passwordStore() != jd::PasswordStore::Checking, kWait);
             m->setIntent(SetupIntent::NewDrive);
-            QVERIFY(!m->canContinue());
+            QCOMPARE(m->canContinue(), e == jd::SecretError::Denied);   // (a locked store is there; no store is not)
             r.secrets->failWith(jd::SecretError::None);   // the person started the service, or allowed it
             QSignalSpy asked(m.get(), &SetupModel::passwordStoreChecked);
             const size_t before = r.slowThreads.size();

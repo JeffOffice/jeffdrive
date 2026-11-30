@@ -4,11 +4,16 @@
 #include "driveconfig.h"
 #include "secretstore.h"
 
+#include <QAction>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
+
+#include <atomic>
 
 using jd::AppShell;
 using S = jd::SyncStatus::State;
@@ -167,10 +172,11 @@ private Q_SLOTS:
         QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
         fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
         s.setValue("drive/encrypted", true);
-        jd::MemorySecretStore store;
-        store.write("drive/secretKey", "SK");
+        auto store = std::make_shared<jd::MemorySecretStore>();
+        store->write("drive/secretKey", "SK");
         AppShell shell(false);
-        shell.startDrive(reader(s), envWith(QString()), dir.filePath("state"), &store);
+        shell.startDrive(reader(s), envWith(QString()), dir.filePath("state"), store);
+        QTRY_VERIFY_WITH_TIMEOUT(shell.startFinished(), 30000);
         QVERIFY(!shell.bridge());
         QVERIFY(shell.controller()->status().setUp);
         QCOMPARE(shell.controller()->status().state, S::NeedsYou);
@@ -180,21 +186,20 @@ private Q_SLOTS:
 class StartDriveTests : public QObject {
     Q_OBJECT
 private Q_SLOTS:
-    void aFinishedSetupStartsTheRunnerFromItsConfig()
+    void aFinishedSetupStartsTheRunnerFromTheSettingsAndTheStore()
     {
         QTemporaryDir dir;
-        jd::DriveConfig c;
-        c.folder = dir.filePath("f");
-        QVERIFY(QDir().mkpath(c.folder));
-        c.endpoint = "file://" + dir.filePath("bucket");
-        c.bucket = "b";
-        c.accessKey = "AK";
-        c.secretKey = "SK";
-        c.computerName = "Desk";
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        QVERIFY(QDir().mkpath(dir.filePath("f")));
+        fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
+        s.remove("drive/accessKey");   // (setup keeps it in the store)
+        auto store = std::make_shared<jd::MemorySecretStore>();
+        store->write("drive/accessKey", "AK");
+        store->write("drive/secretKey", "SK");
         AppShell shell(false);
-        shell.startDrive(c, dir.filePath("state"));
-        QVERIFY(shell.bridge());
-        QCOMPARE(shell.controller()->folder(), c.folder);
+        shell.startDrive(reader(s), envWith(QString()), dir.filePath("state"), store);   // what the program does after "finished": no secret in the call
+        QTRY_VERIFY_WITH_TIMEOUT(shell.bridge(), 30000);
+        QCOMPARE(shell.controller()->folder(), dir.filePath("f"));
         QTRY_COMPARE_WITH_TIMEOUT(shell.controller()->status().state, S::UpToDate, 30000);
         shell.bridge()->quit();
     }
@@ -204,12 +209,14 @@ private Q_SLOTS:
         QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
         AppShell shell(false);
         shell.startDrive(reader(s), envWith("SK"));
+        QVERIFY(shell.startFinished());   // (nothing to start: settled at once)
         QVERIFY(!shell.bridge());
         QVERIFY(!shell.controller()->status().setUp);
         QCOMPARE(shell.controller()->status().sentence(QLocale(QLocale::English)), QString("JeffDrive is not set up yet"));
         // a config with no secret key is the same
         fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
-        shell.startDrive(reader(s), envWith(QString()));
+        shell.startDrive(reader(s), envWith(QString()), jd::DriveConfig::defaultStateFolder(), std::make_shared<jd::MemorySecretStore>());
+        QTRY_VERIFY_WITH_TIMEOUT(shell.startFinished(), 30000);
         QVERIFY(!shell.bridge());
         QVERIFY(!shell.controller()->status().setUp);
     }
@@ -221,7 +228,7 @@ private Q_SLOTS:
         fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
         AppShell shell(false);
         shell.startDrive(reader(s), envWith("SK"), dir.filePath("state"));
-        QVERIFY(shell.bridge());
+        QTRY_VERIFY_WITH_TIMEOUT(shell.bridge(), 30000);
         QVERIFY(shell.controller()->status().setUp);
         QCOMPARE(shell.controller()->folder(), dir.filePath("f"));
         QTRY_COMPARE_WITH_TIMEOUT(shell.controller()->status().state, S::UpToDate, 30000);
@@ -229,7 +236,126 @@ private Q_SLOTS:
     }
 };
 
+
+namespace {
+// A store that counts how it is asked, and can hold a batch until released.
+class CountingStore : public jd::SecretStore {
+public:
+    std::atomic<int> reads{0}, batches{0}, waiting{0};
+    std::atomic<bool> hold{false};
+    std::shared_ptr<jd::MemorySecretStore> in = std::make_shared<jd::MemorySecretStore>();
+    jd::SecretRead read(const QString &n) override { ++reads; return in->read(n); }
+    jd::SecretError write(const QString &n, const QString &v) override { return in->write(n, v); }
+    jd::SecretError remove(const QString &n) override { return in->remove(n); }
+    std::vector<jd::SecretRead> readMany(const QStringList &names) override
+    {
+        ++batches;
+        ++waiting;
+        while (hold.load()) QThread::msleep(1);
+        --waiting;
+        return in->readMany(names);
+    }
+};
+} // namespace
+
+class StartupTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void theThreeKeysAreReadInOneConversation()
+    {
+        QTemporaryDir dir;
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, "/f", "https://e.example");
+        s.remove("drive/accessKey");
+        CountingStore store;
+        store.in->write("drive/accessKey", "AK");
+        store.in->write("drive/secretKey", "SK");
+        const auto c = jd::loadDriveConfig(reader(s), envWith(QString()), &store);
+        QVERIFY(c);
+        QCOMPARE(c->accessKey, QString("AK"));
+        QCOMPARE(c->secretKey, QString("SK"));
+        QCOMPARE(store.batches.load(), 1);
+        QCOMPARE(store.reads.load(), 0);   // no name was asked on its own
+        // a refusal is one answer for the whole batch
+        store.in->failWith(jd::SecretError::Denied);
+        const auto d = jd::loadDriveConfig(reader(s), envWith(QString()), &store);
+        QVERIFY(d);
+        QCOMPARE(d->secretError, jd::SecretError::Denied);
+        QCOMPARE(store.batches.load(), 2);
+    }
+    void theWindowIsNotHeldWhileTheStoreIsAsked()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.filePath("f")));
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
+        auto store = std::make_shared<CountingStore>();
+        store->in->write("drive/secretKey", "SK");
+        store->hold = true;   // a prompt nobody has answered yet
+        QElapsedTimer t;
+        t.start();
+        auto shell = std::make_unique<AppShell>(false);
+        shell->startDrive(reader(s), envWith(QString()), dir.filePath("state"), store);
+        QVERIFY(t.elapsed() < 5000);   // (returned: the window and tray are up and show "starting")
+        QCOMPARE(shell->controller()->status().state, S::Starting);
+        QVERIFY(shell->controller()->status().setUp);
+        QVERIFY(!shell->startFinished());
+        QCOMPARE(shell->controller()->status().sentence(QLocale(QLocale::English)), QString("Starting JeffDrive"));
+        QTRY_COMPARE_WITH_TIMEOUT(store->waiting.load(), 1, 30000);
+        store->hold = false;   // the person answered
+        QTRY_VERIFY_WITH_TIMEOUT(shell->bridge(), 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(shell->controller()->status().state, S::UpToDate, 30000);
+        shell->bridge()->quit();
+    }
+    void aStoreThatRefusesGivesAProblemAndAWayToTryAgain()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.filePath("f")));
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
+        for (jd::SecretError e : {jd::SecretError::Denied, jd::SecretError::NoStoreAvailable}) {
+            auto store = std::make_shared<CountingStore>();
+            store->in->write("drive/secretKey", "SK");
+            store->in->failWith(e);
+            AppShell shell(false);
+            shell.startDrive(reader(s), envWith(QString()), dir.filePath("state"), store);
+            QTRY_VERIFY_WITH_TIMEOUT(shell.startFinished(), 30000);
+            QCOMPARE(shell.controller()->status().state, S::CannotStart);
+            QVERIFY(shell.controller()->status().canRetry());
+            QVERIFY(!shell.controller()->status().reason.isEmpty());
+            QVERIFY(!shell.bridge());
+            QCOMPARE(store->batches.load(), 1);
+            // the tray menu offers it, and choosing it asks again
+            QAction *retry = shell.trayMenu()->menu()->findChild<QAction *>("retry");
+            QVERIFY(retry);
+            store->in->failWith(jd::SecretError::None);   // the person unlocked it
+            retry->trigger();
+            QTRY_VERIFY_WITH_TIMEOUT(shell.bridge(), 30000);
+            QCOMPARE(store->batches.load(), 2);
+            QTRY_COMPARE_WITH_TIMEOUT(shell.controller()->status().state, S::UpToDate, 30000);
+            shell.bridge()->quit();
+        }
+    }
+    void closingTheProgramDoesNotWaitForAPromptNobodyAnswers()
+    {
+        QTemporaryDir dir;
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
+        auto store = std::make_shared<CountingStore>();
+        store->hold = true;
+        {
+            AppShell shell(false);
+            shell.startDrive(reader(s), envWith(QString()), dir.filePath("state"), store);
+            QTRY_COMPARE_WITH_TIMEOUT(store->waiting.load(), 1, 30000);
+        }   // (the shell is gone while the call is still stuck)
+        QCOMPARE(store->waiting.load(), 1);
+        store->hold = false;
+        QTRY_COMPARE_WITH_TIMEOUT(store->waiting.load(), 0, 30000);   // it ends on its own and finds nobody
+    }
+};
+
 JD_TEST(DriveConfigTests);
+JD_TEST(StartupTests);
 JD_TEST(DriveSecretsTests);
 JD_TEST(StartDriveTests);
 #include "driveconfig_test.moc"

@@ -48,12 +48,21 @@ struct DriveConfig {
 QByteArray packDriveKey(const DriveKey &key, uint64_t sequence);
 bool unpackDriveKey(const QByteArray &packed, DriveKey &key, uint64_t &sequence);
 
+using SettingsReader = std::function<QVariant(const QString &key, const QVariant &fallback)>;
+
+// The loader in three parts, so a program can read the settings on its own thread and ask the password store on another:
+// the settings and the environment only; the store, all in ONE conversation (a locked store that is not unlocked answers
+// Denied for the whole batch at once, and secretError says so); and the rule that decides whether a drive is set up.
+DriveConfig loadDriveSettings(const SettingsReader &read, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment());
+bool driveIsPlaced(const DriveConfig &c);   // the settings name a folder, an endpoint, and a bucket
+void addStoreSecrets(DriveConfig &c, SecretStore *secrets);
+std::optional<DriveConfig> completeDriveConfig(DriveConfig c);
+
 // Reads the keys under "drive/", and the access key, the secret key, and the drive key from `secrets` (null: no store).
 // Developer override, the one place it is written down: JD_SECRET_KEY and JD_PASSPHRASE in the environment are used
 // when set, instead of the store, so a program can be run with no password store; people never need them.
 // Nothing when the folder, endpoint, bucket, access key, or secret key is missing, unless the store could not be
 // asked (then the config comes back with secretError set, for the program to say the drive is locked).
-using SettingsReader = std::function<QVariant(const QString &key, const QVariant &fallback)>;
 std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment(),
                                            SecretStore *secrets = nullptr);
 std::optional<DriveConfig> loadDriveConfig(const QSettings &settings, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment(),

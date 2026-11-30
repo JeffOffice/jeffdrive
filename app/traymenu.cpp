@@ -37,8 +37,13 @@ void TrayMenu::rebuild()
     mark.addPixmap(pm, QIcon::Disabled);
     QAction *status = m->addAction(mark, line);
     status->setObjectName(QStringLiteral("status"));
-    if (on && st.state == State::NeedsYou) connect(status, &QAction::triggered, this, &TrayMenu::showStatusRequested);
+    if (on && (st.state == State::NeedsYou || st.state == State::CannotStart)) connect(status, &QAction::triggered, this, &TrayMenu::showStatusRequested);
     else status->setEnabled(false);
+    if (st.canRetry()) {
+        QAction *retry = m->addAction(QCoreApplication::translate("jd::TrayMenu", "Try Again"));
+        retry->setObjectName(QStringLiteral("retry"));
+        connect(retry, &QAction::triggered, this, &TrayMenu::retryRequested);
+    }
     m->addSeparator();
 
     QAction *folder = m->addAction(QCoreApplication::translate("jd::TrayMenu", "Open JeffDrive Folder"));
@@ -67,7 +72,7 @@ void TrayMenu::rebuild()
         connect(resume, &QAction::triggered, m_controller, &SyncController::resume);
     } else {
         QMenu *pause = m->addMenu(QCoreApplication::translate("jd::TrayMenu", "Pause Syncing"));
-        pause->setEnabled(on);
+        pause->setEnabled(on && st.state != State::Starting && st.state != State::CannotStart);
         using Choice = SyncController::PauseChoice;
         const struct { const char *text; Choice choice; } choices[] = {
             {QT_TRANSLATE_NOOP("jd::TrayMenu", "For 1 Hour"), Choice::OneHour},

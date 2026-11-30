@@ -68,9 +68,13 @@ StatusPage::StatusPage(SyncController *controller, QWidget *parent) : QWidget(pa
     connect(m_folder, &QPushButton::clicked, this, &StatusPage::openFolderRequested);
     m_pause = new QPushButton(this);
     m_pause->setObjectName(QStringLiteral("pause"));
+    m_retry = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Try Again"), this);
+    m_retry->setObjectName(QStringLiteral("retry"));
+    connect(m_retry, &QPushButton::clicked, this, &StatusPage::retryRequested);
     buttons->addWidget(m_setup);
     buttons->addWidget(m_folder);
     buttons->addWidget(m_pause);
+    buttons->addWidget(m_retry);
     buttons->addStretch(1);
     v->addLayout(buttons);
     v->addStretch(1);
@@ -89,7 +93,9 @@ void StatusPage::refresh()
     m_detail->setVisible(!detail.isEmpty());
     m_setup->setVisible(!st.setUp);
     m_folder->setVisible(st.setUp);
-    m_pause->setVisible(st.setUp);
+    const bool running = st.state != SyncStatus::State::Starting && st.state != SyncStatus::State::CannotStart;
+    m_pause->setVisible(st.setUp && running);
+    m_retry->setVisible(st.canRetry());
     m_folder->setEnabled(!m_controller->folder().isEmpty());
 
     if (m_pause->menu()) {

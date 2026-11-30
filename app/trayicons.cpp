@@ -121,10 +121,12 @@ TrayMark markFor(const SyncStatus &s)
     if (!s.setUp) return TrayMark::None;
     switch (s.state) {
     case SyncStatus::State::UpToDate: return TrayMark::Check;
-    case SyncStatus::State::Syncing: return TrayMark::Arrows;
+    case SyncStatus::State::Syncing:
+    case SyncStatus::State::Starting: return TrayMark::Arrows;
     case SyncStatus::State::Paused:
     case SyncStatus::State::NotConnected: return TrayMark::Pause;
-    case SyncStatus::State::NeedsYou: return TrayMark::Exclamation;
+    case SyncStatus::State::NeedsYou:
+    case SyncStatus::State::CannotStart: return TrayMark::Exclamation;
     }
     return TrayMark::None;
 }
