@@ -14,7 +14,14 @@
 #include <QRegularExpression>
 #include <QSysInfo>
 
+#ifdef Q_OS_UNIX
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <set>
 
@@ -120,6 +127,10 @@ struct Hold {
     StagingStore staging;      // a new encrypted drive's key object, until the last step
     KeyResult key;             // the made or unlocked drive
     bool encrypted = false;
+    ~Hold()
+    {
+        std::fill(key.recoveryText.begin(), key.recoveryText.end(), '\0');   // (the drive key wipes itself)
+    }
 };
 
 QString storeProblemSentence(SecretError e)
@@ -127,7 +138,7 @@ QString storeProblemSentence(SecretError e)
     switch (e) {
     case SecretError::NoStoreAvailable:
         return say("This computer has no password store, so JeffDrive has nowhere safe to keep your keys. "
-                   "On Linux, start a Secret Service program such as GNOME Keyring, KWallet, or KeePassXC, and then open JeffDrive again.");
+                   "On Linux, start a password manager service for your desktop (most Linux desktops include one), and then open JeffDrive again.");
     case SecretError::Denied: return say("The password store would not let JeffDrive keep keys. Allow it when it asks, and try again.");
     default: return say("JeffDrive could not use this computer's password store.");
     }
@@ -151,16 +162,21 @@ bool sameOrInside(const QString &path, const QString &folder, Qt::CaseSensitivit
     return path.startsWith(base, cs);
 }
 
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+constexpr Qt::CaseSensitivity kPathCase = Qt::CaseInsensitive;   // (the usual disks of both ignore case)
+#else
+constexpr Qt::CaseSensitivity kPathCase = Qt::CaseSensitive;
+#endif
+
 bool isSystemFolder(const QString &path)
 {
 #ifdef Q_OS_WIN
-    const Qt::CaseSensitivity cs = Qt::CaseInsensitive;
     static const QRegularExpression roots(QStringLiteral("^[A-Za-z]:/?$"), QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression trees(QStringLiteral("^[A-Za-z]:/(windows|program files|program files \\(x86\\)|programdata)(/|$)"), QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression users(QStringLiteral("^[A-Za-z]:/users/?$"), QRegularExpression::CaseInsensitiveOption);
     return roots.match(path).hasMatch() || trees.match(path).hasMatch() || users.match(path).hasMatch();
 #else
-    const Qt::CaseSensitivity cs = Qt::CaseSensitive;
+    const Qt::CaseSensitivity cs = kPathCase;
     static const char *const exact[] = {"/", "/home", "/Users", "/mnt", "/media", "/Volumes", "/opt", "/srv", "/root", "/tmp", "/run", "/var", "/private"};
     static const char *const trees[] = {"/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sbin", "/sys", "/usr",
                                         "/System", "/Library", "/Applications"};
@@ -172,12 +188,6 @@ bool isSystemFolder(const QString &path)
 #endif
 }
 
-#ifdef Q_OS_WIN
-constexpr Qt::CaseSensitivity kPathCase = Qt::CaseInsensitive;
-#else
-constexpr Qt::CaseSensitivity kPathCase = Qt::CaseSensitive;
-#endif
-
 QString cleaned(const QString &p) { return QDir::cleanPath(p.trimmed()); }
 
 QString lineOf(const QStringList &groups, int from, int to)
@@ -185,7 +195,126 @@ QString lineOf(const QStringList &groups, int from, int to)
     return groups.mid(from, to - from).join(QLatin1Char('-'));
 }
 
+// Overwrites a secret in memory before it is let go (what the container allows: a string another copy shares is copied first).
+void wipe(QString &s)
+{
+    s.fill(QChar(0));
+    s.clear();
+}
+void wipe(QByteArray &b)
+{
+    b.fill(0);
+    b.clear();
+}
+
+// Where a typed path really is: symlinks followed as far as the path exists (the canonical path of its longest existing
+// ancestor), and the rest of the names as typed.
+struct RealPath {
+    QString path;
+    QString existing;        // the longest existing ancestor (canonical), or the path itself when it exists
+    bool exists = false;
+    bool dangling = false;   // a link that points nowhere, or a path that cannot be read
+};
+RealPath realPath(const QString &typed)
+{
+    RealPath r;
+    QString p = cleaned(typed);
+    QStringList rest;
+    for (;;) {
+        const QFileInfo fi(p);
+        if (fi.exists()) {
+            r.existing = fi.canonicalFilePath();
+            r.exists = rest.isEmpty();
+            break;
+        }
+        if (fi.isSymLink()) {
+            r.dangling = true;
+            r.existing = p;
+            break;
+        }
+        const QString up = QDir::cleanPath(fi.absolutePath());
+        if (up == p || fi.fileName().isEmpty()) {
+            r.existing = p;
+            break;
+        }
+        rest.prepend(fi.fileName());
+        p = up;
+    }
+    if (r.existing.isEmpty()) r.dangling = true;
+    r.path = rest.isEmpty() ? r.existing : QDir::cleanPath(r.existing + QLatin1Char('/') + rest.join(QLatin1Char('/')));
+    return r;
+}
+
+QString oxfordList(const QStringList &parts)
+{
+    if (parts.size() <= 1) return parts.join(QString());
+    if (parts.size() == 2) return parts.join(QStringLiteral(" and "));
+    return parts.mid(0, parts.size() - 1).join(QStringLiteral(", ")) + QStringLiteral(", and ") + parts.last();
+}
+
+// ---- calls that may stall
+using Clock = std::chrono::steady_clock;
+
+template <class R>
+struct Pending {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false, abandoned = false;
+    R value{};
+};
+
+// One call to the password store or the bucket, on a thread of its own, so the caller can give up on it: neither can be
+// interrupted from outside, and either may wait on a prompt or a dead network. Gives up (false) after `limitMs`, or `graceMs`
+// after `cancel` goes true. A call given up on is not stopped; when it returns, `late` (if any) gets its answer, on that thread, to
+// undo what it did. The thread holds only what `fn` and `late` capture, never the model.
+template <class R>
+bool callWithLimit(std::function<R()> fn, R &out, const std::atomic<bool> &cancel, int limitMs, int graceMs, std::function<void(const R &)> late)
+{
+    auto p = std::make_shared<Pending<R>>();
+    std::thread([p, fn = std::move(fn), late = std::move(late)] {
+        R v = fn();
+        bool abandoned = false;
+        {
+            std::lock_guard<std::mutex> g(p->m);
+            p->value = v;
+            p->done = true;
+            abandoned = p->abandoned;
+        }
+        p->cv.notify_all();
+        if (abandoned && late) late(v);
+    }).detach();
+    auto deadline = Clock::now() + std::chrono::milliseconds(limitMs);
+    bool sawCancel = false;
+    std::unique_lock<std::mutex> lk(p->m);
+    while (!p->done) {
+        if (!sawCancel && cancel.load()) {
+            sawCancel = true;
+            deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(graceMs));
+        }
+        if (Clock::now() >= deadline) {
+            p->abandoned = true;
+            return false;
+        }
+        p->cv.wait_for(lk, std::chrono::milliseconds(5));
+    }
+    out = p->value;
+    return true;
+}
+
+// The window thread's part of the last step (the settings file is written there), asked for by the finish thread.
+struct SettingsAsk {
+    std::mutex m;
+    std::condition_variable cv;
+    int state = 0;   // 0 asked, 1 running, 2 done, 3 given up on
+    bool ok = false;
+};
+
 } // namespace
+
+struct SetupModel::Alive {
+    std::mutex m;
+    SetupModel *model = nullptr;
+};
 
 // ------------------------------------------------------------------------------------------------ the model
 
@@ -201,13 +330,25 @@ SetupModel::SetupModel(Services services, QObject *parent) : QObject(parent), m_
     if (m_s.hostName.isEmpty()) m_s.hostName = QSysInfo::machineHostName();
     m_folder = defaultFolder();
     m_computerName = defaultComputerName(m_s.hostName);
-    checkPasswordStore();
+    if (m_s.settings) {   // one drive for each computer
+        QSettings &st = *m_s.settings;
+        m_hasDrive = st.contains(QStringLiteral("drive/folder")) || st.contains(QStringLiteral("drive/endpoint")) || st.contains(QStringLiteral("drive/bucket"));
+    }
+    m_alive = std::make_shared<Alive>();
+    m_alive->model = this;
+    probePasswordStore();
 }
 
 SetupModel::~SetupModel()
 {
+    {   // the store's probe may be stuck on a prompt: it is let go, and finds nobody here when it comes back
+        std::lock_guard<std::mutex> g(m_alive->m);
+        m_alive->model = nullptr;
+    }
     m_cancelFlag = true;
+    m_cancelled = true;
     if (m_testFlag) m_testFlag->store(true);
+    if (m_finishThread.joinable()) m_finishThread.join();   // takes its work back first (each call it waits for is time-bounded)
     std::vector<std::thread> threads;
     {
         std::lock_guard<std::mutex> g(m_threadsLock);
@@ -215,6 +356,20 @@ SetupModel::~SetupModel()
     }
     for (std::thread &t : threads)
         if (t.joinable()) t.join();
+    clearSecrets();
+}
+
+void SetupModel::clearSecrets()
+{
+    wipe(m_passphrase);
+    wipe(m_passphraseAgain);
+    wipe(m_recoveryEntry);
+    wipe(m_recoveryText);
+    wipe(m_input.secretKey);
+    wipe(m_result.secretKey);
+    wipe(m_result.driveKey);
+    wipe(m_result.passphrase);
+    m_secretHold.reset();
 }
 
 void SetupModel::run(std::function<void()> work)
@@ -244,6 +399,7 @@ bool SetupModel::stepApplies(SetupStep s) const
 
 QString SetupModel::problem() const
 {
+    if (m_step == SetupStep::Start && m_hasDrive) return say("This computer already has a drive, so JeffDrive cannot set up another one here.");
     if (m_step == SetupStep::Start && (m_passwordStore == PasswordStore::NoStore || m_passwordStore == PasswordStore::Denied || m_passwordStore == PasswordStore::Other))
         return storeProblemSentence(m_passwordStore == PasswordStore::NoStore ? SecretError::NoStoreAvailable
                                     : m_passwordStore == PasswordStore::Denied ? SecretError::Denied : SecretError::Other);
@@ -260,6 +416,7 @@ void SetupModel::goTo(SetupStep s)
 {
     m_step = s;
     m_problem.clear();
+    m_joinOffered = false;
     Q_EMIT stepChanged(s);
     Q_EMIT changed();
 }
@@ -289,7 +446,7 @@ bool SetupModel::canContinue() const
 {
     if (m_cancelled || m_done) return false;
     switch (m_step) {
-    case SetupStep::Start: return m_intent != SetupIntent::None && m_passwordStore == PasswordStore::Ready;
+    case SetupStep::Start: return !m_hasDrive && m_intent != SetupIntent::None && m_passwordStore == PasswordStore::Ready;
     case SetupStep::Storage: return storageCheck().ok();
     case SetupStep::Test: return m_testDone && !m_testRunning && m_outcome.usable && m_holds != BucketHolds::Unknown && !(m_intent == SetupIntent::ExistingDrive && !m_joining);
     case SetupStep::Encryption:
@@ -317,7 +474,7 @@ void SetupModel::back()
         // the made key is dropped; a new one is made if the person comes forward again
         if (m_step == SetupStep::RecoveryKey) {
             m_secretHold.reset();
-            m_recoveryText.clear();
+            wipe(m_recoveryText);
             m_recoveryUsed = m_recoveryConfirmed = false;
         }
     }
@@ -352,11 +509,13 @@ void SetupModel::next()
 void SetupModel::cancel()
 {
     if (m_cancelled || m_done) return;
+    m_cancelFlag = true;   // (before m_cancelled: whoever sees one finds the other)
     m_cancelled = true;
-    m_cancelFlag = true;
     if (m_testFlag) m_testFlag->store(true);
     m_testRunning = false;
-    m_secretHold.reset();
+    // a finish under way takes back what it did, and is waited for; every call it waits on is time-bounded
+    if (m_finishThread.joinable()) m_finishThread.join();
+    clearSecrets();
     Q_EMIT changed();
     Q_EMIT cancelledSetup();
 }
@@ -370,42 +529,84 @@ void SetupModel::setIntent(SetupIntent intent)
     Q_EMIT changed();
 }
 
-void SetupModel::checkPasswordStore()
+void SetupModel::probePasswordStore()
 {
     if (!m_s.secrets) {
         m_passwordStore = PasswordStore::Other;
         return;
     }
-    run([this] {
-        if (m_s.trace) m_s.trace("store");
-        const SecretRead r = m_s.secrets->read(QStringLiteral("drive/probe"));
-        post([this, e = r.error] {
-            m_passwordStore = e == SecretError::None ? PasswordStore::Ready
-                              : e == SecretError::NoStoreAvailable ? PasswordStore::NoStore
-                              : e == SecretError::Denied ? PasswordStore::Denied : PasswordStore::Other;
-            Q_EMIT changed();
-        });
-    });
+    // The probe may wait for ever on a prompt nobody answers, so it is not one of the threads the destructor joins: it holds
+    // the store itself and finds the model by the token, which the destructor takes away.
+    const int generation = ++m_probeGeneration;
+    m_passwordStore = PasswordStore::Checking;
+    std::thread([secrets = m_s.secrets, trace = m_s.trace, alive = m_alive, generation] {
+        if (trace) trace("store");
+        const SecretRead r = secrets->read(QStringLiteral("drive/probe"));
+        std::lock_guard<std::mutex> g(alive->m);
+        SetupModel *model = alive->model;
+        if (!model) return;
+        QMetaObject::invokeMethod(model, [model, generation, e = r.error] {
+            if (generation != model->m_probeGeneration || model->m_cancelled) return;
+            model->m_passwordStore = e == SecretError::None ? PasswordStore::Ready
+                                     : e == SecretError::NoStoreAvailable ? PasswordStore::NoStore
+                                     : e == SecretError::Denied ? PasswordStore::Denied : PasswordStore::Other;
+            Q_EMIT model->passwordStoreChecked(model->m_passwordStore);
+            Q_EMIT model->changed();
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void SetupModel::recheckPasswordStore()
+{
+    if (m_cancelled || m_done || m_passwordStore == PasswordStore::Checking) return;
+    probePasswordStore();
+    Q_EMIT changed();
 }
 
 // ---- Storage
 
+// The answers of a test and the keys made after it belong to the storage typed then: a change throws them away, and the person
+// is taken back to the storage step.
+void SetupModel::invalidateCheck()
+{
+    ++m_inputGeneration;
+    if (m_testFlag) m_testFlag->store(true);
+    ++m_testGeneration;
+    m_testRunning = false;
+    m_testDone = false;
+    m_testValid = false;
+    m_outcome = BucketOutcome();
+    m_holds = BucketHolds::Unknown;
+    m_joining = false;
+    m_notice.clear();
+    m_prefix.clear();
+    m_secretHold.reset();
+    wipe(m_recoveryText);
+    m_recoveryUsed = m_recoveryConfirmed = false;
+    if (m_step != SetupStep::Start && m_step != SetupStep::Storage) goTo(SetupStep::Storage);
+    else {
+        m_problem.clear();
+        m_joinOffered = false;
+    }
+}
+
 void SetupModel::setService(Service service)
 {
-    if (m_service == service) return;
+    if (m_service == service || m_finishing || m_done) return;
     m_service = service;
-    m_testValid = false;
+    invalidateCheck();
     Q_EMIT changed();
 }
 
 void SetupModel::setInput(const StorageInput &input)
 {
     const StorageInput &o = m_input;
+    if (m_finishing || m_done) return;
     if (o.accountId == input.accountId && o.region == input.region && o.address == input.address && o.bucket == input.bucket &&
         o.accessKey == input.accessKey && o.secretKey == input.secretKey)
         return;
     m_input = input;
-    m_testValid = false;
+    invalidateCheck();
     Q_EMIT changed();
 }
 
@@ -436,6 +637,15 @@ DriveConfig SetupModel::draftConfig() const
 void SetupModel::retryTest()
 {
     if (m_step != SetupStep::Test || m_testRunning) return;
+    startTest();
+}
+
+void SetupModel::joinInstead()
+{
+    if (!m_joinOffered || m_finishing || m_cancelled || m_done) return;
+    m_intent = SetupIntent::ExistingDrive;
+    m_testValid = false;
+    goTo(SetupStep::Test);   // the test finds the other computer's drive, and this computer is added to it
     startTest();
 }
 
@@ -593,6 +803,7 @@ QString SetupModel::noEncryptionWarning()
 
 void SetupModel::setPassphrase(const QString &p)
 {
+    wipe(m_passphrase);
     m_passphrase = p;
     m_problem.clear();
     Q_EMIT changed();
@@ -600,6 +811,7 @@ void SetupModel::setPassphrase(const QString &p)
 
 void SetupModel::setPassphraseAgain(const QString &p)
 {
+    wipe(m_passphraseAgain);
     m_passphraseAgain = p;
     m_problem.clear();
     Q_EMIT changed();
@@ -615,6 +827,7 @@ void SetupModel::setUsingRecoveryKey(bool on)
 
 void SetupModel::setRecoveryKeyEntry(const QString &text)
 {
+    wipe(m_recoveryEntry);
     m_recoveryEntry = text;
     m_problem.clear();
     Q_EMIT changed();
@@ -657,16 +870,19 @@ PassphraseCheck SetupModel::passphraseCheck() const
 void SetupModel::startDerive()
 {
     ++m_busy;
-    const std::string passphrase = m_passphrase.toStdString();
+    const int generation = m_inputGeneration;
+    std::string passphrase = m_passphrase.toStdString();
     const PassphraseParams params = m_s.passphraseParams;
     Q_EMIT changed();
-    run([this, passphrase, params] {
+    run([this, generation, passphrase = std::move(passphrase), params]() mutable {
         if (m_s.trace) m_s.trace("derive");
         auto hold = std::make_shared<Hold>();
         hold->encrypted = true;
         hold->key = createEncryptedDrive(hold->staging, passphrase, params);
-        post([this, hold] {
+        std::fill(passphrase.begin(), passphrase.end(), '\0');
+        post([this, hold, generation] {
             --m_busy;
+            if (generation != m_inputGeneration) return;   // the storage changed meanwhile: this key was made for the old one
             if (!hold->key.ok()) {
                 setProblem(say("JeffDrive could not make the drive's key. Try again."));
                 return;
@@ -682,19 +898,22 @@ void SetupModel::startDerive()
 void SetupModel::startUnlock()
 {
     ++m_busy;
+    const int generation = m_inputGeneration;
     const bool recovery = m_useRecovery;
-    const std::string secret = (recovery ? m_recoveryEntry : m_passphrase).toStdString();
+    std::string secret = (recovery ? m_recoveryEntry : m_passphrase).toStdString();
     DriveConfig config = draftConfig();
     Q_EMIT changed();
-    run([this, recovery, secret, config] {
+    run([this, generation, recovery, secret = std::move(secret), config]() mutable {
         if (m_s.trace) m_s.trace("unlock");
         QString error;
         std::unique_ptr<ObjectStore> store = m_s.makeStore(config, &error);
         auto hold = std::make_shared<Hold>();
         hold->encrypted = true;
         if (store) hold->key = recovery ? openWithRecoveryKey(*store, secret) : openWithPassphrase(*store, secret);
-        post([this, hold, recovery, haveStore = bool(store)] {
+        std::fill(secret.begin(), secret.end(), '\0');
+        post([this, hold, generation, recovery, haveStore = bool(store)] {
             --m_busy;
+            if (generation != m_inputGeneration) return;
             if (!haveStore || hold->key.error == KeyError::Store) {
                 setProblem(say("JeffDrive could not reach the bucket. Check the connection and try again."));
                 return;
@@ -736,17 +955,80 @@ QString SetupModel::recoveryKeyDocument() const
            QLatin1Char('\n') + say("If you lose both your passphrase and this key, no one can recover your files.") + QLatin1Char('\n');
 }
 
-bool SetupModel::saveRecoveryKeyTo(const QString &path)
+namespace {
+
+enum class WriteOutcome { Done, Exists, Failed };
+
+// Makes the file, owner-only from its first moment (the mode is given to the call that creates it, never set afterwards).
+// Without `replace` an existing file is left alone; with it the new file is made beside the old and takes its place.
+WriteOutcome writePrivateFile(const QString &path, const QByteArray &bytes, bool replace)
 {
+#ifdef Q_OS_UNIX
+    auto writeAll = [&](int fd) {
+        qsizetype done = 0;
+        while (done < bytes.size()) {
+            const ssize_t n = ::write(fd, bytes.constData() + done, size_t(bytes.size() - done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            done += n;
+        }
+        return ::fsync(fd) == 0;
+    };
+    if (!replace) {
+        const QByteArray name = QFile::encodeName(path);
+        const int fd = ::open(name.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) return errno == EEXIST ? WriteOutcome::Exists : WriteOutcome::Failed;
+        const bool ok = writeAll(fd);
+        ::close(fd);
+        if (!ok) {
+            ::unlink(name.constData());
+            return WriteOutcome::Failed;
+        }
+        return WriteOutcome::Done;
+    }
+    QByteArray temp = QFile::encodeName(path + QStringLiteral(".XXXXXX"));   // (mkstemp makes it with mode 0600)
+    const int fd = ::mkstemp(temp.data());
+    if (fd < 0) return WriteOutcome::Failed;
+    bool ok = writeAll(fd);
+    ::close(fd);
+    ok = ok && ::rename(temp.constData(), QFile::encodeName(path).constData()) == 0;
+    if (!ok) {
+        ::unlink(temp.constData());
+        return WriteOutcome::Failed;
+    }
+    return WriteOutcome::Done;
+#else
     QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    const QByteArray bytes = recoveryKeyDocument().toUtf8();
-    const bool ok = f.write(bytes) == bytes.size() && f.flush();
+    if (!f.open(replace ? QIODevice::WriteOnly | QIODevice::Truncate : QIODevice::WriteOnly | QIODevice::NewOnly)) return !replace && f.exists() ? WriteOutcome::Exists : WriteOutcome::Failed;
+    const bool ok = f.write(bytes) == bytes.size() && f.flush();   // (a file in the person's own folders is theirs alone by the system's rules)
     f.close();
-    if (!ok) return false;
+    if (!ok) f.remove();
+    return ok ? WriteOutcome::Done : WriteOutcome::Failed;
+#endif
+}
+
+} // namespace
+
+SaveResult SetupModel::saveRecoveryKeyTo(const QString &path, bool replace)
+{
+    const RealPath target = realPath(path);
+    if (target.dangling) return SaveResult::Failed;
+    const QString folder = m_folder.trimmed();
+    if (QDir::isAbsolutePath(folder)) {   // a file in the drive's folder would be copied into the bucket
+        const RealPath drive = realPath(folder);
+        if (!drive.dangling && sameOrInside(target.path, drive.path, kPathCase)) {
+            setProblem(say("That folder is where your drive's files are kept, and they are copied to your storage. Save the recovery key somewhere else."));
+            return SaveResult::InsideDriveFolder;
+        }
+    }
+    QByteArray bytes = recoveryKeyDocument().toUtf8();
+    const WriteOutcome w = writePrivateFile(path, bytes, replace);
+    wipe(bytes);
+    if (w == WriteOutcome::Exists) return SaveResult::Exists;
+    if (w != WriteOutcome::Done) return SaveResult::Failed;
+    m_recoveryPath = realPath(path).path;
     markRecoveryKeyUsed();
-    return true;
+    return SaveResult::Saved;
 }
 
 void SetupModel::markRecoveryKeyUsed()
@@ -800,8 +1082,14 @@ FolderCheck SetupModel::folderCheck() const
         c.problem = say("Choose a folder.");
         return c;
     }
-    const QString f = cleaned(raw);
-    const QString home = cleaned(m_s.homeFolder);
+    // Every rule is applied to where the folder really is: a link that leads into another folder is that folder.
+    const RealPath target = realPath(raw);
+    if (target.dangling) {
+        c.problem = say("That is a link to a place that does not exist. Choose another folder.");
+        return c;
+    }
+    const QString f = target.path;
+    const QString home = realPath(m_s.homeFolder).path;
     if (f.compare(home, kPathCase) == 0) {
         c.problem = say("That is your home folder. Choose a folder inside it, or make a new one.");
         return c;
@@ -810,27 +1098,37 @@ FolderCheck SetupModel::folderCheck() const
         c.problem = say("That is a folder your computer needs for itself. Choose a folder of your own.");
         return c;
     }
+    if (sameOrInside(home, f, kPathCase)) {
+        c.problem = say("That folder holds your home folder, and everything in it. Choose a folder inside your home folder.");
+        return c;
+    }
     for (const QString &other : m_s.otherDriveFolders) {
-        const QString o = cleaned(other);
-        if (o.isEmpty()) continue;
+        if (cleaned(other).isEmpty()) continue;
+        const QString o = realPath(other).path;
         if (sameOrInside(f, o, kPathCase) || sameOrInside(o, f, kPathCase)) {
             c.problem = say("That folder belongs to another JeffDrive drive on this computer, or is inside or around it. Choose a folder apart from it.");
             return c;
         }
     }
-    const QString state = cleaned(m_s.stateFolder);
-    if (!state.isEmpty() && (sameOrInside(f, state, kPathCase) || sameOrInside(state, f, kPathCase))) {
-        c.problem = say("That folder is where JeffDrive keeps its own records. Choose another one.");
+    if (!cleaned(m_s.stateFolder).isEmpty()) {
+        const QString state = realPath(m_s.stateFolder).path;
+        if (sameOrInside(f, state, kPathCase) || sameOrInside(state, f, kPathCase)) {
+            c.problem = say("That folder is where JeffDrive keeps its own records. Choose another one.");
+            return c;
+        }
+    }
+    if (!m_recoveryPath.isEmpty() && sameOrInside(m_recoveryPath, f, kPathCase)) {
+        c.problem = say("Your recovery key is saved in that folder, and the folder's files are copied to your storage. Choose another folder, or save the recovery key somewhere else.");
         return c;
     }
     // what is there now (looking changes nothing)
-    QFileInfo info(f);
-    if (info.exists()) {
-        if (!info.isDir()) {
+    const QFileInfo ancestor(target.existing);
+    if (target.exists) {
+        if (!ancestor.isDir()) {
             c.problem = say("There is a file, not a folder, with that name. Choose another name.");
             return c;
         }
-        if (!info.isWritable()) {
+        if (!ancestor.isWritable()) {
             c.problem = say("JeffDrive cannot save files in that folder. Choose one you can save files in.");
             return c;
         }
@@ -839,18 +1137,12 @@ FolderCheck SetupModel::folderCheck() const
         c.ok = true;
         return c;
     }
-    QString up = f;
-    QFileInfo above;
-    do {
-        up = QFileInfo(up).absolutePath();
-        above = QFileInfo(up);
-    } while (!above.exists() && up != QFileInfo(up).absolutePath());
-    if (!above.exists() || !above.isDir()) {
-        c.problem = above.exists() ? say("There is a file, not a folder, with that name. Choose another name.")
-                                   : say("JeffDrive cannot make that folder. Choose one you can save files in.");
+    // a folder to be made: the nearest folder that exists must be one files can be made in
+    if (!ancestor.isDir()) {
+        c.problem = say("There is a file, not a folder, with that name. Choose another name.");
         return c;
     }
-    if (!above.isWritable()) {
+    if (!ancestor.isWritable()) {
         c.problem = say("JeffDrive cannot make that folder. Choose one you can save files in.");
         return c;
     }
@@ -862,128 +1154,251 @@ FolderCheck SetupModel::folderCheck() const
 
 void SetupModel::startFinish()
 {
+    if (m_finishThread.joinable()) m_finishThread.join();   // (an earlier try that failed is over)
     ++m_busy;
+    m_finishing = true;
     DriveConfig config = draftConfig();
-    const std::shared_ptr<void> held = m_secretHold;
-    const auto hold = std::static_pointer_cast<Hold>(held);
+    const auto hold = std::static_pointer_cast<Hold>(m_secretHold);
     const bool joining = m_joining;
     const bool encrypted = config.encrypted;
     Q_EMIT changed();
-    run([this, config, hold, joining, encrypted]() mutable {
+    // Its own thread, not one of the others: cancel and the destructor wait for it, because it takes back what it did. Every
+    // call it waits for is time-bounded (callWithLimit), so that wait ends.
+    m_finishThread = std::thread([this, config, hold, joining, encrypted]() mutable {
         if (m_s.trace) m_s.trace("finish");
+        const std::atomic<bool> &cancel = m_cancelFlag;
+        const std::shared_ptr<SecretStore> secrets = m_s.secrets;
+        const int limitMs = m_s.callLimitMs, graceMs = m_s.cancelGraceMs;
         struct Outcome {
-            bool ok = false;
+            bool ok = false, cancelled = false, joinOffered = false;
             QString problem;
             QByteArray driveKey;
+        } out;
+        // what the password store held under each name before, and whether this run changed it
+        struct Note {
+            QString name;
+            bool had = false, touched = false;
+            QString value;
         };
-        Outcome out;
-        std::vector<QString> secretsWritten;
-        std::vector<std::string> keysWritten;
-        std::unique_ptr<ObjectStore> store;
-        auto rollback = [&] {
-            for (const std::string &k : keysWritten)
-                if (store) store->remove(k);
-            for (const QString &n : secretsWritten) m_s.secrets->remove(n);
+        std::vector<Note> notes;
+        std::vector<std::string> ownKeys;   // the key objects this run made (recorded before each is written), never anyone else's
+        QStringList createdFolders;         // leaf first
+        std::shared_ptr<ObjectStore> store;
+
+        auto call = [&](auto fn, auto &result, auto late) {
+            using R = std::decay_t<decltype(result)>;
+            return callWithLimit<R>(std::function<R()>(std::move(fn)), result, cancel, limitMs, graceMs, std::function<void(const R &)>(std::move(late)));
         };
         auto fail = [&](const QString &why) {
-            rollback();
             out.problem = why;
+            return false;
+        };
+        auto stopped = [&] {
+            if (!cancel.load()) return false;
+            out.cancelled = true;
+            return true;
         };
         auto secretFailure = [](SecretError e) {
             return e == SecretError::NoStoreAvailable
                        ? say("This computer's password store is not there any more, so JeffDrive could not keep your keys. Nothing was set up.")
                        : storeProblemSentence(e);
         };
-        do {
+        const QString stuckStore = say("The password store did not answer, so JeffDrive could not keep your keys. Nothing was set up.");
+        const QString noBucket = say("JeffDrive could not reach the bucket. Check the connection and try again.");
+        auto undoSecret = [secrets](const Note &n) { return n.had ? secrets->write(n.name, n.value) : secrets->remove(n.name); };
+
+        auto work = [&]() -> bool {
             if (encrypted && hold) out.driveKey = packDriveKey(hold->key.drive.key, hold->key.drive.sequence);
-            // 1. the keys, into the password store (a store that fails here costs nothing: nothing else is written yet)
-            struct Item { const char *name; QString value; };
-            std::vector<Item> items = {{secretnames::kAccessKey, config.accessKey}, {secretnames::kSecretKey, config.secretKey}};
-            if (!out.driveKey.isEmpty()) items.push_back({secretnames::kDriveKey, QString::fromLatin1(out.driveKey.toBase64())});
-            bool stored = true;
+            if (stopped()) return false;
+            // 1. what the password store holds now under the names this will use (a failed or cancelled setup puts it back)
+            for (const char *name : {secretnames::kAccessKey, secretnames::kSecretKey, secretnames::kDriveKey}) {
+                SecretRead read;
+                const QString n = QLatin1String(name);
+                if (!call([secrets, n] { return secrets->read(n); }, read, nullptr)) return stopped() ? false : fail(stuckStore);
+                if (read.error != SecretError::None) return fail(secretFailure(read.error));
+                Note note;
+                note.name = n;
+                note.had = read.found;
+                note.value = read.value;
+                notes.push_back(note);
+                if (stopped()) return false;
+            }
+            // 2. the keys, into the password store (a store that fails here costs nothing: nothing else is written yet)
+            struct Item { int note; QString value; bool remove; };
+            std::vector<Item> items = {{0, config.accessKey, false}, {1, config.secretKey, false}};
+            if (!out.driveKey.isEmpty()) items.push_back({2, QString::fromLatin1(out.driveKey.toBase64()), false});
+            else if (notes[2].had) items.push_back({2, QString(), true});   // an unencrypted drive keeps no drive key: a stale one goes
             for (const Item &it : items) {
-                const SecretError e = m_s.secrets->write(QLatin1String(it.name), it.value);
-                if (e != SecretError::None) {
-                    fail(secretFailure(e));
-                    stored = false;
-                    break;
-                }
-                secretsWritten.push_back(QLatin1String(it.name));
+                Note &n = notes[size_t(it.note)];
+                n.touched = true;   // (before the call: one that is given up on is undone too)
+                SecretError e = SecretError::Other;
+                const Note snapshot = n;
+                const bool answered = call([secrets, name = n.name, value = it.value, remove = it.remove] { return remove ? secrets->remove(name) : secrets->write(name, value); }, e,
+                                           [undoSecret, snapshot](const SecretError &r) {
+                                               if (r == SecretError::None) undoSecret(snapshot);   // it came back late: what it did is undone
+                                           });
+                if (!answered) return stopped() ? false : fail(stuckStore);
+                if (e != SecretError::None) return fail(secretFailure(e));
+                if (stopped()) return false;
             }
-            if (!stored) break;
-            // 2. the drive's key object, into the bucket (a new drive only)
-            QString error;
-            store = m_s.makeStore(config, &error);
-            if (!store) {
-                fail(say("JeffDrive could not open the bucket. Check the connection and try again."));
-                break;
-            }
+            // 3. the drive's key object, into the bucket (a new drive only)
             if (!joining) {
-                auto existing = store->list("keys/", "", 1);
-                auto journal = store->list(kJournalPrefix, "", 1);
-                if (!existing.ok() || !journal.ok()) {
-                    fail(say("JeffDrive could not reach the bucket. Check the connection and try again."));
-                    break;
-                }
-                if (!existing.value.empty() || !journal.value.empty()) {
-                    fail(say("A JeffDrive drive appeared in this bucket while you were setting up. Start again and add this computer to it."));
-                    break;
-                }
+                QString error;
+                store = m_s.makeStore(config, &error);
+                if (!store) return fail(say("JeffDrive could not open the bucket. Check the connection and try again."));
+                auto listKeys = [&](const std::string &prefix, size_t n, Result<std::vector<std::string>> &r) {
+                    return call([store = store, prefix, n] { return store->list(prefix, "", n); }, r, nullptr);
+                };
+                Result<std::vector<std::string>> existing, journal;
+                if (!listKeys("keys/", 1, existing) || !listKeys(kJournalPrefix, 1, journal)) return stopped() ? false : fail(noBucket);
+                if (!existing.ok() || !journal.ok()) return fail(noBucket);
+                if (stopped()) return false;
+                if (!existing.value.empty() || !journal.value.empty())
+                    return fail(say("A JeffDrive drive appeared in this bucket while you were setting up. Start again and add this computer to it."));
+                // what is to be written: the made key object, from memory
+                StagingStore plain;
+                StagingStore *source = &plain;
                 if (encrypted) {
-                    auto staged = hold->staging.list("keys/", "", 10);
-                    bool copied = staged.ok() && !staged.value.empty();
-                    for (const std::string &k : staged.value) {
-                        auto bytes = hold->staging.get(k);
-                        if (!bytes.ok() || !store->putIfAbsent(k, bytes.value).ok()) {
-                            copied = false;
-                            break;
-                        }
-                        keysWritten.push_back(k);
-                    }
-                    if (copied) copied = openWithRecoveryKey(*store, hold->key.recoveryText).ok();
-                    if (!copied) {
-                        fail(say("JeffDrive could not save the drive's key to the bucket. Nothing was set up."));
-                        break;
-                    }
+                    source = &hold->staging;
                 } else {
-                    const KeyResult made = createUnencryptedDrive(*store);
-                    if (!made.ok()) {
-                        fail(say("JeffDrive could not save the drive to the bucket. Nothing was set up."));
-                        break;
-                    }
-                    for (const std::string &k : store->list("keys/", "", 10).value) keysWritten.push_back(k);
+                    const KeyResult made = createUnencryptedDrive(plain);
+                    if (!made.ok()) return fail(say("JeffDrive could not save the drive to the bucket. Nothing was set up."));
+                }
+                const auto staged = source->list("keys/", "", 10);
+                if (!staged.ok() || staged.value.empty()) return fail(say("JeffDrive could not save the drive's key to the bucket. Nothing was set up."));
+                const QString saveFailed = say("JeffDrive could not save the drive's key to the bucket. Nothing was set up.");
+                for (const std::string &k : staged.value) {
+                    const Bytes bytes = source->get(k).value;
+                    ownKeys.push_back(k);
+                    Status st;
+                    if (!call([store = store, k, bytes] { return store->putIfAbsent(k, bytes); }, st, nullptr)) return stopped() ? false : fail(noBucket);
+                    if (!st.ok()) return fail(saveFailed);
+                    if (stopped()) return false;
+                    Result<Bytes> back;   // the bucket gives back what was written
+                    if (!call([store = store, k] { return store->get(k); }, back, nullptr)) return stopped() ? false : fail(noBucket);
+                    if (!back.ok() || back.value != bytes) return fail(saveFailed);
+                    if (stopped()) return false;
+                }
+                // Another computer may have made a drive at the same moment, with a key object of its own. Both look at the keys
+                // again and apply the same rule to what they see: the smallest name is the drive. The other one takes its
+                // own objects back and joins.
+                Result<std::vector<std::string>> again;
+                if (!listKeys("keys/", 100, again)) return stopped() ? false : fail(noBucket);
+                if (!again.ok()) return fail(noBucket);
+                if (stopped()) return false;
+                std::set<std::string> all(again.value.begin(), again.value.end());
+                all.insert(ownKeys.begin(), ownKeys.end());
+                const bool rival = std::any_of(all.begin(), all.end(), [&](const std::string &k) { return std::find(ownKeys.begin(), ownKeys.end(), k) == ownKeys.end(); });
+                if (rival && std::find(ownKeys.begin(), ownKeys.end(), *all.begin()) == ownKeys.end()) {
+                    out.joinOffered = true;
+                    return fail(say("Another computer just created a drive in this bucket at the same time, so nothing was set up here. Join that drive instead."));
                 }
             }
-            // 3. the folder
-            if (!QDir().mkpath(config.folder)) {
-                fail(say("JeffDrive could not make that folder. Choose another one."));
-                break;
+            // 4. the folder (the ones made here are remembered, to be taken back)
+            for (QString p = cleaned(config.folder); !QFileInfo::exists(p);) {
+                createdFolders << p;
+                const QString up = QFileInfo(p).path();
+                if (up == p) break;
+                p = up;
             }
-            out.ok = true;
-        } while (false);
-        // (an unreadable plain-drive copy of the passphrase never leaves this function: only the drive's key is kept)
-        post([this, out, config, rollbackKeys = keysWritten, secretsWritten]() mutable {
+            if (!QDir().mkpath(config.folder)) return fail(say("JeffDrive could not make that folder. Choose another one."));
+            if (stopped()) return false;
+            // 5. the settings: written on the window's thread, which is asked and waited for; a cancel (or the window closing)
+            // ends the wait, and the request is then not carried out
+            if (m_s.trace) m_s.trace("finish:settings");
+            auto ask = std::make_shared<SettingsAsk>();
+            QMetaObject::invokeMethod(this, [this, ask, config] {
+                {
+                    std::lock_guard<std::mutex> g(ask->m);
+                    if (ask->state == 3) return;
+                    if (m_cancelFlag.load()) {
+                        ask->state = 3;
+                        ask->cv.notify_all();
+                        return;
+                    }
+                    ask->state = 1;
+                }
+                const bool ok = writeSettings(config);
+                if (ok) m_done = true;   // from here setup is complete: a cancel no longer takes anything back
+                std::lock_guard<std::mutex> g(ask->m);
+                ask->ok = ok;
+                ask->state = 2;
+                ask->cv.notify_all();
+            }, Qt::QueuedConnection);
+            std::unique_lock<std::mutex> lk(ask->m);
+            while (ask->state < 2) {
+                if (ask->state == 0 && cancel.load()) ask->state = 3;
+                if (ask->state == 3) break;
+                ask->cv.wait_for(lk, std::chrono::milliseconds(5));
+            }
+            if (ask->state == 3) {
+                out.cancelled = true;
+                return false;
+            }
+            if (!ask->ok) return fail(say("JeffDrive could not save its settings. Nothing was set up."));
+            return true;
+        };
+        out.ok = work();
+
+        QStringList left;   // what the take-back could not remove
+        if (!out.ok) {
+            // everything this run did, undone here, newest first; the calls to the store and the bucket are time-bounded too
+            const auto budgetEnd = Clock::now() + std::chrono::milliseconds(2 * graceMs);
+            auto undoCall = [&](auto fn, auto &result) {
+                using R = std::decay_t<decltype(result)>;
+                const int ms = int(std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(budgetEnd - Clock::now()).count()));
+                static const std::atomic<bool> never{false};
+                return callWithLimit<R>(std::function<R()>(std::move(fn)), result, never, std::min(graceMs, ms), graceMs, nullptr);
+            };
+            bool folderLeft = false;
+            for (const QString &p : createdFolders) {   // a folder made here, if it is still empty (anything in it is not this run's)
+                if (!QFileInfo::exists(p)) continue;
+                if (!QDir().rmdir(p)) {
+                    folderLeft = QDir(p).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).isEmpty();   // empty and still not removed
+                    break;
+                }
+            }
+            if (folderLeft && !createdFolders.isEmpty()) left << say("the folder you chose");
+            bool bucketLeft = false;
+            for (auto it = ownKeys.rbegin(); it != ownKeys.rend(); ++it) {
+                Status st;
+                if (!undoCall([store = store, k = *it] { return store->remove(k); }, st) || !st.ok()) bucketLeft = true;
+            }
+            if (bucketLeft) left << say("the drive's key in your bucket");
+            bool secretsLeft = false;
+            for (auto it = notes.rbegin(); it != notes.rend(); ++it) {
+                if (!it->touched) continue;
+                SecretError e = SecretError::Other;
+                if (!undoCall([undoSecret, n = *it] { return undoSecret(n); }, e) || e != SecretError::None) secretsLeft = true;
+            }
+            if (secretsLeft) left << say("keys in your password store");
+        }
+        for (Note &n : notes) wipe(n.value);
+        wipe(config.secretKey);
+        if (out.cancelled) return;   // (nobody is waiting for an answer)
+        if (!out.ok && !left.isEmpty())
+            out.problem = say("Setup did not finish, and JeffDrive could not take back everything it had started. Still in place: %1.").arg(oxfordList(left));
+        QByteArray driveKey = out.driveKey;
+        post([this, ok = out.ok, joinOffered = out.joinOffered, problem = out.problem, driveKey, hold]() mutable {
             --m_busy;
-            if (!out.ok) {
-                setProblem(out.problem);
+            m_finishing = false;
+            if (!ok) {
+                m_joinOffered = joinOffered;
+                setProblem(problem);
                 return;
             }
-            if (!writeSettings(config)) {
-                // the settings file could not be written: take everything back
-                std::unique_ptr<ObjectStore> store = m_s.makeStore(config, nullptr);
-                for (const std::string &k : rollbackKeys)
-                    if (store) store->remove(k);
-                for (const QString &n : secretsWritten) m_s.secrets->remove(n);
-                setProblem(say("JeffDrive could not save its settings. Nothing was set up."));
-                return;
-            }
-            config.driveKey = out.driveKey;
-            m_result = config;
+            DriveConfig result = draftConfig();
+            result.driveKey = driveKey;
+            m_result = result;
             m_done = true;
             m_secretHold.reset();
             goTo(SetupStep::Done);
-            Q_EMIT finished(config);
-            if (m_s.startDrive) m_s.startDrive(config);
+            Q_EMIT finished(result);
+            if (m_s.startDrive) m_s.startDrive(result);
+            wipe(result.secretKey);
+            wipe(result.driveKey);
+            wipe(driveKey);
+            clearSecrets();
         });
     });
 }
@@ -992,6 +1407,8 @@ bool SetupModel::writeSettings(const DriveConfig &c)
 {
     QSettings *s = m_s.settings;
     if (!s) return false;
+    static const char *const keys[] = {"drive/folder", "drive/endpoint", "drive/region", "drive/bucket", "drive/prefix",
+                                       "drive/pathStyle", "drive/computerName", "drive/encrypted"};
     s->setValue(QStringLiteral("drive/folder"), c.folder);
     s->setValue(QStringLiteral("drive/endpoint"), c.endpoint);
     s->setValue(QStringLiteral("drive/region"), c.region);
@@ -1002,7 +1419,10 @@ bool SetupModel::writeSettings(const DriveConfig &c)
     s->setValue(QStringLiteral("drive/encrypted"), c.encrypted);
     s->remove(QStringLiteral("drive/accessKey"));
     s->sync();
-    return s->status() == QSettings::NoError;
+    if (s->status() == QSettings::NoError) return true;
+    for (const char *k : keys) s->remove(QLatin1String(k));   // a failed write leaves no half of a drive
+    s->sync();
+    return false;
 }
 
 } // namespace jd

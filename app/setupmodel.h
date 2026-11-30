@@ -21,6 +21,7 @@
 #include <QStringList>
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,8 @@ enum class SetupIntent { None, NewDrive, ExistingDrive };
 enum class PasswordStore { Checking, Ready, NoStore, Denied, Other };
 // What the bucket holds, found out after the test.
 enum class BucketHolds { Unknown, Nothing, OtherFiles, PlainDrive, EncryptedDrive };
+// What saving the recovery key to a file came to.
+enum class SaveResult { Saved, InsideDriveFolder, Exists, Failed };
 enum class PassphraseStrength { Empty, TooShort, Weak, Good, Strong };
 
 struct PassphraseCheck {
@@ -70,6 +73,10 @@ public:
         // Called, on the thread that does it, as each slow piece of work starts ("probe", "check", "derive", "unlock",
         // "finish"). For tests that the window's thread is never the one.
         std::function<void(const char *what)> trace;
+        // How long one call to the password store or the bucket may take while finishing (a call that stalls is given up on),
+        // and how long cancel or the destructor waits for the finish to take its work back. In milliseconds.
+        int callLimitMs = 30000;
+        int cancelGraceMs = 5000;
     };
     explicit SetupModel(Services services, QObject *parent = nullptr);
     ~SetupModel() override;   // cancels what runs and waits for it
@@ -85,12 +92,15 @@ public:
     void back();
     void next();
     void cancel();                                   // ends the setup; nothing was written
-    bool cancelled() const { return m_cancelled; }
+    bool cancelled() const { return m_cancelled.load(); }
+    // This computer already has a drive: setup does not begin (problem() says so; one drive per computer)
+    bool computerHasDrive() const { return m_hasDrive; }
 
     // ---- Start
     SetupIntent intent() const { return m_intent; }
     void setIntent(SetupIntent intent);
     PasswordStore passwordStore() const { return m_passwordStore; }
+    void recheckPasswordStore();                     // asks the store again (off the window thread; the answer comes as passwordStoreChecked)
 
     // ---- Storage
     Service service() const { return m_service; }
@@ -108,6 +118,9 @@ public:
     bool joiningExisting() const { return m_joining; }   // the bucket holds a drive: this computer is added to it
     QString notice() const { return m_notice; }          // a sentence that goes with the choice above ("" for none)
     void retryTest();
+    // Another computer made the drive while this one finished: the way on is to join it
+    bool canJoinInstead() const { return m_joinOffered; }
+    void joinInstead();
 
     // ---- Encryption
     bool encryptionOn() const { return m_encryptionOn; }
@@ -130,7 +143,9 @@ public:
     void requestSaveRecoveryKey() { Q_EMIT saveRecoveryKeyRequested(recoveryKeyFileName(), recoveryKeyDocument()); }
     void requestPrintRecoveryKey() { Q_EMIT printRecoveryKeyRequested(recoveryKeyDocument()); }
     void requestCopyRecoveryKey() { Q_EMIT copyRecoveryKeyRequested(m_recoveryText); }
-    bool saveRecoveryKeyTo(const QString &path);                // writes the document (for the screen's file dialog); counts as saved
+    // Writes the document (for the screen's file dialog); counts as saved. Saved only when the file is new (or `replace`), is made
+    // readable by this person only, and is not inside the chosen drive folder (it would sync into the bucket); problem() says why not.
+    SaveResult saveRecoveryKeyTo(const QString &path, bool replace = false);
     void recoveryKeyPrinted() { markRecoveryKeyUsed(); }        // the screen did print it
     void recoveryKeyCopied() { markRecoveryKeyUsed(); }         // the screen did copy it
     bool recoveryKeyUsed() const { return m_recoveryUsed; }
@@ -156,17 +171,21 @@ Q_SIGNALS:
     void saveRecoveryKeyRequested(const QString &fileName, const QString &contents);
     void printRecoveryKeyRequested(const QString &contents);
     void copyRecoveryKeyRequested(const QString &text);
+    void passwordStoreChecked(jd::PasswordStore state);
     void finished(const jd::DriveConfig &config);
     void cancelledSetup();
 
 private:
     struct Job;
+    struct Alive;
+    void probePasswordStore();
+    void invalidateCheck();
+    void clearSecrets();
     void goTo(SetupStep s);
     SetupStep previousStep() const;
     SetupStep nextStep() const;
     void setProblem(const QString &p);
     void markRecoveryKeyUsed();
-    void checkPasswordStore();
     void startTest();
     void startUnlock();
     void startDerive();
@@ -182,7 +201,11 @@ private:
     SetupIntent m_intent = SetupIntent::None;
     PasswordStore m_passwordStore = PasswordStore::Checking;
     QString m_problem;
-    bool m_cancelled = false, m_done = false;
+    std::atomic<bool> m_cancelled{false};
+    bool m_done = false, m_hasDrive = false, m_joinOffered = false, m_finishing = false;
+    int m_inputGeneration = 0, m_probeGeneration = 0;
+    std::shared_ptr<Alive> m_alive;
+    QString m_recoveryPath;
     int m_busy = 0;
     std::atomic<bool> m_cancelFlag{false};
 
@@ -212,9 +235,11 @@ private:
 
     std::mutex m_threadsLock;
     std::vector<std::thread> m_threads;
+    std::thread m_finishThread;
 };
 
 } // namespace jd
 
 Q_DECLARE_METATYPE(jd::DriveConfig)
 Q_DECLARE_METATYPE(jd::SetupStep)
+Q_DECLARE_METATYPE(jd::PasswordStore)
