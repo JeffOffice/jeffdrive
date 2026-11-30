@@ -122,3 +122,14 @@ if(MSVC)
 else()
   target_compile_options(drivebucket PRIVATE -Wall -Wextra)
 endif()
+
+# The desktop app (Qt 6). It is built when Qt 6 is found; the engine above
+# needs no Qt, so -DJD_BUILD_APP=OFF (or no Qt installed) builds only that.
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets Svg Network Test)
+option(JD_BUILD_APP "Build the desktop app (needs Qt 6)" ${Qt6_FOUND})
+if(JD_BUILD_APP)
+  find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Svg Network Test)
+  qt_standard_project_setup()
+  include(cmake/jdlook.cmake)
+  add_subdirectory(app)
+endif()
