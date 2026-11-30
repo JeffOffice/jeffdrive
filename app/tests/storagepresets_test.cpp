@@ -177,6 +177,15 @@ private Q_SLOTS:
         QCOMPARE(messageFor(far, FieldId::Address),
                  QString("JeffDrive connects to other computers only over a secure connection. Start the address with https://."));
     }
+    void anAddressThatOnlyLooksLikeLoopbackIsNotLocal()
+    {
+        // plain http is for this computer only: a number over 255 is no address of it
+        for (const QString &typed : {"http://127.999.1.1:9000", "http://127.0.0.256:9000", "http://127.1.2.300", "http://127.256.0.1:9000"})
+            QVERIFY2(!jd::checkStorage(Service::MinIO, input("", "", typed, "bkt", "k", "s")).ok(), qPrintable(typed));
+        // with no scheme, a far address gets https, and a real loopback one gets http
+        QVERIFY(jd::checkStorage(Service::MinIO, input("", "", "127.999.1.1:9000", "bkt", "k", "s")).settings.endpoint.startsWith("https://"));
+        QVERIFY(jd::checkStorage(Service::Garage, input("", "", "127.255.0.1:9000", "bkt", "k", "s")).settings.endpoint.startsWith("http://"));
+    }
     void aBadAddressSaysWhatIsWrongWithIt()
     {
         auto c = jd::checkStorage(Service::MinIO, input("", "", "https://minio.example.com/my-bucket", "bkt", "k", "s"));

@@ -28,7 +28,13 @@ QString dropSuffix(QString s, const QString &suffix)
 
 bool isLoopbackHost(const QString &host)
 {
-    return host == QLatin1String("localhost") || host == QLatin1String("[::1]") || matches("^127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$", host);
+    if (host == QLatin1String("localhost") || host == QLatin1String("[::1]")) return true;
+    static const QRegularExpression quad(QStringLiteral("^127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$"));
+    const QRegularExpressionMatch m = quad.match(host);
+    if (!m.hasMatch()) return false;
+    for (int i = 1; i <= 3; ++i)
+        if (m.captured(i).toInt() > 255) return false;
+    return true;
 }
 
 bool isRegion(const QString &s) { return s.size() <= 30 && matches("^[a-z0-9]+(-[a-z0-9]+)*$", s); }
