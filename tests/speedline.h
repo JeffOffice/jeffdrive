@@ -11,6 +11,7 @@
 #include <vector>
 #include "putprobe.h"
 #include "store.h"
+#include "transferpool.h"
 
 namespace jdspeed {
 
@@ -20,6 +21,17 @@ struct RawSet {
     size_t count() const { return size_t((totalBytes + objectBytes - 1) / objectBytes); }
     uint64_t sizeOf(size_t i) const { return std::min<uint64_t>(objectBytes, totalBytes - uint64_t(i) * objectBytes); }
 };
+
+// The workers a device gets from the tool's --workers (0: the engine's own default for `cores`, kept between 1 and 16 as
+// the pool keeps it), and the connections a publish then uses: the cutting thread is one of the busy threads, so
+// cuttingWindow() of them, and one when that is none (the caller sends each pack itself). The raw lines are run with
+// these numbers, so the percentages compare like with like.
+inline int engineWorkers(int workers, unsigned cores) {
+    return std::min(jd::kMaxTransfers, std::max(jd::kMinTransfers, workers > 0 ? workers : jd::defaultTransfers(cores)));
+}
+inline int publishConnections(int workers, unsigned cores) {
+    return int(std::max<size_t>(1, jd::cuttingWindow(size_t(engineWorkers(workers, cores)), cores)));
+}
 
 inline std::string rawKey(size_t i) { return "rawline/" + std::to_string(i); }
 

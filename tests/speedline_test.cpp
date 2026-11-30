@@ -55,3 +55,19 @@ TEST(speedline_remove_leaves_nothing) {
     rawRemoveSet(store, set);
     CHECK(store.objects.empty());
 }
+
+// The default (0 workers) on a few cores: the engine's publish has fewer connections than the 4 the raw line used to run.
+TEST(speedline_raw_put_uses_the_connections_a_publish_will_use) {
+    CHECK_EQ(engineWorkers(0, 80), 4);
+    CHECK_EQ(publishConnections(0, 80), 4);
+    CHECK_EQ(publishConnections(0, 8), 3);   // four workers, one thread cuts: three packs on their way
+    CHECK_EQ(publishConnections(0, 4), 1);   // two workers, one cuts
+    CHECK_EQ(publishConnections(0, 2), 1);   // one worker: the caller sends each pack itself, still one connection
+    CHECK_EQ(publishConnections(0, 1), 1);
+    CHECK_EQ(publishConnections(0, 0), 1);   // cores unknown count as one
+    CHECK_EQ(publishConnections(4, 8), 3);   // asked for four on eight cores: the same cutting rule
+    CHECK_EQ(publishConnections(6, 64), 6);
+    CHECK_EQ(publishConnections(99, 64), 16);  // the pool keeps at most 16
+    CHECK_EQ(engineWorkers(0, 8), 4);
+    CHECK_EQ(engineWorkers(0, 4), 2);
+}

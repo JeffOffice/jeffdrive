@@ -421,7 +421,10 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     DelayedStore rawLine(*s3, 0, putMbps);  // the raw parallel put goes through the same pretend line
     ObjectStore *store = &delayed;  // what the engine and the single-stream line use (it also counts what is asked)
     int bad = 0;
-    const int lineWorkers = workers > 0 ? workers : 4;
+    // The lines use the connections the engine will: the pull's workers, and the publish's after the cutting thread.
+    const unsigned cores = jd::coresHere();
+    const int lineWorkers = jdspeed::engineWorkers(workers, cores);
+    const int putLine = jdspeed::publishConnections(workers, cores);
     std::printf("speed: workers %d, data %d MB, raw object %d MB, request delay %d ms, put line %d MB/s per connection (0: none), pack target %d MB, load at start %s\n", workers, totalMb, rawMb, delayMs, putMbps, packMb, loadAvg().c_str());
 
     // The line. Single stream: one plain put and get of `rawMb` MB, short, so it may burst; it is printed and
@@ -471,13 +474,13 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         const double cpu0 = cpuSeconds();
         std::string err;
         gPutLog.take();
-        const double secs = jdspeed::rawPutSet(rawLine, rawSet, lineWorkers, delayMs, err);
+        const double secs = jdspeed::rawPutSet(rawLine, rawSet, putLine, delayMs, err);
         std::map<std::string, uint64_t> rawOthers;
         rawPuts = gPutLog.take(&rawOthers, &rawPutRescues);
         rawPutOthers = rawOthers;
         if (secs < 0) { std::printf("  raw parallel put failed: %s\n", err.c_str()); return 1; }
         rawPutPar = totalMb / secs;
-        std::printf("  raw put x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s)\n", lineWorkers, rawPutPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        std::printf("  raw put x%-2d %6.1f MB/s  (%d MB in %.1f s, objects of %d MB, cpu %.1f s, peak %.0f MB, load %s; connections the publish will use)\n", putLine, rawPutPar, totalMb, secs, packMb, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
     }
 
     // What cutting and fingerprinting alone cost, on one thread: the share of the publish that stays on one.
@@ -563,7 +566,7 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         {
             
             std::printf("  publish pack puts in flight (seconds with n in flight):");
-            for (size_t n = 0; n < pubHist.size() && n <= size_t(lineWorkers); ++n) std::printf(" %zu: %.1f%s", n, pubHist[n], n < size_t(lineWorkers) ? "," : "");
+            for (size_t n = 0; n < pubHist.size() && n <= size_t(putLine); ++n) std::printf(" %zu: %.1f%s", n, pubHist[n], n < size_t(putLine) ? "," : "");
             std::printf("\n  publish waits: cutting thread waited for a free slot %.1f s, and %.1f s at the end for the last packs (of %.1f s)\n", pubSlot, pubFlush, pubSecs);
             std::printf("  pack ahead per worker: %d (0 is the engine's own, 2)\n", packAhead);
             printPuts("raw put", rawPuts, rawPutOthers, rawPutRescues, verbose);
