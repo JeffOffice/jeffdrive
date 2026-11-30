@@ -801,7 +801,7 @@ SLOW_TEST(a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_ninet
     const auto d = c.counts() - before;
     std::printf("  JOIN with a checkpoint at %llu of %zu batches: %s\n", (unsigned long long)total, journals, d.text().c_str());
     CHECK_EQ(d.list, uint64_t(2));
-    CHECK_EQ(d.get + d.range, uint64_t(1 + 3 + (journals - total) + 3));
+    CHECK_EQ(d.get + d.range, uint64_t(1 + 3 + (journals - total) + 3 + 3 + 1));  // and the roster's three entries and next number
     CHECK(r.pcs[2].dev->openReport().checkpointUsed);
     CHECK_EQ(r.pcs[2].dev->openReport().checkpointBatches, total);
     // then the files, as in the "a new computer joins" row of docs/services.md: only the packs its files need

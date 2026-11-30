@@ -81,14 +81,14 @@ A retried conditional put that finds the object already there reads the object b
 
 The bar (design.md, "version 1 bar"): three computers, nothing changing, a simulated month, under 10 cents in requests. The test `ledger_three_computers_nothing_changing_for_a_simulated_month` (run with `tools/check.sh --slow`) runs three devices through 30 days on a counting store and prints what each asked for.
 
-**How the month is run.** Each computer is in use 8 hours a day and off or asleep the other 16, when it asks nothing. Its program runs all month, so its one full read at the start is not in the count. It asks by the schedule in `engine/pollschedule.h`: every 30 seconds for the first 10 minutes after it wakes, then every minute until 15 minutes, every 2 minutes until 20, then every 5 minutes. Each ask is `Device::poll()`: one small request for the next batch of each of the other two computers, which the bucket answers "not there". Once an hour (every 10 minutes in the first 10 minutes after waking) the ask also lists the journal folders with a delimiter, one LIST request, to hear of a computer it has never seen. No list of any journal or of the packs is made.
+**How the month is run.** Each computer is in use 8 hours a day and off or asleep the other 16, when it asks nothing. Its program runs all month, so its one full read at the start is not in the count. It asks by the schedule in `engine/pollschedule.h`: every 30 seconds for the first 10 minutes after it wakes, then every minute until 15 minutes, every 2 minutes until 20, then every 5 minutes. Each ask is `Device::poll()`: one small request for the next batch of each of the other two computers, and one for the next number of the roster (`docs/format.md`, "The roster", which is how a computer that has just joined is noticed on this ask and not at the next search), each answered "not there". Once an hour (every 10 minutes in the first 10 minutes after waking) the ask also lists the journal folders with a delimiter, one LIST request, to hear of a computer it has never seen. No list of any journal or of the packs is made.
 
 **What was counted** (all three computers, 30 days, from the test):
 
 | Request class | Count | Per computer |
 |---|---|---|
 | LIST (journal folders, with a delimiter) | 719 | about 240 |
-| GET (a ranged get of the next batch, answered "not there") | 21,598 | about 7,200 |
+| GET (a ranged get of the next batch, or of the roster's next number, answered "not there") | 32,397 | about 10,800 |
 | PUT, DELETE, bytes | 0 | 0 |
 
 For comparison, before this change an idle pull listed 7 times (measured with 3 computers and 2,000 files). At the same 30-second pace for 8 hours a day with no back-off, that is 604,800 LISTs for the three computers in the month, about $3.02 at Amazon's list price below.
@@ -100,17 +100,17 @@ The test `startup_and_catch_up_requests_on_a_long_drive` (`tools/check.sh --slow
 | Case | | LIST | GET (range, tail, or whole) | Bytes read |
 |---|---|---|---|---|
 | a. Restart, nothing new | before | 2 | 2,804 | 222,911 |
-| | after | 1 | 3 | 0 |
+| | after | 1 | 7 | 72 |
 | b. Pull after 50 files in 5 new packs | before | 2 | 18 | 339,873 |
-| | after | 1 | 18 | 340,037 |
+| | after | 1 | 9 | 337,677 |
 | c. A new computer joins | before | 2 | 2,820 | 562,784 |
-| | after | 2 | 2,019 | 553,348 |
+| | after | 2 | 2,013 | 551,060 |
 | d. A new computer joins, with a checkpoint at batch 1,900 of 2,000 (journals only, no files) | before (c, no checkpoint, journals only) | 2 | 2,003 | about 228,000 |
-| | after | 2 | 107 | 230,367 |
+| | after | 2 | 111 | 230,439 |
 
-After a restart the one LIST is the journal folders (to hear of a new computer) and the three GETs are each computer's next batch, answered "not there". A pull never lists `packs/` now: it reads the two ranges (trailer and index) of each announced pack, 10 of the 18 requests in (b), and the rest fetch the 50 files, whose bytes are almost all of what is read. A new computer with no checkpoint to start from reads every batch once (2,000 GETs, the same as before) but only the 8 or so packs that the files in the folder need, not all 400, and makes no list of packs; its second LIST is the one of `checkpoint/`, which finds nothing on this drive.
+After a restart the one LIST is the journal folders (to hear of a new computer), three of the GETs are each computer's next batch, answered "not there", and four are the roster (its three entries, 24 bytes each, and the next number, answered "not there"; a start reads the roster to know whether it is in it). A pull never lists `packs/` now: it reads the two ranges (trailer and index) of each announced pack, 10 of the 18 requests in (b), and the rest fetch the 50 files, whose bytes are almost all of what is read. A new computer with no checkpoint to start from reads every batch once (2,000 GETs, the same as before) but only the 8 or so packs that the files in the folder need, not all 400, and makes no list of packs; its second LIST is the one of `checkpoint/`, which finds nothing on this drive.
 
-**A checkpoint (row d)** is one object that holds every computer's batches up to a stated one (`docs/format.md`, "Checkpoints"). The test `a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_nineteen_hundred` writes it at batch 1,900 and then adds 100 more batches. The joiner makes 2 LISTs (`checkpoint/` and the journal folders) and 107 GETs: 1 for the checkpoint, 1 for the last batch each of the 3 computers names (it must be in the journal and the same: that check is what refuses a checkpoint that is ahead of the journals), 100 for the batches after it, and 3 for "nothing after this", one for each computer. The 2,003 of the row above (2,000 batches and 3 misses) become 107, and the bytes stay about the same because the checkpoint carries the batches themselves (a drive's checkpoint is about as large as its journals; its gain is requests, not bytes). Then the joiner pulls its files, which costs the same with or without a checkpoint: the packs and ranges its files need. A computer that already has its journals in its state folder never reads a checkpoint, and one that finds none, or one that fails any check, reads every batch as in (c). A computer writes a checkpoint after a publish or pull once 500 batches have been read since the newest one it knows of and it has not written one in 24 hours: two LISTs of `checkpoint/` (one to see whether another computer wrote one first, one to find its own old ones), one PUT of the object, and a delete of each of its own older checkpoints beyond its newest two. Per month, with a checkpoint written at most once a day by each of three computers, that is about 90 PUTs and 180 LISTs at most, and only on a drive that grows by 500 batches in a day. A computer keeps the batches it has read in its state folder: for this drive 228 KB for all three computers' journals (at most 16 files for each), and 13 KB of pack index and list.
+**A checkpoint (row d)** is one object that holds every computer's batches up to a stated one (`docs/format.md`, "Checkpoints"). The test `a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_nineteen_hundred` writes it at batch 1,900 and then adds 100 more batches. The joiner makes 2 LISTs (`checkpoint/` and the journal folders) and 111 GETs: 1 for the checkpoint, 1 for the last batch each of the 3 computers names (it must be in the journal and the same: that check is what refuses a checkpoint that is ahead of the journals), 100 for the batches after it, 3 for "nothing after this", one for each computer, and 4 for the roster. The 2,003 of the row above (2,000 batches and 3 misses; 2,007 with the roster) become 111, and the bytes stay about the same because the checkpoint carries the batches themselves (a drive's checkpoint is about as large as its journals; its gain is requests, not bytes). Then the joiner pulls its files, which costs the same with or without a checkpoint: the packs and ranges its files need. A computer that already has its journals in its state folder never reads a checkpoint, and one that finds none, or one that fails any check, reads every batch as in (c). A computer writes a checkpoint after a publish or pull once 500 batches have been read since the newest one it knows of and it has not written one in 24 hours: two LISTs of `checkpoint/` (one to see whether another computer wrote one first, one to find its own old ones), one PUT of the object, and a delete of each of its own older checkpoints beyond its newest two. Per month, with a checkpoint written at most once a day by each of three computers, that is about 90 PUTs and 180 LISTs at most, and only on a drive that grows by 500 batches in a day. A computer keeps the batches it has read in its state folder: for this drive 228 KB for all three computers' journals (at most 16 files for each), and 13 KB of pack index and list.
 
 ### Inputs: prices
 
@@ -128,8 +128,8 @@ Everything below is computed from this one table. A blank "not confirmed" means 
 
 | Service | Month, three computers, requests only | Against the 10-cent bar |
 |---|---|---|
-| Amazon S3 | 719 LISTs = $0.0036, plus 21,598 GETs = $0.0086; **$0.012 (1.2 cents)** | Under, by a factor of 8 |
-| Cloudflare R2 | $0.0032 + $0.0078 = **$0.011 (1.1 cents)** before the free allowance; **$0** with it, since 719 and 21,598 are far under 1 million and 10 million | Under, by a factor of 9 (or free) |
+| Amazon S3 | 719 LISTs = $0.0036, plus 32,397 GETs = $0.0130; **$0.017 (1.7 cents)** | Under, by a factor of 6 |
+| Cloudflare R2 | $0.0032 + $0.0117 = **$0.015 (1.5 cents)** before the free allowance; **$0** with it, since 719 and 32,397 are far under 1 million and 10 million | Under, by a factor of 6 (or free) |
 | Backblaze B2 | **$0** | Under |
 | Wasabi | **$0** in requests | Under for requests (its storage minimum is a different matter) |
 | MinIO, Garage | No request price | Not applicable |

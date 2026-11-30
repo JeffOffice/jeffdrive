@@ -270,13 +270,13 @@ SLOW_TEST(ledger_three_computers_nothing_changing_for_a_simulated_month) {
         CHECK_EQ(c.put + c.del, uint64_t(0));
         CHECK_EQ(c.bytesIn + c.bytesOut, uint64_t(0));
         CHECK_EQ(c.list, uint64_t(searches[i]));
-        CHECK_EQ(c.get + c.range + c.head, uint64_t(polls[i]) * 2);  // one probe for each of the two others
+        CHECK_EQ(c.get + c.range + c.head, uint64_t(polls[i]) * 3);  // one probe for each of the two others, and the roster's next number
         total += c;
     }
     std::printf("  all three, 30 days: %s\n", total.text().c_str());
     std::printf("  LEDGER list %llu get %llu\n", (unsigned long long)total.list, (unsigned long long)(total.get + total.range + total.head));
     CHECK(total.list < 1000);
-    CHECK(total.get + total.range + total.head < 30000);
+    CHECK(total.get + total.range + total.head < 40000);
 }
 
 // ------------------------------------------------------- starting up and catching up
@@ -346,11 +346,11 @@ SLOW_TEST(startup_and_catch_up_requests_on_a_long_drive) {
     r.restart(0);
     const auto before = a.counts();
     CHECK(r.pcs[0].dev->pull().ok());
-    CHECK_EQ((a.counts() - before).total(), uint64_t(4));
-    CHECK_EQ((a.counts() - before).bytesIn, uint64_t(0));
+    CHECK_EQ((a.counts() - before).total(), uint64_t(8));  // the list, the three probes, the roster's three entries and next number
+    CHECK_EQ((a.counts() - before).bytesIn, uint64_t(3 * 24));  // the roster's three entries
     CHECK_EQ(n.restart.list, uint64_t(1));
-    CHECK_EQ(n.restart.total(), uint64_t(4));
-    CHECK_EQ(n.restart.bytesIn, uint64_t(0));
+    CHECK_EQ(n.restart.total(), uint64_t(8));
+    CHECK_EQ(n.restart.bytesIn, uint64_t(3 * 24));  // the roster's three entries
     CHECK_EQ(n.catchUp.list, uint64_t(1));
     CHECK(n.catchUp.total() <= 4 + 2 * n.packsAdded + 50);
     CHECK_EQ(n.join.list, uint64_t(2));  // the checkpoint folder (nothing there in this drive) and the journal folders

@@ -475,19 +475,20 @@ void polling(const Config &c) {
         CHECK_EQ(real.steps[i].bytesIn, model.steps[i].bytesIn);
     }
     if (real.steps.size() == 7) {
-        // a restart: the journal folders once and each computer's next batch (A's own, B's, and C's), nothing read
+        // a restart: the journal folders once, each computer's next batch (A's own, B's, and C's), and the roster:
+        // its three entries (24 bytes each) and the next number
         CHECK_EQ(real.steps[5].list, uint64_t(1));
-        CHECK_EQ(real.steps[5].total(), uint64_t(4));
-        CHECK_EQ(real.steps[5].bytesIn, uint64_t(0));
+        CHECK_EQ(real.steps[5].total(), uint64_t(8));
+        CHECK_EQ(real.steps[5].bytesIn, uint64_t(3 * 24));
         // a catch-up never lists packs/: one list (the journal folders), the new batch and the probes, the reads
         // of each new pack (each pack once, whole, when most of it is wanted; else a trailer, an index, and ranges)
         CHECK_EQ(real.steps[6].list, uint64_t(1));
         CHECK(real.steps[6].total() >= 4 + real.packsAdded);
         CHECK(real.steps[6].total() <= 4 + 2 * real.packsAdded + 50);
-        CHECK_EQ(real.steps[0].list, uint64_t(0));   // nothing new: one probe for the one other computer, no list
-        CHECK_EQ(real.steps[0].total(), uint64_t(1));
-        CHECK_EQ(real.steps[1].list, uint64_t(0));   // a change: the batch, and the probe after it
-        CHECK_EQ(real.steps[1].total(), uint64_t(2));
+        CHECK_EQ(real.steps[0].list, uint64_t(0));   // nothing new: one probe for the one other computer and the roster's next number, no list
+        CHECK_EQ(real.steps[0].total(), uint64_t(2));
+        CHECK_EQ(real.steps[1].list, uint64_t(0));   // a change: the batch, the probe after it, and the roster's next number
+        CHECK_EQ(real.steps[1].total(), uint64_t(3));
         CHECK_EQ(real.steps[3].list, uint64_t(1));   // the search is one list of the journal folders
     }
     std::error_code ec;
