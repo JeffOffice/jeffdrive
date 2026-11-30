@@ -418,8 +418,10 @@ private:
     // `findNew`: list the journal folders first and take in the computers not known yet (they are read from
     // sequence 1). `ownToo`: read this computer's own journal as well (at open; afterward its batches are
     // added as they are written).
-    Status refresh(bool findNew, bool ownToo);
-    Status refreshInner(bool findNew, bool ownToo);
+    Status refresh(bool findNew, bool ownToo, bool roster = true);
+    Status refreshInner(bool findNew, bool ownToo, bool roster);
+    Status readRoster();
+    Status joinRoster();
     const State &currentState();
     std::vector<std::string> damagedKeys() const;
 
@@ -489,6 +491,8 @@ private:
     ProbeMemory probeMemory_;      // what a 403 on a missing batch means in this bucket
     uint64_t batchesReadOfOthers_ = 0;  // running counts, for poll()
     uint64_t devicesFound_ = 0;
+    uint64_t rosterNext_ = 1;        // the roster number to ask for next (roster.h)
+    bool rosterHasSelf_ = false;     // this computer's own entry has been read or written
     bool pollFound_ = false;       // a poll found something that no pull has applied yet
     std::map<DeviceId, std::string> damaged_;  // each device's damaged journal object, if the last read met one
     // The journal cache, in memory: batches read and not written to a cache file yet (encoded plain), what the

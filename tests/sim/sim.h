@@ -57,6 +57,7 @@ struct Options {
     //   checkpoint-rot a checkpoint in the bucket is damaged, removed, copied to another name, or forged
     //              (the wrong kind for the drive, huge counts, or ahead of a journal); every computer that
     //              joins must skip it, and end with the view of one that reads every journal
+    //   roster     a roster entry is lost, damaged, cut short, names a computer that is not there, or is read stale
     // Encrypted drives only:
     //   moved      a sealed batch of a computer is copied into the journal folder of another
     //              computer; no computer may apply it

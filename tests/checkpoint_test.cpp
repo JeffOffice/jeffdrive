@@ -386,7 +386,8 @@ TEST(joining_with_a_checkpoint_costs_one_list_one_get_a_check_per_computer_and_t
     // 2 lists: checkpoint/ and the journal folders. Gets: the checkpoint, one check batch for each of the 3
     // computers, the tail, and for each computer the next batch that is not there.
     CHECK_EQ(d.list, uint64_t(2));
-    CHECK_EQ(d.get + d.range, uint64_t(1 + 3 + tail + 3));
+    // The roster adds its entries (one for each of the 3 computers) and the next number that is not there.
+    CHECK_EQ(d.get + d.range, uint64_t(1 + 3 + tail + 3 + 3 + 1));
     CHECK(j.dev->openReport().checkpointUsed);
     CHECK_EQ(j.dev->openReport().checkpointBatches, total);
     // the same drive without it: every batch once
@@ -394,7 +395,7 @@ TEST(joining_with_a_checkpoint_costs_one_list_one_get_a_check_per_computer_and_t
     const auto fb = f.store->counts();
     CHECK(f.dev->poll().ok());
     const auto fd = f.store->counts() - fb;
-    CHECK_EQ(fd.get + fd.range, uint64_t(r.journalBatches() + 3));
+    CHECK_EQ(fd.get + fd.range, uint64_t(r.journalBatches() + 3 + 3 + 1));
     CHECK(fd.list == 2);
 }
 

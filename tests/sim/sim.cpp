@@ -17,6 +17,7 @@
 #include "drivestate.h"
 #include "fingerprint.h"
 #include "journal.h"
+#include "roster.h"
 #include "memstore.h"
 #include "pack.h"
 #include "pieceindex.h"
@@ -100,6 +101,7 @@ public:
     int seen = 0;
     bool failed = false, cut = false;
     uint64_t puts = 0, removes = 0, requests = 0;
+    int staleRoster = 0;  // roster reads that still answer "not there" (stale reads of the bucket)
 
     Status put(const std::string &k, const Bytes &d) override {
         int a = before();
@@ -131,6 +133,12 @@ public:
         int a = before();
         if (a == 1) return bad<Result<Bytes>>();
         auto r = inner_.getRange(k, o, l);
+        // A stale read: the roster entry that is there is not yet shown (the next few asks answer "not there").
+        if (staleRoster > 0 && k.compare(0, 7, "roster/") == 0 && r.ok()) {
+            --staleRoster;
+            r = Result<Bytes>();
+            r.status = Status::error(Status::NotFound, "stale read");
+        }
         if (a == 2) return bad<Result<Bytes>>();
         after();
         return r;
@@ -380,7 +388,7 @@ struct Sim {
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
              nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0;
     size_t maxCopies = 0;
-    uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0;
+    uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0, nRoster = 0;
     uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
     std::vector<std::string> tempForged;  // forged just before a join, taken away after it
     std::set<std::string> forgedCkpt;  // checkpoints the sim made that no computer may start from
@@ -400,7 +408,7 @@ struct Sim {
     std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
     bool faultOn(const char *name) const { return opt.off.count(name) == 0; }
     bool anyFaultOn() const {
-        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot"})
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster"})
             if (faultOn(n)) return true;
         return false;
     }
@@ -1249,6 +1257,44 @@ struct Sim {
         ++nRot;
         log(~0u, "a stored pack rots at byte " + std::to_string(at) + ": " + key.substr(6, 12));
     }
+    // The roster is only a hint, so anything may happen to it: an entry is removed (a lost write), a bit flips,
+    // an entry is cut short, an entry names a computer that does not exist, junk stands at the next number, or
+    // one computer's reads of it are stale for a few asks. Every computer must still find every other, by the
+    // list, and publish and read exactly as without it.
+    void rosterStep(Dev &d) {
+        std::vector<std::string> keys;
+        for (const auto &kv : mem.objects)
+            if (kv.first.compare(0, 7, "roster/") == 0) keys.push_back(kv.first);
+        ++nRoster;
+        const unsigned how = unsigned(rnd(6));
+        if (how == 5 || keys.empty()) {
+            d.store->staleRoster = 1 + int(rnd(3));
+            logDev(d, "its next reads of the roster are stale");
+            net(d, "sprg"[rnd(4)], Fault::None);
+            d.store->staleRoster = 0;
+            return;
+        }
+        const std::string key = pick(keys);
+        if (how == 0) {
+            mem.objects.erase(key);
+            log(~0u, "the roster entry " + key.substr(7) + " is lost");
+        } else if (how == 1) {
+            Bytes &o = mem.objects[key];
+            o[size_t(rnd(o.size()))] ^= uint8_t(1u << rnd(8));
+            log(~0u, "a bit flips in the roster entry " + key.substr(7));
+        } else if (how == 2) {
+            Bytes &o = mem.objects[key];
+            o.resize(size_t(rnd(o.size())));
+            log(~0u, "the roster entry " + key.substr(7) + " is cut short");
+        } else {
+            uint64_t n = 1;
+            while (mem.objects.count(rosterKey(n))) ++n;
+            const DeviceId ghost = freshJunkId();
+            mem.objects[rosterKey(n)] = how == 3 ? encodeRosterEntry(ghost, n, cr()) : Bytes(size_t(1 + rnd(60)), uint8_t(rnd(256)));
+            log(~0u, how == 3 ? "the roster names a computer that does not exist, at " + rosterKey(n).substr(7)
+                              : "junk stands in the roster at " + rosterKey(n).substr(7));
+        }
+    }
     // An object in a journal folder of a computer that does not exist.
     void junkStep() {
         DeviceId id{};
@@ -1554,12 +1600,12 @@ struct Sim {
         Dev &d = *up[size_t(rnd(up.size()))];
         if (anyFaultOn()) {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
-            static const char *const names[10] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot"};
-            static const uint64_t weight[10] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12};
-            uint64_t w[10];
-            for (int k = 0; k < 10; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? weight[k] : 0;
+            static const char *const names[11] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster"};
+            static const uint64_t weight[11] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12, 14};
+            uint64_t w[11];
+            for (int k = 0; k < 11; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? weight[k] : 0;
             uint64_t f = rnd(1000);
-            for (int k = 0; k < 10; ++k) {
+            for (int k = 0; k < 11; ++k) {
                 if (f < w[k]) {
                     if (k == 0) unknownStep(d);
                     else if (k == 1) listingStep(d);
@@ -1570,7 +1616,8 @@ struct Sim {
                     else if (k == 6) plainPlantStep();
                     else if (k == 7) flipStep();
                     else if (k == 8) cacheRotStep(d);
-                    else checkpointRotStep();
+                    else if (k == 9) checkpointRotStep();
+                    else rosterStep(d);
                     return;
                 }
                 f -= w[k];
@@ -2015,7 +2062,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);

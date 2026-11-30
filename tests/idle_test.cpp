@@ -51,9 +51,9 @@ TEST(poll_with_nothing_new_is_one_small_request_per_other_computer_and_no_list) 
     CHECK_EQ(p.value.newBatches, uint64_t(0));
     const auto d = a.counts() - before;
     CHECK_EQ(d.list, uint64_t(0));
-    CHECK_EQ(d.range + d.get + d.head, uint64_t(2));  // B and C, one probe each
-    CHECK_EQ(d.total(), uint64_t(2));
-    CHECK_EQ(p.value.storeRequests, uint64_t(2));
+    CHECK_EQ(d.range + d.get + d.head, uint64_t(3));  // B and C, one probe each, and the roster's next number
+    CHECK_EQ(d.total(), uint64_t(3));
+    CHECK_EQ(p.value.storeRequests, uint64_t(3));
     CHECK_EQ(d.bytesIn, uint64_t(0));
 }
 
@@ -67,12 +67,12 @@ TEST(a_quiet_pull_and_sync_make_one_delimiter_list_and_one_probe_per_computer) {
     auto d = a.counts() - before;
     CHECK_EQ(d.list, uint64_t(1));  // the journal folders, to hear of a new computer
     CHECK_EQ(a.folderLists - folders0, 1);
-    CHECK_EQ(d.total(), uint64_t(3));
+    CHECK_EQ(d.total(), uint64_t(4));  // the list, two probes, and the roster's next number
     before = a.counts();
     CHECK(r.pcs[0].dev->sync().ok());
     d = a.counts() - before;
     CHECK_EQ(d.list, uint64_t(1));
-    CHECK_EQ(d.total(), uint64_t(3));
+    CHECK_EQ(d.total(), uint64_t(4));
 }
 
 TEST(poll_reads_a_new_batch_and_the_pull_after_it_asks_for_no_journal_object_again) {
@@ -89,7 +89,7 @@ TEST(poll_reads_a_new_batch_and_the_pull_after_it_asks_for_no_journal_object_aga
     CHECK_EQ(p.value.newBatches, uint64_t(1));
     auto d = a.counts() - before;
     CHECK_EQ(d.list, uint64_t(0));
-    CHECK_EQ(d.total(), uint64_t(3));  // B's new batch, B's next (not there), C's next (not there)
+    CHECK_EQ(d.total(), uint64_t(4));  // B's new batch, B's next (not there), C's next (not there), the roster's next
     CHECK(!hasFile(r, 0, "d0/new.txt"));  // poll changes nothing on disk
     before = a.counts();
     auto g = r.pcs[0].dev->pull();
@@ -104,7 +104,7 @@ TEST(poll_reads_a_new_batch_and_the_pull_after_it_asks_for_no_journal_object_aga
     // and a second pull is a plain quiet one
     before = a.counts();
     CHECK(r.pcs[0].dev->pull().ok());
-    CHECK_EQ((a.counts() - before).total(), uint64_t(3));  // list of folders and two probes
+    CHECK_EQ((a.counts() - before).total(), uint64_t(4));  // list of folders, two probes, and the roster's next number
 }
 
 TEST(a_pull_without_a_poll_finds_the_batch_without_a_list_of_journals_and_rereads_no_old_pack) {
@@ -146,6 +146,9 @@ TEST(a_computer_never_seen_is_found_by_the_scheduled_list_and_read_from_the_star
     CountingStore &a = *r.pcs[0].store;
     r.fill(3, 30, 7);
     CHECK(r.pcs[3].dev->sync().ok());  // the fourth computer joins
+    // (a drive from before the roster: with it, the ordinary poll finds the computer; see roster_test.cpp)
+    for (auto it = r.mem.objects.begin(); it != r.mem.objects.end();)
+        it = it->first.compare(0, 7, "roster/") == 0 ? r.mem.objects.erase(it) : std::next(it);
     const int folders0 = a.folderLists;
     auto before = a.counts();
     auto p = r.pcs[0].dev->poll(false);
@@ -195,7 +198,7 @@ TEST(a_probe_that_answers_403_for_a_missing_key_is_confirmed_once_with_a_list) {
     CHECK(p.ok() && !p.value.somethingNew);
     d = a.counts() - before;
     CHECK_EQ(d.list, uint64_t(0));
-    CHECK_EQ(d.total(), uint64_t(2));
+    CHECK_EQ(d.total(), uint64_t(3));  // two probes and the roster's next number
     // news still gets through
     idleWrite(r.pcs[1].root / "news.txt", idleBytes(95, 300));
     CHECK(r.pcs[1].dev->publish().ok());

@@ -1,4 +1,5 @@
 #include "device.h"
+#include "roster.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -1197,6 +1198,8 @@ Status Device::open() {
     drive_.reset(new DriveState);
     stateStale_ = true;
     pollFound_ = false;
+    rosterNext_ = 1;
+    rosterHasSelf_ = false;
     // The cache, then the bucket's own journal after it (refresh() below): batches of this computer's that
     // the snapshot lacks are folded into it either way. The writer is made again once the end is known.
     writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport, crypto()));
@@ -1288,13 +1291,50 @@ Status Device::open() {
     return Status::good();
 }
 
-Status Device::refresh(bool findNew, bool ownToo) {
-    Status st = refreshInner(findNew, ownToo);
+Status Device::refresh(bool findNew, bool ownToo, bool roster) {
+    Status st = refreshInner(findNew, ownToo, roster);
     saveCache();  // what was read before a failure is as good as the rest
     return st;
 }
 
-Status Device::refreshInner(bool findNew, bool ownToo) {
+// The roster (roster.h): every entry added since this computer last looked, one small request per entry and
+// one that finds nothing when there is none. A missing, unreadable, or stale entry changes nothing here.
+Status Device::readRoster() {
+    for (size_t n = 0; n < kRosterEntriesPerRefresh; ++n) {
+        auto got = store_->getRange(rosterKey(rosterNext_), 0, kMaxRosterObjectBytes + 1);
+        // "Not there", or Amazon's 403 for a key that is not there when the access key may not list.
+        if (got.status.code == Status::NotFound || got.status.code == Status::AccessRefused) return Status::good();
+        if (!got.ok()) return got.status;
+        const uint64_t number = rosterNext_++;
+        if (got.value.size() > kMaxRosterObjectBytes) continue;
+        auto d = decodeRosterEntry(got.value, number, crypto());
+        if (!d.ok()) continue;  // damaged: the list of the journal folders finds that computer
+        if (d.value == id_) rosterHasSelf_ = true;
+        if (readSeq_.emplace(d.value, 0).second && d.value != id_) ++devicesFound_;
+    }
+    return Status::good();
+}
+
+// Puts this computer in the roster, once, before its first batch of this run: at the next free number, never
+// over another's. Only a store failure is an error; a roster that cannot be kept up costs the others a list.
+Status Device::joinRoster() {
+    if (rosterHasSelf_) return Status::good();
+    for (int tries = 0; tries < 16; ++tries) {
+        if (Status st = readRoster(); !st.ok()) return st;
+        if (rosterHasSelf_) return Status::good();
+        const uint64_t number = rosterNext_;
+        Status s = store_->putIfAbsent(rosterKey(number), encodeRosterEntry(id_, number, crypto()));
+        if (s.ok()) {
+            rosterHasSelf_ = true;
+            rosterNext_ = number + 1;
+            return Status::good();
+        }
+        if (s.code != Status::Exists) return s;  // another computer took the number: read it, then take the next
+    }
+    return Status::good();
+}
+
+Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
     JournalReader reader(*store_, crypto(), &probeMemory_);
     if (findNew) {
         auto devs = reader.devices();
@@ -1302,6 +1342,8 @@ Status Device::refreshInner(bool findNew, bool ownToo) {
         for (const DeviceId &d : devs.value)
             if (readSeq_.emplace(d, 0).second && d != id_) ++devicesFound_;
     }
+    if (roster)
+        if (Status st = readRoster(); !st.ok()) return st;
     // Each known computer is asked for its next batch by name: one small request when there is none.
     JournalReader strict(*store_, crypto());  // no memory: a refused batch is checked with a list every time
     for (auto &known : readSeq_) {
@@ -1803,7 +1845,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (!snap_.folders.count(f)) newLeaves.push_back(f);
     // Only now is the drive read again: a round with nothing to say makes no request.
     if (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty())
-        if (Status s = refresh(true, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it
+        if (Status s = refresh(true, false, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it (no roster: this runs beside uploads)
     const State &drive = currentState();
 
     std::vector<Change> fileDeletes, folderDeletes, folders;
@@ -1968,6 +2010,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             for (Change &c : units[at]) chunk.push_back(std::move(c));
             ++at;
         }
+        if (Status s = joinRoster(); !s.ok()) return s;  // just before the first batch of a computer the roster lacks
         const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
         auto w = writer_->append(std::move(chunk), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + long(announce)));
         if (!w.ok()) {

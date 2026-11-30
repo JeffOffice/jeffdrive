@@ -346,6 +346,18 @@ Nothing may follow the signature. The positions must add up to the total in the 
 
 **What a checkpoint does not do.** A reader that holds the drive key trusts it as far as it trusts the journals; there is no signature yet. A checkpoint cannot hide a batch from a joiner: the joiner still lists the journal folders and reads every batch after each position. A checkpoint that omits a computer, or stops before a computer's later batches, only makes the joiner read more.
 
+## The roster
+
+A running computer asks for each computer it knows, one small request each, but a computer it has never heard of would be found only by listing the journal folders, which is done rarely (it costs about ten times a get). The **roster** is how a newcomer is noticed on the ordinary poll. It is a hint: a drive without one works as before, and it is created by the next publish.
+
+**Key.** `roster/<number as 8 decimal digits, zero-padded>`, numbers from 1 with no gaps made by a writer, for example `roster/00000001`. One object per computer that has published.
+
+**Body.** The 8 bytes `4A 44 52 4F 53 54 1A 0A` ("JDROST", then 1A and a newline), then the computer's device id (16 bytes): 24 bytes, no name and nothing else. On an encrypted drive the body is one sealed blob (purpose `Journals`, subkey 2) with the object's full key as text as the associated data, so a copy under another number does not open: 72 bytes. The id is a random value that already appears in the journal keys; no computer name is ever stored here.
+
+**Writing.** Before its first batch of a run, a computer that has not read its own id in the roster reads the entries after the last number it knows, and if it is still not named, stores its entry with a write that refuses to replace (`If-None-Match: *`) at the next number. If another computer took the number, it reads that entry and tries the next (at most 16 tries; after that it publishes anyway and the list finds it). Two computers that join at the same moment get two numbers. A computer never changes or removes an entry.
+
+**Reading.** On every poll, pull, and open, a computer asks for the next number it has not seen (a ranged GET of at most 1,025 bytes) and goes on while entries exist, at most 256 per refresh. A missing object ends the walk (as does Amazon's 403 for a missing key). An entry that is longer than 1,024 bytes, does not open, or has the wrong shape is skipped for good. Each id read that this computer did not know is added to the computers it asks about, as if a list had found it. An entry for a computer that has no journal costs that computer's one request per poll and nothing else. A hostile or broken roster can only make a computer ask about more computers, never believe a batch: batches are read, checked, and opened exactly as before.
+
 ## What a reader does about a recipe that is too big for the disk
 
 A put names a file by its pieces, and a piece may be named many times in one recipe (a large file of zeros is one stored piece repeated), so a small journal object can describe a very large file. A reader cannot refuse repeats. Before it restores a group of files it adds up their sizes and compares them with the room on the disk that holds the folder. A file that would leave less than a reserve free is not fetched in that round, and is counted. The reserve is the larger of 1 GB (1,073,741,824 bytes) or 5% of the size of the disk. When the room grows, a later round fetches it. The size a put states must always equal the sum of its piece lengths; a batch where it does not is refused whole.

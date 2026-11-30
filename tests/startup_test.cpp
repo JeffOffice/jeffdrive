@@ -97,8 +97,8 @@ TEST(a_pull_after_new_packs_lists_no_packs_and_reads_only_the_announced_ones) {
     CHECK_EQ(g.value.fetched, uint64_t(50));
     const auto d = a.counts() - c0;
     CHECK_EQ(d.list, uint64_t(1));  // only the journal folders
-    // folders, the batch and two misses, and each new pack once, whole (its index comes from the same bytes)
-    CHECK_EQ(d.total(), 1 + 3 + added);
+    // folders, the batch and two misses, the roster's next number, and each new pack once, whole (its index comes from the same bytes)
+    CHECK_EQ(d.total(), 1 + 3 + 1 + added);
 }
 
 TEST(a_poll_never_reads_a_pack) {
@@ -110,7 +110,7 @@ TEST(a_poll_never_reads_a_pack) {
     const auto c0 = a.counts();
     auto p = r.pcs[0].dev->poll();
     CHECK(p.ok() && p.value.somethingNew);
-    CHECK_EQ((a.counts() - c0).total(), uint64_t(3));  // the new batch and the two next ones that are not there
+    CHECK_EQ((a.counts() - c0).total(), uint64_t(4));  // the new batch, the two next ones that are not there, and the roster next number
     for (const auto &kv : a.asked) CHECK(kv.first.compare(0, 6, "packs/") != 0 || kv.second <= 2);
 }
 
@@ -172,8 +172,9 @@ TEST(a_restart_with_nothing_new_costs_one_list_and_one_probe_per_computer) {
     CHECK(g.ok());
     const auto d = a.counts() - c0;
     CHECK_EQ(d.list, uint64_t(1));
-    CHECK_EQ(d.total(), uint64_t(4));  // the journal folders, and the next batch of each of the three
-    CHECK_EQ(d.bytesIn, uint64_t(0));
+    // the journal folders, the next batch of each of the three, and the roster: its three entries (24 bytes each) and the next number
+    CHECK_EQ(d.total(), uint64_t(8));
+    CHECK_EQ(d.bytesIn, uint64_t(3 * 24));
     // and the restarted computer knows what the others did: a change of theirs comes through
     fillFifty(r, 2, 16);
     CHECK(r.pcs[2].dev->publish().ok());
@@ -230,7 +231,7 @@ TEST(a_damaged_or_missing_cache_file_is_read_from_the_bucket_again) {
         CountingStore &a = *r.pcs[0].store;
         const auto c0 = a.counts();
         CHECK(r.pcs[0].dev->pull().ok());
-        CHECK_EQ((a.counts() - c0).total(), uint64_t(4));
+        CHECK_EQ((a.counts() - c0).total(), uint64_t(8));  // as above: the roster's three entries and the next number are in it
     }
 }
 
@@ -346,7 +347,7 @@ TEST(the_cache_of_a_computer_that_hears_of_many_small_batches_stays_a_few_files)
     CountingStore &a = *r.pcs[0].store;
     const auto c0 = a.counts();
     CHECK(r.pcs[0].dev->pull().ok());
-    CHECK_EQ((a.counts() - c0).total(), uint64_t(4));
+    CHECK_EQ((a.counts() - c0).total(), uint64_t(8));  // as above: the roster's three entries and the next number are in it
     CHECK(hasFile(r, 0, "many39"));
     CHECK(r.pcs[0].dev->openReport().cacheFilesDamaged == 0);
 }

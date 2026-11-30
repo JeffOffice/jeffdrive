@@ -996,7 +996,7 @@ TEST(a_full_pull_of_many_small_files_asks_for_each_pack_once_and_reads_no_pack_i
     for (const auto &kv : mem.objects)
         if (kv.first.compare(0, 6, "packs/") == 0) CHECK_EQ(cs.asked[kv.first], 1);
     CHECK_EQ(packRequests(cs), int(packs));
-    CHECK_EQ(r.value.storeRequests, uint64_t(packs) + 4);  // and the journal: its folders, the batch, and misses
+    CHECK_EQ(r.value.storeRequests, uint64_t(packs) + 6);  // and the journal: its folders, the batch, and misses, and the roster: its entry and the next number
     CHECK(cs.bytesGot < packBytes(mem) + 100000);          // each pack once, nothing twice
 }
 
@@ -1486,7 +1486,7 @@ TEST(a_pull_stopped_in_any_phase_resumes_without_fetching_a_file_in_place_again)
         // and none of its bytes: with every file in place, nothing at all is downloaded (a file refetched and then
         // not renamed over the one in place would still show here)
         CHECK_EQ(r.value.fetched, uint64_t(total - inPlace));
-        if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(0));
+        if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(24));  // only the roster's one entry
         CHECK(b2.publish().ok());  // adopts what the stopped run left unrecorded
         CHECK(b2.pull().ok());
         CHECK(sameTree(root / "a", root / "b"));
@@ -1525,7 +1525,7 @@ TEST(a_file_edited_after_a_stopped_pull_is_not_replaced_by_the_next_pull) {
         auto r = b2.pull();
         CHECK(r.ok());
         CHECK_EQ(r.value.fetched, uint64_t(40 - mine.size()));
-        if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(0));  // all 40 are the user's now: nothing is fetched
+        if (ph == 3) CHECK_EQ(r.value.bytesDownloaded, uint64_t(24));  // all 40 are the user's now: nothing is fetched but the roster's one entry
         for (const auto &kv : mine) CHECK(readFile(root / "b" / kv.first) == kv.second);
     }
 }
