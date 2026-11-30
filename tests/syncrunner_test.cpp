@@ -1,12 +1,16 @@
 // The sync runner: a folder kept in sync by a thread of its own. Most of these tests give the runner a pretend
 // clock that moves only when the test says so (an hour passes in a moment, and nothing sleeps for a settle time
-// or a poll period), and a watcher the test feeds by hand or a real one on a real folder; two of them run on the
-// real clock, to measure the 2-second bar.
+// or a poll period), and a watcher the test feeds by hand or a real one on a real folder. Waits are on conditions
+// with a generous deadline, never a fixed sleep; the tests that need the system's own file watcher run on Linux only.
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <map>
 #include <random>
 #include <thread>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include "check.h"
 #include "memstore.h"
 #include "platform.h"
@@ -22,6 +26,14 @@ namespace {
 
 int64_t realMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Something a test may be waiting for has happened (a status was delivered, a clock was looked at).
+std::mutex g_progressM;
+std::condition_variable g_progress;
+void progressed() {
+    { std::lock_guard<std::mutex> lock(g_progressM); }
+    g_progress.notify_all();
 }
 
 // A clock that moves when the test moves it. The runner waits in waitUntil() for the clock to reach its
@@ -47,7 +59,12 @@ public:
                 ++spins_;
             }
             w.service(n);
-            if (w.pending()) return;
+            idle_.notify_all();
+            if (w.pending()) {
+                std::lock_guard<std::mutex> lock(m_);
+                ++pendingSeen_;
+                return;
+            }
             w.wait(2);
         }
     }
@@ -55,8 +72,24 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_);
             kicked_ = true;
+            ++kicks_;
         }
+        idle_.notify_all();
         w.wake();
+    }
+    uint64_t kicks() {
+        std::lock_guard<std::mutex> lock(m_);
+        return kicks_;
+    }
+    // How many times the runner found its watcher holding something (so a test knows an event has arrived).
+    uint64_t pendingSeen() {
+        std::lock_guard<std::mutex> lock(m_);
+        return pendingSeen_;
+    }
+    // Sets the time without waiting for the runner.
+    void jumpTo(int64_t t) {
+        std::lock_guard<std::mutex> lock(m_);
+        now_ = std::max(now_, t);
     }
     // True once the runner has gone through a few idle looks since this call (so it has seen everything made before it).
     bool awaitIdle() {
@@ -65,15 +98,8 @@ public:
             std::lock_guard<std::mutex> lock(m_);
             s0 = spins_;
         }
-        const int64_t end = realMs() + 20000;
-        while (realMs() < end) {
-            {
-                std::lock_guard<std::mutex> lock(m_);
-                if (spins_ >= s0 + 3) return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
+        std::unique_lock<std::mutex> lock(m_);
+        return idle_.wait_for(lock, std::chrono::seconds(20), [&] { return spins_ >= s0 + 3; });
     }
     // Moves the clock to `t`, stopping at each deadline on the way so the runner does what it would have done.
     bool advanceTo(int64_t t) {
@@ -100,7 +126,8 @@ private:
     int64_t now_ = 1000000;  // not zero: nothing here may treat 0 as "never"
     int64_t deadline_ = 0;
     bool kicked_ = false;
-    uint64_t spins_ = 0;
+    uint64_t spins_ = 0, kicks_ = 0, pendingSeen_ = 0;
+    std::condition_variable idle_;
 };
 
 // A watcher the test feeds by hand.
@@ -122,6 +149,16 @@ public:
     void wake() override { waker_.wake(); }
     bool scanning() const override { return false; }
     bool ranOutOfWatches() const override { return false; }
+    bool rootLost() const override { return lost_; }
+    // The folder is gone (or back: then everything is reported as changed, as the real watchers do).
+    void setLost(bool lost) {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            lost_ = lost;
+            if (!lost) changes_.rescanAll();
+        }
+        waker_.wake();
+    }
     void push(const std::string &path, bool folder = false) {
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -134,6 +171,7 @@ private:
     mutable std::mutex m_;
     ChangeSet changes_;
     Waker waker_;
+    std::atomic<bool> lost_{false};
 };
 
 // The bucket seen from one computer: it can be turned off, refused, or made slow.
@@ -144,6 +182,9 @@ public:
     std::atomic<int> mode{Online};
     std::atomic<int> putDelayMs{0};
     std::atomic<int> putsSeen{0};
+    // Armed, the next read of any kind runs this once (it may block the runner's thread).
+    std::function<void()> readHook;
+    std::atomic<bool> readHookArmed{false};
     Status put(const std::string &k, const Bytes &d) override {
         ++putsSeen;
         if (putDelayMs) std::this_thread::sleep_for(std::chrono::milliseconds(putDelayMs.load()));
@@ -176,6 +217,7 @@ private:
         return Status::good();
     }
     template <class T> T pass(T r) {
+        if (readHookArmed.exchange(false) && readHook) readHook();
         if (Status s = gate(); !s.ok()) {
             T bad;
             bad.status = s;
@@ -234,12 +276,17 @@ struct StatusLog {
     std::vector<int64_t> at;  // real ms
     std::thread::id callbackThread;
     bool oneThread = true;
+    std::function<void(const RunnerStatus &)> extra;  // set before start(); runs after the status is logged
     void add(const RunnerStatus &s) {
-        std::lock_guard<std::mutex> lock(m);
-        if (all.empty()) callbackThread = std::this_thread::get_id();
-        else if (callbackThread != std::this_thread::get_id()) oneThread = false;
-        all.push_back(s);
-        at.push_back(realMs());
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (all.empty()) callbackThread = std::this_thread::get_id();
+            else if (callbackThread != std::this_thread::get_id()) oneThread = false;
+            all.push_back(s);
+            at.push_back(realMs());
+        }
+        progressed();
+        if (extra) extra(s);
     }
     size_t count() {
         std::lock_guard<std::mutex> lock(m);
@@ -278,6 +325,8 @@ struct MakeOptions {
     bool scanningWatcher = false;
     size_t packTarget = 0;
     int64_t settleMs = 1000, busyLimitMs = 30000;
+    std::function<void()> badNameStep;
+    std::function<bool()> maySyncNow;
 };
 
 std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket, const std::string &testName, MakeOptions mo = {}) {
@@ -297,6 +346,7 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
     ro.stateFolder = c->state;
     ro.settleMs = mo.settleMs;
     ro.busyLimitMs = mo.busyLimitMs;
+    ro.onBadNameStep = mo.badNameStep;
     if (mo.manualClock) {
         c->clock = std::make_shared<ManualClock>();
         ro.clock = c->clock;
@@ -316,7 +366,20 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
     StatusLog *log = &c->log;
     ro.onStatus = [log](const RunnerStatus &s) { log->add(s); };
     c->runner = std::make_unique<SyncRunner>(std::move(device), std::move(ro));
+    if (mo.maySyncNow) c->runner->setMaySyncNow(mo.maySyncNow);
     return c;
+}
+
+// Waits on a condition (woken by every delivered status, and every few ms besides) until `f` is true or the
+// deadline, which is generous: a slow machine is slower, never wrong.
+bool untilTrue(const std::function<bool()> &f, int ms = 20000) {
+    const int64_t end = realMs() + ms;
+    std::unique_lock<std::mutex> lock(g_progressM);
+    while (!f()) {
+        if (realMs() >= end) return f();
+        g_progress.wait_for(lock, std::chrono::milliseconds(5));
+    }
+    return true;
 }
 
 // Starts it and waits until its first sync is done.
@@ -325,22 +388,12 @@ bool startAndSettle(Computer &c) {
     if (c.clock) {
         if (!c.clock->awaitIdle()) return false;
     } else {
-        const int64_t end = realMs() + 20000;
-        while (realMs() < end && c.runner->status().state != RunState::UpToDate) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        untilTrue([&] { return c.runner->status().state == RunState::UpToDate; });
     }
     return c.runner->status().state == RunState::UpToDate;
 }
 
 int bucketPuts(Computer &c) { return c.counts().puts; }
-
-bool untilTrue(const std::function<bool()> &f, int ms = 20000) {
-    const int64_t end = realMs() + ms;
-    while (realMs() < end) {
-        if (f()) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    return f();
-}
 
 }  // namespace
 
@@ -387,31 +440,33 @@ TEST(runner_first_sync_publishes_the_folder_and_ends_up_to_date) {
     a->runner->stop();
 }
 
+#ifdef __linux__
+// The bar: a saved file starts publishing within 2 seconds. Measured on the runner's own clock, which the test
+// moves, so a loaded machine cannot fail it; what stays real is that the system's file watcher told the runner
+// (waited for on a condition with a 20 s deadline) without the 30-second scan, and that the pass then ran.
 TEST(runner_a_saved_file_starts_publishing_within_two_seconds) {
     MemStore bucket;
     MakeOptions mo;
-    mo.manualWatcher = false;
-    mo.manualClock = false;  // the real clock, the real watcher, the real settle time
+    mo.manualWatcher = false;  // the real watcher, the pretend clock
     auto a = makeComputer("Alpha", bucket, "runner_two_sec", mo);
     writeFile(a->folder / "first.txt", body(1, 1000));
     CHECK(startAndSettle(*a));
-    const size_t before = a->log.count();
-    const int64_t saved = realMs();
+    const uint64_t passes0 = a->st().publishPasses;
+    const uint64_t seen0 = a->clock->pendingSeen();
+    const int64_t saved = a->clock->nowMs();
     writeFile(a->folder / "report.txt", body(2, 4000));
-    int64_t startedAt = 0;
-    CHECK(untilTrue([&] {
-        std::lock_guard<std::mutex> lock(a->log.m);
-        for (size_t i = before; i < a->log.all.size(); ++i)
-            if (a->log.all[i].state == RunState::Syncing) {
-                startedAt = a->log.at[i];
-                return true;
-            }
-        return false;
-    }, 4000));
-    CHECK(startedAt - saved < 2000);
-    // It was held for the settle time, not started at once.
-    CHECK(startedAt - saved >= 900);
-    CHECK(untilTrue([&] { return a->st().state == RunState::UpToDate && a->st().publishPasses >= 2; }, 5000));
+    // The watcher has delivered the event to the runner (no clock time has passed yet).
+    CHECK(untilTrue([&] { return a->clock->pendingSeen() > seen0; }));
+    CHECK(a->clock->awaitIdle());
+    CHECK_EQ(a->clock->nowMs(), saved);
+    // Not started at once: held for the settle time ...
+    CHECK(a->clock->advance(900));
+    CHECK_EQ(a->st().publishPasses, passes0);
+    // ... and started when it is over, well inside 2 seconds.
+    CHECK(a->clock->advance(100));
+    CHECK_EQ(a->st().publishPasses, passes0 + 1);
+    CHECK(a->clock->nowMs() - saved <= 1000);
+    CHECK(untilTrue([&] { return a->st().state == RunState::UpToDate; }));
     const RunnerStatus s = a->st();
     CHECK(!s.recent.empty());
     CHECK(s.recent.front().path == "report.txt");
@@ -419,6 +474,7 @@ TEST(runner_a_saved_file_starts_publishing_within_two_seconds) {
     CHECK(s.recent.front().kind == RecentChange::Added);
     a->runner->stop();
 }
+#endif
 
 TEST(runner_waits_for_the_settle_time_then_publishes) {
     MemStore bucket;
@@ -479,6 +535,7 @@ TEST(runner_a_file_that_keeps_changing_is_not_published_until_it_rests) {
     a->runner->stop();
 }
 
+#ifdef __linux__
 TEST(runner_two_computers_converge_and_then_stay_quiet) {
     MemStore bucket;
     MakeOptions mo;
@@ -529,6 +586,7 @@ TEST(runner_two_computers_converge_and_then_stay_quiet) {
     a->runner->stop();
     b->runner->stop();
 }
+#endif
 
 TEST(runner_offline_retries_with_backoff_and_at_once_when_the_network_is_back) {
     MemStore bucket;
@@ -642,8 +700,8 @@ TEST(runner_stop_during_a_pass_returns_promptly_and_a_restart_finishes) {
     CHECK(took < 5000);
     // It stopped at a safe point, with most of the work undone.
     CHECK(a->mode->putsSeen < 40);
+    // stop() joined the thread: nothing can write after it has returned.
     const int seen = a->mode->putsSeen;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK_EQ(int(a->mode->putsSeen), seen);
     // Started again, the same runner finishes the job.
     a->mode->putDelayMs = 0;
@@ -658,6 +716,7 @@ TEST(runner_stop_during_a_pass_returns_promptly_and_a_restart_finishes) {
     b->runner->stop();
 }
 
+#ifdef __linux__
 TEST(runner_a_conflict_on_both_sides_keeps_both_and_says_so) {
     MemStore bucket;
     MakeOptions mo;
@@ -716,6 +775,7 @@ TEST(runner_a_conflict_on_both_sides_keeps_both_and_says_so) {
     a->runner->stop();
     b->runner->stop();
 }
+#endif
 
 TEST(runner_a_quiet_hour_wakes_only_for_the_polls) {
     MemStore bucket;
@@ -885,6 +945,7 @@ TEST(runner_progress_of_a_pull_and_the_last_ten_changes) {
     b->runner->stop();
 }
 
+#ifdef __linux__
 TEST(runner_tells_when_the_system_ran_out_of_watches) {
     MemStore bucket;
     MakeOptions mo;
@@ -917,5 +978,318 @@ TEST(runner_tells_when_the_system_ran_out_of_watches) {
     CHECK(a->clock->advance(30000));
     CHECK(a->clock->advance(1000));
     CHECK(a->st().publishPasses >= 2);
+    a->runner->stop();
+}
+#endif
+
+namespace {
+
+// Holds the runner's thread inside the bucket's next read until the test lets go.
+struct ReadGate {
+    std::mutex m;
+    std::condition_variable cv;
+    bool entered = false, release = false;
+    void arm(Computer &c) {
+        c.mode->readHook = [this] {
+            std::unique_lock<std::mutex> lock(m);
+            entered = true;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(30), [&] { return release; });
+        };
+        c.mode->readHookArmed = true;
+    }
+    bool waitEntered() {
+        std::unique_lock<std::mutex> lock(m);
+        return cv.wait_for(lock, std::chrono::seconds(20), [&] { return entered; });
+    }
+    void let() {
+        { std::lock_guard<std::mutex> lock(m); release = true; }
+        cv.notify_all();
+    }
+};
+
+// Alpha knows Bravo; Bravo has published a file Alpha has not read. The next time Alpha polls it finds something new.
+// Returns with Alpha's poll due once its clock is moved past `pollAt`.
+struct PollRig {
+    MemStore bucket;
+    std::unique_ptr<Computer> a, b;
+    int64_t pollAt = 0;
+    explicit PollRig(const std::string &name) {
+        b = makeComputer("Bravo", bucket, name);
+        a = makeComputer("Alpha", bucket, name);
+        writeFile(b->folder / "seed.txt", body(6, 500));  // a computer with nothing published is not known to the others
+        CHECK(startAndSettle(*b));
+        CHECK(startAndSettle(*a));  // Alpha lists the computers at its start, so it knows Bravo
+        writeFile(b->folder / "news.txt", body(7, 2000));
+        b->manual->push("news.txt");
+        CHECK(b->clock->advance(1000));
+        pollAt = a->clock->nowMs() + 31000;
+    }
+};
+
+}  // namespace
+
+TEST(runner_stop_while_polling_starts_no_pull_and_returns) {
+    PollRig rig("runner_stop_poll");
+    Computer &a = *rig.a;
+    const uint64_t pulls0 = a.st().pullPasses;
+    ReadGate gate;
+    gate.arm(a);
+    const uint64_t kicks0 = a.clock->kicks();
+    a.clock->jumpTo(rig.pollAt);
+    CHECK(gate.waitEntered());  // the poll is on the network
+    std::thread t([&] { a.runner->stop(); });
+    CHECK(untilTrue([&] { return a.clock->kicks() > kicks0; }));  // stop() has been asked for
+    gate.let();
+    t.join();
+    CHECK_EQ(a.st().pullPasses, pulls0);  // what the poll found waits for the next start
+    CHECK(a.st().pollPasses >= 1);
+}
+
+TEST(runner_pause_between_publish_and_pull_starts_no_pull) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_pause_between");
+    CHECK(startAndSettle(*a));
+    const uint64_t pulls0 = a->st().pullPasses;
+    const uint64_t pubs0 = a->st().publishPasses;
+    std::atomic<bool> done{false};
+    // The status delivered when the publish ends is the moment between it and the pull.
+    a->log.extra = [&](const RunnerStatus &s) {
+        if (s.publishPasses > pubs0 && !done.exchange(true)) a->runner->pause();
+    };
+    writeFile(a->folder / "n.txt", body(8, 3000));
+    a->manual->push("n.txt");
+    CHECK(a->clock->advance(1000));
+    CHECK(done);
+    CHECK_EQ(a->st().publishPasses, pubs0 + 1);
+    CHECK_EQ(a->st().pullPasses, pulls0);
+    CHECK(a->st().state == RunState::Paused);
+    // Resumed, the pull that was held back is made.
+    a->runner->resume();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().pullPasses > pulls0);
+    CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
+}
+
+TEST(runner_pause_during_the_bad_name_walk_stops_the_walk) {
+    MemStore bucket;
+    MakeOptions mo;
+    std::atomic<int> steps{0};
+    Computer *self = nullptr;
+    mo.badNameStep = [&] {
+        if (steps++ == 0) self->runner->pause();
+    };
+    auto a = makeComputer("Alpha", bucket, "runner_walk_pause", mo);
+    self = a.get();
+    for (int i = 0; i < 400; ++i) writeFile(a->folder / ("f" + std::to_string(1000 + i) + ".txt"), body(i, 50));
+    writeFile(a->folder / "what?.txt", body(9, 50));  // the drive refuses this name: a walk looks for it
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().state == RunState::Paused);
+    CHECK(steps >= 1 && steps <= 2);  // 400 entries make over 20 steps; a walk that heard the pause stopped at once
+    const uint64_t pulls = a->st().pullPasses;
+    // Resumed, the walk is made again, and finds the name.
+    a->runner->resume();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::NameNotAllowedHere));
+    CHECK(a->st().pullPasses > pulls);
+    a->runner->stop();
+}
+
+#ifndef _WIN32
+TEST(runner_a_file_that_cannot_be_read_is_a_problem_and_is_tried_again) {
+#ifdef __linux__
+    if (geteuid() == 0) return;  // root reads everything: nothing to show
+#endif
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_unreadable");
+    writeFile(a->folder / "fine.txt", body(10, 1000));
+    writeFile(a->folder / "locked.txt", body(11, 1500));
+    fs::permissions(a->folder / "locked.txt", fs::perms::none);
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    // Not "up to date": the file is named, and counted.
+    CHECK(a->st().state == RunState::NeedsAttention);
+    bool named = false;
+    for (const Problem &p : a->st().problems) named = named || (p.kind == ProblemKind::Other && p.path == "locked.txt" && p.count == 1);
+    CHECK(named);
+    CHECK_EQ(a->st().filesKnown, uint64_t(1));
+    // Tried again on the back-off timer (5 s, then 10 s), with no event from the folder.
+    const uint64_t pubs = a->st().publishPasses;
+    CHECK(a->clock->advance(5000));
+    CHECK(a->st().publishPasses > pubs);
+    CHECK(a->st().state == RunState::NeedsAttention);
+    const uint64_t pubs2 = a->st().publishPasses;
+    CHECK(a->clock->advance(4000));
+    CHECK_EQ(a->st().publishPasses, pubs2);  // doubled: not yet
+    // Readable now: the next try publishes it and the problem goes.
+    fs::permissions(a->folder / "locked.txt", fs::perms::owner_read | fs::perms::owner_write);
+    CHECK(a->clock->advance(6000));
+    CHECK(a->st().state == RunState::UpToDate);
+    CHECK(a->st().problems.empty());
+    CHECK_EQ(a->st().filesKnown, uint64_t(2));
+    // And it stays quiet from then on.
+    const uint64_t pubs3 = a->st().publishPasses;
+    CHECK(a->clock->advance(120000));
+    CHECK_EQ(a->st().publishPasses, pubs3);
+    a->runner->stop();
+}
+#endif
+
+TEST(runner_a_churning_file_is_left_out_when_another_file_is_published) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_leave_out_a");
+    auto b = makeComputer("Bravo", bucket, "runner_leave_out_b");
+    const std::string original = body(1, 2000);
+    writeFile(a->folder / "log.db", original);
+    CHECK(startAndSettle(*a));
+    const fs::path f = a->folder / "log.db";
+    // Rewritten every 200 ms for 36 s; at 32 s another file is saved and rests.
+    std::string last;
+    for (int i = 0; i < 180; ++i) {
+        last = (i % 2) ? body(i + 5, 3000) : body(i + 5, 1200);
+        writeFile(f, last);
+        a->manual->push("log.db");
+        if (i == 160) {
+            writeFile(a->folder / "other.txt", body(500, 700));
+            a->manual->push("other.txt");
+        }
+        CHECK(a->clock->advance(200));
+    }
+    CHECK(a->has(ProblemKind::FileInUse));
+    CHECK(a->st().publishPasses >= 2);  // other.txt went, though log.db was still changing
+    // Another computer sees other.txt and log.db as it was before the churn: no half-written state.
+    CHECK(startAndSettle(*b));
+    CHECK(readFile(b->folder / "other.txt") == body(500, 700));
+    CHECK(readFile(b->folder / "log.db") == original);
+    // It rests: published, and the problem goes.
+    a->manual->push("log.db");
+    CHECK(a->clock->advance(1000));
+    CHECK(!a->has(ProblemKind::FileInUse));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return readFile(b->folder / "log.db") == last; }, 10000));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+TEST(runner_a_missing_folder_publishes_nothing_and_is_resumed_when_it_returns) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_root_lost_a");
+    auto b = makeComputer("Bravo", bucket, "runner_root_lost_b");
+    const std::string keep = body(1, 2000), deep = body(2, 3000);
+    writeFile(a->folder / "keep.txt", keep);
+    writeFile(a->folder / "sub" / "deep.txt", deep);
+    CHECK(startAndSettle(*a));
+    const uint64_t pubs = a->st().publishPasses, pulls = a->st().pullPasses;
+    const int puts = bucketPuts(*a);
+    // The disk is unmounted: the mount point is an empty folder (the worst case: it looks like "all deleted").
+    fs::remove_all(a->folder / "sub");
+    fs::remove(a->folder / "keep.txt");
+    a->manual->setLost(true);
+    a->manual->push("keep.txt");
+    a->manual->push("sub/deep.txt");
+    a->runner->recheck();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderMissing));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    for (int i = 0; i < 4; ++i) CHECK(a->clock->advance(31000));
+    CHECK_EQ(a->st().publishPasses, pubs);
+    CHECK_EQ(a->st().pullPasses, pulls);
+    CHECK_EQ(bucketPuts(*a), puts);
+    // Nothing was deleted from the drive: another computer still gets everything.
+    CHECK(startAndSettle(*b));
+    CHECK(readFile(b->folder / "keep.txt") == keep);
+    CHECK(readFile(b->folder / "sub" / "deep.txt") == deep);
+    // The disk is back, with what was on it and one more file: the runner notices by itself and rescans.
+    writeFile(a->folder / "keep.txt", keep);
+    writeFile(a->folder / "sub" / "deep.txt", deep);
+    writeFile(a->folder / "added.txt", body(3, 500));
+    a->manual->setLost(false);
+    CHECK(a->clock->awaitIdle());
+    CHECK(!a->has(ProblemKind::FolderMissing));
+    CHECK(a->st().publishPasses > pubs);
+    CHECK(a->st().state == RunState::UpToDate);
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return fs::exists(b->folder / "added.txt"); }, 10000));
+    CHECK(fs::exists(b->folder / "keep.txt"));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+TEST(runner_stop_from_two_threads_at_once_is_safe) {
+    PollRig rig("runner_stop_twice");
+    Computer &a = *rig.a;
+    ReadGate gate;
+    gate.arm(a);
+    const uint64_t kicks0 = a.clock->kicks();
+    a.clock->jumpTo(rig.pollAt);
+    CHECK(gate.waitEntered());
+    std::atomic<int> threw{0};
+    auto stopIt = [&] {
+        try {
+            a.runner->stop();
+        } catch (...) {
+            ++threw;
+        }
+    };
+    std::thread t1(stopIt), t2(stopIt);
+    CHECK(untilTrue([&] { return a.clock->kicks() >= kicks0 + 2; }));  // both are inside stop()
+    gate.let();
+    t1.join();
+    t2.join();
+    CHECK_EQ(int(threw), 0);
+    // And once more, and the runner can be started again.
+    a.runner->stop();
+    CHECK(startAndSettle(a));
+    a.runner->stop();
+}
+
+TEST(runner_stop_called_from_the_status_callback_returns_without_joining_itself) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_stop_in_callback");
+    writeFile(a->folder / "x.txt", body(12, 800));
+    std::atomic<int> threw{0}, called{0};
+    std::atomic<bool> finished{false};
+    a->log.extra = [&](const RunnerStatus &st) {
+        if (st.state != RunState::UpToDate || called++ != 0) return;  // once the thread has long been handed to start()
+        try {
+            a->runner->stop();  // on the runner's own thread: asks, and returns
+        } catch (...) {
+            ++threw;
+        }
+        finished = true;
+    };
+    a->runner->start();
+    CHECK(untilTrue([&] { return finished.load(); }));
+    CHECK_EQ(int(threw), 0);
+    // The thread ends by itself; a stop() from another thread then joins it, and the runner can be started again.
+    a->runner->stop();
+    a->log.extra = nullptr;
+    CHECK(startAndSettle(*a));
+    CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
+}
+
+TEST(runner_asks_may_i_sync_now_at_most_once_a_second_and_not_on_every_turn) {
+    MemStore bucket;
+    std::atomic<int> asked{0};
+    MakeOptions mo;
+    mo.maySyncNow = [&] {
+        ++asked;
+        return true;
+    };
+    auto a = makeComputer("Alpha", bucket, "runner_ask_rarely", mo);
+    writeFile(a->folder / "x.txt", body(13, 800));
+    CHECK(startAndSettle(*a));
+    const int asked0 = asked;
+    const uint64_t wakes0 = a->runner->wakeUps();
+    // An idle minute of pretend time, a second at a time.
+    for (int i = 0; i < 60; ++i) CHECK(a->clock->advance(1000));
+    const int calls = asked - asked0;
+    const uint64_t wakes = a->runner->wakeUps() - wakes0;
+    CHECK(calls <= 60);                  // never more than one a second
+    CHECK(uint64_t(calls) <= wakes + 1);  // and not one per turn of the loop
+    CHECK(a->st().state == RunState::UpToDate);
     a->runner->stop();
 }

@@ -6,8 +6,8 @@
 //
 // Threads: start() makes the runner's thread; everything the Device does happens on it. status(), pause(),
 // resume(), stop(), networkBack(), and recheck() may be called from any thread. The status callback is
-// called ON THE RUNNER'S THREAD (never with a lock held), so it must be quick and must not call stop();
-// it may call status(), pause(), and resume(). It is called when the state, the problems, or the recent
+// called ON THE RUNNER'S THREAD (never with a lock held), so it must be quick; it may call status(), pause(),
+// resume(), and stop() (which, called from the runner's own thread, only asks: see stop()). It is called when the state, the problems, or the recent
 // changes change, and while a pass runs after each file (not more often than every 250 ms).
 #pragma once
 #include <atomic>
@@ -36,6 +36,7 @@ enum class ProblemKind {
     DiskFull,             // this computer's disk has no room for what must be written
     NameNotAllowedHere,   // a file or folder name this drive's rules (or this system) refuse: it is not synced
     FileInUse,            // changing constantly for 30 s: waits until it has been still (not a failure)
+    FolderMissing,        // the drive's folder itself is gone (deleted, moved, unmounted): nothing is synced until it is back
     DamagedPiece,         // a piece or journal in the bucket failed its check
     ConflictKept,         // both versions of a file were kept (information): path and otherPath
     Other,                // anything else; `message` is the engine's own
@@ -46,8 +47,9 @@ struct Problem {
     std::string path;       // the file, if the problem is about one (for ConflictKept: the conflict copy)
     std::string otherPath;  // ConflictKept: the other version's path
     std::string message;    // the engine's words where it has them; for the log, not for the window
+    uint64_t count = 0;     // files this problem stands for when the list names only some of them (0: not counted)
     bool operator==(const Problem &o) const {
-        return kind == o.kind && path == o.path && otherPath == o.otherPath && message == o.message;
+        return kind == o.kind && path == o.path && otherPath == o.otherPath && message == o.message && count == o.count;
     }
 };
 
@@ -106,6 +108,9 @@ struct RunnerOptions {
     int64_t backoffMaxMs = 5 * 60 * 1000;
     int64_t heldRecheckMs = 30000;           // how often "may I sync now?" is asked again while it says no
     std::function<void(const RunnerStatus &)> onStatus;
+    // Tests only: called on the runner's thread each time the walk for names the drive refuses has looked at
+    // another few entries (and so may be asked to stop).
+    std::function<void()> onBadNameStep;
 };
 
 // Smooths a rate and says how long what is left will take. Pure: given the time and the amount done so far.
@@ -131,9 +136,12 @@ public:
     SyncRunner &operator=(const SyncRunner &) = delete;
 
     void start();
-    // Asks a pass that is running to stop at its next safe point (Device::requestPause: nothing finished is lost),
-    // and returns when the thread has ended. May be started again. Takes a lock (requestPause does): call it from a
-    // thread, never from a signal handler.
+    // Asks whatever the device is doing (a poll, a publish, a pull) to stop at its next safe point
+    // (Device::requestPause: nothing finished is lost), and returns when the thread has ended. May be started
+    // again. Safe to call twice and from any thread at once: every caller returns after the thread has ended.
+    // Called from the runner's own thread (the status callback), it only asks and returns at once, without
+    // joining: the thread ends by itself, and the next stop() from another thread (or the destructor) joins it;
+    // start() does nothing until then. Takes a lock (requestPause does): never from a signal handler.
     void stop();
     // Syncing stops at the next safe point and nothing new starts, until resume() or until `untilMs` on the
     // runner's clock (0: until resume).
@@ -145,7 +153,8 @@ public:
     // Asks "may I sync now?" again now.
     void recheck();
     // The place for "may I sync now?" (metered connection, battery, and so on come later). Called on the runner's
-    // thread before each pass; false holds everything.
+    // thread when it wakes and is about to start work, never more than once a second (while it says no: every
+    // heldRecheckMs, or at once after recheck()); false holds everything.
     void setMaySyncNow(std::function<bool()> fn);
 
     RunnerStatus status() const;
@@ -175,19 +184,31 @@ private:
     void failed(const Status &st, int64_t now);
     void succeeded(bool keepBackoff = false);
     void publishOk(const PublishSummary &s);
+    void skippedFiles(const PublishSummary &s);
+    void setSkipProblems(std::vector<Problem> now);
     void pullOk(const PullSummary &s);
     void softRetry(int64_t now);
+    void setRootLost(bool lost);
     void findBadNames();
+    struct Unreadable {
+        uint64_t expected = 0;            // entries the engine leaves out on purpose (its own names, links, special files)
+        std::vector<std::string> paths;   // up to kSkipPathsMax that cannot be read now
+        bool complete = false;            // the walk reached the end (false: it was stopped, or had enough paths)
+        bool quit = false;                // it was stopped by stop() or pause()
+    };
+    Unreadable findUnreadable();
+    bool quitting();                  // stop() or pause() was asked for
+    bool enterDevice();               // false: do not call the device now; true: its call is marked in progress
+    void leaveDevice();
     void setProblems(ProblemKind kind, std::vector<Problem> now);
     void clearConnection();
     void updateInUse();
     void finishPass();
-    bool stoppedOnPurpose();
     void note(const std::string &path, RecentChange::Kind kind, bool here, const std::string &by, int64_t now);
     void emit();   // deliver the status to the callback (never with m_ held)
     void sampleProgress(bool force);
     RunState computeState() const;  // m_ held
-    void beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess);
+    bool beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess);  // false: stop or pause asked for
     void endPass();
     void waitUntil(int64_t deadline);
     bool heldByApp();
@@ -199,6 +220,7 @@ private:
     std::unique_ptr<FolderWatcher> watcher_;
     PollSchedule sched_;
     std::thread thread_;
+    std::mutex joinM_;  // one stop() joins at a time
     std::atomic<uint64_t> wakeUps_{0};
     std::atomic<bool> scanFlag_{false}, ranOutFlag_{false};
 
@@ -210,6 +232,8 @@ private:
     bool paused_ = false;
     int64_t pausedUntil_ = 0;
     bool inPass_ = false;
+    bool inDevice_ = false;   // a device call is running (a pass, or a poll): stop() and pause() reach requestPause
+    std::thread::id runnerId_;
     bool passIsPublish_ = false;
     bool retryNow_ = false;
     bool everSynced_ = false;
@@ -229,6 +253,11 @@ private:
     EtaEstimator eta_;
     std::map<std::string, Own> ownWrites_;    // what a pull put in place, so the watcher's echo of it is dropped
     uint64_t lastSkippedNames_ = 0;
+    bool rootLost_ = false;
+    // Files the engine could not read: a problem, and a try again on a timer of their own (the rest goes on).
+    int64_t skipRetryAt_ = 0, skipBackoffMs_ = 0;
+    uint64_t benignSkips_ = 0;     // leftovers of the engine's own skips that a walk found nothing wrong with
+    std::vector<Problem> skipProblems_;
     bool heldNow_ = false;
     bool announcedPause_ = false;
 };

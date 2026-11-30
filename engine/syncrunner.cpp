@@ -1,6 +1,7 @@
 #include "syncrunner.h"
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include "journal.h"
 #include "platform.h"
 
@@ -14,7 +15,10 @@ constexpr int64_t kEmitEveryMs = 250;
 constexpr size_t kRecentMax = 10;
 constexpr size_t kNoticesMax = 50;
 constexpr size_t kProblemListMax = 20;
+constexpr size_t kSkipPathsMax = 10;
+constexpr int64_t kAskEveryMs = 1000;  // "may I sync now?" is asked no more often than this
 constexpr int64_t kEtaWarmupMs = 3000;
+constexpr size_t kWalkStepEntries = 16;  // the walk for refused names looks at its stop flag this often
 constexpr uint64_t kLowDiskBytes = uint64_t(16) << 20;
 
 class RealClock : public RunnerClock {
@@ -36,7 +40,7 @@ int64_t realMs() {
 
 bool kindIsAttention(ProblemKind k) {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::Other;
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other;
 }
 
 std::string parentOf(const std::string &p) {
@@ -143,13 +147,18 @@ void SyncRunner::start() {
 }
 
 void SyncRunner::stop() {
+    bool onRunner = false;
     {
         std::lock_guard<std::mutex> lock(m_);
         if (!running_) return;
         stop_ = true;
-        if (inPass_) device_->requestPause();
+        onRunner = runnerId_ == std::this_thread::get_id();
+        if (inPass_ || inDevice_) device_->requestPause();
     }
     clock_->kick(*watcher_);
+    if (onRunner) return;  // the thread cannot wait for itself: it ends when the callback returns
+    // One caller joins; the others wait here until it has, and then find nothing left to join.
+    std::lock_guard<std::mutex> joining(joinM_);
     if (thread_.joinable()) thread_.join();
     std::lock_guard<std::mutex> lock(m_);
     running_ = false;
@@ -160,7 +169,7 @@ void SyncRunner::pause(int64_t untilMs) {
         std::lock_guard<std::mutex> lock(m_);
         paused_ = true;
         pausedUntil_ = untilMs;
-        if (inPass_) device_->requestPause();
+        if (inPass_ || inDevice_) device_->requestPause();
         st_.pausedByUser = true;
         st_.pausedUntilMs = untilMs;
     }
@@ -301,7 +310,8 @@ bool SyncRunner::heldByApp() {
     if (!fn) return false;
     const int64_t now = clock_->nowMs();
     bool held = heldNow_;
-    if (!heldNow_ || lastAsk == 0 || now - lastAsk >= opt_.heldRecheckMs) {
+    // Never more than once a second; while it says no, only every heldRecheckMs (or after recheck()).
+    if (lastAsk == 0 || now - lastAsk >= (heldNow_ ? opt_.heldRecheckMs : kAskEveryMs)) {
         held = !fn();
         std::lock_guard<std::mutex> lock(m_);
         lastHeldAsk_ = now == 0 ? 1 : now;
@@ -342,10 +352,14 @@ void SyncRunner::absorb(const WatchChanges &c, int64_t now) {
     if (real) sched_.localChange(now);
 }
 
-void SyncRunner::beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess) {
+// The gate for a pass: under the lock, so a stop() or pause() either comes first (the pass does not start) or
+// finds the pass marked and reaches requestPause.
+bool SyncRunner::beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess) {
     {
         std::lock_guard<std::mutex> lock(m_);
+        if (stop_ || paused_) return false;
         inPass_ = true;
+        inDevice_ = true;
         passIsPublish_ = publish;
         estFiles_ = filesGuess;
         estBytes_ = bytesGuess;
@@ -354,12 +368,31 @@ void SyncRunner::beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGues
     }
     firstLook_ = true;
     emit();
+    return true;
+}
+
+bool SyncRunner::enterDevice() {
+    std::lock_guard<std::mutex> lock(m_);
+    if (stop_ || paused_) return false;
+    inDevice_ = true;
+    return true;
+}
+
+void SyncRunner::leaveDevice() {
+    std::lock_guard<std::mutex> lock(m_);
+    inDevice_ = false;
+}
+
+bool SyncRunner::quitting() {
+    std::lock_guard<std::mutex> lock(m_);
+    return stop_ || paused_;
 }
 
 void SyncRunner::endPass() {
     {
         std::lock_guard<std::mutex> lock(m_);
         inPass_ = false;
+        inDevice_ = false;
         etaSecs_ = -1;
     }
 }
@@ -378,6 +411,8 @@ void SyncRunner::clearConnection() {
     p.erase(std::remove_if(p.begin(), p.end(),
                            [](const Problem &q) { return q.kind == ProblemKind::AccessDenied || q.kind == ProblemKind::BucketUnreachable || q.kind == ProblemKind::Other; }),
             p.end());
+    // Files that could not be read are about the folder, not the connection: they stay until a publish says otherwise.
+    for (const Problem &q : skipProblems_) p.push_back(q);
     st_.retryAtMs = 0;
 }
 
@@ -388,7 +423,7 @@ void SyncRunner::bump(uint64_t RunnerStatus::*counter) {
 
 void SyncRunner::failed(const Status &st, int64_t now) {
     if (st.code == Status::Paused) {
-        if (stoppedOnPurpose()) fullScan_ = true;
+        fullScan_ = true;
         return;
     }
     Problem p;
@@ -428,11 +463,19 @@ void SyncRunner::findBadNames() {
     std::vector<Problem> found;
     std::error_code ec;
     std::vector<std::string> pending{std::string()};
+    size_t looked = 0;
     while (!pending.empty() && found.size() < kProblemListMax) {
         const std::string rel = std::move(pending.back());
         pending.pop_back();
         fs::directory_iterator it(rel.empty() ? opt_.folder : opt_.folder / fs::u8path(rel), ec), end;
         for (; !ec && it != end && found.size() < kProblemListMax; it.increment(ec)) {
+            if (looked++ % kWalkStepEntries == 0) {
+                if (opt_.onBadNameStep) opt_.onBadNameStep();
+                if (quitting()) {
+                    lastSkippedNames_ = UINT64_MAX;  // not finished: the next publish looks again
+                    return;
+                }
+            }
             const std::string name = it->path().filename().u8string();
             if (name.compare(0, 4, ".jd-") == 0) continue;
             const std::string child = rel.empty() ? name : rel + "/" + name;
@@ -450,6 +493,112 @@ void SyncRunner::findBadNames() {
     setProblems(ProblemKind::NameNotAllowedHere, std::move(found));
 }
 
+// What the engine left out because it could not read it (a locked file, an unreadable folder), as opposed to what
+// it leaves out on purpose: found by looking, because the summary only counts.
+SyncRunner::Unreadable SyncRunner::findUnreadable() {
+    Unreadable out;
+    std::error_code ec;
+    std::vector<std::string> pending{std::string()};
+    size_t looked = 0;
+    while (!pending.empty()) {
+        const std::string rel = std::move(pending.back());
+        pending.pop_back();
+        const fs::path dir = rel.empty() ? opt_.folder : opt_.folder / fs::u8path(rel);
+        fs::directory_iterator it(dir, ec), end;
+        if (ec) {
+            if (!rel.empty()) out.paths.push_back(rel);
+            ec.clear();
+            if (out.paths.size() >= kSkipPathsMax) return out;
+            continue;
+        }
+        for (; !ec && it != end; it.increment(ec)) {
+            if (looked++ % 64 == 0 && quitting()) {
+                out.quit = true;
+                return out;
+            }
+            const std::string name = it->path().filename().u8string();
+            if (name.compare(0, 4, ".jd-") == 0) {
+                ++out.expected;
+                continue;
+            }
+            const std::string child = rel.empty() ? name : rel + "/" + name;
+            if (pathFault(child) != PathFault::None) continue;  // counted by the engine as refused names
+            const FileFacts f = fileFacts(it->path());
+            if (f.kind == FileFacts::Folder) {
+                pending.push_back(child);
+            } else if (f.kind == FileFacts::File) {
+                std::ifstream probe(it->path(), std::ios::binary);
+                if (!probe) out.paths.push_back(child);
+            } else if (f.kind == FileFacts::Unknown) {
+                out.paths.push_back(child);
+            } else if (f.kind != FileFacts::Missing) {
+                ++out.expected;  // a link or a special file: not synced, by design
+            }
+            if (out.paths.size() >= kSkipPathsMax) return out;
+        }
+        ec.clear();
+    }
+    out.complete = true;
+    return out;
+}
+
+void SyncRunner::setSkipProblems(std::vector<Problem> now) {
+    std::lock_guard<std::mutex> lock(m_);
+    auto &p = st_.problems;
+    p.erase(std::remove_if(p.begin(), p.end(), [&](const Problem &q) { return std::find(skipProblems_.begin(), skipProblems_.end(), q) != skipProblems_.end(); }),
+            p.end());
+    for (const Problem &q : now) p.push_back(q);
+    skipProblems_ = std::move(now);
+}
+
+// A publish that left files out because they could not be read: say which, and try again on a timer (5 s,
+// doubling) until a publish leaves none. A file that moved while it was read is tried again too, without a
+// problem: its own change event usually comes first.
+void SyncRunner::skippedFiles(const PublishSummary &s) {
+    const uint64_t others = std::min(s.skipped, s.skippedInvalidName + s.skippedChangedWhileReading);
+    const uint64_t adj = s.skipped - others;
+    uint64_t unexplained = 0;
+    if (adj > 0 && adj != benignSkips_) {
+        const Unreadable u = findUnreadable();
+        if (u.quit) {
+            benignSkips_ = UINT64_MAX;  // not finished: look again at the next publish
+            return;
+        }
+        unexplained = adj > u.expected ? adj - u.expected : 0;
+        if (u.complete && unexplained == 0) benignSkips_ = adj;
+        else if (u.complete) benignSkips_ = u.expected;
+        std::vector<Problem> now;
+        if (unexplained > 0) {
+            const std::string text = std::to_string(unexplained) + (unexplained == 1 ? " file" : " files") + " could not be read; trying again";
+            if (u.paths.empty()) {
+                Problem p;
+                p.kind = ProblemKind::Other;
+                p.message = text;
+                p.count = unexplained;
+                now.push_back(p);
+            }
+            for (const std::string &path : u.paths) {
+                Problem p;
+                p.kind = ProblemKind::Other;
+                p.path = path;
+                p.message = text;
+                p.count = std::max<uint64_t>(unexplained, u.paths.size());
+                now.push_back(p);
+            }
+        }
+        setSkipProblems(std::move(now));
+    } else {
+        setSkipProblems({});
+    }
+    if (unexplained > 0 || s.skippedChangedWhileReading > 0) {
+        skipBackoffMs_ = skipBackoffMs_ == 0 ? opt_.backoffStartMs : std::min(skipBackoffMs_ * 2, opt_.backoffMaxMs);
+        skipRetryAt_ = clock_->nowMs() + skipBackoffMs_;
+    } else {
+        skipBackoffMs_ = 0;
+        skipRetryAt_ = 0;
+    }
+}
+
 void SyncRunner::publishOk(const PublishSummary &s) {
     if (s.skippedInvalidName != lastSkippedNames_) {
         lastSkippedNames_ = s.skippedInvalidName;
@@ -465,6 +614,7 @@ void SyncRunner::publishOk(const PublishSummary &s) {
         damaged.push_back(p);
     }
     setProblems(ProblemKind::DamagedPiece, std::move(damaged));
+    skippedFiles(s);
 }
 
 void SyncRunner::pullOk(const PullSummary &s) {
@@ -495,13 +645,6 @@ void SyncRunner::pullOk(const PullSummary &s) {
     setProblems(ProblemKind::DiskFull, std::move(full));
 }
 
-// A pass said it stopped at a safe point. True if the stop was asked for (the caller leaves it for later);
-// false if it was a leftover request from an earlier time (the caller goes on at once).
-bool SyncRunner::stoppedOnPurpose() {
-    std::lock_guard<std::mutex> lock(m_);
-    return stop_ || paused_;
-}
-
 void SyncRunner::doPublish(int64_t now) {
     uint64_t files = 0, bytes = 0;
     int looked = 0;
@@ -513,13 +656,14 @@ void SyncRunner::doPublish(int64_t now) {
             bytes += f.size;
         }
     }
-    beginPass(true, files, bytes);
-    Result<PublishSummary> r = device_->publish();
+    if (!beginPass(true, files, bytes)) return;  // stop or pause was asked for: what is waiting stays waiting
+    // A file that keeps changing is not stored by this pass, even though another file's rest brought it about.
+    Result<PublishSummary> r = device_->publish(ignoredBusy_);
     endPass();
     bump(&RunnerStatus::publishPasses);
     if (!r.ok()) return failed(r.status, now);
     if (r.value.paused) {
-        if (stoppedOnPurpose()) fullScan_ = true;
+        fullScan_ = true;
         return;
     }
     succeeded();
@@ -537,7 +681,9 @@ void SyncRunner::doPublish(int64_t now) {
 }
 
 void SyncRunner::doPoll(int64_t now) {
+    if (!enterDevice()) return;
     Result<PollSummary> r = device_->poll(sched_.findDevicesDue(now));
+    leaveDevice();
     bump(&RunnerStatus::pollPasses);
     if (!r.ok()) return failed(r.status, now);
     succeeded();
@@ -552,7 +698,10 @@ void SyncRunner::serviceWatcher(int64_t now) {
 }
 
 void SyncRunner::doPull(int64_t now) {
-    beginPass(false, 0, 0);
+    if (!beginPass(false, 0, 0)) {
+        fullScan_ = true;  // what made it due is not forgotten: the next start or resume does everything in order
+        return;
+    }
     ownWrites_.clear();
     Result<PullSummary> r = device_->pull();
     endPass();
@@ -563,7 +712,7 @@ void SyncRunner::doPull(int64_t now) {
     ownWrites_.clear();
     if (!r.ok()) return failed(r.status, now);
     if (r.value.paused) {
-        if (stoppedOnPurpose()) fullScan_ = true;
+        fullScan_ = true;
         return;
     }
     const bool again = r.value.noRoom > 0 || r.value.failed > 0;
@@ -607,20 +756,20 @@ void SyncRunner::updateInUse() {
 // The first sync after a start, and the one after any failure or stop: everything, in order, so nothing
 // that a stopped or failed pass left is forgotten.
 void SyncRunner::fullSync(int64_t now) {
-    beginPass(true, 0, 0);
-    Result<PublishSummary> a = device_->publish();
+    if (!beginPass(true, 0, 0)) return;  // fullScan_ stays set
+    Result<PublishSummary> a = device_->publish(ignoredBusy_);
     endPass();
     bump(&RunnerStatus::publishPasses);
     if (!a.ok()) return failed(a.status, now);
-    if (a.value.paused) {
-        if (stoppedOnPurpose()) fullScan_ = true;
-        return;
-    }
+    if (a.value.paused) return;
     publishOk(a.value);
-    dirty_.clear();
-    ignoredBusy_.clear();
+    // What was waiting has been looked at; what is still in use stays on the list (it was left out).
+    for (auto it = dirty_.begin(); it != dirty_.end();) {
+        if (ignoredBusy_.count(it->first)) ++it;
+        else it = dirty_.erase(it);
+    }
     updateInUse();
-    beginPass(false, 0, 0);
+    if (!beginPass(false, 0, 0)) return;  // fullScan_ stays set: the pull is made when this starts again
     ownWrites_.clear();
     Result<PullSummary> b = device_->pull();
     endPass();
@@ -629,10 +778,7 @@ void SyncRunner::fullSync(int64_t now) {
     absorb(watcher_->take(), clock_->nowMs());
     ownWrites_.clear();
     if (!b.ok()) return failed(b.status, now);
-    if (b.value.paused) {
-        if (stoppedOnPurpose()) fullScan_ = true;
-        return;
-    }
+    if (b.value.paused) return;
     const bool again = b.value.noRoom > 0 || b.value.failed > 0;
     succeeded(again);
     pullOk(b.value);
@@ -683,12 +829,30 @@ bool SyncRunner::publishDue(int64_t now, int64_t &next) {
     return settled && !unsettled;
 }
 
+void SyncRunner::setRootLost(bool lost) {
+    rootLost_ = lost;
+    if (lost) {
+        Problem p;
+        p.kind = ProblemKind::FolderMissing;
+        p.message = "the drive's folder is not there";
+        setProblems(ProblemKind::FolderMissing, {p});
+    } else {
+        setProblems(ProblemKind::FolderMissing, {});
+        fullScan_ = true;  // it may have been replaced by anything: everything is looked at, in order
+    }
+    emit();
+}
+
 void SyncRunner::waitUntil(int64_t deadline) {
     clock_->waitUntil(deadline, *watcher_);
     ++wakeUps_;
 }
 
 void SyncRunner::loop() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        runnerId_ = std::this_thread::get_id();
+    }
     bool watching = false;
     fullScan_ = true;
     for (;;) {
@@ -705,6 +869,9 @@ void SyncRunner::loop() {
         if (watching) {
             serviceWatcher(now);
             absorb(watcher_->take(), now);
+            // A folder that is gone (or an unmounted disk's empty mount point) says nothing about the files: it is
+            // never read as "everything was deleted". Nothing is synced until it is back; then everything is looked at.
+            if (watcher_->rootLost() != rootLost_) setRootLost(!rootLost_);
         }
         bool paused, retryNow;
         int64_t pausedUntil;
@@ -734,6 +901,8 @@ void SyncRunner::loop() {
             }
             if (!announcedPause_) emit();
             announcedPause_ = true;
+        } else if (rootLost_) {
+            deadline = INT64_MAX;  // the watcher looks for the folder again by itself and wakes the loop
         } else if (!watching || retryAt_ > now) {
             deadline = retryAt_;
         } else {
@@ -743,6 +912,14 @@ void SyncRunner::loop() {
             }
             bool acted = false;
             int64_t next = INT64_MAX;
+            if (skipRetryAt_ != 0 && now >= skipRetryAt_) {
+                // Files that could not be read are looked at again: as if the whole folder had changed.
+                skipRetryAt_ = 0;
+                Dirty d;
+                d.first = d.last = now - opt_.settleMs;
+                d.folderLevel = true;
+                dirty_[std::string()] = d;
+            }
             if (fullScan_) {
                 fullSync(now);
                 acted = true;
@@ -755,6 +932,7 @@ void SyncRunner::loop() {
             }
             if (acted) continue;  // look at everything again before sleeping
             deadline = std::min(next, sched_.nextPollAtMs());
+            if (skipRetryAt_ != 0) deadline = std::min(deadline, skipRetryAt_);
         }
         if (watching) deadline = std::min(deadline, watcher_->nextServiceMs());
         if (retryAt_ > now) deadline = std::min(deadline, retryAt_);
