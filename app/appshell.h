@@ -29,6 +29,8 @@ public:
     // program shows "not set up".
     void startDrive(const SettingsReader &settings, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment(),
                     const QString &stateFolder = DriveConfig::defaultStateFolder(), SecretStore *secrets = nullptr);
+    // Starts syncing the drive a finished setup made (the same, from its config).
+    void startDrive(const DriveConfig &config, const QString &stateFolder = DriveConfig::defaultStateFolder());
     RunnerBridge *bridge() { return m_bridge.get(); }
     // Ends the program (the window would otherwise refuse to close and hold it).
     void quit();

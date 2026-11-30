@@ -180,6 +180,24 @@ private Q_SLOTS:
 class StartDriveTests : public QObject {
     Q_OBJECT
 private Q_SLOTS:
+    void aFinishedSetupStartsTheRunnerFromItsConfig()
+    {
+        QTemporaryDir dir;
+        jd::DriveConfig c;
+        c.folder = dir.filePath("f");
+        QVERIFY(QDir().mkpath(c.folder));
+        c.endpoint = "file://" + dir.filePath("bucket");
+        c.bucket = "b";
+        c.accessKey = "AK";
+        c.secretKey = "SK";
+        c.computerName = "Desk";
+        AppShell shell(false);
+        shell.startDrive(c, dir.filePath("state"));
+        QVERIFY(shell.bridge());
+        QCOMPARE(shell.controller()->folder(), c.folder);
+        QTRY_COMPARE_WITH_TIMEOUT(shell.controller()->status().state, S::UpToDate, 30000);
+        shell.bridge()->quit();
+    }
     void noConfigMeansNotSetUpAndNoRunner()
     {
         QTemporaryDir dir;

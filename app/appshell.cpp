@@ -47,8 +47,13 @@ void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironm
 {
     const std::optional<DriveConfig> config = loadDriveConfig(settings, env, secrets);
     if (!config) return;
-    m_controller.setFolder(config->folder);
-    m_bridge = RunnerBridge::open(&m_controller, *config, stateFolder);
+    startDrive(*config, stateFolder);
+}
+
+void AppShell::startDrive(const DriveConfig &config, const QString &stateFolder)
+{
+    m_controller.setFolder(config.folder);
+    m_bridge = RunnerBridge::open(&m_controller, config, stateFolder);
     if (m_bridge) m_bridge->start();
 }
 
