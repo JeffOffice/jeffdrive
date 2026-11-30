@@ -808,6 +808,14 @@ QList<BucketRow> SetupModel::testRows() const
     return rows;
 }
 
+QString SetupModel::testSummary() const
+{
+    if (!m_testDone || m_testRunning || m_outcome.cancelled) return QString();
+    if (!m_outcome.usable) return m_outcome.whatToDo;
+    if (m_outcome.leftBehind) return QString();   // (the row about what is left says it)
+    return say("JeffDrive wrote, read, listed, and deleted small test files. Nothing was left behind.");
+}
+
 // ---- Encryption
 
 void SetupModel::setEncryptionOn(bool on)
@@ -1034,8 +1042,12 @@ WriteOutcome writePrivateFile(const QString &path, const QByteArray &bytes, bool
 
 SaveResult SetupModel::saveRecoveryKeyTo(const QString &path, bool replace)
 {
+    const QString cannotSave = say("JeffDrive could not save the recovery key there. Choose another place.");
     const RealPath target = realPath(path);
-    if (target.dangling) return SaveResult::Failed;
+    if (target.dangling) {
+        setProblem(cannotSave);
+        return SaveResult::Failed;
+    }
     const QString folder = m_folder.trimmed();
     if (QDir::isAbsolutePath(folder)) {   // a file in the drive's folder would be copied into the bucket
         const RealPath drive = realPath(folder);
@@ -1048,8 +1060,12 @@ SaveResult SetupModel::saveRecoveryKeyTo(const QString &path, bool replace)
     const WriteOutcome w = writePrivateFile(path, bytes, replace);
     wipe(bytes);
     if (w == WriteOutcome::Exists) return SaveResult::Exists;
-    if (w != WriteOutcome::Done) return SaveResult::Failed;
+    if (w != WriteOutcome::Done) {
+        setProblem(cannotSave);
+        return SaveResult::Failed;
+    }
     m_recoveryPath = realPath(path).path;
+    setProblem(QString());
     markRecoveryKeyUsed();
     return SaveResult::Saved;
 }

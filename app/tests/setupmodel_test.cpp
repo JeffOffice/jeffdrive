@@ -1767,6 +1767,55 @@ private Q_SLOTS:
         QCOMPARE(m->folderCheck().problem, QString("Your recovery key is saved in that folder, and the folder's files are copied to your storage. Choose another folder, or save the recovery key somewhere else."));
     }
 
+    // ---- what the screens needed that the model did not say yet
+    void theTestSummaryTellsWhatTheTestFoundInPlainWords()
+    {
+        SetupRig r;
+        auto m = r.make();
+        QVERIFY(m->testSummary().isEmpty());   // nothing was tested
+        STEP(chooseThrough(*m));
+        QCOMPARE(m->testSummary(), QString("JeffDrive wrote, read, listed, and deleted small test files. Nothing was left behind."));
+        // a bucket that cannot be used: the first thing to change
+        SetupRig bad;
+        bad.check = [](const jd::BucketRequest &, const std::function<void(int, int)> &, const std::atomic<bool> &) {
+            jd::BucketOutcome o;
+            o.headline = "This bucket cannot be used yet";
+            o.whatToDo = "Check the access key and the secret key.";
+            return o;
+        };
+        auto b = bad.make();
+        STEP(chooseNew(*b));
+        STEP(enterStorage(*b));
+        b->next();
+        QTRY_VERIFY_WITH_TIMEOUT(b->testDone(), kWait);
+        QCOMPARE(b->testSummary(), QString("Check the access key and the secret key."));
+        // a usable bucket with something left in it: the row that says so is the whole story, never "nothing was left behind"
+        SetupRig left;
+        left.check = [](const jd::BucketRequest &, const std::function<void(int, int)> &, const std::atomic<bool> &) {
+            jd::BucketOutcome o = SetupRig::usable();
+            o.leftBehind = true;
+            o.leftover = "Some test files may still be in your bucket.";
+            return o;
+        };
+        auto l = left.make();
+        STEP(chooseNew(*l));
+        STEP(enterStorage(*l));
+        l->next();
+        QTRY_VERIFY_WITH_TIMEOUT(l->testDone(), kWait);
+        QVERIFY(l->testSummary().isEmpty());
+    }
+    void aRecoveryKeyThatCannotBeSavedSaysSoAndASavedOneClearsTheSentence()
+    {
+        SetupRig r;
+        auto m = r.make();
+        STEP(toRecoveryKey(*m));
+        QCOMPARE(m->saveRecoveryKeyTo(r.dir.filePath("no such folder/key.txt")), jd::SaveResult::Failed);
+        QCOMPARE(m->problem(), QString("JeffDrive could not save the recovery key there. Choose another place."));
+        QCOMPARE(m->saveRecoveryKeyTo(r.dir.filePath("key.txt")), jd::SaveResult::Saved);
+        QVERIFY(m->problem().isEmpty());
+        QVERIFY(m->canContinue() == false);   // (used, but not yet ticked)
+    }
+
     // ---- A7: secrets do not stay in memory
     void secretsAreClearedWhenSetupEndsOneWayOrAnother()
     {

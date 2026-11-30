@@ -117,6 +117,7 @@ public:
     bool testDone() const { return m_testDone; }
     BucketOutcome testOutcome() const { return m_outcome; }
     QList<BucketRow> testRows() const;               // the Test screen's rows, with the bucket's own row last
+    QString testSummary() const;                     // the sentence under the Test screen's headline ("" for none)
     BucketHolds bucketHolds() const { return m_holds; }
     bool joiningExisting() const { return m_joining; }   // the bucket holds a drive: this computer is added to it
     QString notice() const { return m_notice; }          // a sentence that goes with the choice above ("" for none)
