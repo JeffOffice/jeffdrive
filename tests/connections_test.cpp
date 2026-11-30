@@ -107,6 +107,7 @@ public:
     std::function<void(size_t ordinal)> onRequest;  // called with 1, 2, ... as each request begins
     std::function<bool(size_t ordinal)> failAt;     // true: that request fails
     std::vector<std::pair<size_t, int>> insideAtStart;  // (ordinal, requests inside when it began)
+    std::atomic<bool> frozen{false};  // set by the test before it raises the count: no more samples go into insideAtStart
     bool network = true, limited = false;
     void poke() { std::lock_guard<std::mutex> lock(m_); cv_.notify_all(); }
     Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
@@ -154,7 +155,10 @@ private:
                 };
                 if (!s_.cv_.wait_for(lock, std::chrono::seconds(kHangGuardSeconds), full)) ++s_.timeouts;
             }
-            if (pack) s_.insideAtStart.push_back({ordinal, s_.active});
+            // A request numbered before the raise may wake only after it (it waits to meet the others), when later requests
+            // are inside too: only what was seen before the raise is a sample of the old count.
+            const int seen = s_.active;
+            if (pack && !s_.frozen.load()) s_.insideAtStart.push_back({ordinal, seen});
         }
         ~Enter() {
             std::lock_guard<std::mutex> lock(s_.m_);
@@ -702,7 +706,10 @@ TEST(replies_held_stay_within_the_count_in_use_through_a_grow_and_a_shrink) {
     run.onRequest = [](LineStore &s, ConnectionTuner &t, size_t n) {
         if (n == 15) t.force(10);
         if (n == 80) t.force(3);
-        if (n == 140) t.force(8);
+        if (n == 140) {
+            s.frozen = true;
+            t.force(8);
+        }
         if (n == 15 || n == 80 || n == 140) s.poke();
     };
     std::vector<std::pair<size_t, int>> inside;
@@ -718,15 +725,28 @@ TEST(replies_held_stay_within_the_count_in_use_through_a_grow_and_a_shrink) {
     CHECK(places.count(12) == 1);  // 10 + 2: the grow
     CHECK(places.count(5) == 1);   // 3 + 2: the shrink
     CHECK(p.peakHeld <= 12);
-    // The shrink really holds: the replies of the old count drain, and after the 95th request (15 after the 80th, when
-    // every place of the old count has been given back at least once) no more than 3 + 2 are held at a request.
-    size_t mostHeld = 0;
-    for (const auto &h : p.heldAtRequest)
-        if (h.first >= 95 && h.first < 140) mostHeld = std::max(mostHeld, h.second);
-    CHECK(mostHeld <= 5);
+    // The shrink really holds, counted at the gate itself: each admission is told, under the gate's lock, how many places
+    // were taken counting it and how many places there were. Every admission made while the places were 3 + 2 saw at most
+    // 5 taken: no reply is admitted above the new limit once the resize has returned, and the replies of the old count
+    // (admitted before it, so they necessarily finish) drain before a new one gets in. (Counting from the store's side,
+    // requests begun less releases seen, is not exact: the release is reported just after the place is given back, so a
+    // reply admitted in between is counted one too many for a moment.)
+    size_t admittedAtFive = 0, mostTaken = 0;
+    for (const auto &h : p.held)
+        if (h.second == 5) {
+            ++admittedAtFive;
+            mostTaken = std::max(mostTaken, h.first);
+        }
+    CHECK(admittedAtFive >= 20);
+    CHECK(mostTaken <= 5);
     int mostAfterShrink = 0;
+    size_t sampled = 0;
     for (const auto &e : inside)
-        if (e.first >= 95 && e.first < 140) mostAfterShrink = std::max(mostAfterShrink, e.second);
+        if (e.first >= 95 && e.first < 140) {
+            ++sampled;
+            mostAfterShrink = std::max(mostAfterShrink, e.second);
+        }
+    CHECK(sampled >= 20);
     CHECK(mostAfterShrink <= 3);  // once the old requests had ended, no more than the new count ran together
     CHECK_EQ(p.tuner->current(), size_t(8));
     CHECK_EQ(p.entered, p.released);
