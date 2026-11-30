@@ -135,6 +135,10 @@ JeffDrive ships as a preview when it meets every line below. Each is measured by
 | **Online-only (Windows, macOS).** A 2 GB video opened from online-only. | Starts playing within 3 seconds on a 100 Mbit line; Free Up Space returns the disk space at once |
 | **All six services.** | The whole suite passes against each |
 
+## How a running computer keeps up
+
+One thread, the sync runner (`engine/syncrunner.h`), keeps a folder in sync. A folder watcher (`engine/watcher.h`) tells it which paths changed and never reads a file: on Linux it asks the system (inotify, one watch per folder), and when the system has no more watches, and on Windows and macOS until their own watchers are written, it scans the tree's folder times and file sizes every 30 seconds. A changed file waits until it has been still for one second, so a program that is halfway through saving it is never uploaded; a file that changes without a rest for 30 seconds is listed as "in use" and does not hold up the others. The bucket is asked "anything new?" on the poll schedule, and a poll that finds something is followed by a pull. What the runner's own pull writes is not taken for the user's changes. After a failed request it tries again after 5 seconds, doubling up to 5 minutes, and at once when the app says the network is back. When nothing changes, the thread sleeps until the next poll (and, with the scanning watcher, the next scan).
+
 ## The order it is built in
 
 1. **The engine with no network:** cutting, packs, journals, and putting journals together, with a folder on disk standing in for the bucket. The million-step test runs here first, because it is fastest here.

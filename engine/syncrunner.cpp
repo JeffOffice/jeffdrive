@@ -759,7 +759,8 @@ void SyncRunner::loop() {
         if (watching) deadline = std::min(deadline, watcher_->nextServiceMs());
         if (retryAt_ > now) deadline = std::min(deadline, retryAt_);
         if (watching && watcher_->pending()) continue;
-        waitUntil(deadline);
+        // Never a wait with no length: a deadline already past would spin.
+        waitUntil(std::max(deadline, now + 1));
     }
     if (watching) watcher_->stop();
 }

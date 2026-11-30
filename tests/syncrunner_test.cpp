@@ -492,12 +492,17 @@ TEST(runner_two_computers_converge_and_then_stay_quiet) {
     writeFile(a->folder / "docs" / "plan.txt", body(11, 9000));
     CHECK(a->clock->advance(1000));  // settled: A publishes
     CHECK(a->st().publishPasses >= 2);
+    const uint64_t bpub0 = b->st().publishPasses;
+    const int bputs0 = bucketPuts(*b);
     CHECK(b->clock->advance(30000));  // B's poll finds it, and pulls
     CHECK(b->clock->advance(1500));   // B's own watcher events about what it just wrote are in; they settle
     CHECK(untilTrue([&] { return imageOf(a->folder) == imageOf(b->folder) && imageOf(b->folder).count("docs/plan.txt"); }, 5000));
     CHECK(a->st().state == RunState::UpToDate);
     CHECK(b->st().state == RunState::UpToDate);
     CHECK(imageOf(a->folder) == imageOf(b->folder));
+    // What B wrote while pulling is not news to B: no publish followed it, and nothing was written to the bucket.
+    CHECK_EQ(b->st().publishPasses, bpub0);
+    CHECK_EQ(bucketPuts(*b), bputs0);
     // B's recent list names what came from Alpha.
     const RunnerStatus bs = b->st();
     CHECK(bs.recent.size() >= 2);

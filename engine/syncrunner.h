@@ -132,7 +132,8 @@ public:
 
     void start();
     // Asks a pass that is running to stop at its next safe point (Device::requestPause: nothing finished is lost),
-    // and returns when the thread has ended. May be started again.
+    // and returns when the thread has ended. May be started again. Takes a lock (requestPause does): call it from a
+    // thread, never from a signal handler.
     void stop();
     // Syncing stops at the next safe point and nothing new starts, until resume() or until `untilMs` on the
     // runner's clock (0: until resume).
