@@ -4,6 +4,7 @@
 #include "synccontroller.h"
 
 #include "drivekey.h"
+#include "driveconfig.h"
 
 #include <QMetaObject>
 
@@ -115,6 +116,8 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
         controller->setStatus(s);
         return nullptr;
     };
+    if (config.secretError != SecretError::None || config.secretKey.isEmpty() || config.accessKey.isEmpty()) return fail(SyncStatus::State::NeedsYou);
+    if (config.locked()) return fail(SyncStatus::State::NeedsYou);
     QString error;
     std::unique_ptr<ObjectStore> store = makeStore(config, &error);
     if (!store) {
@@ -122,7 +125,12 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
         return fail(SyncStatus::State::NeedsYou);
     }
     Setup setup;
-    if (!config.passphrase.isEmpty()) {
+    if (!config.driveKey.isEmpty()) {
+        DriveKey key;
+        uint64_t sequence = 0;
+        if (!unpackDriveKey(config.driveKey, key, sequence)) return fail(SyncStatus::State::NeedsYou);
+        setup.device.crypto = OwnedCrypto::make(key, sequence);
+    } else if (!config.passphrase.isEmpty()) {
         // (This asks the bucket on the calling thread; the setup slice moves it off.)
         const KeyResult k = openWithPassphrase(*store, config.passphrase.toStdString());
         if (!k.ok()) return fail(k.error == KeyError::Store ? SyncStatus::State::NotConnected : SyncStatus::State::NeedsYou);

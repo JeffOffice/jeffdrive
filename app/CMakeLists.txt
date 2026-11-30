@@ -8,6 +8,8 @@ add_library(jdapp STATIC
   drivestore.cpp
   look.cpp
   runnerbridge.cpp
+  secretstore.cpp
+  secretstore_system.cpp
   mainwindow.cpp
   singleinstance.cpp
   statuspage.cpp
@@ -20,6 +22,15 @@ target_include_directories(jdapp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # The engine has a function named emit(), which Qt's keyword macros would break; the app writes Q_EMIT and Q_SIGNALS.
 target_compile_definitions(jdapp PUBLIC QT_NO_KEYWORDS)
 target_link_libraries(jdapp PUBLIC driveengine jdlook Qt6::Widgets Qt6::Svg Qt6::Network)
+# The password store of each system (see secretstore_system.cpp): no library, only the system's own interface.
+if(WIN32)
+  target_link_libraries(jdapp PUBLIC advapi32)
+elseif(APPLE)
+  target_link_libraries(jdapp PUBLIC "-framework Security" "-framework CoreFoundation")
+elseif(TARGET Qt6::DBus)
+  target_link_libraries(jdapp PUBLIC Qt6::DBus)
+  target_compile_definitions(jdapp PUBLIC JD_HAVE_DBUS)
+endif()
 if(MSVC)
   target_compile_options(jdapp PRIVATE /W4)
 else()
@@ -41,6 +52,7 @@ add_executable(jeffdriveapptests
   tests/mainwindow_test.cpp
   tests/singleinstance_test.cpp
   tests/look_test.cpp
+  tests/secretstore_test.cpp
   tests/shots_test.cpp)
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)

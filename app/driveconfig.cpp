@@ -1,5 +1,7 @@
 #include "driveconfig.h"
 
+#include "crypto.h"
+
 #include <QStandardPaths>
 
 namespace jd {
@@ -9,12 +11,39 @@ QString DriveConfig::defaultStateFolder()
     return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + QStringLiteral("/drive");
 }
 
-std::optional<DriveConfig> loadDriveConfig(const QSettings &settings, const QProcessEnvironment &env)
-{
-    return loadDriveConfig([&settings](const QString &key, const QVariant &fallback) { return settings.value(key, fallback); }, env);
+namespace {
+constexpr int kPackedKeyBytes = 32 + 4 + 16 + 8;
 }
 
-std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QProcessEnvironment &env)
+QByteArray packDriveKey(const DriveKey &key, uint64_t sequence)
+{
+    QByteArray b;
+    b.append(reinterpret_cast<const char *>(key.key.data()), 32);
+    for (int i = 0; i < 4; ++i) b.append(char((key.number >> (8 * i)) & 0xff));
+    b.append(reinterpret_cast<const char *>(key.driveId.data()), 16);
+    for (int i = 0; i < 8; ++i) b.append(char((sequence >> (8 * i)) & 0xff));
+    return b;
+}
+
+bool unpackDriveKey(const QByteArray &packed, DriveKey &key, uint64_t &sequence)
+{
+    if (packed.size() != kPackedKeyBytes) return false;
+    const auto *p = reinterpret_cast<const uint8_t *>(packed.constData());
+    std::copy(p, p + 32, key.key.data());
+    key.number = 0;
+    for (int i = 0; i < 4; ++i) key.number |= uint32_t(p[32 + i]) << (8 * i);
+    std::copy(p + 36, p + 52, key.driveId.begin());
+    sequence = 0;
+    for (int i = 0; i < 8; ++i) sequence |= uint64_t(p[52 + i]) << (8 * i);
+    return true;
+}
+
+std::optional<DriveConfig> loadDriveConfig(const QSettings &settings, const QProcessEnvironment &env, SecretStore *secrets)
+{
+    return loadDriveConfig([&settings](const QString &key, const QVariant &fallback) { return settings.value(key, fallback); }, env, secrets);
+}
+
+std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QProcessEnvironment &env, SecretStore *secrets)
 {
     auto text = [&read](const char *key) { return read(QStringLiteral("drive/") + QLatin1String(key), QVariant()).toString(); };
     DriveConfig c;
@@ -26,10 +55,30 @@ std::optional<DriveConfig> loadDriveConfig(const SettingsReader &read, const QPr
     c.pathStyle = read(QStringLiteral("drive/pathStyle"), true).toBool();
     c.accessKey = text("accessKey");
     c.computerName = text("computerName");
-    // For now the secrets come from the environment only; the password store and the setup screens come in the next slice.
+    c.encrypted = read(QStringLiteral("drive/encrypted"), false).toBool();
     c.secretKey = env.value(QStringLiteral("JD_SECRET_KEY"));
     c.passphrase = env.value(QStringLiteral("JD_PASSPHRASE"));
-    if (c.folder.isEmpty() || c.endpoint.isEmpty() || c.bucket.isEmpty() || c.accessKey.isEmpty() || c.secretKey.isEmpty()) return std::nullopt;
+    if (!c.passphrase.isEmpty()) c.encrypted = true;
+    if (secrets) {
+        auto fromStore = [&](const char *name, QString &into) {
+            if (!into.isEmpty()) return;
+            const SecretRead r = secrets->read(QLatin1String(name));
+            if (r.error != SecretError::None) c.secretError = r.error;
+            else if (r.found) into = r.value;
+        };
+        fromStore(secretnames::kAccessKey, c.accessKey);
+        fromStore(secretnames::kSecretKey, c.secretKey);
+        QString packed;
+        fromStore(secretnames::kDriveKey, packed);
+        if (!packed.isEmpty()) {
+            c.driveKey = QByteArray::fromBase64(packed.toLatin1());
+            c.encrypted = true;
+        }
+    }
+    // (a store that could not be asked still gives a config, so the program can say "locked" rather than "not set up")
+    const bool placed = !c.folder.isEmpty() && !c.endpoint.isEmpty() && !c.bucket.isEmpty();
+    const bool keysMissing = c.accessKey.isEmpty() || c.secretKey.isEmpty();
+    if (!placed || (keysMissing && c.secretError == SecretError::None)) return std::nullopt;
     if (c.computerName.isEmpty()) c.computerName = QStringLiteral("This computer");
     return c;
 }

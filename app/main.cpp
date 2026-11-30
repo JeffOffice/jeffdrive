@@ -31,7 +31,9 @@ int main(int argc, char *argv[])
     if (!demo.isEmpty()) {
         if (!shell.controller()->applyDemoState(demo)) qWarning("JD_DEMO_STATE: unknown state \"%s\"", qPrintable(demo));
     } else {
-        shell.startDrive([](const QString &key, const QVariant &fallback) { return jp::Settings::get().value(key, fallback); });
+        const std::unique_ptr<jd::SecretStore> secrets = jd::makeSystemSecretStore();
+        shell.startDrive([](const QString &key, const QVariant &fallback) { return jp::Settings::get().value(key, fallback); },
+                         QProcessEnvironment::systemEnvironment(), jd::DriveConfig::defaultStateFolder(), secrets.get());
     }
     bool ok = false;
     const int quitAfter = qEnvironmentVariable("JD_QUIT_AFTER_MS").toInt(&ok);

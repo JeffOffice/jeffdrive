@@ -28,7 +28,7 @@ public:
     // Starts syncing the drive the settings name. With no drive set up (or no secret key) nothing starts and the
     // program shows "not set up".
     void startDrive(const SettingsReader &settings, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment(),
-                    const QString &stateFolder = DriveConfig::defaultStateFolder());
+                    const QString &stateFolder = DriveConfig::defaultStateFolder(), SecretStore *secrets = nullptr);
     RunnerBridge *bridge() { return m_bridge.get(); }
     // Ends the program (the window would otherwise refuse to close and hold it).
     void quit();

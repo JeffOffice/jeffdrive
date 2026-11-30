@@ -43,9 +43,9 @@ AppShell::~AppShell()
     if (m_tray) m_tray->hide();
 }
 
-void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder)
+void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder, SecretStore *secrets)
 {
-    const std::optional<DriveConfig> config = loadDriveConfig(settings, env);
+    const std::optional<DriveConfig> config = loadDriveConfig(settings, env, secrets);
     if (!config) return;
     m_controller.setFolder(config->folder);
     m_bridge = RunnerBridge::open(&m_controller, *config, stateFolder);

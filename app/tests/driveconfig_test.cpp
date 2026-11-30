@@ -2,6 +2,7 @@
 
 #include "appshell.h"
 #include "driveconfig.h"
+#include "secretstore.h"
 
 #include <QDir>
 #include <QFile>
@@ -77,6 +78,105 @@ private Q_SLOTS:
     }
 };
 
+class DriveSecretsTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void secretsComeFromThePasswordStoreAndTheEnvironmentOverridesThem()
+    {
+        QTemporaryDir dir;
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, "/f", "https://e.example");
+        s.remove("drive/accessKey");
+        jd::MemorySecretStore store;
+        store.write("drive/accessKey", "AK-from-store");
+        store.write("drive/secretKey", "SK-from-store");
+        auto c = jd::loadDriveConfig(reader(s), envWith(QString()), &store);
+        QVERIFY(c);
+        QCOMPARE(c->accessKey, QString("AK-from-store"));
+        QCOMPARE(c->secretKey, QString("SK-from-store"));
+        QVERIFY(!c->encrypted);
+        QVERIFY(c->driveKey.isEmpty());
+        // the developer override wins over the store, and a key in the settings file wins for the access key
+        s.setValue("drive/accessKey", "AK-from-settings");
+        c = jd::loadDriveConfig(reader(s), envWith("SK-from-env", "pass"), &store);
+        QCOMPARE(c->secretKey, QString("SK-from-env"));
+        QCOMPARE(c->accessKey, QString("AK-from-settings"));
+        QCOMPARE(c->passphrase, QString("pass"));
+        QVERIFY(c->encrypted);
+    }
+    void theDriveKeyOfAnEncryptedDriveRoundTripsThroughTheStore()
+    {
+        jd::DriveKey k = jd::DriveKey::generate();
+        k.number = 1;
+        const QByteArray packed = jd::packDriveKey(k, 7);
+        jd::DriveKey back;
+        uint64_t seq = 0;
+        QVERIFY(jd::unpackDriveKey(packed, back, seq));
+        QCOMPARE(seq, uint64_t(7));
+        QVERIFY(back.key == k.key);
+        QCOMPARE(back.number, k.number);
+        QVERIFY(back.driveId == k.driveId);
+        QVERIFY(!jd::unpackDriveKey(packed.left(packed.size() - 1), back, seq));
+        QVERIFY(!jd::unpackDriveKey(QByteArray(), back, seq));
+        QVERIFY(!jd::unpackDriveKey(packed + "x", back, seq));
+        QTemporaryDir dir;
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, "/f", "https://e.example");
+        s.setValue("drive/encrypted", true);
+        jd::MemorySecretStore store;
+        store.write("drive/secretKey", "SK");
+        store.write("drive/driveKey", QString::fromLatin1(packed.toBase64()));
+        auto c = jd::loadDriveConfig(reader(s), envWith(QString()), &store);
+        QVERIFY(c);
+        QVERIFY(c->encrypted);
+        QCOMPARE(c->driveKey, packed);
+        QVERIFY(!c->locked());
+    }
+    void anEncryptedDriveWhoseKeyIsGoneIsLockedNotSetUpAgain()
+    {
+        QTemporaryDir dir;
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, "/f", "https://e.example");
+        s.setValue("drive/encrypted", true);
+        jd::MemorySecretStore store;
+        store.write("drive/secretKey", "SK");
+        auto c = jd::loadDriveConfig(reader(s), envWith(QString()), &store);
+        QVERIFY(c);
+        QVERIFY(c->locked());
+    }
+    void aStoreThatCannotBeAskedLeavesTheConfigLockedWithTheReason()
+    {
+        QTemporaryDir dir;
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, "/f", "https://e.example");
+        s.setValue("drive/encrypted", true);
+        jd::MemorySecretStore store;
+        store.failWith(jd::SecretError::NoStoreAvailable);
+        auto c = jd::loadDriveConfig(reader(s), envWith(QString()), &store);
+        QVERIFY(c);
+        QCOMPARE(c->secretError, jd::SecretError::NoStoreAvailable);
+        QVERIFY(c->locked());
+        // an empty, working store means no drive was ever set up
+        store.failWith(jd::SecretError::None);
+        QVERIFY(!jd::loadDriveConfig(reader(s), envWith(QString()), &store));
+    }
+    void aLockedDriveStartsNoRunnerAndNeedsYou()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.filePath("f")));
+        QSettings s(dir.filePath("a.ini"), QSettings::IniFormat);
+        fill(s, dir.filePath("f"), "file://" + dir.filePath("bucket"));
+        s.setValue("drive/encrypted", true);
+        jd::MemorySecretStore store;
+        store.write("drive/secretKey", "SK");
+        AppShell shell(false);
+        shell.startDrive(reader(s), envWith(QString()), dir.filePath("state"), &store);
+        QVERIFY(!shell.bridge());
+        QVERIFY(shell.controller()->status().setUp);
+        QCOMPARE(shell.controller()->status().state, S::NeedsYou);
+    }
+};
+
 class StartDriveTests : public QObject {
     Q_OBJECT
 private Q_SLOTS:
@@ -112,5 +212,6 @@ private Q_SLOTS:
 };
 
 JD_TEST(DriveConfigTests);
+JD_TEST(DriveSecretsTests);
 JD_TEST(StartDriveTests);
 #include "driveconfig_test.moc"
