@@ -63,8 +63,15 @@ QString SyncStatus::sentence(const QLocale &locale) const
     return {};
 }
 
+QString SyncStatus::headline(const QLocale &locale) const
+{
+    if (setUp && state == State::UpToDate) return QCoreApplication::translate("jd::SyncStatus", "Everything is up to date");
+    return sentence(locale);
+}
+
 QString SyncStatus::detail(const QDateTime &now, const QLocale &locale) const
 {
+    if (setUp && state == State::NotConnected) return QCoreApplication::translate("jd::SyncStatus", "JeffDrive will sync when the connection is back.");
     if (state != State::Paused || !pausedUntil.isValid()) return {};
     const QString time = locale.toString(pausedUntil.time(), QLocale::ShortFormat);
     if (pausedUntil.date() == now.date())

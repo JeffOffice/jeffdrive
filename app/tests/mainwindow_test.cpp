@@ -4,6 +4,7 @@
 #include "statuspage.h"
 
 #include "app/filescreen.h"
+#include "app/theme.h"
 #include "core/version.h"
 
 #include <QAbstractButton>
@@ -78,18 +79,42 @@ private Q_SLOTS:
         MainWindow w(&c, true);
         w.show();
         const QList<QPair<QString, QString>> expect = {
-            {"uptodate", QString::fromUtf8("Up to date · 12,480 files")}, {"syncing", QString::fromUtf8("Syncing 214 files · about 6 minutes left")},
+            {"uptodate", "Everything is up to date"}, {"syncing", QString::fromUtf8("Syncing 214 files · about 6 minutes left")},
             {"paused", "Paused"}, {"needsyou", "1 problem needs you"}, {"notconnected", "Not connected"}};
         for (const auto &e : expect) {
             QVERIFY(c.applyDemoState(e.first));
             QLabel *line = labelNamed(&w, "statusLine");
             QVERIFY(line);
-            QCOMPARE(line->text(), QLocale().language() == QLocale::English ? e.second : line->text());
+            QCOMPARE(line->text(), QLocale().language() == QLocale::English ? e.second : line->text());   // the big line, not the tray's
             QVERIFY(buttonNamed(&w, "openFolder")->isVisibleTo(&w));
             QVERIFY(buttonNamed(&w, "pause")->isVisibleTo(&w));
             QVERIFY(!buttonNamed(&w, "setUp")->isVisibleTo(&w));
             QCOMPARE(buttonNamed(&w, "pause")->text(), e.first == "paused" ? QString("Resume Syncing") : QString("Pause Syncing"));
         }
+    }
+    void theBadgeIsReadableInDarkMode()
+    {
+        // The sidebar's "J" must stand out from its square on both themes (JeffOffice paints the letter white).
+        for (const int theme : {1, 2}) {
+            jp::applyUiTheme(theme);
+            SyncController c;
+            MainWindow w(&c, true);
+            w.show();
+            QLabel *badge = nullptr;
+            for (QLabel *l : w.screen()->findChildren<QLabel *>())
+                if (!l->pixmap().isNull() && l->pixmap().deviceIndependentSize().toSize() == QSize(30, 30)) badge = l;
+            QVERIFY(badge);
+            const QImage im = badge->pixmap().toImage();
+            const QColor fill = im.pixelColor(2, im.height() / 2);   // inside the square, left of the letter
+            int best = 0;
+            for (int y = 0; y < im.height(); ++y)
+                for (int x = im.width() / 4; x < im.width() * 3 / 4; ++x) {
+                    const QColor px = im.pixelColor(x, y);
+                    best = qMax(best, qAbs(px.lightness() - fill.lightness()));
+                }
+            QVERIFY2(best > 120, qPrintable(QString("theme %1: letter differs from the square by only %2").arg(theme).arg(best)));
+        }
+        jp::applyUiTheme(1);
     }
     void notSetUpSaysSoWithADisabledSetUpButton()
     {

@@ -8,6 +8,8 @@
 
 #include <QWidget>
 
+class QLabel;
+
 namespace jp { class FileScreen; }
 
 namespace jd {
@@ -31,12 +33,14 @@ Q_SIGNALS:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;
 
 private:
     SyncController *m_controller;
     bool m_hasTray;
     bool m_quitting = false;
     jp::FileScreen *m_screen;
+    QLabel *m_badge = nullptr;
 };
 
 } // namespace jd

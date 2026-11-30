@@ -134,6 +134,25 @@ private Q_SLOTS:
         s.state = SyncStatus::State::UpToDate;
         QCOMPARE(s.detail(now, en), QString());
     }
+    void statusPageHeadlineReadsAsTheDesignDrawsIt()
+    {
+        SyncStatus s = make(SyncStatus::State::UpToDate);
+        s.fileCount = 12480;
+        QCOMPARE(s.headline(en), QString("Everything is up to date"));
+        QCOMPARE(s.sentence(en), QString::fromUtf8("Up to date · 12,480 files"));   // the tray keeps the shorter one
+        s = make(SyncStatus::State::NeedsYou);
+        s.problemCount = 1;
+        QCOMPARE(s.headline(en), QString("1 problem needs you"));
+        s = make(SyncStatus::State::NotConnected);
+        QCOMPARE(s.headline(en), QString("Not connected"));
+        QCOMPARE(s.detail(QDateTime(), en), QString("JeffDrive will sync when the connection is back."));
+        s = make(SyncStatus::State::Syncing);
+        s.filesLeft = 214;
+        s.secondsLeft = 360;
+        QCOMPARE(s.headline(en), s.sentence(en));
+        SyncStatus none;
+        QCOMPARE(none.headline(en), QString("JeffDrive is not set up yet"));
+    }
 };
 
 JD_TEST(SyncStatusTests);

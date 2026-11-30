@@ -83,7 +83,7 @@ void StatusPage::refresh()
 {
     const SyncStatus &st = m_controller->status();
     m_mark->setPixmap(markPixmap(markFor(st), 24, devicePixelRatioF()));
-    m_line->setText(st.sentence());
+    m_line->setText(st.headline());
     const QString detail = st.detail(m_controller->now());
     m_detail->setText(detail);
     m_detail->setVisible(!detail.isEmpty());

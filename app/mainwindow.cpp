@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "look.h"
 #include "statuspage.h"
 
 #include "app/filescreen.h"
@@ -10,6 +11,7 @@
 #include <QHBoxLayout>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QLabel>
 
 namespace jd {
 
@@ -44,6 +46,11 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
     for (QAbstractButton *b : m_screen->findChildren<QAbstractButton *>())
         if (b->text().isEmpty() && !b->isCheckable()) b->hide();
 
+    // The sidebar's badge is a picture the File screen paints once, with a white letter; paint it again to suit the theme.
+    for (QLabel *l : m_screen->findChildren<QLabel *>())
+        if (!l->pixmap().isNull() && l->pixmap().deviceIndependentSize().toSize() == QSize(30, 30)) m_badge = l;
+    if (m_badge) m_badge->setPixmap(badgePixmap(this, 30, 13, 8));
+
     for (const PageDef &p : kPages)
         m_screen->addPage(QString::fromLatin1(p.key), QString::fromLatin1(p.icon), QCoreApplication::translate("jd::MainWindow", p.title));
     m_screen->addSection(QCoreApplication::translate("jd::MainWindow", "This computer"));
@@ -74,6 +81,13 @@ void MainWindow::bringForward()
     showNormal();
     raise();
     activateWindow();
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (m_badge && (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange || event->type() == QEvent::ApplicationPaletteChange))
+        m_badge->setPixmap(badgePixmap(this, 30, 13, 8));
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
