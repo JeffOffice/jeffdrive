@@ -23,6 +23,7 @@ const Step kSteps[] = {{"connect", nullptr}, {"store", "store"}, {"fetch", "fetc
                        {"link", "link"}, {"read_after_write", "raw"}, {"list_after_write", "late/"}, {"conditional_put", "cond"},
                        {"clock", nullptr}, {"missing_key", "missing"}, {"cleanup", nullptr}};
 constexpr int kStepCount = int(sizeof kSteps / sizeof kSteps[0]);
+constexpr int kLastMarked = 14;   // "missing_key": the last check whose requests carry a name of their own
 
 // What the requests seen so far say about the run, shared between the client that watches them and the caller.
 struct Watch {
@@ -88,13 +89,15 @@ private:
         const std::string rel = relative(req.url, &run);
         if (run.empty()) return;
         int idx = 0;
-        if (req.method == "DELETE" && !rel.empty()) idx = kStepCount - 1;   // the clean-up
         for (int i = 1; i < kStepCount && idx == 0; ++i)
             if (kSteps[i].marker && rel.compare(0, std::char_traits<char>::length(kSteps[i].marker), kSteps[i].marker) == 0) idx = i;
         int report = -1;
         {
             std::lock_guard<std::mutex> lock(m_w->m);
             m_w->runName = run;
+            // The clean-up is the removals that come after the last check that has a name of its own (the checks remove files too:
+            // "delete" removes its own).
+            if (req.method == "DELETE" && !rel.empty() && m_w->step >= kLastMarked) idx = kStepCount - 1;
             if (idx > m_w->step) {
                 m_w->step = idx;
                 report = idx;
@@ -120,25 +123,51 @@ S3Settings s3SettingsFor(const BucketRequest &r)
     return s;
 }
 
-// What a cancelled run may have left: its own files and its unfinished upload, found by the run's name.
-void sweep(const BucketRequest &request, const BucketHooks &hooks, const std::string &runName)
+// What a run may have left (cancelled, ended in an error, or unable to remove its own files): its own files and its unfinished
+// upload, found by the run's name. Says whether the bucket is clean now: false when anything could not be asked or removed.
+// `cancelledAtStart`: the person had already cancelled, so the pauses between tries are short; otherwise a cancel ends them.
+bool sweep(const BucketRequest &request, const BucketHooks &hooks, const std::string &runName, const std::atomic<bool> &cancelled, bool cancelledAtStart)
 {
-    if (runName.empty()) return;
+    if (runName.empty()) return true;   // the run never wrote anything under a name
     S3Options s3 = hooks.s3;
     s3.maxAttempts = std::min(s3.maxAttempts, 3);
+    if (!s3.sleep) {
+        s3.sleep = [&cancelled, cancelledAtStart](int ms) {
+            if (cancelledAtStart) ms = std::min(ms, 200);
+            for (int waited = 0; waited < ms && (cancelledAtStart || !cancelled.load()); waited += 20) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        };
+    }
     auto opened = S3Store::open(s3SettingsFor(request), hooks.makeHttp ? hooks.makeHttp() : makeCurlClient(), s3);
-    if (!opened.ok()) return;
+    if (!opened.ok()) return false;
     S3Store &store = *opened.value;
-    for (int round = 0; round < 3; ++round) {   // (a listing shows 1,000 at most; the test writes about 12)
+    bool clean = false;
+    for (int round = 0; round < 3 && !clean; ++round) {   // (a listing shows 1,000 at most; the test writes about 12)
         auto keys = store.list(runName, "", 1000);
-        if (!keys.ok() || keys.value.empty()) break;
+        if (!keys.ok()) return false;
+        if (keys.value.empty()) clean = true;
         for (const std::string &k : keys.value) store.remove(k);
+    }
+    if (!clean) {   // the last round's removals: did they work?
+        auto keys = store.list(runName, "", 1);
+        if (!keys.ok() || !keys.value.empty()) return false;
     }
     for (const std::string &name : {runName, runName + "big"}) {
         auto open = store.listUnfinished(name, 100);
-        if (open.ok())
-            for (const auto &u : open.value) store.abortUpload(u.key, u.uploadId);
+        if (!open.ok()) return false;
+        for (const auto &u : open.value)
+            if (!store.abortUpload(u.key, u.uploadId).ok()) return false;
     }
+    return true;
+}
+
+// The plain sentence for a sweep that could not finish: what may be left, and the folder it is in.
+QString leftoverSentence(const std::string &runName)
+{
+    QString folder = QString::fromStdString(runName);
+    if (folder.endsWith(QLatin1Char('/'))) folder.chop(1);
+    return QCoreApplication::translate("jd::BucketCheck",
+                                       "JeffDrive could not remove everything its test made. Some test files, and perhaps an unfinished upload, may still be in your bucket, in the folder named %1. You can delete that folder yourself.")
+        .arg(folder);
 }
 
 QString where(const QString &company) { return company.isEmpty() ? say("your storage service") : company; }
@@ -336,15 +365,36 @@ BucketOutcome BucketCheck::run(const BucketRequest &request, const BucketHooks &
         runName = watch->runName;
         firstWrite = watch->firstWriteStatus;
     }
-    if (cancelled.load()) {
-        sweep(request, hooks, runName);
+    const bool wasCancelled = cancelled.load();
+    // The engine cleans up after itself; this goes behind it when the run was cancelled, ended in an error, or could not remove
+    // everything it wrote.
+    const CheckResult *cleanup = report.find("cleanup");
+    const bool engineClean = cleanup && cleanup->state == CheckState::Passed;
+    const bool sweepNeeded = wasCancelled || !report.usable || !engineClean;
+    const bool clean = sweepNeeded ? sweep(request, hooks, runName, cancelled, wasCancelled) : true;
+    if (wasCancelled) {
         BucketOutcome o;
         o.cancelled = true;
+        if (!clean) {
+            o.leftBehind = true;
+            o.leftover = leftoverSentence(runName);
+        }
         return o;
     }
     Watch seen;
     seen.firstWriteStatus = firstWrite;
     BucketOutcome o = describe(report, request, hooks, seen);
+    if (sweepNeeded) {
+        o.leftBehind = !clean;
+        if (!clean) {
+            o.leftover = leftoverSentence(runName);
+            BucketRow note;
+            note.kind = BucketRow::Kind::Note;
+            note.text = o.leftover;
+            o.groups << note;
+            if (o.usable) o.warning = true;
+        }
+    }
     if (progress) progress(kStepCount, kStepCount);
     return o;
 }

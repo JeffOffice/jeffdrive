@@ -5,11 +5,14 @@
 #include "fakehttp.h"
 #include "s3store.h"
 
+#include <QElapsedTimer>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTest>
 #include <QThread>
 
 #include <atomic>
+#include <set>
 
 using jd::BucketCheck;
 using jd::BucketOutcome;
@@ -309,6 +312,127 @@ private Q_SLOTS:
         QVERIFY(o.cancelled);
         QVERIFY(!fake.partsReceived.empty());   // the upload was really under way
         leavesNothing(fake);
+    }
+
+    // ---- B7: the sweep goes behind every run that may have left something
+    void aCleanUpThatFailedIsFinishedBySweepingTheRunsName()
+    {
+        FakeS3 fake;
+        int refused = 0;
+        fake.intercept = [&refused](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.method == "DELETE" && r.url.find("/raw") != std::string::npos && refused < 2) {   // (the engine's clean-up meets this)
+                ++refused;
+                return reply(403, errorXml("AccessDenied"));
+            }
+            return std::nullopt;
+        };
+        const BucketOutcome o = runIt(fake);
+        QVERIFY2(refused >= 1, "the engine's clean-up did not meet a refused delete");
+        leavesNothing(fake);
+        QVERIFY(!o.leftBehind);   // the sweep removed what the clean-up could not
+        QVERIFY(o.leftover.isEmpty());
+    }
+    void aRunThatEndedInAnErrorIsSweptToo()
+    {
+        FakeS3 fake;
+        int refused = 0;
+        fake.intercept = [&refused](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.method == "PUT" && r.url.find("/record") != std::string::npos) return reply(403, errorXml("AccessDenied"));   // a required check fails
+            if (r.method == "DELETE" && r.url.find("/store") != std::string::npos && refused < 2) {
+                ++refused;
+                return reply(403, errorXml("AccessDenied"));
+            }
+            return std::nullopt;
+        };
+        const BucketOutcome o = runIt(fake);
+        QVERIFY(!o.usable);
+        QVERIFY(!o.cancelled);
+        QVERIFY(refused >= 1);
+        leavesNothing(fake);
+        QVERIFY(!o.leftBehind);
+    }
+    void aSweepThatFailsSaysWhatMayBeLeftAndTheFoldersName()
+    {
+        FakeS3 fake;
+        fake.intercept = [](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.method == "DELETE" && r.url.find("/raw") != std::string::npos) return reply(403, errorXml("AccessDenied"));   // always
+            return std::nullopt;
+        };
+        const BucketOutcome o = runIt(fake);
+        QVERIFY(o.leftBehind);
+        QVERIFY(!fake.objects.empty());
+        const std::string key = fake.objects.begin()->first;
+        const QString folder = QString::fromStdString(key.substr(0, key.find('/')));
+        QVERIFY2(folder.startsWith("jeffdrive-test-"), qPrintable(folder));
+        QVERIFY2(o.leftover.contains(folder), qPrintable(o.leftover));
+        QVERIFY(o.leftover.contains("may still be in your bucket"));
+        bool shown = false;
+        for (const auto &r : o.groups) shown = shown || r.text == o.leftover;
+        QVERIFY(shown);   // (the Test screen shows it)
+        noLeaks(o);
+        // a cancelled run says the same
+        FakeS3 other;
+        std::atomic<bool> cancelled{false};
+        other.intercept = [&cancelled](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.url.find("/suffix") != std::string::npos) cancelled = true;
+            if (r.method == "DELETE" && r.url.find("/raw") != std::string::npos) return reply(403, errorXml("AccessDenied"));
+            if (r.method == "DELETE" && r.url.find("/store") != std::string::npos) return reply(403, errorXml("AccessDenied"));
+            return std::nullopt;
+        };
+        const BucketOutcome c = runIt(other, {}, &cancelled);
+        QVERIFY(c.cancelled);
+        QVERIFY(c.leftBehind);
+        QVERIFY(c.leftover.contains("jeffdrive-test-"));
+    }
+    void theSweepsPausesBetweenTriesAreCutShortByACancel()
+    {
+        FakeS3 fake;
+        std::atomic<bool> cancelled{false};
+        fake.intercept = [&cancelled](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.url.find("/suffix") != std::string::npos) cancelled = true;
+            if (r.method == "DELETE" && r.url.find("/store") != std::string::npos) return reply(503, errorXml("SlowDown"));   // retried, with pauses
+            return std::nullopt;
+        };
+        jd::BucketHooks hooks = hooksFor(fake);
+        hooks.s3.sleep = nullptr;          // the real pauses ...
+        hooks.s3.baseDelayMs = 10000;      // ... and a long first one
+        std::atomic<bool> stop{false};
+        QElapsedTimer timer;
+        timer.start();
+        const BucketOutcome o = BucketCheck::run(requestFor(), hooks, {}, cancelled);
+        QVERIFY(o.cancelled);
+        QVERIFY2(timer.elapsed() < 6000, qPrintable(QString::number(timer.elapsed())));
+    }
+    void theEnginesNamesThatTheProgressAndTheSweepReadAreStillWhatTheyExpect()
+    {
+        // the run's name: "jeffdrive-test-<yyyymmddThhmmssZ>-<16 hex>/" first in every key, and the progress steps seen in the
+        // order of the engine's checks. An engine change that moves either makes this fail, instead of silently turning off
+        // the progress bar or the sweep.
+        FakeS3 fake;
+        std::vector<int> steps;
+        std::set<std::string> runs;
+        fake.intercept = [&runs](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            static const QRegularExpression re(QStringLiteral("jeffdrive-test-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}/"));
+            const QRegularExpressionMatch m = re.match(QString::fromStdString(r.url));
+            if (m.hasMatch()) runs.insert(m.captured(0).toStdString());
+            return std::nullopt;
+        };
+        const BucketOutcome o = runIt(fake, [&steps](int done, int) { steps.push_back(done); });
+        QVERIFY(o.usable);
+        QCOMPARE(runs.size(), size_t(1));   // one name for the whole run
+        // every check that has a marker was told apart (1 to 12, 14, and 15: the clean-up), the clock (13) has none
+        const std::vector<int> want = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16};
+        QCOMPARE(steps, want);
+        // and the sweep finds a run by that same name: a file the run left is removed
+        FakeS3 left;
+        std::atomic<bool> cancelled{false};
+        left.intercept = [&cancelled](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.url.find("/suffix") != std::string::npos) cancelled = true;
+            return std::nullopt;
+        };
+        const BucketOutcome c = runIt(left, {}, &cancelled);
+        QVERIFY(c.cancelled);
+        leavesNothing(left);
     }
 
     // ---- off the window's thread

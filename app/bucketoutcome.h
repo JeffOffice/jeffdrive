@@ -23,7 +23,8 @@ struct BucketOutcome {
     bool usable = false;
     bool warning = false;                  // usable, with something that works differently or not at all
     bool conditionalWritesHonored = false;
-    bool leftBehind = false;               // a test file could not be removed
+    bool leftBehind = false;               // a test file may still be in the bucket (after the clean-up and the sweep both tried)
+    QString leftover;                      // when leftBehind: the plain sentence saying what may be left and the folder it is in
     QString headline;                      // "This bucket works with JeffDrive" or "This bucket cannot be used yet"
     QString whatToDo;                      // for a bucket that cannot be used: the first thing to change
     QList<BucketRow> groups;               // the rows the Test screen shows (three, then any notes)
