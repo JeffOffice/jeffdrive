@@ -77,6 +77,11 @@ public:
     virtual Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) = 0;
     // Removing a key that is not there is not an error (as in S3).
     virtual Status remove(const std::string &key) = 0;
+    // True for a store that reaches a service over a network (S3): the pull may then add download
+    // connections by what it measures. Folder and memory stores are not.
+    virtual bool isNetwork() const { return false; }
+    // True while the user has set a download speed limit on this store (asked again during a pull).
+    virtual bool downloadLimited() const { return false; }
 };
 
 // The folders under `prefix` among `keys` (sorted, all beginning with the

@@ -114,6 +114,8 @@ public:
     // under `prefix`, however many keys they hold.
     Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override;
     Status remove(const std::string &key) override;
+    bool isNetwork() const override { return true; }
+    bool downloadLimited() const override;
 
     // True once a service has refused a request carrying "If-None-Match: *"
     // (HTTP 501, or 400 naming that header). It is remembered for the store's

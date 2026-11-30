@@ -8,6 +8,7 @@
 #include <vector>
 #include "cutter.h"
 #include "pack.h"
+#include "connectiontuner.h"
 #include "pieceindex.h"
 #include "store.h"
 #include "transferpool.h"
@@ -69,6 +70,11 @@ public:
         std::function<bool(const std::string &)> closeFault;
         // Called each time a temporary file is opened for writing pieces, and each time it is closed again.
         std::function<void()> tempOpened, tempClosed;
+        // Called each time a fetch takes a place for its reply (which it holds until the reply is written): how many
+        // places are taken now, counting this one, and how many there are at this moment (connections + 2).
+        std::function<void(size_t taken, size_t places)> replyHeld;
+        // Called each time the number of fetches in flight a pass allows changes to `count` (a tuner stepped).
+        std::function<void(size_t count)> connectionsChanged;
     };
     void setProbe(Probe probe) { probe_ = std::move(probe); }
     // Over all calls of restoreMany(): seconds the calling thread waited for the oldest fetch, seconds the workers
@@ -126,6 +132,10 @@ public:
         // fetch thread does it itself, at most `busy` at a time). Never the pool that makes the fetches.
         TransferPool *process = nullptr;
         size_t connections = 0;
+        // When set, the count of fetches in flight follows it (it starts at `connections`; the pool must have as
+        // many workers as the tuner's cap). Replies held are then at most the current count + 2: after a step down
+        // the replies already held are written, and no new one is taken until fewer than that are held.
+        std::shared_ptr<ConnectionTuner> tuner;
         size_t busy = 0;
         size_t maxOpen = kMaxOpenFiles;
         size_t groupSize = 200;

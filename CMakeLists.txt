@@ -25,6 +25,7 @@ include(cmake/libcurl.cmake)
 
 add_library(driveengine STATIC
   engine/checkpoint.cpp
+  engine/connectiontuner.cpp
   engine/cutter.cpp
   engine/crypto.cpp
   engine/device.cpp
@@ -84,6 +85,7 @@ add_executable(drivetests
   tests/checkpoint_test.cpp
   tests/pollschedule_test.cpp
   tests/transfer_test.cpp
+  tests/connections_test.cpp
   tests/speedline_test.cpp
   tests/getstats_test.cpp
   tests/putstats_test.cpp

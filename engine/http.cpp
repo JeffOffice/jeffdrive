@@ -124,6 +124,7 @@ public:
         for (CURL *c : idle_) curl_easy_cleanup(c);
     }
 
+    bool downloadLimited() const override { return limits_ && limits_->download.rate() != 0; }
     HttpResult perform(const HttpRequest &req) override {
         HttpResult out;
         CURL *c = take();

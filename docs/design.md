@@ -103,6 +103,12 @@ Uploads in parts: the engine remembers its unfinished uploads by name and upload
 
 Before any service is named as supported on the website, its behavior is checked by test, not taken from its documentation.
 
+### How many download connections a pull uses
+
+A pull that is not told a number starts at the default (as many connections as workers, one to four) and measures what arrives. Measured on one line on Nov 29, 2026, pulling 2 GB in 16 MB packs from Amazon S3: with 4 connections the pull ran at 12 to 13 MB/s in twelve runs (about 3 MB/s per connection, whatever else changed), with 5 at 22.5 MB/s, with 8 at 32.6, and with 12 at 59.0 (99% of the plain line at 12). On Cloudflare R2 and Backblaze B2, 4 connections already gave 47 to 61 MB/s, about the whole line. So on some routes the total grows with the number of connections and on others 4 fill the line; one fixed number cannot be right for both. We do not know why a connection gets so small a share on the first route, and nothing here depends on the reason.
+
+The rule (engine/connectiontuner.h names every constant): on a network store, with no download speed limit set, a pull that has enough packs left measures the bytes delivered per second over a window (two completed packs for each connection, and at least two seconds), adds 2 connections, measures again, and keeps going while a step raises the total by at least 15%. A step that does not is undone: the pull returns to the last count that helped and does not probe again. It never goes above 12 connections, nor above what memory allows: (connections + 2) times the pack size must stay within `Options::fetchMemoryBudget` (default 224 MB, which is 12 connections of 16 MB packs). The result lasts for that pull only; nothing is saved. A number given explicitly is used exactly. When the count goes down, replies already held are written as before and no new reply is taken until fewer than the new count plus 2 are held.
+
 ## The version 1 bar
 
 JeffDrive ships as a preview when it meets every line below. Each is measured by a program.

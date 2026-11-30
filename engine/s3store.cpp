@@ -801,6 +801,8 @@ Result<bool> S3Store::exists(const std::string &key) {
     return d_->hasObject(key);
 }
 
+bool S3Store::downloadLimited() const { return d_->http && d_->http->downloadLimited(); }
+
 Status S3Store::remove(const std::string &key) {
     Status k = d_->keyCheck(key);
     if (!k.ok()) return k;

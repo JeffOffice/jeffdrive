@@ -80,6 +80,8 @@ class HttpClient {
 public:
     virtual ~HttpClient() = default;
     virtual HttpResult perform(const HttpRequest &request) = 0;
+    // True while a download speed limit is set on this client.
+    virtual bool downloadLimited() const { return false; }
 };
 
 // Keeps at most `cap` bytes of the response body, setting `truncated` if more

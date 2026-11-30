@@ -257,6 +257,8 @@ public:
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { note("", false, true); return inner_.list(p, a, n); }
     Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { note("", false, true); return inner_.listFolders(p, n); }
     Status remove(const std::string &k) override { note(k); return inner_.remove(k); }
+    bool isNetwork() const override { return inner_.isNetwork(); }
+    bool downloadLimited() const override { return inner_.downloadLimited(); }
 
     // Seconds spent with 0, 1, 2, ... pack reads in flight (from the start of the request's wait to its answer)
     // since the last call.
@@ -506,6 +508,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
     }
     fs::create_directories(base / "b");
     const uint64_t connBeforePull = gConnections.load();
+    double pullMbs = 0;
+    std::vector<std::pair<size_t, double>> pullLine;  // connections in use over the pull, when the engine chose them
     gGetLog.take();
     delayed.takeFlight();
     resetPeak();
@@ -519,8 +523,17 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         if (!r.ok()) { std::printf("  pull failed: %s\n", r.status.message.c_str()); return 1; }
         pullCounts = delayed.takeCounts();
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
+        pullMbs = mbs;
+        pullLine = r.value.connectionSeconds;
         std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the line over the same %d MB, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
                     rawGetPar > 0 ? 100.0 * mbs / rawGetPar : 0.0, totalMb, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        if (!pullLine.empty()) {
+            std::printf("  pull connections:");
+            for (size_t i = 0; i < pullLine.size(); ++i) std::printf("%s %zu for %.1f s", i ? "," : "", pullLine[i].first, pullLine[i].second);
+            std::printf(" (the engine chose the number; the percentage above is against raw get x%d, the count it started at)\n", fetchLine);
+        } else {
+            std::printf("  pull connections: %d, fixed\n", fetchLine);
+        }
         std::printf("  pull per connection: %.1f MB/s each, %.1f MB/s in all over %d connections (raw get x%d: %.1f MB/s each, %.1f in all)\n", mbs / fetchLine, mbs, fetchLine, fetchLine,
                     rawGetPar / fetchLine, rawGetPar);
         {
@@ -547,7 +560,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
             const double rest = secs - tm.restore - tm.groupSync - tm.rename - tm.save;
             std::printf("  pull time: %.1f s = restore %.1f (this thread waiting for the workers %.1f) + group sync %.1f + rename %.1f + snapshot saves %.1f + setup and journal %.1f; %llu groups; workers' own time: writing %.1f s, fsync %.1f s (all four together); %.0f MB downloaded\n",
                         secs, tm.restore, tm.wait, tm.groupSync, tm.rename, tm.save, rest, (unsigned long long)tm.groups, tm.write, tm.sync, double(r.value.bytesDownloaded) / 1048576.0);
-            const int histMax = fetchConnections > 0 ? fetchConnections : lineWorkers;
+            int histMax = fetchConnections > 0 ? fetchConnections : lineWorkers;
+            for (const auto &p : pullLine) histMax = std::max(histMax, int(p.first));
             std::printf("  pull pack reads in flight (seconds with n in flight):");
             for (size_t n = 0; n < fl.seconds.size() && n <= size_t(histMax); ++n) std::printf(" %zu: %.1f%s", n, fl.seconds[n], n < size_t(histMax) ? "," : "");
             std::printf("; new connections %llu\n", (unsigned long long)(gConnections.load() - connBeforePull));
@@ -555,6 +569,32 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         std::printf("  pull memory: %llu fetches; at most %llu requests in flight, %llu replies held, %llu busy threads, %llu files open and unfinished\n", (unsigned long long)r.value.fetches,
                     (unsigned long long)r.value.peakFetching, (unsigned long long)r.value.peakHeld, (unsigned long long)r.value.peakBusy, (unsigned long long)r.value.peakOpen);
         if (r.value.fetched != uint64_t(tree.files)) { std::printf("  FAIL: fetched %llu of %d files\n", (unsigned long long)r.value.fetched, tree.files); ++bad; }
+    }
+    {
+        // The raw get above ran before the pull, at the count the pull started at. When the engine chose a higher
+        // count, the line is measured again at that count (the set is put again, then read and removed), so the
+        // percentage is a same-count comparison. Costs one more put and one more get of --mb.
+        int reached = 0;
+        for (const auto &p : pullLine) reached = std::max(reached, int(p.first));
+        if (totalMb > 0 && reached > fetchLine) {
+            std::string err;
+            const double putSecs = jdspeed::rawPutSet(rawLine, rawSet, lineWorkers, delayMs, err);
+            if (putSecs < 0) { std::printf("  raw put for the second raw get failed: %s\n", err.c_str()); ++bad; }
+            else {
+                gGetLog.take();
+                const double secs = jdspeed::rawGetSet(*s3, rawSet, reached, delayMs, err);
+                std::map<std::string, uint64_t> others;
+                gGetLog.take(&others);
+                jdspeed::rawRemoveSet(*s3, rawSet);
+                if (secs < 0) { std::printf("  second raw get failed: %s\n", err.c_str()); ++bad; }
+                else {
+                    const double again = totalMb / secs;
+                    std::printf("  raw get x%-2d %6.1f MB/s  (after the pull, at the highest count the pull reached; %d MB in %.1f s)\n", reached, again, totalMb, secs);
+                    std::printf("  pull vs raw get at the same count x%d: %.0f%% (pull %.1f MB/s; the line drifts, so read it with the percentage against x%d, %.0f%%)\n", reached,
+                                again > 0 ? 100.0 * pullMbs / again : 0.0, pullMbs, fetchLine, rawGetPar > 0 ? 100.0 * pullMbs / rawGetPar : 0.0);
+                }
+            }
+        }
     }
     if (!sameTree(base / "a", base / "b")) { std::printf("  FAIL: the pulled folder differs\n"); ++bad; }
     clearArea(*s3);
