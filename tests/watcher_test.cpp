@@ -212,6 +212,7 @@ TEST(watcher_out_of_watches_falls_back_to_scanning) {
     WatchOptions o = optionsFor(root);
     o.scanPeriodMs = 1000;
     o.failWatchAt = 2;  // the root and one folder get a watch; the third is refused
+    filesAreOld(o);
     auto w = makeFolderWatcher(o);
     CHECK(w->start());
     CHECK(w->scanning());
