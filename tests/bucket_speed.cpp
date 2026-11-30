@@ -521,6 +521,8 @@ int runSpeed(const Target &t, int workers, int totalMb, int rawMb, int delayMs, 
         const double mbs = double(tree.bytes) / 1048576.0 / secs;
         std::printf("  pull      %7.1f MB/s  (%.1f s, %.0f%% of the line over the same %d MB, %llu requests, cpu %.1f s, peak %.0f MB, load %s)\n", mbs, secs,
                     rawGetPar > 0 ? 100.0 * mbs / rawGetPar : 0.0, totalMb, (unsigned long long)r.value.storeRequests, cpuSeconds() - cpu0, peakMb(), loadAvg().c_str());
+        std::printf("  pull per connection: %.1f MB/s each, %.1f MB/s in all over %d connections (raw get x%d: %.1f MB/s each, %.1f in all)\n", mbs / fetchLine, mbs, fetchLine, fetchLine,
+                    rawGetPar / fetchLine, rawGetPar);
         {
             
             std::printf("  publish pack puts in flight (seconds with n in flight):");

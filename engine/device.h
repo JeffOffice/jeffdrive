@@ -231,6 +231,8 @@ public:
         std::function<int64_t()> clock;
         // pull(): the count of pieces in the history is over the limit, and the batches are judged by version sizes.
         std::function<void()> batchEstimateCapped;
+        // pull(): called each time a piece of a fetched pack has been opened (decrypted and checked), from the thread that does it.
+        std::function<void()> pieceOpened;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.

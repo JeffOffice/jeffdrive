@@ -1318,3 +1318,97 @@ TEST(a_pull_of_a_drive_with_more_pieces_than_the_estimate_may_count_judges_batch
         CHECK_EQ(capped, cap == 0 ? 0 : 1);
     }
 }
+
+// ---- a connection that has its reply asks again at once: opening the reply is another thread's work
+
+namespace {
+// A pull of 60 small files in many packs with `workers` workers and as many connections, every opener held
+// until `until` pack requests have begun (or a way out of three seconds). Returns the requests begun by then.
+// Counts the reads of packs (a get, a range, or a tail), atomically.
+class PackReadCounter : public ObjectStore {
+public:
+    explicit PackReadCounter(ObjectStore &inner) : inner_(inner) {}
+    std::atomic<int> packReads{0};
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { note(k); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { note(k); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { note(k); return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    void note(const std::string &k) { if (k.compare(0, 6, "packs/") == 0) ++packReads; }
+    ObjectStore &inner_;
+};
+
+struct HeldOpeners {
+    int begun = 0;
+    uint64_t peakHeld = 0, peakBusy = 0, peakFetching = 0;
+    bool same = false;
+    size_t packs = 0;
+};
+HeldOpeners pullWithOpenersHeld(const std::string &name, int workers, int until) {
+    HeldOpeners out;
+    const fs::path root = freshDir(name);
+    MemStore mem;
+    makeFiles(root / "a", 60, 30000);
+    Device::Options o = smallPacks(workers);
+    o.saveEvery = 1000;
+    {
+        Device a(mem, root / "a", root / "sa", o);
+        CHECK(a.publish().ok());
+    }
+    out.packs = packObjects(mem);
+    PackReadCounter cs(mem);
+    fs::create_directories(root / "b");
+    std::mutex m;
+    std::condition_variable cv;
+    bool release = false;
+    Device b(cs, root / "b", root / "sb", o);
+    b.hooks.pieceOpened = [&] {
+        std::unique_lock<std::mutex> lock(m);
+        if (!release) {
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(4), [&] { return release; });
+        }
+    };
+    // A helper thread reaches "until requests begun" by watching the store's own counters through the openers' wait:
+    // each opener, when it is held, wakes the releaser, which is the thread that called pull() waiting in the test below.
+    std::thread releaser([&] {
+        std::unique_lock<std::mutex> lock(m);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (cs.packReads.load() < until && std::chrono::steady_clock::now() < deadline) cv.wait_for(lock, std::chrono::milliseconds(1));
+        out.begun = cs.packReads.load();
+        release = true;
+        cv.notify_all();
+    });
+    auto r = b.pull();
+    releaser.join();
+    CHECK(r.ok());
+    out.peakHeld = r.value.peakHeld;
+    out.peakBusy = r.value.peakBusy;
+    out.peakFetching = r.value.peakFetching;
+    out.same = sameTree(root / "a", root / "b");
+    return out;
+}
+}  // namespace
+
+TEST(with_as_many_connections_as_workers_a_reply_being_opened_does_not_stop_its_connection_asking_again) {
+    // Both openers are held: the two connections must still ask for a third and a fourth pack.
+    const HeldOpeners h = pullWithOpenersHeld("open_free", 2, 3);
+    CHECK(h.packs >= 15);
+    CHECK(h.begun >= 3);
+    CHECK(h.same);
+}
+
+TEST(replies_held_never_pass_connections_plus_two_while_every_opener_is_held) {
+    const HeldOpeners h = pullWithOpenersHeld("open_held", 2, 4);
+    CHECK(h.begun >= 4);
+    CHECK(h.begun <= 4 + 2);  // asked for but never taken in: at most connections + 2 replies exist
+    CHECK(h.peakHeld <= 4);
+    CHECK(h.peakBusy <= 2);   // never more than the workers opening at once
+    CHECK(h.same);
+}

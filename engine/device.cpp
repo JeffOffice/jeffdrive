@@ -307,7 +307,10 @@ FileStore::RestoreOptions Device::fetchSettings() {
     size_t connections = options_.fetchConnections > 0 ? size_t(options_.fetchConnections) : defaultFetchConnections(workers);
     connections = std::min<size_t>(kMaxTransfers, std::max<size_t>(1, connections));
     o.busy = std::min(workers, connections);
-    if (options_.pool || connections <= base->workers()) {
+    // A fetch thread only waits for its reply and asks again at once; the replies are opened (decrypted, checked,
+    // written) by the `workers` threads of the base pool, so those are the only threads doing processor work.
+    // A pool the caller supplied (a deterministic one in a test) has no threads of its own to spare: it does both.
+    if (options_.pool) {
         o.pool = base;
         o.connections = std::min(connections, base->workers());
         o.busy = std::min(o.busy, o.connections);
@@ -2164,6 +2167,11 @@ Status Device::pullInner(PullSummary &sum) {
     // what makes thousands of small files fast.
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
     fstore.setPause(&pause_);
+    if (hooks.pieceOpened) {
+        FileStore::Probe probe;
+        probe.opened = hooks.pieceOpened;
+        fstore.setProbe(probe);
+    }
     const FileStore::RestoreOptions streamOptions = fetchSettings();
     bool indexRefreshed = false;
     bool retriedAfterFailure = false;

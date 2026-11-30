@@ -38,6 +38,7 @@ struct GetSummary {
     double firstMedianMbps = 0, restMedianMbps = 0;
     double bodyCallbackS = 0, totalGetS = 0;  // seconds inside the callback, and the gets' own seconds
     double idleReadyS = 0, idleNoneS = 0, idleProcS = 0;  // connection seconds idle with work waiting / none / (inside the none) opening replies
+    double idleMedianS = 0, idleWorstS = 0;  // idle before a get that followed another on its connection
     double wallS = 0;
     double mb = 0;
 };
@@ -48,7 +49,7 @@ inline GetSummary summarizeGets(const std::vector<GetRecord> &in) {
     if (in.empty()) return s;
     std::map<uint64_t, std::vector<const GetRecord *>> byConn;
     double first = in[0].startS, last = in[0].endS;
-    std::vector<double> mbps, fb, pre, f2, rest;
+    std::vector<double> mbps, fb, pre, f2, rest, idles;
     s.worstMbps = in[0].mbPerS();
     for (const GetRecord &r : in) {
         byConn[r.conn].push_back(&r);
@@ -77,12 +78,15 @@ inline GetSummary summarizeGets(const std::vector<GetRecord> &in) {
             if (v[i]->fresh) continue;  // a new connection did not rest
             const double gapStart = v[i - 1]->endS, gapEnd = v[i]->startS;
             ++s.withIdle;
+            idles.push_back(std::max(0.0, gapEnd - gapStart));
             const double ready = v[i]->readyS > 0 ? std::min(gapEnd, std::max(gapStart, v[i]->readyS)) : gapStart;
             s.idleNoneS += ready - gapStart;
             s.idleReadyS += gapEnd - ready;
             s.idleProcS += std::min(v[i]->inlineProcS, std::max(0.0, ready - gapStart));
         }
     }
+    s.idleMedianS = median(idles);
+    for (double d : idles) s.idleWorstS = std::max(s.idleWorstS, d);
     s.splitN = f2.size();
     s.firstMedianMbps = median(f2);
     s.restMedianMbps = median(rest);
@@ -106,6 +110,8 @@ inline std::string formatGetSummary(const GetSummary &s, const std::string &inde
     std::snprintf(b, sizeof b, "%sseconds inside the body callback: %.2f of %.1f get seconds (%.1f%%)\n", indent.c_str(), s.bodyCallbackS, s.totalGetS, s.totalGetS > 0 ? 100.0 * s.bodyCallbackS / s.totalGetS : 0.0);
     out += b;
     const double conn = s.connections ? s.wallS * double(s.connections) : 0.0;
+    std::snprintf(b, sizeof b, "%sidle before a get (%zu of them followed another on their connection): median %.3f s, worst %.3f s\n", indent.c_str(), s.withIdle, s.idleMedianS, s.idleWorstS);
+    out += b;
     std::snprintf(b, sizeof b, "%sconnection seconds idle: %.1f with work waiting, %.1f with none (of which %.1f this thread opening replies itself) (of %.1f = %.1f s x %zu connections)\n", indent.c_str(),
                   s.idleReadyS, s.idleNoneS, s.idleProcS, conn, s.wallS, s.connections);
     out += b;

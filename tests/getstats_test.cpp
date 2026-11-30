@@ -45,6 +45,8 @@ TEST(getstats_speed_idle_and_callback_seconds_from_made_up_records) {
     CHECK_EQ(s.idleNoneS, 0.25);
     CHECK_EQ(s.idleReadyS, 0.25 + 0.5 + 0.25);
     CHECK_EQ(s.idleProcS, 0.125);
+    CHECK_EQ(s.idleMedianS, 0.5);  // the three gaps: 0.5, 0.5, 0.25
+    CHECK_EQ(s.idleWorstS, 0.5);
     CHECK_EQ(s.wallS, 11.0);
     CHECK_EQ(s.mb, 80.0);
     CHECK_EQ(s.medianMbps, 4.0);  // 4, 4, 8, 2, 16
@@ -78,7 +80,7 @@ TEST(getstats_the_printed_lines) {
     const std::string text = formatGetSummary(summarizeGets(v), "  ");
     size_t lines = 0;
     for (char c : text) lines += c == '\n';
-    CHECK_EQ(lines, size_t(4));
+    CHECK_EQ(lines, size_t(5));
     CHECK(text.find("gets 2 (32 MB, 2 ranged) over 1 connections, 1 new") != std::string::npos);
     const std::string each = formatGets(v, 0, "");
     lines = 0;
