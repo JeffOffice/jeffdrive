@@ -250,18 +250,18 @@ On the real service 8 connections did not beat 4 (and cost about 200 MB more mem
 
 ### What the real line showed
 
-Measured Nov 28 and 29, 2026, on Cloudflare R2, 4 connections, 2 GB in 2,004 files unless noted:
+Measured Nov 28 to 30, 2026, on one home line, one run or a few runs for each cell, with 2 GB in 2,004 files, 16 MB packs, and 4 workers. Nothing here says why a number is what it is.
 
-| Measure | MB/s |
-|---|---|
-| Raw get x4 of 2 GB | 49.1, 52.0 |
-| Raw get x4 of 256 MB | 61.2, 98.3 |
-| Pull of 2 GB | 47 to 57 |
-| Pull with packs of 16, 32, and 64 MB | 48 to 55 |
-| Raw put x4 of 2 GB | 59.4 (and one outlier at 18.0) |
-| Publish | 54 to 67 |
+| Service | Publish, % of the plain line over 4 connections | Pull with the automatic connection count | Connections the pull settled at | Pull, other settings |
+|---|---|---|---|---|
+| Cloudflare R2 | 93 to 103 | 43 to 71 MB/s | stayed at 4 or 6 | |
+| Amazon S3 | 96 to 110 (78 to 82 before the upload-queue fix) | 28 to 35 MB/s | 8 to 10 | 12 to 18 MB/s fixed at 4 |
+| Wasabi | 115 | 17.5 to 20.6 MB/s | 6 | about 10 MB/s for the plain line at 4 |
+| Backblaze B2 | 93 | 51 to 53 MB/s | stayed at 4 to 6 | |
 
-A short transfer bursts: the line gave 61 and 98 MB/s for 256 MB and about 50 MB/s for 2 GB. The earlier tool compared a pull of about 40 seconds with a raw sample of a few seconds, so it printed about 67% when the pull was at about 100% of the sustained line. It was the baseline, not the cost of each request: packs of 16, 32, and 64 MB gave the same pull speed, so the cost of a request is not the cause. Pull and publish run at about the sustained speed of the line. Compare only transfers of the same size: `--speed` now moves the same number of bytes as the tree, in objects of the pack size, with as many requests in flight as the engine uses, right before the publish and right before the pull, and prints the percentages against that. Its single-stream sample (`--raw-mb`, 64 MB by default) is shown but is not used for any percentage. Packs stay 16 MB and connections stay at the worker count (4): larger packs gained nothing, and they cost memory and a bigger restart-from-zero upload.
+The peak memory of the pull was 400 to 460 MB in the test tool. A short transfer bursts (on R2 the plain get gave 61 and 98 MB/s for 256 MB and about 50 MB/s for 2 GB), so the tool compares only transfers of the same size: `--speed` moves the same number of bytes as the tree, in objects of the pack size, right before the publish and right before the pull, and prints the percentages against that. Its single-stream sample (`--raw-mb`) is shown but is used for no percentage. Packs of 16, 32, and 64 MB gave the same pull speed on R2, so packs stay 16 MB.
+
+On each service one request in a few hundred was seen to crawl: on R2 one request ran at 0.1 MB/s for 239 s, and on S3 one upload ran at about an eighth of the normal speed. The engine now asks again for such a request.
 
 ### Half the cores
 
