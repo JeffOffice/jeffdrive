@@ -1,0 +1,767 @@
+#include "syncrunner.h"
+#include <algorithm>
+#include <chrono>
+#include "journal.h"
+#include "platform.h"
+
+namespace jd {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int64_t kEmitEveryMs = 250;
+constexpr size_t kRecentMax = 10;
+constexpr size_t kNoticesMax = 50;
+constexpr size_t kProblemListMax = 20;
+constexpr int64_t kEtaWarmupMs = 3000;
+constexpr uint64_t kLowDiskBytes = uint64_t(16) << 20;
+
+class RealClock : public RunnerClock {
+public:
+    int64_t nowMs() override {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void waitUntil(int64_t deadlineMs, FolderWatcher &watcher) override {
+        const int64_t rem = deadlineMs - nowMs();
+        if (rem <= 0) return;
+        watcher.wait(std::min<int64_t>(rem, 3600 * 1000));
+    }
+    void kick(FolderWatcher &watcher) override { watcher.wake(); }
+};
+
+int64_t realMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool kindIsAttention(ProblemKind k) {
+    return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::Other;
+}
+
+std::string parentOf(const std::string &p) {
+    const size_t at = p.rfind('/');
+    return at == std::string::npos ? std::string() : p.substr(0, at);
+}
+
+}  // namespace
+
+std::shared_ptr<RunnerClock> realRunnerClock() { return std::make_shared<RealClock>(); }
+
+void EtaEstimator::add(int64_t nowMs, double done) {
+    if (!started_) {
+        started_ = true;
+        t0_ = lastT_ = nowMs;
+        lastDone_ = done;
+        return;
+    }
+    const int64_t dt = nowMs - lastT_;
+    if (dt <= 0) {
+        lastDone_ = std::max(lastDone_, done);
+        return;
+    }
+    const double inst = (done - lastDone_) * 1000.0 / double(dt);
+    rate_ = rate_ <= 0 ? inst : 0.7 * rate_ + 0.3 * inst;
+    lastT_ = nowMs;
+    lastDone_ = done;
+}
+
+double EtaEstimator::secondsLeft(double left) const {
+    if (!started_ || lastT_ - t0_ < kEtaWarmupMs || rate_ <= 0) return -1;
+    return left <= 0 ? 0 : left / rate_;
+}
+
+SyncRunner::SyncRunner(std::unique_ptr<Device> device, RunnerOptions options)
+    : device_(std::move(device)), opt_(std::move(options)), sched_(0) {
+    clock_ = opt_.clock ? opt_.clock : realRunnerClock();
+    watcher_ = std::move(opt_.watcher);
+    if (!watcher_) {
+        WatchOptions w;
+        w.root = opt_.folder;
+        w.stateFolder = opt_.stateFolder;
+        watcher_ = makeFolderWatcher(w);
+    }
+    device_->observer.published = [this](const std::string &path, Device::Note n) {
+        note(path, n == Device::Note::Added ? RecentChange::Added : n == Device::Note::Changed ? RecentChange::Changed : RecentChange::Deleted,
+             true, std::string(), clock_->nowMs());
+        sampleProgress(false);
+    };
+    device_->observer.applied = [this](const std::string &path, Device::Note n, const std::string &by, const std::string &copyOf,
+                                       uint64_t size, int64_t mtimeMs) {
+        const int64_t now = clock_->nowMs();
+        note(path, n == Device::Note::Added ? RecentChange::Added : n == Device::Note::Changed ? RecentChange::Changed : RecentChange::Deleted,
+             false, by, now);
+        Own o;
+        o.size = size;
+        o.mtimeMs = mtimeMs;
+        o.deleted = n == Device::Note::Deleted;
+        ownWrites_[path] = o;
+        // The folders above it may have been made or removed by the same pull.
+        for (std::string a = parentOf(path); !a.empty(); a = parentOf(a)) {
+            Own d;
+            d.dirOnly = true;
+            ownWrites_.emplace(a, d);
+        }
+        if (!copyOf.empty()) {
+            Problem p;
+            p.kind = ProblemKind::ConflictKept;
+            p.path = path;
+            p.otherPath = copyOf;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                bool have = false;
+                for (const Problem &q : st_.problems) have = have || q == p;
+                if (!have) {
+                    st_.problems.push_back(p);
+                    // The newest notices are kept.
+                    size_t notices = 0;
+                    for (const Problem &q : st_.problems) notices += q.kind == ProblemKind::ConflictKept;
+                    for (auto it = st_.problems.begin(); notices > kNoticesMax && it != st_.problems.end();)
+                        if (it->kind == ProblemKind::ConflictKept) {
+                            it = st_.problems.erase(it);
+                            --notices;
+                        } else {
+                            ++it;
+                        }
+                }
+            }
+        }
+        sampleProgress(false);
+    };
+}
+
+SyncRunner::~SyncRunner() { stop(); }
+
+void SyncRunner::start() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (running_) return;
+        running_ = true;
+        stop_ = false;
+    }
+    thread_ = std::thread([this] { loop(); });
+}
+
+void SyncRunner::stop() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (!running_) return;
+        stop_ = true;
+        if (inPass_) device_->requestPause();
+    }
+    clock_->kick(*watcher_);
+    if (thread_.joinable()) thread_.join();
+    std::lock_guard<std::mutex> lock(m_);
+    running_ = false;
+}
+
+void SyncRunner::pause(int64_t untilMs) {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        paused_ = true;
+        pausedUntil_ = untilMs;
+        if (inPass_) device_->requestPause();
+        st_.pausedByUser = true;
+        st_.pausedUntilMs = untilMs;
+    }
+    clock_->kick(*watcher_);
+}
+
+void SyncRunner::resume() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        paused_ = false;
+        pausedUntil_ = 0;
+        retryNow_ = true;
+        st_.pausedByUser = false;
+        st_.pausedUntilMs = 0;
+    }
+    clock_->kick(*watcher_);
+}
+
+void SyncRunner::networkBack() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        retryNow_ = true;
+    }
+    clock_->kick(*watcher_);
+}
+
+void SyncRunner::recheck() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        lastHeldAsk_ = 0;
+    }
+    clock_->kick(*watcher_);
+}
+
+void SyncRunner::setMaySyncNow(std::function<bool()> fn) {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        mayNow_ = std::move(fn);
+        lastHeldAsk_ = 0;
+    }
+    clock_->kick(*watcher_);
+}
+
+void SyncRunner::clearNotices() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        auto &p = st_.problems;
+        p.erase(std::remove_if(p.begin(), p.end(), [](const Problem &q) { return q.kind == ProblemKind::ConflictKept; }), p.end());
+    }
+}
+
+RunnerStatus SyncRunner::status() const {
+    std::lock_guard<std::mutex> lock(m_);
+    RunnerStatus s = st_;
+    s.state = computeState();
+    if (inPass_) {
+        const Device::Progress &p = device_->progress();
+        const uint64_t fd = p.filesDone, bd = p.bytesDone;
+        if (!passIsPublish_) {
+            const uint64_t ft = p.filesTotal, bt = p.bytesTotal;
+            s.filesLeft = ft > fd ? ft - fd : 0;
+            s.bytesLeft = bt > bd ? bt - bd : 0;
+            s.leftIsEstimate = false;
+        } else {
+            s.filesLeft = estFiles_ > fd ? estFiles_ - fd : 0;
+            s.bytesLeft = estBytes_ > bd ? estBytes_ - bd : 0;
+            s.leftIsEstimate = true;
+        }
+        s.secondsLeft = etaSecs_;
+    } else {
+        s.filesLeft = s.bytesLeft = 0;
+        s.leftIsEstimate = false;
+        s.secondsLeft = -1;
+    }
+    s.scanningWatcher = scanFlag_;
+    s.ranOutOfWatches = ranOutFlag_;
+    return s;
+}
+
+// m_ is held.
+RunState SyncRunner::computeState() const {
+    if (paused_ || st_.heldByApp) return RunState::Paused;
+    bool attention = false, offline = false;
+    for (const Problem &p : st_.problems) {
+        if (p.kind == ProblemKind::BucketUnreachable) offline = true;
+        else if (kindIsAttention(p.kind)) attention = true;
+    }
+    if (offline) return RunState::NotConnected;
+    if (attention) return RunState::NeedsAttention;
+    if (inPass_) return RunState::Syncing;
+    if (!everSynced_) return RunState::Starting;
+    return RunState::UpToDate;
+}
+
+void SyncRunner::emit() {
+    if (!opt_.onStatus) return;
+    lastEmit_ = realMs();
+    opt_.onStatus(status());
+}
+
+void SyncRunner::sampleProgress(bool force) {
+    const int64_t now = clock_->nowMs();
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (!inPass_) return;
+        const Device::Progress &p = device_->progress();
+        const bool useBytes = (passIsPublish_ ? estBytes_ : p.bytesTotal.load()) > 0;
+        const double done = useBytes ? double(p.bytesDone.load()) : double(p.filesDone.load());
+        const double total = passIsPublish_ ? (useBytes ? double(estBytes_) : double(estFiles_))
+                                            : (useBytes ? double(p.bytesTotal.load()) : double(p.filesTotal.load()));
+        eta_.add(now, done);
+        etaSecs_ = eta_.secondsLeft(total - done);
+    }
+    // The first look in a pass is always delivered; after that, no more often than every 250 ms of real time.
+    if (force || firstLook_.exchange(false) || realMs() - lastEmit_ >= kEmitEveryMs) emit();
+}
+
+void SyncRunner::note(const std::string &path, RecentChange::Kind kind, bool here, const std::string &by, int64_t now) {
+    RecentChange c;
+    c.path = path;
+    c.kind = kind;
+    c.here = here;
+    c.byComputer = by;
+    c.atMs = now;
+    std::lock_guard<std::mutex> lock(m_);
+    st_.recent.insert(st_.recent.begin(), std::move(c));
+    if (st_.recent.size() > kRecentMax) st_.recent.resize(kRecentMax);
+}
+
+bool SyncRunner::heldByApp() {
+    std::function<bool()> fn;
+    int64_t lastAsk;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        fn = mayNow_;
+        lastAsk = lastHeldAsk_;
+    }
+    if (!fn) return false;
+    const int64_t now = clock_->nowMs();
+    bool held = heldNow_;
+    if (!heldNow_ || lastAsk == 0 || now - lastAsk >= opt_.heldRecheckMs) {
+        held = !fn();
+        std::lock_guard<std::mutex> lock(m_);
+        lastHeldAsk_ = now == 0 ? 1 : now;
+        heldNow_ = held;
+        st_.heldByApp = held;
+    }
+    return held;
+}
+
+void SyncRunner::absorb(const WatchChanges &c, int64_t now) {
+    if (!c.any()) return;
+    bool real = false;
+    auto touch = [&](const std::string &key, bool folder) {
+        auto it = dirty_.find(key);
+        if (it == dirty_.end()) {
+            Dirty d;
+            d.first = d.last = now;
+            d.folderLevel = folder;
+            dirty_[key] = d;
+        } else {
+            it->second.last = now;
+            it->second.folderLevel = it->second.folderLevel && folder;
+        }
+        real = true;
+    };
+    if (c.rescanAll) touch(std::string(), true);
+    for (const WatchedPath &p : c.paths) {
+        // What this runner's own pull just wrote is not news: dropped, unless the file was touched again since.
+        auto own = ownWrites_.find(p.path);
+        if (own != ownWrites_.end() && !p.folder) {
+            const Own &o = own->second;
+            if (o.dirOnly) continue;
+            const FileFacts f = fileFacts(opt_.folder / fs::u8path(p.path));
+            if (o.deleted ? f.kind == FileFacts::Missing : (f.kind == FileFacts::File && f.size == o.size && f.mtimeMs == o.mtimeMs)) continue;
+        }
+        touch(p.path, p.folder);
+    }
+    if (real) sched_.localChange(now);
+}
+
+void SyncRunner::beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess) {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        inPass_ = true;
+        passIsPublish_ = publish;
+        estFiles_ = filesGuess;
+        estBytes_ = bytesGuess;
+        etaSecs_ = -1;
+        eta_.reset();
+    }
+    firstLook_ = true;
+    emit();
+}
+
+void SyncRunner::endPass() {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        inPass_ = false;
+        etaSecs_ = -1;
+    }
+}
+
+void SyncRunner::setProblems(ProblemKind kind, std::vector<Problem> now) {
+    std::lock_guard<std::mutex> lock(m_);
+    auto &p = st_.problems;
+    p.erase(std::remove_if(p.begin(), p.end(), [&](const Problem &q) { return q.kind == kind; }), p.end());
+    for (Problem &q : now) p.push_back(std::move(q));
+}
+
+// The problems that come from a failed request; cleared by any request that gets through.
+void SyncRunner::clearConnection() {
+    std::lock_guard<std::mutex> lock(m_);
+    auto &p = st_.problems;
+    p.erase(std::remove_if(p.begin(), p.end(),
+                           [](const Problem &q) { return q.kind == ProblemKind::AccessDenied || q.kind == ProblemKind::BucketUnreachable || q.kind == ProblemKind::Other; }),
+            p.end());
+    st_.retryAtMs = 0;
+}
+
+void SyncRunner::bump(uint64_t RunnerStatus::*counter) {
+    std::lock_guard<std::mutex> lock(m_);
+    ++(st_.*counter);
+}
+
+void SyncRunner::failed(const Status &st, int64_t now) {
+    if (st.code == Status::Paused) {
+        if (stoppedOnPurpose()) fullScan_ = true;
+        return;
+    }
+    Problem p;
+    switch (st.code) {
+    case Status::AccessRefused: p.kind = ProblemKind::AccessDenied; break;
+    case Status::Unavailable: p.kind = ProblemKind::BucketUnreachable; break;
+    case Status::Corrupt: p.kind = ProblemKind::DamagedPiece; break;
+    case Status::LocalIo: {
+        const FreeSpace space = freeSpace(opt_.folder);
+        p.kind = space.known && space.available < kLowDiskBytes ? ProblemKind::DiskFull : ProblemKind::Other;
+        break;
+    }
+    default: p.kind = ProblemKind::Other; break;  // IoError, NotFound, InvalidKey, BadArgument, DriveMismatch, Exists
+    }
+    p.message = st.message;
+    clearConnection();
+    backoffMs_ = backoffMs_ == 0 ? opt_.backoffStartMs : std::min(backoffMs_ * 2, opt_.backoffMaxMs);
+    retryAt_ = now + backoffMs_;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        st_.problems.push_back(p);
+        st_.retryAtMs = retryAt_;
+    }
+    fullScan_ = true;
+    emit();
+}
+
+void SyncRunner::succeeded(bool keepBackoff) {
+    if (!keepBackoff) {
+        backoffMs_ = 0;
+        retryAt_ = 0;
+    }
+    clearConnection();
+}
+
+void SyncRunner::findBadNames() {
+    std::vector<Problem> found;
+    std::error_code ec;
+    std::vector<std::string> pending{std::string()};
+    while (!pending.empty() && found.size() < kProblemListMax) {
+        const std::string rel = std::move(pending.back());
+        pending.pop_back();
+        fs::directory_iterator it(rel.empty() ? opt_.folder : opt_.folder / fs::u8path(rel), ec), end;
+        for (; !ec && it != end && found.size() < kProblemListMax; it.increment(ec)) {
+            const std::string name = it->path().filename().u8string();
+            if (name.compare(0, 4, ".jd-") == 0) continue;
+            const std::string child = rel.empty() ? name : rel + "/" + name;
+            if (pathFault(child) != PathFault::None) {
+                Problem p;
+                p.kind = ProblemKind::NameNotAllowedHere;
+                p.path = child;
+                found.push_back(p);
+                continue;  // not looked into: nothing under it is synced either
+            }
+            if (fileFacts(it->path()).kind == FileFacts::Folder) pending.push_back(child);
+        }
+        ec.clear();
+    }
+    setProblems(ProblemKind::NameNotAllowedHere, std::move(found));
+}
+
+void SyncRunner::publishOk(const PublishSummary &s) {
+    if (s.skippedInvalidName != lastSkippedNames_) {
+        lastSkippedNames_ = s.skippedInvalidName;
+        if (s.skippedInvalidName == 0) setProblems(ProblemKind::NameNotAllowedHere, {});
+        else findBadNames();
+    }
+    std::vector<Problem> damaged;
+    for (const std::string &k : s.damagedJournalKeys) {
+        Problem p;
+        p.kind = ProblemKind::DamagedPiece;
+        p.path = k;
+        p.message = "a journal object in the bucket is damaged";
+        damaged.push_back(p);
+    }
+    setProblems(ProblemKind::DamagedPiece, std::move(damaged));
+}
+
+void SyncRunner::pullOk(const PullSummary &s) {
+    std::vector<Problem> damaged;
+    for (const PullSummary::Failure &f : s.failures) {
+        if (damaged.size() >= kProblemListMax) break;
+        Problem p;
+        p.kind = ProblemKind::DamagedPiece;
+        p.path = f.path;
+        p.message = f.reason;
+        damaged.push_back(p);
+    }
+    for (const std::string &k : s.damagedJournalKeys) {
+        Problem p;
+        p.kind = ProblemKind::DamagedPiece;
+        p.path = k;
+        p.message = "a journal object in the bucket is damaged";
+        damaged.push_back(p);
+    }
+    setProblems(ProblemKind::DamagedPiece, std::move(damaged));
+    std::vector<Problem> full;
+    if (s.noRoom > 0) {
+        Problem p;
+        p.kind = ProblemKind::DiskFull;
+        p.message = std::to_string(s.noRoom) + " files do not fit on this computer's disk";
+        full.push_back(p);
+    }
+    setProblems(ProblemKind::DiskFull, std::move(full));
+}
+
+// A pass said it stopped at a safe point. True if the stop was asked for (the caller leaves it for later);
+// false if it was a leftover request from an earlier time (the caller goes on at once).
+bool SyncRunner::stoppedOnPurpose() {
+    std::lock_guard<std::mutex> lock(m_);
+    return stop_ || paused_;
+}
+
+void SyncRunner::doPublish(int64_t now) {
+    uint64_t files = 0, bytes = 0;
+    int looked = 0;
+    for (const auto &kv : dirty_) {
+        if (kv.second.folderLevel || ++looked > 10000) continue;
+        const FileFacts f = fileFacts(opt_.folder / fs::u8path(kv.first));
+        if (f.kind == FileFacts::File) {
+            ++files;
+            bytes += f.size;
+        }
+    }
+    beginPass(true, files, bytes);
+    Result<PublishSummary> r = device_->publish();
+    endPass();
+    bump(&RunnerStatus::publishPasses);
+    if (!r.ok()) return failed(r.status, now);
+    if (r.value.paused) {
+        if (stoppedOnPurpose()) fullScan_ = true;
+        return;
+    }
+    succeeded();
+    publishOk(r.value);
+    // What was waiting has been looked at; what is still in use stays on the list.
+    for (auto it = dirty_.begin(); it != dirty_.end();) {
+        if (ignoredBusy_.count(it->first)) ++it;
+        else it = dirty_.erase(it);
+    }
+    updateInUse();
+    finishPass();
+    // Writing a batch reads what the other computers wrote (the drive's rules settle a conflict there), and
+    // the folder does not show it yet: a pull applies it, which also looks for computers not seen before.
+    if (r.value.batchesWritten > 0) doPull(now);
+}
+
+void SyncRunner::doPoll(int64_t now) {
+    Result<PollSummary> r = device_->poll(sched_.findDevicesDue(now));
+    bump(&RunnerStatus::pollPasses);
+    if (!r.ok()) return failed(r.status, now);
+    succeeded();
+    sched_.polled(now, r.value.somethingNew, r.value.listed);
+    if (r.value.somethingNew) doPull(now);
+}
+
+void SyncRunner::serviceWatcher(int64_t now) {
+    watcher_->service(now);
+    scanFlag_ = watcher_->scanning();
+    ranOutFlag_ = watcher_->ranOutOfWatches();
+}
+
+void SyncRunner::doPull(int64_t now) {
+    beginPass(false, 0, 0);
+    ownWrites_.clear();
+    Result<PullSummary> r = device_->pull();
+    endPass();
+    bump(&RunnerStatus::pullPasses);
+    // What the pull wrote is in the watcher's queue now: take it in, and drop the echo.
+    serviceWatcher(clock_->nowMs());
+    absorb(watcher_->take(), clock_->nowMs());
+    ownWrites_.clear();
+    if (!r.ok()) return failed(r.status, now);
+    if (r.value.paused) {
+        if (stoppedOnPurpose()) fullScan_ = true;
+        return;
+    }
+    const bool again = r.value.noRoom > 0 || r.value.failed > 0;
+    succeeded(again);
+    pullOk(r.value);
+    if (again) softRetry(now);
+    finishPass();
+}
+
+// A pull that finished but left files undone (no room, damaged pieces): try again later, backing off,
+// without calling it a failure of the connection.
+void SyncRunner::softRetry(int64_t now) {
+    backoffMs_ = backoffMs_ == 0 ? opt_.backoffStartMs : std::min(backoffMs_ * 2, opt_.backoffMaxMs);
+    retryAt_ = now + backoffMs_;
+    fullScan_ = true;
+    std::lock_guard<std::mutex> lock(m_);
+    st_.retryAtMs = retryAt_;
+}
+
+void SyncRunner::finishPass() {
+    const uint64_t known = device_->knownFileCount();
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        st_.filesKnown = known;
+    }
+    emit();
+}
+
+void SyncRunner::updateInUse() {
+    std::lock_guard<std::mutex> lock(m_);
+    auto &p = st_.problems;
+    p.erase(std::remove_if(p.begin(), p.end(), [](const Problem &q) { return q.kind == ProblemKind::FileInUse; }), p.end());
+    for (const std::string &path : ignoredBusy_) {
+        Problem q;
+        q.kind = ProblemKind::FileInUse;
+        q.path = path;
+        p.push_back(q);
+    }
+}
+
+// The first sync after a start, and the one after any failure or stop: everything, in order, so nothing
+// that a stopped or failed pass left is forgotten.
+void SyncRunner::fullSync(int64_t now) {
+    beginPass(true, 0, 0);
+    Result<PublishSummary> a = device_->publish();
+    endPass();
+    bump(&RunnerStatus::publishPasses);
+    if (!a.ok()) return failed(a.status, now);
+    if (a.value.paused) {
+        if (stoppedOnPurpose()) fullScan_ = true;
+        return;
+    }
+    publishOk(a.value);
+    dirty_.clear();
+    ignoredBusy_.clear();
+    updateInUse();
+    beginPass(false, 0, 0);
+    ownWrites_.clear();
+    Result<PullSummary> b = device_->pull();
+    endPass();
+    bump(&RunnerStatus::pullPasses);
+    serviceWatcher(clock_->nowMs());
+    absorb(watcher_->take(), clock_->nowMs());
+    ownWrites_.clear();
+    if (!b.ok()) return failed(b.status, now);
+    if (b.value.paused) {
+        if (stoppedOnPurpose()) fullScan_ = true;
+        return;
+    }
+    const bool again = b.value.noRoom > 0 || b.value.failed > 0;
+    succeeded(again);
+    pullOk(b.value);
+    fullScan_ = false;
+    if (again) softRetry(now);
+    sched_ = PollSchedule(clock_->nowMs());
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        everSynced_ = true;
+    }
+    finishPass();
+}
+
+// Whether the changed files have been still long enough to publish; `next` is when to look again.
+bool SyncRunner::publishDue(int64_t now, int64_t &next) {
+    bool settled = false, unsettled = false;
+    for (auto &kv : dirty_) {
+        const Dirty &d = kv.second;
+        if (now - d.last >= opt_.settleMs) {
+            settled = true;
+            continue;
+        }
+        if (!d.folderLevel && now - d.first >= opt_.busyLimitMs) {
+            // Changing without rest for the busy limit: in use. It does not hold up the rest.
+            if (ignoredBusy_.insert(kv.first).second) {
+                updateInUse();
+                emit();
+            }
+            next = std::min(next, d.last + opt_.settleMs);
+            continue;
+        }
+        unsettled = true;
+        next = std::min(next, d.last + opt_.settleMs);
+        if (!d.folderLevel) next = std::min(next, d.first + opt_.busyLimitMs);
+    }
+    // A busy file that has been still long enough is an ordinary changed file again.
+    bool released = false;
+    for (auto it = ignoredBusy_.begin(); it != ignoredBusy_.end();) {
+        auto d = dirty_.find(*it);
+        if (d == dirty_.end() || now - d->second.last >= opt_.settleMs) {
+            it = ignoredBusy_.erase(it);
+            released = true;
+        } else {
+            ++it;
+        }
+    }
+    if (released) updateInUse();
+    return settled && !unsettled;
+}
+
+void SyncRunner::waitUntil(int64_t deadline) {
+    clock_->waitUntil(deadline, *watcher_);
+    ++wakeUps_;
+}
+
+void SyncRunner::loop() {
+    bool watching = false;
+    fullScan_ = true;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (stop_) break;
+        }
+        int64_t now = clock_->nowMs();
+        if (!watching && retryAt_ <= now) {
+            watching = watcher_->start();
+            if (!watching) failed(Status::error(Status::IoError, "the folder cannot be watched"), now);
+            else sched_ = PollSchedule(now);
+        }
+        if (watching) {
+            serviceWatcher(now);
+            absorb(watcher_->take(), now);
+        }
+        bool paused, retryNow;
+        int64_t pausedUntil;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (paused_ && pausedUntil_ != 0 && now >= pausedUntil_) {
+                paused_ = false;
+                pausedUntil_ = 0;
+                st_.pausedByUser = false;
+                st_.pausedUntilMs = 0;
+            }
+            paused = paused_;
+            pausedUntil = pausedUntil_;
+            retryNow = retryNow_;
+            retryNow_ = false;
+        }
+        if (retryNow) retryAt_ = 0;
+        int64_t deadline = INT64_MAX;
+        if (paused) {
+            if (pausedUntil != 0) deadline = pausedUntil;
+            if (!announcedPause_) emit();
+            announcedPause_ = true;
+        } else if (heldByApp()) {
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                deadline = lastHeldAsk_ + opt_.heldRecheckMs;
+            }
+            if (!announcedPause_) emit();
+            announcedPause_ = true;
+        } else if (!watching || retryAt_ > now) {
+            deadline = retryAt_;
+        } else {
+            if (announcedPause_) {
+                announcedPause_ = false;
+                emit();
+            }
+            bool acted = false;
+            int64_t next = INT64_MAX;
+            if (fullScan_) {
+                fullSync(now);
+                acted = true;
+            } else if (publishDue(now, next)) {
+                doPublish(now);
+                acted = true;
+            } else if (sched_.pollDue(now)) {
+                doPoll(now);
+                acted = true;
+            }
+            if (acted) continue;  // look at everything again before sleeping
+            deadline = std::min(next, sched_.nextPollAtMs());
+        }
+        if (watching) deadline = std::min(deadline, watcher_->nextServiceMs());
+        if (retryAt_ > now) deadline = std::min(deadline, retryAt_);
+        if (watching && watcher_->pending()) continue;
+        waitUntil(deadline);
+    }
+    if (watching) watcher_->stop();
+}
+
+}  // namespace jd

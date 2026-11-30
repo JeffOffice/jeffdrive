@@ -46,6 +46,7 @@ add_library(driveengine STATIC
   engine/buckettest.cpp
   engine/sigv4.cpp
   engine/transferpool.cpp
+  engine/syncrunner.cpp
   engine/watcher.cpp)
 if(WIN32)
   target_sources(driveengine PRIVATE engine/platform_win.cpp)
@@ -93,6 +94,7 @@ add_executable(drivetests
   tests/checkpoint_test.cpp
   tests/pollschedule_test.cpp
   tests/watcher_test.cpp
+  tests/syncrunner_test.cpp
   tests/transfer_test.cpp
   tests/connections_test.cpp
   tests/speedline_test.cpp
