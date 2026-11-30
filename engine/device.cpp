@@ -2187,7 +2187,7 @@ Status Device::pullInner(PullSummary &sum) {
     // as the user's edit; doing it once per group instead of once per file is
     // what makes thousands of small files fast.
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), transferPool());
-    fstore.setPause(&pause_);
+    fstore.setPause(&pause_, &pauseWake_);
     if (hooks.pieceOpened || hooks.connectionsChanged) {
         FileStore::Probe probe;
         probe.opened = hooks.pieceOpened;

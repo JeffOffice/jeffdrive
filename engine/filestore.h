@@ -1,6 +1,8 @@
 // Storing a file as pieces in packs, and putting it back together.
 #pragma once
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -59,7 +61,20 @@ public:
     Status flush() { return writer_.flush(); }
     size_t packsPut() const { return writer_.packsPut(); }
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
-    void setPause(const std::atomic<bool> *pause) { pause_ = pause; }
+    // A pause is also wakened through `wake` (whoever sets the flag calls wake->notify() after it): the call that is
+    // waiting for a fetch then hands over what is finished at once, without waiting for the fetch.
+    struct Wake {
+        std::mutex m;
+        std::condition_variable cv;
+        void notify() {
+            { std::lock_guard<std::mutex> lock(m); }
+            cv.notify_all();
+        }
+    };
+    void setPause(const std::atomic<bool> *pause, Wake *wake = nullptr) {
+        pause_ = pause;
+        wake_ = wake;
+    }
     size_t peakPacksHeld() const { return writer_.peakPacksHeld(); }
     double slotWaitSeconds() const { return writer_.slotWaitSeconds(); }
     void setPackAhead(size_t perWorker) { writer_.setAhead(perWorker); }
@@ -194,6 +209,7 @@ private:
     size_t packTarget_;
     PackWriter writer_;
     const std::atomic<bool> *pause_ = nullptr;
+    Wake *wake_ = nullptr;
     Probe probe_;
     Stats stats_;
     Cutter cutter_;

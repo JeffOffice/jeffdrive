@@ -675,14 +675,144 @@ TEST(a_paused_pull_installs_what_it_finished_and_resumes) {
     };
     auto first = b.pull();
     CHECK(first.ok());
-    CHECK(first.value.paused);
-    CHECK(first.value.fetched >= 3 && first.value.fetched < 40);
+    // (every pack was already asked for when the pause came, so what they held is all handed over now)
+    CHECK(first.value.fetched >= 3);
     b.hooks.beforeRename = nullptr;
     auto second = b.pull();
     CHECK(second.ok());
     CHECK(!second.value.paused);
     CHECK_EQ(first.value.fetched + second.value.fetched, uint64_t(40));  // nothing fetched twice
     CHECK(sameTree(root / "a", root / "b"));
+}
+
+namespace {
+// A bucket whose pack reads let the first `free` distinct packs through and hold every other pack until the test
+// releases them (10 s at most, a way out for a failing test). Counts the requests made for each pack.
+class HoldReadsStore : public ObjectStore {
+public:
+    explicit HoldReadsStore(ObjectStore &inner) : inner_(inner) {}
+    size_t freeCount = 0;
+    std::mutex m;
+    std::condition_variable cv;
+    bool released = false;
+    std::set<std::string> allowed;
+    std::map<std::string, int> requests;
+    void release() { std::lock_guard<std::mutex> lock(m); released = true; cv.notify_all(); }
+    void reset() { std::lock_guard<std::mutex> lock(m); requests.clear(); allowed.clear(); released = false; }
+    void gate(const std::string &k) {
+        if (k.compare(0, 6, "packs/") != 0) return;
+        std::unique_lock<std::mutex> lock(m);
+        ++requests[k];
+        if (allowed.count(k) == 0 && allowed.size() < freeCount) allowed.insert(k);
+        if (allowed.count(k) != 0) return;
+        cv.wait_for(lock, std::chrono::seconds(10), [&] { return released; });
+    }
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { gate(k); return inner_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { gate(k); return inner_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { gate(k); return inner_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    ObjectStore &inner_;
+};
+
+size_t tempFiles(const fs::path &root) {
+    size_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        n += it->path().filename().string().compare(0, 4, ".jd-") == 0;
+    return n;
+}
+
+// Ten files, each in a pack of its own, synced to b; then all ten change. b pulls the new versions and is paused
+// when `kDone` files are finished while the other packs are still being read (held). The held reads are let go
+// only once a file has been handed over, so a hand-over that waits for them never comes. `edit` runs just before
+// the file `editPath` is checked for the last time.
+struct PausedPull {
+    fs::path root = freshDir("pause_handover");
+    MemStore mem;
+    HoldReadsStore held{mem};
+    int renamed = 0, released = 0;
+    PullSummary first, second;
+    std::map<std::string, int> firstRequests, secondRequests;
+    std::string edited;
+    Bytes mine;
+    void run(size_t kDone, bool editOne) {
+        const int n = 10;
+        makeFiles(root / "a", n, 20000);
+        Device::Options o = smallPacks(4);
+        o.packTarget = 4096;
+        o.saveEvery = 64;
+        Device a(mem, root / "a", root / "sa", o);
+        CHECK(a.publish().ok());
+        fs::create_directories(root / "b");
+        Device b(held, root / "b", root / "sb", o);
+        CHECK(b.pull().ok());
+        CHECK(sameTree(root / "a", root / "b"));
+        makeFiles(root / "a", n, 20000, 2);
+        CHECK(a.publish().ok());
+        held.reset();
+        held.freeCount = kDone;
+        std::atomic<size_t> opened{0};
+        b.hooks.pieceOpened = [&] {
+            if (++opened == kDone) b.requestPause();
+        };
+        b.hooks.beforeRename = [&](const std::string &path) {
+            if (editOne && edited.empty()) {
+                edited = path;
+                mine = randomBytes(77, 5000);
+                writeFile(root / "b" / path, mine);
+            }
+            if (++renamed == int(kDone)) { released = renamed; held.release(); }
+        };
+        auto f = b.pull();
+        CHECK(f.ok());
+        first = f.value;
+        {
+            std::lock_guard<std::mutex> lock(held.m);
+            firstRequests = held.requests;
+        }
+        CHECK_EQ(tempFiles(root / "b"), size_t(0));
+        b.hooks.pieceOpened = nullptr;
+        b.hooks.beforeRename = nullptr;
+        held.reset();
+        held.freeCount = 1000;
+        auto s = b.pull();
+        CHECK(s.ok());
+        second = s.value;
+        {
+            std::lock_guard<std::mutex> lock(held.m);
+            secondRequests = held.requests;
+        }
+    }
+};
+}  // namespace
+
+TEST(a_pause_hands_over_the_finished_files_without_waiting_for_the_reads_still_going) {
+    PausedPull p;
+    p.run(3, false);
+    CHECK(p.first.paused);
+    CHECK_EQ(p.released, 3);  // three files were handed over while the other packs were still held
+    CHECK(p.first.fetched >= 3 && p.first.fetched < 10);
+    CHECK_EQ(p.first.fetched + p.second.fetched, uint64_t(10));  // none of them was fetched again
+    CHECK_EQ(p.secondRequests.size(), size_t(10) - size_t(p.first.fetched));
+    for (const auto &kv : p.secondRequests) CHECK(p.firstRequests.count(kv.first) == 0);
+    CHECK(sameTree(p.root / "a", p.root / "b"));
+}
+
+TEST(a_local_edit_before_the_hand_over_after_a_pause_is_still_protected) {
+    PausedPull p;
+    p.run(3, true);
+    CHECK(p.first.paused);
+    CHECK(!p.edited.empty());
+    CHECK_EQ(p.first.waiting, uint64_t(1));
+    CHECK_EQ(p.released, 3);
+    CHECK(!p.edited.empty() && readFile(p.root / "b" / p.edited) == p.mine);  // the edit is still there, not replaced
+    CHECK_EQ(tempFiles(p.root / "b"), size_t(0));
 }
 
 // ---- how many requests a pull makes

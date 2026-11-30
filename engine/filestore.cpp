@@ -426,6 +426,9 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     // Files that are finished (every piece written, the file closed and, when big, durable): taken by the calling thread.
     std::mutex doneM;
     std::vector<size_t> completed;
+    // Wakes the calling thread: a file finished, a fetch ended, or the pause was set (see setPause()).
+    Wake ownWake;
+    Wake &wake = wake_ ? *wake_ : ownWake;
     // Packs named for a whole fetch whose index is not known: each is read once, for its index and its pieces.
     std::vector<std::string> discoverKeys;
     std::map<std::string, size_t> discoverRank;
@@ -836,12 +839,13 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         std::vector<PackEntry> entries;
         std::vector<std::pair<Fingerprint, PieceOut>> found;
         bool skipped = false;  // a pause came before the request was made
+        std::atomic<bool> fetchEnded{false};  // the fetch job is over (its reply may still be being opened)
         TransferPool::Ticket proc = 0;  // the busy thread opening the reply, when it is not the fetch thread
         bool hasProc = false;
         size_t bytes = 0;  // what the reply holds in memory until it is let go
     };
     // Writes one verified piece to everyone who wants it.
-    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, lastingCap, transientOk, &transientM, &closeTemp](const Want &w, const uint8_t *bytes, size_t n) {
+    auto writeOut = [this, &files, &jobs, &writeNs, &syncNs, &openNow, &peakOpen, &rise, &doneM, &completed, &wake, lastingCap, transientOk, &transientM, &closeTemp](const Want &w, const uint8_t *bytes, size_t n) {
         using Tick = std::chrono::steady_clock;
         for (const Dest &d : w.dests) {
             JobFile &jf = files[d.job];
@@ -914,8 +918,11 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 if (!ok) jf.syncFailed = true;
             }
             if (finished) {
-                std::lock_guard<std::mutex> lock(doneM);
-                completed.push_back(d.job);
+                {
+                    std::lock_guard<std::mutex> lock(doneM);
+                    completed.push_back(d.job);
+                }
+                wake.notify();
             }
         }
     };
@@ -1143,13 +1150,15 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             const Fetch f = fetches[i];
             const std::atomic<bool> *pause = pause_;
             ++pending;
-            auto ticket = pool->submit([box, f, fetchAndOpen, pause, &pending, &planM, &topUp] {
+            auto ticket = pool->submit([box, f, fetchAndOpen, pause, &pending, &planM, &topUp, &wake] {
                 Guard ended{[&] {
                     {
                         std::lock_guard<std::mutex> lock(planM);
                         --pending;
                     }
                     topUp();
+                    box->fetchEnded = true;
+                    wake.notify();
                 }};
                 if (pause && pause->load()) { box->skipped = true; return; }
                 fetchAndOpen(f, box);
@@ -1185,7 +1194,9 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     auto deliver = [&](bool all) {
         collect();
         const size_t group = std::max<size_t>(1, opt.groupSize);
-        while (onReady && !aborted && !(pause_ && pause_->load()) && (ready.size() >= group || (all && !ready.empty()))) {
+        // A pause hands over every file that is finished, whatever the group size: they are not fetched again.
+        const bool paused = pause_ && pause_->load();
+        while (onReady && !aborted && (ready.size() >= group || ((all || paused) && !ready.empty()))) {
             const size_t n = std::min(ready.size(), group);
             std::vector<size_t> part(ready.begin(), ready.begin() + std::ptrdiff_t(n));
             ready.erase(ready.begin(), ready.begin() + std::ptrdiff_t(n));
@@ -1257,6 +1268,23 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 front = flying.front();  // the box stays in the queue until it has ended
             }
             const auto waitFrom = Clock::now();
+            if (!pool->runsOnWait()) {
+                // Until the oldest fetch has ended; but once a pause is set, the files that are finished are handed over
+                // as they come, without waiting for fetches that are still going.
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lock(wake.m);
+                        wake.cv.wait(lock, [&] {
+                            if (front.box->fetchEnded.load()) return true;
+                            if (!(pause_ && pause_->load())) return false;
+                            std::lock_guard<std::mutex> done(doneM);
+                            return !completed.empty();
+                        });
+                    }
+                    if (front.box->fetchEnded.load() || aborted) break;
+                    deliver(true);
+                }
+            }
             pool->wait(front.ticket);
             if (front.box->hasProc) processPool->wait(front.box->proc);
             stats_.wait += std::chrono::duration<double>(Clock::now() - waitFrom).count();

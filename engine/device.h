@@ -300,7 +300,10 @@ public:
     // Asks the publish or pull that is running (or, if none is, the next one) to stop at the next safe
     // point: between files, between packs, never in the middle of a rename. It returns with `paused`
     // set and its work so far kept. Callable from any thread. The next call goes on from there.
-    void requestPause() { pause_ = true; }
+    void requestPause() {
+        pause_ = true;
+        pauseWake_.notify();
+    }
 
     // The last batch of `device` this computer has read; false if it does not know the computer.
     bool knownSequence(const DeviceId &device, uint64_t &sequence) const {
@@ -433,6 +436,7 @@ private:
     TransferPool *cuttingPool();  // the pool as publish() uses it: fewer packs on their way when half the cores are few
     std::shared_ptr<TransferPool> pool_, cutPool_, fetchPool_;
     std::atomic<bool> pause_{false};
+    FileStore::Wake pauseWake_;
     std::unique_ptr<Counted> store_;
     std::filesystem::path folder_, state_;
     Options options_;
