@@ -349,7 +349,8 @@ Status PackWriter::sealAsync() {
     ObjectStore *store = &store_;
     const DriveCrypto *crypto = crypto_;
     std::shared_ptr<Gate> gate = gate_;
-    TransferPool::Ticket t = pool_->submit([job, store, crypto, gate, readyS] {
+    const std::function<void(const std::string &)> probe = sealedProbe;
+    TransferPool::Ticket t = pool_->submit([job, store, crypto, gate, readyS, probe] {
         bool took = false;
         try {
             {
@@ -357,6 +358,7 @@ Status PackWriter::sealAsync() {
                 gate->cv.wait(lock, [&] { return gate->failed || gate->running < gate->limit; });
                 --gate->waiting;
                 if (gate->failed) {
+                    gate->cv.wait(lock, [&] { return job->prep != 1; });  // not while the caller is sealing it
                     Bytes().swap(job->data);
                     job->skipped = true;  // the failure itself is reported by the pack that failed
                     job->status = Status::error(Status::IoError, "not sent: an earlier pack failed");
@@ -367,8 +369,13 @@ Status PackWriter::sealAsync() {
                 ++gate->running;
                 took = true;
             }
-            sealPack(job->data, job->entries, crypto);
-            job->key = packKeyFor(job->data);
+            bool mine = false;
+            {
+                std::unique_lock<std::mutex> lock(gate->m);
+                if (job->prep == 0) job->prep = 1, mine = true;
+                else gate->cv.wait(lock, [&] { return job->prep == 2; });
+            }
+            if (mine) sealJob(*job, crypto, probe);
             gPutReadyS = readyS;
             job->status = store->put(job->key, job->data);
             gPutReadyS = 0;
@@ -387,6 +394,38 @@ Status PackWriter::sealAsync() {
     return Status::good();
 }
 
+// Seals the pack and names it by its hash: the part of a put that needs no connection. Whoever calls it has
+// marked the job (prep 1) under the gate's mutex first, so one thread does it for each pack.
+void PackWriter::sealJob(Job &j, const DriveCrypto *crypto, const std::function<void(const std::string &)> &probe) {
+    sealPack(j.data, j.entries, crypto);
+    j.key = packKeyFor(j.data);
+    if (probe) probe(j.key);
+}
+
+// While the caller would only wait for a connection to free, it seals and names the packs queued behind the ones
+// being put, so a connection that frees starts its put at once. The sealed pack replaces the plain one in the
+// job, so the memory held is the same. Not with a pool that runs on the waiting thread (nothing is waiting there).
+bool PackWriter::sealOne() {
+    if (pool_->runsOnWait()) return false;
+    std::shared_ptr<Job> job;
+    {
+        std::lock_guard<std::mutex> lock(gate_->m);
+        if (gate_->failed) return false;
+        for (InFlight &f : flying_)
+            if (f.job->prep == 0 && !f.job->done) {
+                f.job->prep = 1;
+                job = f.job;
+                break;
+            }
+    }
+    if (!job) return false;
+    sealJob(*job, crypto_, sealedProbe);
+    std::lock_guard<std::mutex> lock(gate_->m);
+    job->prep = 2;
+    gate_->cv.notify_all();
+    return true;
+}
+
 // A slot is free as soon as any put has finished: the caller does not wait for the oldest while a later pack is
 // already in. (A pool that runs jobs only on the waiting thread has nothing finished until somebody waits, so the
 // oldest is waited for, which runs the jobs in order.)
@@ -397,15 +436,23 @@ void PackWriter::takeAny() {
         return flying_.end();
     };
     auto it = flying_.end();
-    {
+    for (;;) {
         std::unique_lock<std::mutex> lock(gate_->m);
         it = firstDone();
-        if (it == flying_.end() && !pool_->runsOnWait()) gate_->cv.wait(lock, [&] { return (it = firstDone()) != flying_.end(); });
+        if (it != flying_.end() || pool_->runsOnWait()) break;
+        lock.unlock();
+        if (sealOne()) continue;
+        lock.lock();
+        gate_->cv.wait(lock, [&] { return (it = firstDone()) != flying_.end(); });
+        break;
     }
     takeAt(it == flying_.end() ? flying_.begin() : it);
 }
 
-void PackWriter::takeOne() { takeAt(flying_.begin()); }
+void PackWriter::takeOne() {
+    while (sealOne()) {}
+    takeAt(flying_.begin());
+}
 
 void PackWriter::takeAt(std::deque<InFlight>::iterator it) {
     InFlight f = std::move(*it);

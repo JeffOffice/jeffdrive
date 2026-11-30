@@ -448,6 +448,68 @@ TEST(packs_cut_ahead_of_the_puts_never_pass_twice_the_workers_plus_one) {
     }
 }
 
+// With the only connection held inside the first put, the pack queued behind it is sealed and named by the caller
+// (which waits for a free slot) before the connection frees, so its put can start at once. The names are told by the
+// writer's probe, counted by events; the held put is let go only after the second name is seen.
+TEST(the_pack_queued_behind_a_held_put_is_sealed_and_named_before_the_connection_frees) {
+    MemStore mem;
+    HoldStore store(mem);
+    PieceIndex idx;
+    auto pool = makeThreadPool(1);
+    PackWriter writer(store, idx, 64 * 1024, nullptr, pool.get());
+    std::mutex m;
+    std::condition_variable cv;
+    std::set<std::string> named;
+    writer.sealedProbe = [&](const std::string &k) {
+        std::lock_guard<std::mutex> lock(m);
+        named.insert(k);
+        cv.notify_all();
+    };
+    Status flushed;
+    std::thread t([&] {
+        for (int i = 0; i < 6; ++i) {
+            const Bytes b = randomBytes(900 + uint64_t(i), 70000);
+            if (!writer.add(b.data(), b.size()).ok()) break;
+        }
+        flushed = writer.flush();
+    });
+    CHECK(store.waitEntered(1));  // the connection is inside the first put, held
+    bool two;
+    {
+        std::unique_lock<std::mutex> lock(m);
+        two = cv.wait_for(lock, std::chrono::seconds(10), [&] { return named.size() >= 2; });
+    }
+    CHECK(two);  // a second pack is sealed and named while the only connection is still held
+    CHECK_EQ(store.enteredNow(), 1);
+    store.releaseAll();
+    t.join();
+    CHECK(flushed.ok());
+    CHECK_EQ(writer.packsPut(), size_t(6));
+    CHECK_EQ(named.size(), size_t(6));
+}
+
+// The same pieces make the same packs with no pool, the deferred pool, and threads: the names (hashes of the sealed
+// packs) are the same set, so a drive made before this change is not touched by it.
+TEST(pack_names_do_not_depend_on_how_the_packs_are_sealed) {
+    std::set<std::string> first;
+    for (int mode = 0; mode < 3; ++mode) {
+        MemStore mem;
+        PieceIndex idx;
+        std::shared_ptr<TransferPool> pool = mode == 1 ? makeDeferredPool(2) : mode == 2 ? makeThreadPool(2) : nullptr;
+        PackWriter writer(mem, idx, 64 * 1024, nullptr, pool.get());
+        for (int i = 0; i < 12; ++i) {
+            const Bytes b = randomBytes(950 + uint64_t(i), 70000);
+            CHECK(writer.add(b.data(), b.size()).ok());
+        }
+        CHECK(writer.flush().ok());
+        std::set<std::string> names;
+        for (const auto &kv : mem.objects) names.insert(kv.first);
+        CHECK_EQ(names.size(), size_t(12));
+        if (mode == 0) first = names;
+        CHECK(names == first);
+    }
+}
+
 // A put fails while the others are held and more packs wait for a connection: nothing more is put after the
 // failure, no journal batch is written, and the next publish sends the rest and succeeds.
 TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behind) {

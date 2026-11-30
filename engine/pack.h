@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -133,6 +134,8 @@ public:
     // How many packs per worker may be handed over and not yet taken in (2 unless set; at least 1).
     void setAhead(size_t perWorker) { ahead_ = std::max<size_t>(1, perWorker); }
     double flushWaitSeconds() const { return flushWait_; }
+    // Called with each pack's name once it is sealed and named, on whichever thread did it (for tests).
+    std::function<void(const std::string &)> sealedProbe;
 
 private:
     // What the jobs of one writer share: how many may put at once (the pool's workers; a pool view may have fewer
@@ -150,6 +153,7 @@ private:
         Status status;
         bool skipped = false;  // not put, because a pack before it failed
         bool done = false;     // the job has finished (read and written under the gate's mutex)
+        int prep = 0;          // 0 not sealed, 1 being sealed and named, 2 done (under the gate's mutex)
     };
     struct InFlight {
         TransferPool::Ticket ticket;
@@ -159,6 +163,8 @@ private:
     Status sealAsync();
     void takeOne();  // waits for the oldest pack on its way and takes it in
     void takeAny();  // takes in the first pack that has finished, whichever it is (waits for one if none has)
+    bool sealOne();  // seals and names a pack on its way that nobody has yet, if any; true if it did
+    static void sealJob(Job &j, const DriveCrypto *crypto, const std::function<void(const std::string &)> &probe);
     void takeAt(std::deque<InFlight>::iterator it);
     void noteHeld();
     ObjectStore &store_;
