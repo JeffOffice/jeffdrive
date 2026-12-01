@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace jd {
@@ -99,5 +101,60 @@ MoveResult renameNoReplace(const std::filesystem::path &from, const std::filesys
 // has such a flag, its executable flag. Both return false if they could not.
 bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs);
 bool setExecutable(const std::filesystem::path &file, bool executable);
+
+// A folder that is only mine to make: mkdir with mode 0700 (nothing where it is made); false if it exists or cannot be made.
+// Where the system has no such modes this is create_directory.
+bool makePrivateFolder(const std::filesystem::path &dir);
+// Makes everything under `dir` private to this user (files 0600, folders 0700), never following a link. Where the system
+// has no such modes this does nothing.
+void tightenPrivate(const std::filesystem::path &dir);
+// The names in `dir` that start with `prefix`, then exactly `hexDigits` lower-case hex digits and nothing else, that are
+// folders or links (as the entry itself, never what a link leads to), belong to this user, and were last changed
+// before `olderThanMs` (ms since 1970 UTC). For finding what an earlier run left behind.
+std::vector<std::filesystem::path> oldPrivateFolders(const std::filesystem::path &dir, const std::string &prefix, size_t hexDigits,
+                                                     int64_t olderThanMs);
+
+// A destination folder written without ever following a link. On Linux and macOS every step goes through an open
+// descriptor of the folder (openat with O_NOFOLLOW, mkdirat, renameat), so a folder on the way that is swapped for a link
+// after it was looked at is refused when it is used, and nothing is written outside the folder. Names are given as `rel`:
+// parts joined by '/', no part empty, "." or "..". Where the system has no such calls (Windows, for now) the same
+// interface does the same steps by path, with the older, wider gap between looking and writing.
+class SafeFolder {
+public:
+    virtual ~SafeFolder() {}
+    // `root` must be a folder (not a link). Null, and `why` says it, if not.
+    static std::unique_ptr<SafeFolder> open(const std::filesystem::path &root, std::string &why);
+
+    // Where `rel` is, by path, for a reader that only reads it (as the disk spells it: a disk that folds names has one).
+    virtual std::filesystem::path pathOf(const std::string &rel) = 0;
+    // What is at `rel`. Missing also when a folder on the way is missing. If a folder on the way is a link or not a folder,
+    // the kind is Unknown and `why` says so.
+    virtual FileFacts facts(const std::string &rel, std::string &why) = 0;
+    // Makes the folder `rel` and each folder above it that is missing; `made` counts the new ones. False, with `why`, if a
+    // link or a file is in the way. An empty `rel` is the root: nothing to do.
+    virtual bool makeFolders(const std::string &rel, uint64_t &made, std::string &why) = 0;
+    // Makes the private temporary folder `name` in the root, new and empty: whatever of that name is there (a stopped
+    // run's folder, or a link) is removed first without following a link. Mode 0700, checked to be a folder of this user.
+    virtual bool makeTemp(const std::string &name, std::string &why) = 0;
+    // Removes the temporary folder and what it holds (never following a link). True if it is gone.
+    virtual bool removeTemp() = 0;
+    // A new empty private file (mode 0600, made exclusively) with an unpredictable name in the temporary folder. `path` is
+    // where a writer may open it (by path; the folder is private to this user).
+    virtual bool newTempFile(std::string &name, std::filesystem::path &path, std::string &why) = 0;
+    virtual void dropTempFile(const std::string &name) = 0;
+    // Gives the temporary file its modification time and executable flag and makes it durable, all on the open file.
+    virtual bool finishTempFile(const std::string &name, int64_t mtimeMs, bool executable, std::string &why) = 0;
+    // Moves the temporary file to `rel` (its folders must exist) and makes the move durable. `replaces` is the inode of
+    // the file that is to be replaced, or 0 when no file may be there: a name that is taken by anything else is left
+    // alone and Taken is answered. Placed: done. Failed: `why`.
+    enum class Place { Placed, Taken, Failed };
+    virtual Place place(const std::string &name, const std::string &rel, uint64_t replaces, std::string &why) = 0;
+    // Sets the time and executable flag of a file already there, on the open file.
+    virtual bool setFacts(const std::string &rel, int64_t mtimeMs, bool executable, std::string &why) = 0;
+};
+
+// Test switch (tests only): SafeFolder looks names up as a file system that folds letter case does (A.txt and a.txt are
+// one name; the folder keeps the lower-case form).
+void setFoldNamesForTest(bool on);
 
 }  // namespace jd

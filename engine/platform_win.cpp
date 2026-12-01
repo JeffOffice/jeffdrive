@@ -5,7 +5,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdio>
 #include <mutex>
+#include <random>
 
 namespace jd {
 
@@ -117,6 +119,135 @@ FreeSpace freeSpace(const std::filesystem::path &path) {
     out.available = uint64_t(info.available);
     out.total = uint64_t(info.capacity);
     return out;
+}
+
+void setFoldNamesForTest(bool) {}
+
+bool makePrivateFolder(const std::filesystem::path &dir) {
+    std::error_code ec;
+    return std::filesystem::create_directory(dir, ec) && !ec;
+}
+
+void tightenPrivate(const std::filesystem::path &) {}
+
+std::vector<std::filesystem::path> oldPrivateFolders(const std::filesystem::path &dir, const std::string &prefix, size_t hexDigits,
+                                                     int64_t olderThanMs) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() != prefix.size() + hexDigits || name.compare(0, prefix.size(), prefix) != 0) continue;
+        bool hex = true;
+        for (size_t i = prefix.size(); i < name.size(); ++i) hex = hex && ((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'));
+        const FileFacts f = fileFacts(it->path());
+        if (hex && (f.kind == FileFacts::Folder || f.kind == FileFacts::Link) && f.mtimeMs < olderThanMs) out.push_back(it->path());
+    }
+    return out;
+}
+
+// (Not compiled on the machine this was written on.) The same steps as the POSIX one, by path: a link is looked for at each
+// step, but there is a gap between looking and writing that the descriptor-based version does not have.
+namespace {
+class PathFolder : public SafeFolder {
+public:
+    explicit PathFolder(std::filesystem::path root) : root_(std::move(root)) {}
+    ~PathFolder() override { removeTemp(); }
+    std::filesystem::path pathOf(const std::string &rel) override { return root_ / std::filesystem::u8path(rel); }
+    FileFacts facts(const std::string &rel, std::string &why) override {
+        FileFacts f;
+        why.clear();
+        if (!parentsFine(rel, why)) { f.kind = FileFacts::Unknown; return f; }
+        return fileFacts(root_ / std::filesystem::u8path(rel));
+    }
+    bool makeFolders(const std::string &rel, uint64_t &made, std::string &why) override {
+        std::filesystem::path at = root_;
+        std::string rest = rel;
+        while (!rest.empty()) {
+            const size_t slash = rest.find('/');
+            at /= std::filesystem::u8path(rest.substr(0, slash));
+            rest = slash == std::string::npos ? std::string() : rest.substr(slash + 1);
+            const FileFacts f = fileFacts(at);
+            if (f.kind == FileFacts::Folder) continue;
+            if (f.kind != FileFacts::Missing) { why = f.kind == FileFacts::Link ? "a folder on the way is a link" : "a file stands where a folder must go"; return false; }
+            std::error_code ec;
+            if (!std::filesystem::create_directory(at, ec) || ec) { why = "the folder could not be made"; return false; }
+            ++made;
+        }
+        return true;
+    }
+    bool makeTemp(const std::string &name, std::string &why) override {
+        std::error_code ec;
+        tmp_ = root_ / name;
+        std::filesystem::remove_all(tmp_, ec);
+        if (!std::filesystem::create_directory(tmp_, ec) || ec) { why = "the temporary folder could not be made"; return false; }
+        return true;
+    }
+    bool removeTemp() override {
+        if (tmp_.empty()) return true;
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_, ec);
+        return !std::filesystem::exists(tmp_, ec);
+    }
+    bool newTempFile(std::string &name, std::filesystem::path &path, std::string &why) override {
+        std::random_device rd;
+        char buf[40];
+        std::snprintf(buf, sizeof buf, "f%08x%08x%08x", unsigned(rd()), unsigned(rd()), unsigned(rd()));
+        name = buf;
+        path = tmp_ / name;
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { why = "a temporary file could not be made"; return false; }
+        CloseHandle(h);
+        return true;
+    }
+    void dropTempFile(const std::string &name) override {
+        std::error_code ec;
+        std::filesystem::remove(tmp_ / name, ec);
+    }
+    bool finishTempFile(const std::string &name, int64_t mtimeMs, bool, std::string &why) override {
+        const std::filesystem::path f = tmp_ / name;
+        if (!setModifiedTime(f, mtimeMs)) { why = "the file's time could not be set"; return false; }
+        if (!syncFile(f)) { why = "the disk would not save the file"; return false; }
+        return true;
+    }
+    Place place(const std::string &name, const std::string &rel, uint64_t replaces, std::string &why) override {
+        if (!parentsFine(rel, why)) return Place::Failed;
+        const std::filesystem::path to = root_ / std::filesystem::u8path(rel), from = tmp_ / name;
+        const FileFacts now = fileFacts(to);
+        if (replaces == 0 ? now.kind != FileFacts::Missing : (now.kind != FileFacts::File || now.inode != replaces)) return Place::Taken;
+        std::error_code ec;
+        std::filesystem::rename(from, to, ec);
+        if (ec) { why = "the file could not be put in place: " + ec.message(); return Place::Failed; }
+        syncFolder(to.parent_path());
+        return Place::Placed;
+    }
+    bool setFacts(const std::string &rel, int64_t mtimeMs, bool, std::string &why) override {
+        if (!parentsFine(rel, why)) return false;
+        if (!setModifiedTime(root_ / std::filesystem::u8path(rel), mtimeMs)) { why = "the file's time could not be set"; return false; }
+        return true;
+    }
+
+private:
+    bool parentsFine(const std::string &rel, std::string &why) {
+        std::filesystem::path at = root_;
+        std::string rest = rel;
+        for (size_t slash = rest.find('/'); slash != std::string::npos; slash = rest.find('/')) {
+            at /= std::filesystem::u8path(rest.substr(0, slash));
+            rest.erase(0, slash + 1);
+            const FileFacts f = fileFacts(at);
+            if (f.kind == FileFacts::Missing) return true;
+            if (f.kind == FileFacts::Link) { why = "a folder on the way is a link"; return false; }
+            if (f.kind != FileFacts::Folder) { why = "a file stands where a folder must go"; return false; }
+        }
+        return true;
+    }
+    std::filesystem::path root_, tmp_;
+};
+}  // namespace
+
+std::unique_ptr<SafeFolder> SafeFolder::open(const std::filesystem::path &root, std::string &why) {
+    const FileFacts f = fileFacts(root);
+    if (f.kind != FileFacts::Folder) { why = "the destination is not a folder"; return nullptr; }
+    return std::unique_ptr<SafeFolder>(new PathFolder(root));
 }
 
 }  // namespace jd

@@ -1,5 +1,7 @@
 // Export: engine/export.h. The drive's files written to an ordinary folder, from a running computer and from the bucket alone.
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <fstream>
 #include <map>
@@ -14,6 +16,7 @@
 #include "platform.h"
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 using namespace jd;
@@ -86,6 +89,7 @@ std::string leftovers(const fs::path &root) {
     if (!fs::is_directory(root)) return out;
     for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
         const std::string rel = fs::relative(it->path(), root).generic_string();
+        if (rel == kExportMarker) continue;
         if (rel.compare(0, std::string(kExportTempFolder).size(), kExportTempFolder) == 0) out += rel + " ";
         else if (rel.find(".jd-") != std::string::npos) out += rel + " ";
     }
@@ -422,6 +426,339 @@ TEST(export_refuses_to_write_through_a_planted_link) {
     fs::create_symlink(s.r.base / "real", s.r.base / "linked");
     CHECK(!run(s.r.dev(0), s.r.base / "linked").status.ok());
     CHECK(fs::is_empty(s.r.base / "real"));
+}
+#endif
+
+// ---- review fixes ----
+
+namespace {
+
+std::vector<fs::path> scratchFolders(const fs::path &sysTmp) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(sysTmp, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename().string().compare(0, 17, "jeffdrive-export-") == 0) out.push_back(it->path());
+    return out;
+}
+
+// Makes the system's temporary folder (TMPDIR) a folder of the test's own for the scope.
+struct SysTmp {
+    fs::path dir;
+    std::string old;
+    bool had = false;
+    explicit SysTmp(const fs::path &d) : dir(d) {
+        fs::create_directories(dir);
+        if (const char *e = std::getenv("TMPDIR")) { had = true; old = e; }
+        setenv("TMPDIR", dir.c_str(), 1);
+    }
+    ~SysTmp() {
+        if (had) setenv("TMPDIR", old.c_str(), 1);
+        else unsetenv("TMPDIR");
+    }
+};
+
+std::string journalKeyLast(MemStore &mem, const DeviceId &d) {
+    std::string last;
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, journalPrefix(d).size(), journalPrefix(d)) == 0) last = kv.first;
+    return last;
+}
+
+}  // namespace
+
+TEST(export_says_so_when_a_journal_object_cannot_be_read) {
+    Story s("exp_damaged");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    const std::string key = journalKeyLast(s.r.mem, s.r.dev(0).id());
+    CHECK(!key.empty());
+    s.r.mem.objects[key].resize(10);   // truncated
+    ExportResult x = exportFromBucket(s.r.store, "", s.r.dest(), {});
+    CHECK(x.incomplete);
+    CHECK(!x.status.ok());
+    CHECK(!x.ok());
+    CHECK(x.incompleteReason.find("1 record object") != std::string::npos);
+    CHECK(x.written > 0);                                   // what is readable is still exported
+    CHECK(fs::exists(s.r.dest() / "a.txt") || fs::exists(s.r.dest() / "empty.dat"));
+    CHECK(x.refused.empty());
+    // An undamaged drive is not incomplete.
+    Story t("exp_undamaged");
+    CHECK(createUnencryptedDrive(t.r.mem).ok());
+    ExportResult y = exportFromBucket(t.r.store, "", t.r.dest(), {});
+    CHECK(!y.incomplete);
+    CHECK(y.ok());
+}
+
+TEST(export_own_names_can_never_be_drive_paths) {
+    CHECK(std::string(kExportMarker).compare(0, 4, ".jd-") == 0);
+    CHECK(std::string(kExportTempFolder).compare(0, 4, ".jd-") == 0);
+    CHECK(pathFault(kExportMarker) != PathFault::None);
+    CHECK(pathFault(kExportTempFolder) != PathFault::None);
+    CHECK(pathFault(std::string(kExportTempFolder) + "/f1") != PathFault::None);
+    CHECK(pathFault(std::string("sub/") + kExportMarker) != PathFault::None);
+}
+
+TEST(export_leaves_the_users_pause_flag_alone) {
+    Story s("exp_pause");
+    const Tree want = treeOf(s.r.root(0));
+    s.r.dev(0).requestPause();
+    ExportResult x = run(s.r.dev(0), s.r.dest());
+    CHECK(x.ok());
+    CHECK(!x.cancelled);
+    CHECK(treeOf(s.r.dest()) == want);
+    auto p = s.r.dev(0).pull();   // the pause is still there: this pass stops at once
+    CHECK(p.ok());
+    CHECK(p.value.paused);
+}
+
+TEST(export_cancel_acts_between_the_pieces_of_a_large_file) {
+    Rig r("exp_cancel_big");
+    put(r.root(0) / "big.bin", bytesOf(5, 24 << 20), kStart - kDay);
+    r.sync(0);
+    std::atomic<int> calls{0};
+    ExportControl c;
+    c.cancelled = [&]() { return ++calls > 5; };
+    ExportResult x = run(r.dev(0), r.dest(), {}, c);
+    CHECK(x.cancelled);
+    CHECK(x.status.ok());
+    CHECK_EQ(x.written, uint64_t(0));
+    CHECK(!fs::exists(r.dest() / "big.bin"));
+    CHECK(calls > 5);
+    CHECK(leftovers(r.dest()).empty());
+    // A second run finishes it.
+    ExportResult y = run(r.dev(0), r.dest());
+    CHECK(y.ok());
+    CHECK(slurp(r.dest() / "big.bin") == bytesOf(5, 24 << 20));
+}
+
+TEST(export_from_the_bucket_stops_while_the_drive_opens) {
+    Story s("exp_cancel_open");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    const int before = s.r.store.total();
+    ExportControl c;
+    c.cancelled = []() { return true; };
+    ExportResult x = exportFromBucket(s.r.store, "", s.r.dest(), {}, c);
+    CHECK(x.cancelled);
+    CHECK(x.status.ok());
+    CHECK(!fs::exists(s.r.dest()));
+    CHECK(s.r.store.total() - before <= 2);
+}
+
+TEST(export_refuses_when_the_destination_cannot_hold_the_files) {
+    Story s("exp_space");
+    s.r.dev(0).hooks.freeSpace = [](const fs::path &) {
+        FreeSpace f;
+        f.known = true;
+        f.available = 1000;
+        f.total = uint64_t(1) << 30;
+        return f;
+    };
+    ExportResult x = run(s.r.dev(0), s.r.dest());
+    CHECK(!x.status.ok());
+    CHECK(x.bytesTotal > 1000);
+    CHECK(x.refused.find(std::to_string(x.bytesTotal)) != std::string::npos);
+    CHECK(x.refused.find("1000") != std::string::npos);
+    CHECK(!fs::exists(s.r.dest()));
+    // Once it is all there, a resume needs nothing more, however little room is left.
+    s.r.dev(0).hooks.freeSpace = nullptr;
+    CHECK(run(s.r.dev(0), s.r.dest()).ok());
+    s.r.dev(0).hooks.freeSpace = [](const fs::path &) { FreeSpace f; f.known = true; f.available = 0; f.total = 1; return f; };
+    ExportResult y = run(s.r.dev(0), s.r.dest());
+    CHECK(y.ok());
+    CHECK_EQ(y.written, uint64_t(0));
+}
+
+TEST(export_resumes_across_the_two_entry_points_on_a_plain_drive) {
+    Story s("exp_across");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    const Tree want = treeOf(s.r.root(0));
+    ExportControl stop;
+    stop.killAt = [](const std::string &point, const std::string &) { return point == "staged"; };
+    ExportResult k = exportFromBucket(s.r.store, "", s.r.dest(), {}, stop);
+    CHECK(k.killed);
+    ExportResult x = exportDrive(s.r.dev(0), s.r.dest());   // no driveId given by the caller
+    CHECK(x.status.ok());
+    CHECK(x.ok());
+    CHECK(treeOf(s.r.dest()) == want);
+}
+
+TEST(export_never_deletes_a_scratch_base_it_did_not_make_and_refuses_one_inside_the_destination) {
+    Story s("exp_base");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    const fs::path mine = s.r.base / "mytmp";
+    fs::create_directories(mine);
+    ExportOptions o;
+    o.scratch = mine;
+    CHECK(exportFromBucket(s.r.store, "", s.r.dest(), o).ok());
+    CHECK(fs::is_directory(mine));
+    CHECK(scratchFolders(mine).empty());
+    o.scratch = s.r.dest("out2") / "inside";
+    ExportResult x = exportFromBucket(s.r.store, "", s.r.dest("out2"), o);
+    CHECK(!x.status.ok());
+    CHECK(!fs::exists(s.r.dest("out2") / "inside"));
+}
+
+#ifndef _WIN32
+TEST(export_never_writes_through_a_folder_swapped_after_the_checks) {
+    Story s("exp_swap");
+    const fs::path outside = s.r.base / "outside";
+    fs::create_directories(outside);
+    bool swapped = false;
+    ExportControl c;
+    c.killAt = [&](const std::string &point, const std::string &path) {
+        if (point == "staged" && path == "d/run.sh" && !swapped) {
+            swapped = true;
+            fs::rename(s.r.dest() / "d", s.r.dest() / "d.moved");
+            fs::create_symlink(outside, s.r.dest() / "d");
+        }
+        return false;
+    };
+    ExportResult x = run(s.r.dev(0), s.r.dest(), {}, c);
+    CHECK(swapped);
+    CHECK(fs::is_empty(outside));
+    CHECK(x.status.ok());
+    bool named = false;
+    for (const ExportFailure &f : x.failures) named = named || f.path == "d/run.sh";
+    CHECK(named);
+    CHECK(leftovers(s.r.dest()).empty());
+}
+
+TEST(export_temporary_folder_is_private_and_a_planted_one_is_not_followed) {
+    Story s("exp_tmpdir");
+    const fs::path outside = s.r.base / "outside2";
+    fs::create_directories(outside);
+    put(outside / "keep.txt", bytesOf(7, 10));
+    // A stopped run's folder of the same name is a link to somewhere else.
+    ExportControl stop;
+    stop.killAt = [](const std::string &point, const std::string &) { return point == "marked"; };
+    CHECK(run(s.r.dev(0), s.r.dest(), {}, stop).killed);
+    fs::remove_all(s.r.dest() / kExportTempFolder);
+    fs::create_symlink(outside, s.r.dest() / kExportTempFolder);
+    bool checked = false;
+    ExportControl c;
+    c.killAt = [&](const std::string &point, const std::string &) {
+        if (point != "fetched" || checked) return false;
+        checked = true;
+        struct stat st;
+        CHECK(::lstat((s.r.dest() / kExportTempFolder).c_str(), &st) == 0);
+        CHECK(S_ISDIR(st.st_mode));
+        CHECK_EQ(int(st.st_mode & 0777), 0700);
+        CHECK_EQ(uint64_t(st.st_uid), uint64_t(::geteuid()));
+        for (fs::directory_iterator it(s.r.dest() / kExportTempFolder); it != fs::directory_iterator(); ++it) {
+            struct stat f;
+            CHECK(::lstat(it->path().c_str(), &f) == 0);
+            CHECK_EQ(int(f.st_mode & 0777), 0600);
+        }
+        return false;
+    };
+    ExportResult x = run(s.r.dev(0), s.r.dest(), {}, c);
+    CHECK(checked);
+    CHECK(x.ok());
+    CHECK(fs::exists(outside / "keep.txt"));
+    CHECK_EQ(std::distance(fs::directory_iterator(outside), fs::directory_iterator()), 1);
+    CHECK(leftovers(s.r.dest()).empty());
+}
+
+TEST(export_scratch_is_private_and_removed_on_every_path) {
+    Story s("exp_scratch");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    SysTmp tmp(s.r.base / "systmp");
+    // While it runs: the folder is private, and so is everything in it.
+    bool checked = false;
+    ExportControl c;
+    c.killAt = [&](const std::string &point, const std::string &) {
+        if (point != "fetched" || checked) return false;
+        checked = true;
+        const std::vector<fs::path> found = scratchFolders(tmp.dir);
+        CHECK_EQ(found.size(), size_t(1));
+        for (const fs::path &f : found) {
+            struct stat st;
+            CHECK(::stat(f.c_str(), &st) == 0);
+            CHECK_EQ(int(st.st_mode & 0777), 0700);
+            for (auto it = fs::recursive_directory_iterator(f); it != fs::recursive_directory_iterator(); ++it) {
+                struct stat e;
+                CHECK(::lstat(it->path().c_str(), &e) == 0);
+                CHECK_EQ(int(e.st_mode & 0777), S_ISDIR(e.st_mode) ? 0700 : 0600);
+            }
+        }
+        return false;
+    };
+    CHECK(exportFromBucket(s.r.store, "", s.r.dest("a"), {}, c).ok());
+    CHECK(checked);
+    CHECK(scratchFolders(tmp.dir).empty());
+    // Killed at a kill point, and cancelled.
+    ExportControl k;
+    k.killAt = [](const std::string &point, const std::string &) { return point == "staged"; };
+    CHECK(exportFromBucket(s.r.store, "", s.r.dest("b"), {}, k).killed);
+    CHECK(scratchFolders(tmp.dir).empty());
+    int n = 0;
+    ExportControl cc;
+    cc.onStart = [&](const std::string &, uint64_t) { ++n; };
+    cc.cancelled = [&]() { return n >= 1; };
+    ExportOptions one;
+    one.filesPerRound = 1;
+    CHECK(exportFromBucket(s.r.store, "", s.r.dest("c"), one, cc).cancelled);
+    CHECK(scratchFolders(tmp.dir).empty());
+    // A refused run (a destination that holds something else).
+    put(s.r.dest("d") / "foreign.txt", bytesOf(1, 3));
+    CHECK(!exportFromBucket(s.r.store, "", s.r.dest("d"), {}).status.ok());
+    CHECK(scratchFolders(tmp.dir).empty());
+}
+
+TEST(export_removes_stale_scratch_folders_of_earlier_runs) {
+    Story s("exp_stale");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    SysTmp tmp(s.r.base / "systmp2");
+    const fs::path outside = s.r.base / "outside3";
+    put(outside / "keep.txt", bytesOf(3, 10));
+    const int64_t old = int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()) - 3 * kDay;
+    auto make = [&](const std::string &name, bool aged) {
+        const fs::path p = tmp.dir / name;
+        fs::create_directories(p / "state");
+        put(p / "state" / "x", bytesOf(1, 5));
+        if (aged) setModifiedTime(p, old);
+        return p;
+    };
+    const fs::path stale = make("jeffdrive-export-0123456789abcdef", true);
+    const fs::path fresh = make("jeffdrive-export-fedcba9876543210", false);
+    const fs::path odd = make("jeffdrive-export-short", true);
+    const fs::path other = make("notours-0123456789abcdef", true);
+    fs::create_symlink(outside, tmp.dir / "jeffdrive-export-aaaaaaaaaaaaaaaa");
+    setModifiedTime(tmp.dir / "jeffdrive-export-aaaaaaaaaaaaaaaa", old);
+    CHECK(exportFromBucket(s.r.store, "", s.r.dest(), {}).ok());
+    CHECK(!fs::exists(stale));
+    CHECK(fs::exists(fresh));
+    CHECK(fs::exists(odd));
+    CHECK(fs::exists(other));
+    CHECK(!fs::is_symlink(tmp.dir / "jeffdrive-export-aaaaaaaaaaaaaaaa") && !fs::exists(fs::symlink_status(tmp.dir / "jeffdrive-export-aaaaaaaaaaaaaaaa")));
+    CHECK(fs::exists(outside / "keep.txt"));
+}
+
+struct FoldGuard {
+    FoldGuard() { setFoldNamesForTest(true); }
+    ~FoldGuard() { setFoldNamesForTest(false); }
+};
+
+TEST(export_never_lets_a_name_that_folds_replace_another_file) {
+    Rig r("exp_fold");
+    put(r.root(0) / "Case.txt", bytesOf(1, 3000), kStart - kDay);
+    put(r.root(0) / "case.txt", bytesOf(2, 4000), kStart - kDay);
+    put(r.root(0) / "other.txt", bytesOf(3, 100), kStart - kDay);
+    r.sync(0);
+    FoldGuard fold;
+    const char *reason = "Another file in the drive has the same name on this disk (names differ only by letter case or accents).";
+    for (int round = 0; round < 3; ++round) {   // the same answer every time: no flip-flop
+        ExportResult x = run(r.dev(0), r.dest());
+        CHECK(x.status.ok());
+        CHECK_EQ(x.failed, uint64_t(1));
+        CHECK_EQ(x.written, uint64_t(round == 0 ? 2 : 0));
+        CHECK_EQ(x.alreadyThere, uint64_t(round == 0 ? 0 : 2));
+        if (x.failures.size() == 1) {
+            CHECK(x.failures[0].path == "case.txt");
+            CHECK(x.failures[0].reason == reason);
+        }
+        CHECK(slurp(r.dest() / "case.txt") == bytesOf(1, 3000));   // the first in name order keeps the name
+        CHECK(slurp(r.dest() / "other.txt") == bytesOf(3, 100));
+    }
 }
 #endif
 
