@@ -18,7 +18,10 @@ public:
     SetupPage(SetupModel *model, SetupWindow::Hooks *hooks, QWidget *parent);
     virtual void refresh() = 0;
     virtual void clearSecretBoxes() {}
-    virtual void focusFirst() {}
+    // Puts the focus on this screen's first useful control; false when there is none yet (the window then focuses Continue).
+    virtual bool focusFirst() { return false; }
+    // After work that ended in a sentence: back to the box to fix.
+    virtual void focusAfterError() { focusFirst(); }
     // What sits left of Back, Cancel, and Continue on this screen (a link or two; empty for none).
     QWidget *footer() const { return m_footer; }
 

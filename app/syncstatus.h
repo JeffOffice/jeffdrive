@@ -23,6 +23,7 @@ struct SyncStatus {
     int problemCount = 0;        // things that need the person (needs you)
     QDateTime pausedUntil;       // invalid: until the person resumes
     QString reason;              // CannotStart: the plain sentence about why
+    bool keysMissing = false;    // CannotStart: the settings name a drive but its keys are gone from the password store (they can be typed again)
 
     // With no drive set up: "JeffDrive is not set up yet". Otherwise
     // "Up to date · 12,480 files", "Syncing 214 files · about 6 minutes left",

@@ -10,6 +10,7 @@
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFontDatabase>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -69,7 +70,7 @@ public:
         setCursor(Qt::PointingHandCursor);
         QFont f = font();
         f.setUnderline(true);
-        f.setPixelSize(12);
+        f.setPointSizeF(qMax(7.0, f.pointSizeF() * 0.92));
         setFont(f);
         apply();
     }
@@ -89,7 +90,8 @@ private:
     }
 };
 
-// One of the six services in the list: a card that gets a heavier border when it is the one chosen.
+// One of the six services in the list: a card. The chosen one has a filled card, an accent border, and a check mark; the one
+// with the keyboard focus has a lighter ring around the outside, so the two are never taken for one another.
 class ServiceButton : public QPushButton {
 public:
     explicit ServiceButton(const QString &text, QWidget *parent) : QPushButton(text, parent)
@@ -97,27 +99,66 @@ public:
         setCheckable(true);
         setAutoDefault(false);
         setFocusPolicy(Qt::StrongFocus);
-        apply();
+        setToolTip(text);
+        setProperty("elided", true);   // (a long name is cut with an ellipsis; the tooltip has all of it)
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
+    QSize sizeHint() const override
+    {
+        const QFontMetrics fm(font());
+        return QSize(fm.horizontalAdvance(text()) + 2 * kPad + kCheck + 6, fm.height() + 2 * 8 + 2 * kRing + 2);
+    }
+    QSize minimumSizeHint() const override { return QSize(70, sizeHint().height()); }
 
 protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const bool on = isChecked();
+        const QColor accent = jp::uiAccent();
+        const QRectF card = QRectF(rect()).adjusted(kRing + 1, kRing + 1, -kRing - 1, -kRing - 1);
+        QColor fill = jp::uiCard();
+        if (on) fill = QColor::fromRgbF(fill.redF() * 0.88 + accent.redF() * 0.12, fill.greenF() * 0.88 + accent.greenF() * 0.12, fill.blueF() * 0.88 + accent.blueF() * 0.12);
+        const QColor edge = jp::uiDark() ? jp::uiLine().lighter(140) : jp::uiLine().darker(112);
+        p.setBrush(fill);
+        p.setPen(on ? QPen(accent, 2) : QPen(edge, 1));
+        p.drawRoundedRect(card, 6, 6);
+        if (hasFocus()) {   // outside the card, in the margin: lighter than the chosen tile's border, and not the same color
+            QColor ring = jp::focusRingColor();
+            ring.setAlphaF(0.55);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(ring, kRing));
+            p.drawRoundedRect(QRectF(rect()).adjusted(kRing / 2.0, kRing / 2.0, -kRing / 2.0, -kRing / 2.0), 7.5, 7.5);
+        }
+        QFont f = font();
+        f.setBold(on);
+        p.setFont(f);
+        p.setPen(palette().color(QPalette::ButtonText));
+        const QRectF textRect = card.adjusted(kPad, 0, -(kPad + kCheck), 0);
+        p.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(f).elidedText(text(), Qt::ElideRight, int(textRect.width())));
+        if (on) {   // the check mark
+            const QRectF dot(card.right() - kPad - kCheck + 2, card.center().y() - kCheck / 2.0 + 2, kCheck - 4, kCheck - 4);
+            p.setPen(Qt::NoPen);
+            p.setBrush(accent);
+            p.drawEllipse(dot);
+            p.setPen(QPen(jp::uiWindow(), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            QPainterPath tick;
+            tick.moveTo(dot.left() + dot.width() * 0.27, dot.top() + dot.height() * 0.53);
+            tick.lineTo(dot.left() + dot.width() * 0.44, dot.top() + dot.height() * 0.7);
+            tick.lineTo(dot.left() + dot.width() * 0.75, dot.top() + dot.height() * 0.32);
+            p.drawPath(tick);
+        }
+    }
     void changeEvent(QEvent *e) override
     {
         QPushButton::changeEvent(e);
-        if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::PaletteChange) apply();
+        if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange) update();
     }
 
 private:
-    void apply()
-    {
-        const QColor edge = jp::uiDark() ? jp::uiLine().lighter(140) : jp::uiLine().darker(112);
-        const QString sheet = QStringLiteral(
-                                  "QPushButton { text-align: left; border: 1px solid %1; border-radius: 6px; background: %2; padding: 8px 10px; }"
-                                  "QPushButton:checked { border: 2px solid %3; padding: 7px 9px; font-weight: 600; }"
-                                  "QPushButton:focus { border: 2px solid %4; padding: 7px 9px; }")
-                                  .arg(edge.name(), jp::uiCard().name(), jp::uiAccent().name(), jp::focusRingColor().name());
-        if (styleSheet() != sheet) setStyleSheet(sheet);
-    }
+    static constexpr int kPad = 10, kCheck = 20, kRing = 2;
 };
 
 QColor okColor() { return jp::uiDark() ? QColor(0x4C, 0xB8, 0x78) : QColor(0x13, 0x77, 0x3A); }
@@ -258,7 +299,7 @@ protected:
             p.setPen(jp::uiMuted());
         }
         QFont f = font();
-        f.setPixelSize(11);
+        f.setPointSizeF(qMax(6.0, f.pointSizeF() * 0.8));
         f.setBold(true);
         p.setFont(f);
         p.drawText(rect(), Qt::AlignCenter, glyph);
@@ -331,11 +372,15 @@ public:
         setChecked(m_new, m->intent() == SetupIntent::NewDrive);
         setChecked(m_existing, m->intent() == SetupIntent::ExistingDrive);
         const PasswordStore s = m->passwordStore();
-        m_status->setText(s == PasswordStore::Checking ? tr1("Checking this computer's password store...") : QString());
+        m_status->setText(s == PasswordStore::Checking ? tr1("Checking this computer's password store\u2026") : QString());
         m_status->setVisible(s == PasswordStore::Checking);
         m_retry->setVisible(s == PasswordStore::NoStore || s == PasswordStore::Denied || s == PasswordStore::Other);
     }
-    void focusFirst() override { m_new->setFocus(); }
+    bool focusFirst() override
+    {
+        (m->intent() == SetupIntent::ExistingDrive ? m_existing : m_new)->setFocus();
+        return true;
+    }
 
 private:
     QLabel *m_title, *m_status;
@@ -353,6 +398,10 @@ public:
         m_title->setText(tr1("Where will your files be stored?"));
         body()->addWidget(m_title);
         body()->setSpacing(12);
+        m_reenterIntro = makeLabel(this, "reenterIntro", Tone::Normal);
+        m_reenterDrive = makeLabel(this, "reenterDrive", Tone::Muted);
+        body()->addWidget(m_reenterIntro);
+        body()->addWidget(m_reenterDrive);
         auto *grid = new QGridLayout;
         grid->setSpacing(8);
         auto *group = new QButtonGroup(this);
@@ -420,6 +469,14 @@ public:
     }
     void refresh() override
     {
+        const bool again = m->reenteringKeys();   // the drive is the one the settings name: only its keys are typed
+        m_title->setText(again ? tr1("Enter this drive's keys again") : tr1("Where will your files be stored?"));
+        m_reenterIntro->setText(again ? tr1("The keys are not in this computer's password store any more. Type them again. Your folder and settings stay as they are.") : QString());
+        m_reenterIntro->setVisible(again);
+        const DriveConfig drive = m->existingDrive();
+        m_reenterDrive->setText(again ? tr1("Address: %1\nBucket: %2\nRegion: %3").arg(drive.endpoint, drive.bucket, drive.region) : QString());
+        m_reenterDrive->setVisible(again);
+        for (QPushButton *b : m_services) b->setVisible(!again);
         const Service service = m->service();
         for (QPushButton *b : m_services) {
             const bool mine = (b == m_other) ? service == Service::Other : b->objectName() == QStringLiteral("service%1").arg(int(service));
@@ -438,7 +495,7 @@ public:
         const QHash<FieldId, QString> values = {{FieldId::AccountId, in.accountId}, {FieldId::Region, in.region}, {FieldId::Address, in.address},
                                                 {FieldId::Bucket, in.bucket}, {FieldId::AccessKey, in.accessKey}, {FieldId::SecretKey, in.secretKey}};
         for (auto it = m_rows.begin(); it != m_rows.end(); ++it) {
-            const bool used = specs.contains(it.key());
+            const bool used = specs.contains(it.key()) && (!again || it.key() == FieldId::AccessKey || it.key() == FieldId::SecretKey);
             it->setVisible(used);
             if (!used) continue;
             const FieldSpec &spec = specs[it.key()];
@@ -454,22 +511,31 @@ public:
                 setTextIfChanged(e, values.value(it.key()));
             }
         }
-        // a sentence for a box only once something is typed in it (an empty box only keeps Continue off)
-        QStringList said;
-        const QHash<FieldId, QString> typedText = values;
-        for (const StorageProblem &sp : m->storageCheck().problems)
-            if (!typedText.value(sp.field).trimmed().isEmpty()) said << sp.message;
+        const QStringList said = m->storageProblemLines();   // (which sentences show is the model's rule)
         m_problems->setText(said.join(QLatin1Char('\n')));
         m_problems->setVisible(!said.isEmpty());
         m_help->setText(p.helpLine);
-        m_help->setVisible(!p.helpLine.isEmpty());
+        m_help->setVisible(!p.helpLine.isEmpty() && !again);
     }
     void clearSecretBoxes() override
     {
         m_accessKey->clear();
         m_secretKey->clear();
     }
-    void focusFirst() override { m_services.first()->setFocus(); }
+    bool focusFirst() override
+    {
+        // the chosen tile, or the first box (never a tile that is not chosen)
+        if (m->reenteringKeys()) {
+            m_accessKey->setFocus();
+            return true;
+        }
+        for (QPushButton *b : m_services)
+            if (b->isChecked() || (b == m_other && m->service() == Service::Other)) {
+                b->setFocus();
+                return true;
+            }
+        return false;
+    }
 
 private:
     void edited()
@@ -484,7 +550,7 @@ private:
         Q_EMIT typed();
         m->setInput(in);
     }
-    QLabel *m_title, *m_problems, *m_keysNote, *m_help;
+    QLabel *m_title, *m_problems, *m_keysNote, *m_help, *m_reenterIntro, *m_reenterDrive;
     QList<QPushButton *> m_services;
     QPushButton *m_other = nullptr;
     QLineEdit *m_accountId, *m_address, *m_region, *m_bucket;
@@ -553,13 +619,19 @@ public:
         showRows(rows);
         m_card->setVisible(!rows.isEmpty());
         m_notice->setText(m->notice());
-        m_notice->setVisible(done && !m->notice().isEmpty());
-        const QString advice = preset(m->service()).advice;
-        m_advice->setText(advice);
-        m_advice->setVisible(done && o.usable && !advice.isEmpty());
-        m_retry->setVisible(done && !m->canContinue());
+        m_notice->setVisible(!m->notice().isEmpty());
+        m_advice->setText(m->testAdvice());
+        m_advice->setVisible(!m->testAdvice().isEmpty());
+        m_retry->setVisible(m->canRetryTest());
         m_showAll->setVisible(done && !o.all.isEmpty());
         m_showAll->setText(m_all ? tr1("Show fewer checks") : QCoreApplication::translate("jd::SetupScreens", "Show all %n checks", nullptr, int(o.all.size())));
+    }
+
+    bool focusFirst() override
+    {
+        if (!m_retry->isVisibleTo(this)) return false;   // (the window puts the focus on Continue)
+        m_retry->setFocus();
+        return true;
     }
 
 private:
@@ -697,7 +769,7 @@ public:
         m_recoveryLink->setVisible(joining);
         m_recoveryLink->setText(recovery ? tr1("Use my passphrase instead") : tr1("I forgot it; use my recovery key"));
         m_recoveryLink->setEnabled(!working);
-        m_busy->setText(working ? (joining ? tr1("Checking with your drive...") : tr1("Preparing your encryption. This takes a few seconds.")) : QString());
+        m_busy->setText(working ? (m->finishing() ? tr1("Saving your keys\u2026") : joining ? tr1("Checking with your drive\u2026") : tr1("Preparing your encryption. This takes a few seconds.")) : QString());
         m_busy->setVisible(working);
     }
     void clearSecretBoxes() override
@@ -706,10 +778,18 @@ public:
         m_again->clear();
         m_entry->clear();
     }
-    void focusFirst() override
+    bool focusFirst() override
     {
         if (m_entry->isVisibleTo(this)) m_entry->setFocus();
         else if (m_passphrase->isVisibleTo(this)) m_passphrase->setFocus();
+        else return false;
+        return true;
+    }
+    void focusAfterError() override
+    {
+        SecretEdit *box = m_entry->isVisibleTo(this) ? m_entry : m_passphrase;
+        box->setFocus();
+        box->lineEdit()->selectAll();   // (what was wrong is replaced by typing)
     }
 
 private:
@@ -753,6 +833,8 @@ public:
         row->addWidget(m_copy);
         row->addStretch(1);
         body()->addLayout(row);
+        m_copyNote = makeLabel(this, "copyNote", Tone::Muted, tr1("The key leaves the clipboard after one minute."));
+        body()->addWidget(m_copyNote);
         m_kept = new QCheckBox(tr1("I have printed or saved my recovery key"), this);
         m_kept->setObjectName(QStringLiteral("kept"));
         body()->addWidget(m_kept);
@@ -778,6 +860,11 @@ public:
         for (QPushButton *b : {m_print, m_save, m_copy}) b->setEnabled(idle);
     }
     void clearSecretBoxes() override { m_key->clear(); }
+    bool focusFirst() override
+    {
+        m_print->setFocus();
+        return true;
+    }
 
 private:
     void save(const QString &fileName)
@@ -788,7 +875,7 @@ private:
         SaveResult r = m->saveRecoveryKeyTo(path, false);
         if (r == SaveResult::Exists && hooks->confirmReplace && hooks->confirmReplace(path)) r = m->saveRecoveryKeyTo(path, true);
     }
-    QLabel *m_title, *m_key;
+    QLabel *m_title, *m_key, *m_copyNote;
     QPushButton *m_print, *m_save, *m_copy;
     QCheckBox *m_kept;
 };
@@ -808,7 +895,7 @@ public:
         auto *hl = new QHBoxLayout(holder);
         hl->setContentsMargins(0, 0, 0, 0);
         m_folder = makeEdit(holder, "folder");
-        m_choose = makeButton(holder, "chooseFolder", tr1("Choose..."));
+        m_choose = makeButton(holder, "chooseFolder", tr1("Choose\u2026"));
         hl->addWidget(m_folder, 1);
         hl->addWidget(m_choose);
         addRow(form, this, tr1("Folder"), holder, m_folder);
@@ -857,7 +944,16 @@ public:
         m_busy->setVisible(working);
         m_join->setVisible(m->canJoinInstead());
     }
-    void focusFirst() override { m_folder->setFocus(); }
+    bool focusFirst() override
+    {
+        m_folder->setFocus();
+        return true;
+    }
+    void focusAfterError() override
+    {
+        m_folder->setFocus();
+        m_folder->selectAll();
+    }
 
 private:
     QLabel *m_title, *m_problem, *m_note, *m_busy;
@@ -875,7 +971,8 @@ public:
         m_title->setObjectName(QStringLiteral("doneTitle"));
         m_title->setText(tr1("JeffDrive is running"));
         body()->addWidget(m_title);
-        body()->addWidget(makeLabel(this, "doneBody", Tone::Normal, tr1("Look for the J in your tray.")));
+        m_body = makeLabel(this, "doneBody", Tone::Normal);
+        body()->addWidget(m_body);
         m_folder = makeLabel(this, "doneFolder", Tone::Muted);
         body()->addWidget(m_folder);
         body()->addStretch(1);
@@ -887,14 +984,21 @@ public:
     }
     void refresh() override
     {
+        m_body->setText(m->closingSentence());   // (whether to point at the tray is the model's)
         const QString folder = m->result().folder;
         m_folder->setText(folder.isEmpty() ? QString() : tr1("Your folder is %1.").arg(folder));
         m_folder->setVisible(!folder.isEmpty());
         m_open->setEnabled(!folder.isEmpty());
     }
+    bool focusFirst() override
+    {
+        if (!m_open->isEnabled()) return false;
+        m_open->setFocus();
+        return true;
+    }
 
 private:
-    QLabel *m_title, *m_folder;
+    QLabel *m_title, *m_folder, *m_body;
     QPushButton *m_open;
 };
 
@@ -920,7 +1024,7 @@ QLabel *SetupPage::makeTitle()
     l->setTextFormat(Qt::PlainText);
     l->setWordWrap(true);
     QFont f = l->font();
-    f.setPixelSize(15);
+    f.setPointSizeF(f.pointSizeF() * 1.2);
     f.setBold(true);
     l->setFont(f);
     l->setObjectName(QStringLiteral("pageTitle"));
@@ -964,44 +1068,47 @@ QString stepName(SetupStep s)
 }
 } // namespace
 
-StepList::StepList(SetupModel *model, QWidget *parent) : QWidget(parent), m(model)
+namespace {
+enum class StepState { Done, Current, ToDo, DoesNotApply };
+
+QString stateName(StepState st)
 {
-    setFixedWidth(170);
-    setAccessibleName(tr1("Setup steps"));
-    setFocusPolicy(Qt::NoFocus);
+    switch (st) {
+    case StepState::Done: return tr1("done");
+    case StepState::Current: return tr1("current step");
+    case StepState::ToDo: return tr1("to do");
+    case StepState::DoesNotApply: return tr1("does not apply");
+    }
+    return QString();
 }
 
-QSize StepList::sizeHint() const { return QSize(170, 36 + int(SetupModel::allSteps().size()) * 25); }
+// One step in the list: its mark, and its name (cut with an ellipsis when it is long; the tooltip and the screen reader have all of it).
+class StepRow : public QWidget {
+public:
+    StepRow(SetupStep step, QWidget *parent) : QWidget(parent), m_step(step)
+    {
+        setProperty("elided", true);
+        setFocusPolicy(Qt::NoFocus);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+    QSize sizeHint() const override { return QSize(100, qMax(20, QFontMetrics(font()).height() + 4)); }
+    void setState(StepState st)
+    {
+        m_state = st;
+        const QString name = stepName(m_step);
+        setToolTip(name);
+        setAccessibleName(name + QStringLiteral(", ") + stateName(st));
+        setAccessibleDescription(stateName(st));
+        update();
+    }
 
-void StepList::refresh()
-{
-    const QList<SetupStep> all = SetupModel::allSteps();
-    setAccessibleDescription(tr1("Step %1 of %2: %3").arg(int(m->step()) + 1).arg(all.size()).arg(stepName(m->step())));
-    update();
-}
-
-void StepList::changeEvent(QEvent *e)
-{
-    QWidget::changeEvent(e);
-    if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::StyleChange) update();
-}
-
-void StepList::paintEvent(QPaintEvent *)
-{
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(), jp::uiPanel());
-    p.setPen(jp::uiLine());
-    p.drawLine(width() - 1, 0, width() - 1, height());
-    const QList<SetupStep> all = SetupModel::allSteps();
-    const int now = int(m->step());
-    int y = 18;
-    for (int i = 0; i < all.size(); ++i, y += 25) {
-        const SetupStep s = all.at(i);
-        const bool applies = m->stepApplies(s);
-        const bool isNow = i == now;
-        const bool done = applies && i < now;
-        const QRectF dot(14, y, 16, 16);
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const bool done = m_state == StepState::Done, isNow = m_state == StepState::Current, applies = m_state != StepState::DoesNotApply;
+        const QRectF dot(14, (height() - 16) / 2.0, 16, 16);
         if (done) {
             p.setPen(Qt::NoPen);
             p.setBrush(okColor());
@@ -1028,8 +1135,57 @@ void StepList::paintEvent(QPaintEvent *)
         f.setBold(isNow);
         p.setFont(f);
         p.setPen(isNow || done ? jp::uiText() : jp::uiMuted());
-        p.drawText(QRectF(38, y - 2, width() - 46, 20), Qt::AlignVCenter | Qt::AlignLeft, stepName(s));
+        const QRectF textRect(38, 0, width() - 46, height());
+        p.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(f).elidedText(stepName(m_step), Qt::ElideRight, int(textRect.width())));
     }
+
+private:
+    SetupStep m_step;
+    StepState m_state = StepState::ToDo;
+};
+} // namespace
+
+StepList::StepList(SetupModel *model, QWidget *parent) : QWidget(parent), m(model)
+{
+    setFixedWidth(170);
+    setObjectName(QStringLiteral("stepList"));
+    setAccessibleName(tr1("Setup steps"));
+    setFocusPolicy(Qt::NoFocus);
+    auto *v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 16, 0, 16);
+    v->setSpacing(5);
+    for (const SetupStep s : SetupModel::allSteps()) v->addWidget(new StepRow(s, this));
+    v->addStretch(1);
+    refresh();
+}
+
+QSize StepList::sizeHint() const { return QSize(170, 36 + int(SetupModel::allSteps().size()) * 25); }
+
+void StepList::refresh()
+{
+    const QList<SetupStep> all = SetupModel::allSteps();
+    setAccessibleDescription(tr1("Step %1 of %2: %3").arg(int(m->step()) + 1).arg(all.size()).arg(stepName(m->step())));
+    const int now = int(m->step());
+    for (int i = 0; i < all.size() && i < layout()->count(); ++i) {
+        auto *row = static_cast<StepRow *>(layout()->itemAt(i)->widget());   // (the rows come first, one for each step)
+        const bool applies = m->stepApplies(all.at(i));
+        row->setState(!applies ? StepState::DoesNotApply : i == now ? StepState::Current : i < now ? StepState::Done : StepState::ToDo);
+    }
+    update();
+}
+
+void StepList::changeEvent(QEvent *e)
+{
+    QWidget::changeEvent(e);
+    if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::StyleChange) update();
+}
+
+void StepList::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.fillRect(rect(), jp::uiPanel());
+    p.setPen(jp::uiLine());
+    p.drawLine(width() - 1, 0, width() - 1, height());
 }
 
 } // namespace jd

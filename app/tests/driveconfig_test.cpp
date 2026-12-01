@@ -218,7 +218,10 @@ private Q_SLOTS:
         shell.startDrive(reader(s), envWith(QString()), jd::DriveConfig::defaultStateFolder(), std::make_shared<jd::MemorySecretStore>());
         QTRY_VERIFY_WITH_TIMEOUT(shell.startFinished(), 30000);
         QVERIFY(!shell.bridge());
-        QVERIFY(!shell.controller()->status().setUp);
+        // (the settings name a drive and its keys are gone: not "not set up", but a drive that cannot start, with a way to type them again)
+        QVERIFY(shell.controller()->status().setUp);
+        QVERIFY(shell.controller()->status().keysMissing);
+        QVERIFY(shell.controller()->status().canRetry());
     }
     void aConfigStartsTheRunnerAndOpensItsFolder()
     {

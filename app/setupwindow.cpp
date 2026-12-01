@@ -2,7 +2,13 @@
 
 #include "setupscreens.h"
 
+#include <QAbstractButton>
+#include <QCheckBox>
 #include <QCloseEvent>
+#include <QCoreApplication>
+#include <QKeyEvent>
+#include <QLayout>
+#include <QRadioButton>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
@@ -26,9 +32,22 @@
 
 namespace jd {
 
+bool printRecoveryKeyDocument(QPrinter &printer, const QString &document)
+{
+    if (!printer.isValid()) return false;
+    printer.setDocName(QCoreApplication::translate("jd::SetupWindow", "Recovery key"));
+    QTextDocument doc;
+    doc.setDefaultFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    doc.setPlainText(document);
+    doc.print(&printer);
+    if (printer.printerState() == QPrinter::Error) return false;
+    // a file the printer was to write (a PDF) that is not there means nothing was printed
+    return printer.outputFileName().isEmpty() || QFileInfo::exists(printer.outputFileName());
+}
+
 SetupWindow::SetupWindow(SetupModel::Services services, QWidget *parent) : QDialog(parent), m_model(new SetupModel(std::move(services)))
 {
-    setWindowTitle(tr("Set up JeffDrive"));
+    setWindowTitle(m_model->reenteringKeys() ? tr("Enter the Keys Again") : tr("Set Up JeffDrive"));
     setWindowIcon(QIcon(QStringLiteral(":/app.png")));
     setSizeGripEnabled(false);
 
@@ -46,15 +65,12 @@ SetupWindow::SetupWindow(SetupModel::Services services, QWidget *parent) : QDial
     m_hooks.print = [this](const QString &document) {
         QPrinter printer;
         QPrintDialog dialog(&printer, this);
-        if (dialog.exec() != QDialog::Accepted) return false;
-        QTextDocument doc;
-        doc.setDefaultFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        doc.setPlainText(document);
-        doc.print(&printer);
-        return true;
+        if (dialog.exec() != QDialog::Accepted) return false;   // (cancelled: not printed)
+        return printRecoveryKeyDocument(printer, document);
     };
-    m_hooks.copy = [](const QString &text) {
+    m_hooks.copy = [this](const QString &text) {
         QGuiApplication::clipboard()->setText(text);
+        m_clip.copied(text);   // it does not stay there
         return true;
     };
     m_hooks.chooseFolder = [this](const QString &start) { return QFileDialog::getExistingDirectory(this, tr("Choose Folder"), start); };
@@ -96,7 +112,7 @@ SetupWindow::SetupWindow(SetupModel::Services services, QWidget *parent) : QDial
     m_cancel->setAutoDefault(false);
     m_continue->setAutoDefault(true);
     m_continue->setDefault(true);
-    m_footers->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);   // (the links give way to the buttons, never the other way)
+    m_footers->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);   // (a link is never cut: the window grows to hold it and the buttons)
     buttons->addWidget(m_footers, 1, Qt::AlignVCenter);
     buttons->addWidget(m_back);
     buttons->addWidget(m_cancel);
@@ -114,8 +130,14 @@ SetupWindow::SetupWindow(SetupModel::Services services, QWidget *parent) : QDial
     });
     connect(m_model.get(), &SetupModel::changed, this, &SetupWindow::refresh);
     connect(m_model.get(), &SetupModel::stepChanged, this, [this] { stepChanged(); });
+    connect(m_model.get(), &SetupModel::cancelledSetup, this, [this] {
+        clearSecretBoxes();
+        closeQuestion();
+        m_clip.clearIfHolds();
+    });
 
-    setFixedSize(designSize());   // (the same window at every step: the design's)
+    for (QAbstractButton *b : findChildren<QAbstractButton *>())
+        if (b != m_continue && !qobject_cast<QRadioButton *>(b) && !qobject_cast<QCheckBox *>(b)) b->installEventFilter(this);
     for (SetupPage *p : m_pageList) p->refresh();
     refresh();
     stepChanged();
@@ -145,14 +167,79 @@ void SetupWindow::refresh()
     if (step == SetupStep::Storage) label = tr("Test This Bucket");
     else if (step == SetupStep::Folder) label = tr("Finish");
     else if (done) label = tr("Close");
+    if (m_model->continueFinishes()) label = tr("Finish");
     m_continue->setText(label);
     m_continue->setEnabled(done || m_model->canContinue());
+    fitToLayout();
+    // after work that ended in a sentence, the person is back at the box to fix; a test that has ended puts the focus where it goes on
+    const bool busy = m_model->busy();
+    if (m_wasBusy && !busy && !problem.isEmpty()) m_pageList.at(at)->focusAfterError();
+    m_wasBusy = busy;
+    if (m_wasTestDone != m_model->testDone()) {
+        m_wasTestDone = m_model->testDone();
+        if (m_wasTestDone && step == SetupStep::Test) focusPage();
+    }
+}
+
+// The window is the design's size, and grows (never clips) when a page needs more room: longer words in another language, a larger font.
+void SetupWindow::fitToLayout()
+{
+    if (!layout()) return;
+    QSize want = designSize();
+    QSize need = layout()->minimumSize();
+    want = want.expandedTo(need);
+    if (layout()->hasHeightForWidth()) want.setHeight(qMax(want.height(), layout()->minimumHeightForWidth(want.width())));
+    if (want != size() || minimumSize() != want) setFixedSize(want);
+}
+
+bool SetupWindow::event(QEvent *event)
+{
+    const bool handled = QDialog::event(event);
+    if (event->type() == QEvent::LayoutRequest && !m_fitting) {   // what a page needs changes as its words and the font change
+        m_fitting = true;
+        fitToLayout();
+        m_fitting = false;
+    }
+    return handled;
+}
+
+void SetupWindow::focusPage()
+{
+    if (!m_pageList.at(int(m_model->step()))->focusFirst() && m_continue->isEnabled()) m_continue->setFocus();
+}
+
+// Enter does what the focused button does (the buttons are not the dialog's default, which would turn it into Continue); from a box, or
+// from a choice, it reaches the dialog and goes on as Continue. A button that has the default (Continue) acts on Enter by itself.
+bool SetupWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::KeyPress) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        auto *button = qobject_cast<QAbstractButton *>(watched);
+        if (button && (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && !(key->modifiers() & Qt::ControlModifier)) {
+            if (button->isEnabled()) button->click();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 void SetupWindow::stepChanged()
 {
+    const SetupStep step = m_model->step();
+    if (m_lastStep == SetupStep::RecoveryKey && step != SetupStep::RecoveryKey) m_pageList.at(int(SetupStep::RecoveryKey))->clearSecretBoxes();   // (the key is not left in a page nobody sees)
+    m_lastStep = step;
+    if (step == SetupStep::Done) {   // the drive exists: nothing secret stays in any page, or on the clipboard, or under a question
+        clearSecretBoxes();
+        closeQuestion();
+        m_clip.clearIfHolds();
+    }
     refresh();
-    m_pageList.at(int(m_model->step()))->focusFirst();
+    focusPage();
+}
+
+void SetupWindow::closeQuestion()
+{
+    if (m_confirm && m_confirm->isVisible()) m_confirm->done(QMessageBox::Cancel);   // (the answer to a question that is not true any more)
 }
 
 void SetupWindow::clearSecretBoxes()
@@ -160,16 +247,26 @@ void SetupWindow::clearSecretBoxes()
     for (SetupPage *p : m_pageList) p->clearSecretBoxes();
 }
 
+void SetupWindow::closeFinished()
+{
+    clearSecretBoxes();
+    m_clip.clearIfHolds();
+    hide();
+    if (!m_doneSignalled) {
+        m_doneSignalled = true;
+        Q_EMIT doneClosed();
+    }
+}
+
 void SetupWindow::requestCancel()
 {
-    if (m_model->step() == SetupStep::Done || m_model->cancelled()) {
+    if (m_model->step() == SetupStep::Done) {
+        closeFinished();
+        return;
+    }
+    if (m_model->cancelled()) {
         clearSecretBoxes();
-        const bool wasDone = m_model->step() == SetupStep::Done;
         hide();
-        if (wasDone && !m_doneSignalled) {
-            m_doneSignalled = true;
-            Q_EMIT doneClosed();
-        }
         return;
     }
     if (m_typed) askBeforeCancelling();
@@ -197,9 +294,15 @@ void SetupWindow::askBeforeCancelling()
 void SetupWindow::endSetup()
 {
     m_model->cancel();   // takes back anything a finish had started, and waits for it
-    clearSecretBoxes();
-    hide();
-    Q_EMIT setupCancelled();
+    // What happened is what the model says: a setup that completed meanwhile is not cancelled (and its drive is running)
+    if (m_model->cancelled()) {
+        clearSecretBoxes();
+        m_clip.clearIfHolds();
+        hide();
+        Q_EMIT setupCancelled();
+    } else if (m_model->step() == SetupStep::Done) {
+        closeFinished();
+    }   // else it is completing: the last page comes in a moment
 }
 
 void SetupWindow::reject()

@@ -32,6 +32,7 @@ Q_SIGNALS:
     void openFolderRequested();
     void retryRequested();
     void setUpRequested();
+    void reenterKeysRequested();
 
 protected:
     void closeEvent(QCloseEvent *event) override;

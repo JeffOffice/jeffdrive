@@ -65,6 +65,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             connect(page, &StatusPage::openFolderRequested, this, &MainWindow::openFolderRequested);
             connect(page, &StatusPage::retryRequested, this, &MainWindow::retryRequested);
             connect(page, &StatusPage::setUpRequested, this, &MainWindow::setUpRequested);
+            connect(page, &StatusPage::reenterKeysRequested, this, &MainWindow::reenterKeysRequested);
             return page;
         }
         for (const PageDef &p : kPages)

@@ -2,6 +2,7 @@
 
 #include "setupwindow_rig.h"
 #include "teststore.h"
+#include "appshell.h"
 #include "mainwindow.h"
 #include "synccontroller.h"
 #include "traymenu.h"
@@ -210,8 +211,8 @@ class SetupShotTests : public QObject {
                 if (l->text().contains(tmpRoot)) l->setText(QString(l->text()).replace(tmpRoot, QString()));
         }
         QCoreApplication::processEvents();
-        if (auto *sw = qobject_cast<SetupWindow *>(w))   // the window never grows past the design's size, so nothing here is cut off
-            QVERIFY2(sw->layout()->minimumSize().height() <= SetupWindow::designSize().height(), qPrintable(name + ": " + QString::number(sw->layout()->minimumSize().height())));
+        if (auto *sw = qobject_cast<SetupWindow *>(w))   // the window is at least what its page needs, so nothing here is cut off
+            QVERIFY2(sw->layout()->minimumSize().height() <= sw->height(), qPrintable(name + ": " + QString::number(sw->layout()->minimumSize().height())));
         const QString file = QStringLiteral("%1/%2-%3-%4.png").arg(m_dir).arg(++m_n, 2, 10, QLatin1Char('0')).arg(name, m_tone);
         QVERIFY2(w->grab().save(file), qPrintable(file));
     }
@@ -673,6 +674,138 @@ class SetupShotTests : public QObject {
                  click(&w, "continue");
                  QTRY_VERIFY_WITH_TIMEOUT(w.model()->canJoinInstead(), kWait);
                  snap(&w, "folder-another-computer-made-the-drive", r.dir.path());
+             }},
+            {"storage-tile-focus", [this] {   // the chosen tile (check mark) and a tile that only has the keyboard focus
+                 WinRig r;
+                 SetupWindow w(r.services());
+                 w.show();
+                 w.activateWindow();
+                 QTest::qWaitForWindowActive(&w);
+                 STEP(toStorage(w));
+                 click(&w, "service1");
+                 named(&w, "service3")->setFocus();
+                 snap(&w, "storage-chosen-and-focused-tiles");
+             }},
+            {"keys-missing-status", [this] {
+                 WinRig r;
+                 r.settings->setValue("drive/folder", "/home/alex/JeffDrive");
+                 r.settings->setValue("drive/endpoint", "https://s3.us-east-1.amazonaws.com");
+                 r.settings->setValue("drive/region", "us-east-1");
+                 r.settings->setValue("drive/bucket", "my-drive-bucket");
+                 r.settings->setValue("drive/encrypted", true);
+                 jd::AppShell shell(false);
+                 shell.setSetupServices([&r] { return r.services(); });
+                 shell.startDrive([&r](const QString &k, const QVariant &d) { return r.settings->value(k, d); }, QProcessEnvironment(), r.dir.filePath("state"), r.secrets);
+                 QTRY_VERIFY_WITH_TIMEOUT(shell.startFinished(), kWait);
+                 shell.window()->resize(900, 620);
+                 shell.window()->show();
+                 QVERIFY(QTest::qWaitForWindowExposed(shell.window()));
+                 snap(shell.window(), "keys-missing-status");
+             }},
+            {"reenter", [this] {
+                 QTemporaryDir shared;
+                 QVERIFY(!otherComputerMakesDrive(shared.path(), "Other").isEmpty());
+                 WinRig r;
+                 r.sharedBucket = shared.path();
+                 r.settings->setValue("drive/folder", "/home/alex/JeffDrive");
+                 r.settings->setValue("drive/endpoint", "https://s3.us-east-1.amazonaws.com");
+                 r.settings->setValue("drive/region", "us-east-1");
+                 r.settings->setValue("drive/bucket", "my-drive-bucket");
+                 r.settings->setValue("drive/encrypted", true);
+                 jd::SetupModel::Services svc = r.services();
+                 svc.reenterKeys = true;
+                 SetupWindow w(svc);
+                 Dialogs d;
+                 d.install(w);
+                 w.show();
+                 QVERIFY(QTest::qWaitForWindowExposed(&w));
+                 snap(&w, "reenter-storage");
+                 typeInto(&w, "field_AccessKey", kAwsKey);
+                 typeInto(&w, "field_SecretKey", kAwsSecret);
+                 QTRY_VERIFY_WITH_TIMEOUT(enabled(&w, "continue"), kWait);
+                 snap(&w, "reenter-storage-keys-typed");
+                 click(&w, "continue");
+                 goTo(w, Step::Test);
+                 QTRY_VERIFY_WITH_TIMEOUT(w.model()->testDone() && enabled(&w, "continue"), kWait);
+                 snap(&w, "reenter-test-works");
+                 click(&w, "continue");
+                 goTo(w, Step::Encryption);
+                 snap(&w, "reenter-passphrase");
+                 typeInto(&w, "passphrase", "maple orbit lantern velvet");
+                 snap(&w, "reenter-passphrase-wrong-typed");
+                 click(&w, "continue");
+                 QTRY_VERIFY_WITH_TIMEOUT(!w.model()->problem().isEmpty(), kWait);
+                 snap(&w, "reenter-wrong-passphrase");
+             }},
+            {"reenter-refused", [this] {
+                 WinRig r;   // an empty bucket: no drive here, so nothing is made
+                 r.settings->setValue("drive/folder", "/home/alex/JeffDrive");
+                 r.settings->setValue("drive/endpoint", "https://s3.us-east-1.amazonaws.com");
+                 r.settings->setValue("drive/region", "us-east-1");
+                 r.settings->setValue("drive/bucket", "my-drive-bucket");
+                 r.settings->setValue("drive/encrypted", false);
+                 jd::SetupModel::Services svc = r.services();
+                 svc.reenterKeys = true;
+                 SetupWindow w(svc);
+                 w.show();
+                 typeInto(&w, "field_AccessKey", kAwsKey);
+                 typeInto(&w, "field_SecretKey", kAwsSecret);
+                 QTRY_VERIFY_WITH_TIMEOUT(enabled(&w, "continue"), kWait);
+                 click(&w, "continue");
+                 goTo(w, Step::Test);
+                 QTRY_VERIFY_WITH_TIMEOUT(w.model()->testDone(), kWait);
+                 snap(&w, "reenter-bucket-has-no-drive");
+             }},
+            {"reenter-other-drive", [this] {
+                 QTemporaryDir shared;
+                 QVERIFY(!otherComputerMakesDrive(shared.path(), "Other").isEmpty());
+                 WinRig r;   // the settings say a drive that is not encrypted; the bucket holds an encrypted one
+                 r.sharedBucket = shared.path();
+                 r.settings->setValue("drive/folder", "/home/alex/JeffDrive");
+                 r.settings->setValue("drive/endpoint", "https://s3.us-east-1.amazonaws.com");
+                 r.settings->setValue("drive/region", "us-east-1");
+                 r.settings->setValue("drive/bucket", "my-drive-bucket");
+                 r.settings->setValue("drive/encrypted", false);
+                 jd::SetupModel::Services svc = r.services();
+                 svc.reenterKeys = true;
+                 SetupWindow w(svc);
+                 w.show();
+                 typeInto(&w, "field_AccessKey", kAwsKey);
+                 typeInto(&w, "field_SecretKey", kAwsSecret);
+                 QTRY_VERIFY_WITH_TIMEOUT(enabled(&w, "continue"), kWait);
+                 click(&w, "continue");
+                 goTo(w, Step::Test);
+                 QTRY_VERIFY_WITH_TIMEOUT(w.model()->testDone(), kWait);
+                 snap(&w, "reenter-bucket-holds-a-different-drive");
+             }},
+            {"reenter-done", [this] {
+                 QTemporaryDir shared;
+                 const QString key = otherComputerMakesDrive(shared.path(), "Other");
+                 QVERIFY(!key.isEmpty());
+                 WinRig r;
+                 r.sharedBucket = shared.path();
+                 r.settings->setValue("drive/folder", "/home/alex/JeffDrive");
+                 r.settings->setValue("drive/endpoint", "https://s3.us-east-1.amazonaws.com");
+                 r.settings->setValue("drive/region", "us-east-1");
+                 r.settings->setValue("drive/bucket", "my-drive-bucket");
+                 r.settings->setValue("drive/encrypted", true);
+                 jd::SetupModel::Services svc = r.services();
+                 svc.reenterKeys = true;
+                 SetupWindow w(svc);
+                 w.show();
+                 typeInto(&w, "field_AccessKey", kAwsKey);
+                 typeInto(&w, "field_SecretKey", kAwsSecret);
+                 QTRY_VERIFY_WITH_TIMEOUT(enabled(&w, "continue"), kWait);
+                 click(&w, "continue");
+                 goTo(w, Step::Test);
+                 QTRY_VERIFY_WITH_TIMEOUT(w.model()->testDone() && enabled(&w, "continue"), kWait);
+                 click(&w, "continue");
+                 goTo(w, Step::Encryption);
+                 typeInto(&w, "passphrase", kPassphrase);
+                 snap(&w, "reenter-finish-ready");
+                 click(&w, "continue");
+                 QTRY_COMPARE_WITH_TIMEOUT(w.model()->step(), Step::Done, kWait);
+                 snap(&w, "reenter-done");
              }},
             {"cancel-question", [this] {
                  WinRig r;

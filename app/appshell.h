@@ -49,7 +49,9 @@ public:
     void setSetupServices(std::function<SetupModel::Services()> makeServices) { m_makeServices = std::move(makeServices); }
     bool needsSetup() const { return m_needsSetup; }
     SetupWindow *setupWindow() const { return m_setup.data(); }
-    void showSetup();
+    void showSetup(bool reenterKeys = false);
+    // What ends the program (QCoreApplication::quit by default); a test gives its own.
+    void setQuitAction(std::function<void()> quit) { m_quitAction = std::move(quit); }
     // (false: set the window up but leave it hidden at launch, for a program started in the background with a tray to offer it from)
     void setShowSetupAtLaunch(bool on) { m_showSetupAtLaunch = on; }
     // Ends the program (the window would otherwise refuse to close and hold it).
@@ -77,6 +79,7 @@ private:
     bool m_startFinished = true;
     std::function<SetupModel::Services()> m_makeServices;
     QPointer<SetupWindow> m_setup;
+    std::function<void()> m_quitAction;
     bool m_needsSetup = false, m_showSetupAtLaunch = true;
 };
 

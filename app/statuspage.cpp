@@ -71,10 +71,14 @@ StatusPage::StatusPage(SyncController *controller, QWidget *parent) : QWidget(pa
     m_retry = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Try Again"), this);
     m_retry->setObjectName(QStringLiteral("retry"));
     connect(m_retry, &QPushButton::clicked, this, &StatusPage::retryRequested);
+    m_reenter = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Enter the Keys Again\u2026"), this);
+    m_reenter->setObjectName(QStringLiteral("reenterKeys"));
+    connect(m_reenter, &QPushButton::clicked, this, &StatusPage::reenterKeysRequested);
     buttons->addWidget(m_setup);
     buttons->addWidget(m_folder);
     buttons->addWidget(m_pause);
     buttons->addWidget(m_retry);
+    buttons->addWidget(m_reenter);
     buttons->addStretch(1);
     v->addLayout(buttons);
     v->addStretch(1);
@@ -96,6 +100,7 @@ void StatusPage::refresh()
     const bool running = st.state != SyncStatus::State::Starting && st.state != SyncStatus::State::CannotStart;
     m_pause->setVisible(st.setUp && running);
     m_retry->setVisible(st.canRetry());
+    m_reenter->setVisible(st.setUp && st.keysMissing);
     m_folder->setEnabled(!m_controller->folder().isEmpty());
 
     if (m_pause->menu()) {

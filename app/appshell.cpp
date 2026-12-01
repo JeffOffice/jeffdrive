@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QFileInfo>
 #include <QUrl>
 
@@ -27,8 +28,9 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
     });
     connect(&m_menu, &TrayMenu::retryRequested, this, &AppShell::retryStart);
-    connect(&m_menu, &TrayMenu::setUpRequested, this, &AppShell::showSetup);
-    connect(&m_window, &MainWindow::setUpRequested, this, &AppShell::showSetup);
+    connect(&m_menu, &TrayMenu::setUpRequested, this, [this] { showSetup(); });
+    connect(&m_window, &MainWindow::setUpRequested, this, [this] { showSetup(); });
+    connect(&m_window, &MainWindow::reenterKeysRequested, this, [this] { showSetup(true); });
     connect(&m_window, &MainWindow::retryRequested, this, &AppShell::retryStart);
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
@@ -74,7 +76,7 @@ void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironm
 // The setup window, made new each time (a cancelled one is gone, with what was typed in it). It is shown above the main window's
 // place; a finished setup starts the drive through the same path as a launch (retryStart), and closing the last page shows the
 // main window, whose Status page then says what the drive is doing.
-void AppShell::showSetup()
+void AppShell::showSetup(bool reenterKeys)
 {
     if (!m_makeServices) return;
     if (m_setup) {
@@ -84,15 +86,21 @@ void AppShell::showSetup()
         return;
     }
     SetupModel::Services services = m_makeServices();
+    services.reenterKeys = reenterKeys;
+    services.trayAvailable = m_tray != nullptr;
     if (!services.startDrive) services.startDrive = [this] { retryStart(); };
     m_setup = new SetupWindow(std::move(services));
     SetupWindow *w = m_setup.data();
+    // (the pointer is let go at once: a second "Set Up" right after must not show a window that is about to be deleted)
     connect(w, &SetupWindow::setupCancelled, this, [this, w] {
+        if (m_setup.data() == w) m_setup = nullptr;
         w->deleteLater();
         if (!m_tray) m_window.bringForward();   // with no tray the main window is where the program is
     });
     connect(w, &SetupWindow::doneClosed, this, [this, w] {
+        if (m_setup.data() == w) m_setup = nullptr;
         w->deleteLater();
+        retryStart();   // a finished setup always starts the drive (nothing happens when it is running already)
         m_window.bringForward();
         m_window.showPage(QStringLiteral("status"));
     });
@@ -153,10 +161,16 @@ void AppShell::settle(int generation, DriveConfig config)
         Q_EMIT startSettled();
         return;
     }
+    const QString folder = config.folder;
     const std::optional<DriveConfig> done = completeDriveConfig(std::move(config));
-    if (!done) {   // the settings name a drive but its keys are gone: not set up
-        m_controller.setFolder(QString());
-        m_controller.setStatus(SyncStatus());
+    if (!done) {   // the settings name a drive but its keys are gone from the password store: they can be typed again
+        SyncStatus s;
+        s.setUp = true;
+        s.state = SyncStatus::State::CannotStart;
+        s.keysMissing = true;
+        s.reason = SetupModel::keysMissingSentence();
+        m_controller.setFolder(folder);
+        m_controller.setStatus(s);
         Q_EMIT startSettled();
         return;
     }
@@ -174,12 +188,18 @@ void AppShell::begin(const DriveConfig &config)
 void AppShell::quit()
 {
     if (m_setup) {   // (what was typed is dropped; a finish under way is taken back)
-        m_setup->hide();
-        delete m_setup.data();
+        SetupWindow *w = m_setup.data();
+        w->model()->cancel();
+        // A dialog of the window's may be open in a loop of its own (a question, the printer, a file dialog): it is closed, and the
+        // window is deleted after those loops are out of the code that is running now, never under it.
+        for (QDialog *d : w->findChildren<QDialog *>()) d->reject();
+        w->hide();
+        w->deleteLater();
     }
     if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
     m_window.allowClose();
-    QCoreApplication::quit();
+    if (m_quitAction) m_quitAction();
+    else QCoreApplication::quit();
 }
 
 void AppShell::updateTray()

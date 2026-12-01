@@ -25,10 +25,10 @@ int main(int argc, char *argv[])
     jp::applyUiTheme(jp::Settings::get().value(QStringLiteral("ui/theme"), 0).toInt());
     jp::followSystemTheme();
 
-    jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
     // The drive's settings are the program's own (the same file the settings reader below reads); setup writes them, and the keys go to the
-    // computer's password store.
+    // computer's password store. Made before the shell, so it is destroyed after it: the shell's setup window uses it until the end.
     QSettings driveSettings(QSettings::defaultFormat(), QSettings::UserScope, jp::appInfo().organization, jp::appInfo().name);
+    jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
     std::shared_ptr<jd::SecretStore> secrets = jd::makeSystemSecretStore();
     shell.setSetupServices([&driveSettings, secrets] {
         jd::SetupModel::Services s;

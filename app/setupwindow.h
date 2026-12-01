@@ -3,14 +3,18 @@
 // and Continue under it. It holds no rule: every sentence, every "may I go on," and every piece of work is the model's; the
 // screens (setupscreens.h) only show what the model says and pass on what the person does.
 
+#include "clipboardguard.h"
 #include "setupmodel.h"
 
 #include <QDialog>
 #include <functional>
 #include <memory>
 
+class QEvent;
+class QKeyEvent;
 class QLabel;
 class QMessageBox;
+class QPrinter;
 class QPushButton;
 class QStackedWidget;
 
@@ -18,6 +22,10 @@ namespace jd {
 
 class SetupPage;
 class StepList;
+
+// Prints the recovery key's document on `printer` (which the person chose); false when the printer is not usable or went into an
+// error state, so a print that did not go ahead is never counted as a copy of the key kept.
+bool printRecoveryKeyDocument(QPrinter &printer, const QString &document);
 
 class SetupWindow : public QDialog {
     Q_OBJECT
@@ -43,6 +51,7 @@ public:
     bool typedAnything() const { return m_typed; }
     // Cancel, Esc, and the close box: asks first when something was typed; otherwise ends the setup at once.
     void requestCancel();
+    ClipboardGuard *clipboardGuard() { return &m_clip; }
 
 Q_SIGNALS:
     void setupCancelled();      // the setup ended with no drive made
@@ -50,6 +59,8 @@ Q_SIGNALS:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    bool event(QEvent *event) override;
     void hideEvent(QHideEvent *event) override;
     void reject() override;
 
@@ -59,10 +70,16 @@ private:
     void clearSecretBoxes();
     void askBeforeCancelling();
     void endSetup();
+    void closeFinished();
+    void closeQuestion();
+    void fitToLayout();
+    void focusPage();
 
     std::unique_ptr<SetupModel> m_model;
     Hooks m_hooks;
-    bool m_typed = false, m_doneSignalled = false;
+    bool m_typed = false, m_doneSignalled = false, m_wasBusy = false, m_wasTestDone = false, m_fitting = false;
+    SetupStep m_lastStep = SetupStep::Start;
+    ClipboardGuard m_clip;
     QMessageBox *m_confirm = nullptr;
     StepList *m_steps = nullptr;
     QStackedWidget *m_pages = nullptr, *m_footers = nullptr;

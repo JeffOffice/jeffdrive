@@ -20,12 +20,13 @@ Q_SIGNALS:
     void openFolderRequested();
     void retryRequested();
     void setUpRequested();
+    void reenterKeysRequested();
 
 private:
     void refresh();
     SyncController *m_controller;
     QLabel *m_mark, *m_line, *m_detail;
-    QPushButton *m_folder, *m_pause, *m_setup, *m_retry;
+    QPushButton *m_folder, *m_pause, *m_setup, *m_retry, *m_reenter;
 };
 
 // A page that has only its title (the pages that come in later steps).

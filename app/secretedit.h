@@ -23,6 +23,9 @@ public:
 Q_SIGNALS:
     void textEdited(const QString &text);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
     void showChars(bool on);
     QLineEdit *m_line;
