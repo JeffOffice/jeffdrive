@@ -12,6 +12,8 @@
 #include <QDir>
 #include <QLabel>
 #include <QProgressBar>
+#include <QRegularExpression>
+#include <QTimer>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QTest>
@@ -136,6 +138,11 @@ private Q_SLOTS:
         QCOMPARE(inFolder.count(), 1);
         QCOMPARE(inFolder.at(0).at(0).toString(), kFolder + "/Trip photos/IMG_0412.jpg");
         QCOMPARE(folder.count(), 0);
+        s.issues = {issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12)};   // (many files: the drive's folder)
+        c.setStatus(s);
+        button(&page, "problemAction0")->click();
+        QCOMPARE(folder.count(), 1);
+        QCOMPARE(inFolder.count(), 1);
         s.issues = {issue(IssueKind::FolderMissing)};
         c.setStatus(s);
         QCOMPARE(button(&page, "problemAction0")->text(), QString("Try Again"));
@@ -196,6 +203,7 @@ private Q_SLOTS:
         c.setStatus(s);
         QCOMPARE(page.updateCount(), base);
         s.filesLeft = 190;
+        s.filesDone = 24;
         c.setStatus(s);
         QCOMPARE(page.updateCount(), base + 1);
         // a timer tick with the same words changes nothing either
@@ -217,6 +225,173 @@ private Q_SLOTS:
         page.tick();
         QCOMPARE(shown(&page, "statusExtra"), QString("Trying again in 7 seconds."));
     }
+    void aBurstOfCountUpdatesCreatesNoNewRowWidgets()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.show();
+        SyncStatus s = make(S::NeedsYou);
+        setRecent(s, sampleRecent());
+        s.issues = {issue(IssueKind::AccessDenied), issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12), issue(IssueKind::FileInUse, "Mail.db", 2)};
+        c.setStatus(s);
+        for (QPushButton *b : page.findChildren<QPushButton *>("recentRow")) QVERIFY(b->styleSheet().isEmpty());   // (styled once, on the list)
+        struct Counter : QObject {
+            QWidget *page;
+            int added = 0;
+            bool eventFilter(QObject *o, QEvent *e) override
+            {
+                if (e->type() == QEvent::ChildAdded && o->isWidgetType() && (o == page || page->isAncestorOf(static_cast<QWidget *>(o)))) ++added;
+                return false;
+            }
+        } counter;
+        counter.page = &page;
+        qApp->installEventFilter(&counter);
+        const auto cardsBefore = page.findChildren<QWidget *>("problemCard");
+        const auto rowsBefore = page.findChildren<QPushButton *>("recentRow");
+        const int updates = page.updateCount();
+        for (int i = 0; i < 100; ++i) {
+            s.issues = {issue(IssueKind::AccessDenied), issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12 + i), issue(IssueKind::FileInUse, "Mail.db", 2 + i)};
+            s.fileCount = 12480 + i;
+            c.setStatus(s);
+        }
+        qApp->removeEventFilter(&counter);
+        QVERIFY(page.updateCount() >= updates + 99);   // (all but the first changed what is shown)
+        QCOMPARE(counter.added, 0);
+        QCOMPARE(page.findChildren<QWidget *>("problemCard"), cardsBefore);
+        QCOMPARE(page.findChildren<QPushButton *>("recentRow"), rowsBefore);
+        QCOMPARE(cardsBefore[1]->findChild<QLabel *>("problemSentence")->text(), QString("111 files could not be read."));
+        // a click after an update acts on what the row says now
+        QSignalSpy folder(&page, &StatusPage::openFolderRequested);
+        button(&page, "problemAction0")->click();   // (the first card has no folder button: the keys one)
+        s.issues = {issue(IssueKind::CouldNotRead, "New/one.txt", 1)};
+        c.setStatus(s);
+        QSignalSpy inFolder(&page, &StatusPage::showInFolderRequested);
+        button(&page, "problemAction0")->click();
+        QCOMPARE(inFolder.count(), 1);
+        QCOMPARE(inFolder.at(0).at(0).toString(), kFolder + "/New/one.txt");
+    }
+    void thePageFormatsWithTheLocaleItIsGivenWithoutMixingStyles()
+    {
+        const QLocale before = QLocale();
+        QLocale::setDefault(QLocale(QLocale::German, QLocale::Germany));
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.lastChecked = fixedNow().addSecs(-30);
+        setRecent(s, sampleRecent());
+        c.setStatus(s);
+        const QString detail = shown(&page, "statusDetail");
+        const QString recentWhen = page.findChildren<QPushButton *>("recentRow")[0]->findChild<QLabel *>("recentWhen")->text();
+        QLocale::setDefault(before);
+        QCOMPARE(detail, QString::fromUtf8("Checked just now · 12.480 files"));   // (the number as a German writes it)
+        QCOMPARE(recentWhen, QString("10:42"));   // (a 24-hour clock, with no AM or PM)
+        QVERIFY(!label(&page, "filesValue")->text().contains(','));
+    }
+    void thePauseButtonDrawsItsOwnArrow()
+    {
+        for (const int theme : {1, 2}) {
+            jp::applyUiTheme(theme);
+            SyncController c(fixedNow);
+            c.setFolder(kFolder);
+            StatusPage page(&c);
+            c.setStatus(make(S::UpToDate));
+            page.show();
+            QPushButton *pause = button(&page, "pause");
+            QVERIFY(pause->menu());
+            const QImage img = pause->grab().toImage();
+            const int w = img.width(), h = img.height();
+            const QColor bg = img.pixelColor(w - 3, h / 2);
+            auto differs = [&](int x, int y) {
+                const QColor p = img.pixelColor(x, y);
+                return qAbs(p.red() - bg.red()) + qAbs(p.green() - bg.green()) + qAbs(p.blue() - bg.blue()) > 150;
+            };
+            int arrow = 0, corner = 0;
+            for (int y = h / 2 - 6; y <= h / 2 + 6; ++y)
+                for (int x = w - 30; x < w - 6; ++x) arrow += differs(x, y);
+            for (int y = h - 8; y < h - 3; ++y)
+                for (int x = w - 16; x < w - 3; ++x) corner += differs(x, y);
+            QVERIFY2(arrow >= 8, qPrintable(QString("theme %1: only %2 arrow pixels").arg(theme).arg(arrow)));
+            QVERIFY2(corner == 0, qPrintable(QString("theme %1: %2 pixels in the corner").arg(theme).arg(corner)));
+        }
+        jp::applyUiTheme(1);
+    }
+    void tryAgainIgnoresClicksWhileARetryIsRunning()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.show();
+        QSignalSpy retry(&page, &StatusPage::retryRequested);
+        SyncStatus s = make(S::CannotStart);
+        s.reason = "The password store is locked.";
+        c.setStatus(s);
+        button(&page, "retry")->click();
+        button(&page, "retry")->click();
+        QCOMPARE(retry.count(), 1);
+        QVERIFY(!button(&page, "retry")->isEnabled());
+        s.reason = "The password store is still locked.";   // the next status
+        c.setStatus(s);
+        QVERIFY(button(&page, "retry")->isEnabled());
+        // and the same in a problem card
+        SyncStatus n = make(S::NeedsYou);
+        n.issues = {issue(IssueKind::DiskFull)};
+        c.setStatus(n);
+        button(&page, "problemAction0")->click();
+        QVERIFY(!button(&page, "problemAction0")->isEnabled());
+        button(&page, "problemAction0")->click();
+        QCOMPARE(retry.count(), 2);
+        n.issues = {issue(IssueKind::DiskFull), issue(IssueKind::AccessDenied)};
+        c.setStatus(n);
+        for (QPushButton *b : page.findChildren<QPushButton *>(QRegularExpression("problemAction"))) QVERIFY(b->isEnabled());
+    }
+    void theTimerStopsWhenThePageIsHiddenAndDoesNotRestartOnARefresh()
+    {
+        QDateTime t = fixedNow();
+        SyncController c([&t] { return t; });
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.show();
+        QTimer *timer = page.findChild<QTimer *>("tickTimer");
+        QVERIFY(timer);
+        SyncStatus off = make(S::NotConnected);
+        off.retryAt = t.addSecs(12);
+        c.setStatus(off);
+        QVERIFY(timer->isActive());
+        const int id = timer->timerId();
+        off.fileCount = 12481;   // (a refresh with the same countdown)
+        c.setStatus(off);
+        QCOMPARE(timer->timerId(), id);
+        page.hide();
+        QVERIFY(!timer->isActive());
+        page.show();
+        QVERIFY(timer->isActive());
+        page.window()->setWindowState(Qt::WindowMinimized);
+        QTRY_VERIFY(!timer->isActive());
+        page.window()->setWindowState(Qt::WindowNoState);
+        QTRY_VERIFY(timer->isActive());
+    }
+    void checkedMinutesAgoTurnsOverWithinTwoSeconds()
+    {
+        QDateTime t = fixedNow();
+        SyncController c([&t] { return t; });
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.lastChecked = t.addSecs(-59 - 60);   // 1 minute 59 seconds ago
+        c.setStatus(s);
+        QVERIFY(shown(&page, "statusDetail").startsWith("Checked 1 minute ago"));
+        QTimer *timer = page.findChild<QTimer *>("tickTimer");
+        QVERIFY(timer->isActive());
+        QVERIFY2(timer->interval() <= 2000, qPrintable(QString::number(timer->interval())));
+        t = t.addMSecs(timer->interval());
+        page.tick();
+        QVERIFY(shown(&page, "statusDetail").startsWith("Checked 2 minutes ago"));
+    }
+
     void theMainWindowCarriesThePage()
     {
         SyncController c(fixedNow);

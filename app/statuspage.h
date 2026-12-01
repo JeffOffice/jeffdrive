@@ -5,9 +5,13 @@
 #include "statusmodel.h"
 #include "synccontroller.h"
 
+#include <QStringList>
 #include <QWidget>
+#include <vector>
 
 class QEvent;
+class QHideEvent;
+class QShowEvent;
 class QLabel;
 class QProgressBar;
 class QPushButton;
@@ -36,23 +40,46 @@ Q_SIGNALS:
 
 protected:
     void changeEvent(QEvent *e) override;
+    void showEvent(QShowEvent *e) override;
+    void hideEvent(QHideEvent *e) override;
+    bool eventFilter(QObject *o, QEvent *e) override;
 
 private:
     void refresh();
     void applyColors();
     void buildPauseButton(bool isResume);
-    void buildProblems();
-    void buildRecent();
+    void syncProblems(bool force);
+    void syncRecent(bool force);
+    void setRecentStyle();
+    void scheduleTick();
+    void requestRetry();
+    void setRetrying(bool on);
+    void applyRetryLook();
     void act(RowAction action, const ProblemRow &row);
+    struct ProblemWidgets {
+        QWidget *card = nullptr;
+        QLabel *sentence = nullptr, *file = nullptr, *advice = nullptr;
+        std::vector<QPushButton *> buttons;
+    };
+    struct RecentWidgets {
+        QPushButton *row = nullptr;
+        QLabel *name = nullptr, *what = nullptr, *when = nullptr;
+    };
+    std::vector<ProblemWidgets> m_problemRows;
+    std::vector<RecentWidgets> m_recentRows;
+    QStringList m_problemKey, m_recentKey;
+    qint64 m_nextChangeMs = -1, m_dueMs = 0;
+    bool m_retrying = false;
+    QTimer *m_retryTimer = nullptr;
     SyncController *m_controller;
     int m_updates = 0;
     StatusView m_view;
     bool m_haveView = false, m_applying = false;
     QLabel *m_mark, *m_line, *m_detail, *m_extra, *m_activity, *m_amount, *m_current, *m_folderValue, *m_filesValue, *m_driveHeading, *m_recentHeading;
-    QWidget *m_progressBox, *m_driveCard, *m_recentCard;
+    QWidget *m_progressBox = nullptr, *m_driveCard = nullptr, *m_recentCard = nullptr;
     QProgressBar *m_bar;
     QVBoxLayout *m_problems, *m_recentList;
-    QTimer *m_timer;
+    QTimer *m_timer = nullptr;
     QList<QLabel *> m_muted;
     QPushButton *m_folder, *m_pause, *m_setup, *m_retry, *m_reenter;
 };

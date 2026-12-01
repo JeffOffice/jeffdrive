@@ -63,8 +63,10 @@ private Q_SLOTS:
         down.uploading = false;
         down.filesTotal = 40;
         down.filesLeft = 31;
+        down.filesDone = 9;
         down.bytesTotal = 250 * 1024 * 1024;
         down.bytesLeft = 190 * 1024 * 1024;
+        down.bytesDone = 60 * 1024 * 1024;
         down.lastFile = "Trip photos/IMG_0412.jpg";
         down.secondsLeft = 360;
         shoot("syncing-download", down, true);
@@ -87,6 +89,26 @@ private Q_SLOTS:
         noStart.reason = "JeffDrive has no keys for this drive. They may have been removed from the password store.";
         shoot("keys-missing", noStart);
         shoot("not-set-up", SyncStatus());
+        // up to date, except a file that waits (the headline does not say "everything")
+        SyncStatus waiting = make(S::UpToDate);
+        waiting.lastChecked = fixedNow().addSecs(-30);
+        waiting.issues = {issue(IssueKind::FileInUse, "Mail.db")};
+        shoot("up-to-date-except-a-file", waiting, true);
+        waiting.issues = {issue(IssueKind::FileInUse, "Mail.db", 12)};
+        shoot("up-to-date-except-12-files", waiting);
+        // paused by the program, with and without a reason
+        SyncStatus held = make(S::Paused);
+        held.heldByApp = true;
+        shoot("paused-by-jeffdrive", held);
+        held.heldReason = "this computer is on battery power";
+        shoot("paused-by-jeffdrive-with-reason", held);
+        // a pass whose upload is done and whose download has not begun
+        SyncStatus between = syncingUp();
+        between.filesLeft = 0;
+        between.filesDone = between.filesTotal;
+        between.bytesLeft = 0;
+        between.bytesDone = between.bytesTotal;
+        shoot("syncing-between-upload-and-download", between, true);
     }
     void problems()
     {
@@ -115,6 +137,18 @@ private Q_SLOTS:
         many.issues = {issue(IssueKind::AccessDenied), issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12), issue(IssueKind::FileInUse, "Mail.db"),
                        issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx")};
         shoot("problems-several", many, true, 820);
+        // fourteen kept conflicts are one card
+        SyncStatus conflicts = make(S::UpToDate);
+        conflicts.lastChecked = fixedNow().addSecs(-30);
+        for (int i = 0; i < 14; ++i)
+            conflicts.issues.push_back(issue(IssueKind::ConflictKept, QString("Budget %1 (changed on Laptop).xlsx").arg(i), 0, QString("Budget %1.xlsx").arg(i)));
+        shoot("conflicts-many", conflicts, true);
+        // a few conflicts: a card each
+        SyncStatus three = make(S::UpToDate);
+        three.lastChecked = fixedNow().addSecs(-30);
+        for (int i = 0; i < 3; ++i)
+            three.issues.push_back(issue(IssueKind::ConflictKept, QString("Budget %1 (changed on Laptop).xlsx").arg(i), 0, QString("Budget %1.xlsx").arg(i)));
+        shoot("conflicts-three", three, false, 820);
     }
 };
 

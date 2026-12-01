@@ -4,12 +4,14 @@
 #include "trayicons.h"
 
 #include "app/icons.h"
+#include "app/theme.h"
 
 #include <QAction>
 #include <QEvent>
 #include <QFrame>
 #include <QGridLayout>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QProgressBar>
 #include <QTimer>
 #include <QCoreApplication>
@@ -57,6 +59,28 @@ protected:
 
 private:
     bool m_danger = false;
+};
+
+// A push button with a menu, drawn the way the family's menu buttons are: the text, then a chevron at the right (the style's own
+// indicator is a tiny arrow in the corner, and is switched off).
+class MenuPushButton : public QPushButton {
+public:
+    explicit MenuPushButton(QWidget *parent) : QPushButton(parent)
+    {
+        setStyleSheet(QStringLiteral("QPushButton { padding-left: 26px; padding-right: 26px; } QPushButton::menu-indicator { image: none; width: 0px; }"));
+    }
+
+protected:
+    void paintEvent(QPaintEvent *e) override
+    {
+        QPushButton::paintEvent(e);
+        if (!menu()) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QPointF c(width() - 15.0, height() / 2.0);
+        p.setPen(QPen(isEnabled() ? jp::uiText() : jp::uiMuted(), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(QPolygonF({c + QPointF(-4, -2), c + QPointF(0, 2), c + QPointF(4, -2)}));
+    }
 };
 
 QLabel *plainLabel(const QString &text, QWidget *parent, const char *name)
@@ -150,11 +174,11 @@ StatusPage::StatusPage(SyncController *controller, QWidget *parent) : QWidget(pa
     m_folder = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Open Folder"), this);
     m_folder->setObjectName(QStringLiteral("openFolder"));
     connect(m_folder, &QPushButton::clicked, this, &StatusPage::openFolderRequested);
-    m_pause = new QPushButton(this);
+    m_pause = new MenuPushButton(this);
     m_pause->setObjectName(QStringLiteral("pause"));
     m_retry = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Try Again"), this);
     m_retry->setObjectName(QStringLiteral("retry"));
-    connect(m_retry, &QPushButton::clicked, this, &StatusPage::retryRequested);
+    connect(m_retry, &QPushButton::clicked, this, [this] { requestRetry(); });
     m_reenter = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Enter the Keys Again…"), this);
     m_reenter->setObjectName(QStringLiteral("reenterKeys"));
     connect(m_reenter, &QPushButton::clicked, this, &StatusPage::reenterKeysRequested);
@@ -208,8 +232,18 @@ StatusPage::StatusPage(SyncController *controller, QWidget *parent) : QWidget(pa
     m_muted << m_detail << m_extra << m_amount << m_current << m_driveHeading << m_recentHeading;
 
     m_timer = new QTimer(this);
+    m_timer->setObjectName(QStringLiteral("tickTimer"));
+    m_timer->setSingleShot(true);   // (set again each time, for the moment the text next changes)
     connect(m_timer, &QTimer::timeout, this, &StatusPage::tick);
-    connect(controller, &SyncController::changed, this, &StatusPage::refresh);
+    m_retryTimer = new QTimer(this);
+    m_retryTimer->setObjectName(QStringLiteral("retryTimer"));
+    m_retryTimer->setSingleShot(true);
+    connect(m_retryTimer, &QTimer::timeout, this, [this] { setRetrying(false); });
+    connect(controller, &SyncController::changed, this, [this] {
+        setRetrying(false);   // (the next status ends the wait)
+        refresh();
+    });
+    setRecentStyle();
     applyColors();
     refresh();
 }
@@ -218,20 +252,101 @@ void StatusPage::applyColors()
 {
     onWindowColor(this);
     for (QLabel *l : m_muted) setColor(l, jp::uiMuted());
+    setRecentStyle();
+}
+
+// The Recent rows are styled once, here on their list: a row has no style sheet of its own.
+void StatusPage::setRecentStyle()
+{
+    if (!m_recentCard) return;   // (still being built)
+    // (a button with no text of its own is as high as what is laid in it; the program's style sheet gives buttons a minimum height
+    // of its own, so this one says its own too)
+    QLabel probe(QStringLiteral("Ag"), this);
+    const int height = probe.sizeHint().height() + 14;
+    m_recentCard->setStyleSheet(QStringLiteral("QPushButton#recentRow { border: none; border-radius: 0; background: transparent; text-align: left; padding: 0; min-height: %2px; }"
+                                               "QPushButton#recentRow:hover, QPushButton#recentRow:focus { background: %1; }").arg(jp::uiCardPressed().name()).arg(height));
 }
 
 void StatusPage::changeEvent(QEvent *e)
 {
     QWidget::changeEvent(e);
+    if (e->type() == QEvent::WindowStateChange) scheduleTick();
     if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::PaletteChange) {
         if (m_applying) return;
         m_applying = true;
         applyColors();
-        if (m_haveView) {   // (rows paint their own colors)
-            buildRecent();
-            buildProblems();
+        if (m_haveView) {   // (rows paint their own colors: they are made again)
+            syncRecent(true);
+            syncProblems(true);
         }
         m_applying = false;
+    }
+}
+
+void StatusPage::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    if (window() != this) window()->installEventFilter(this);
+    scheduleTick();
+}
+
+void StatusPage::hideEvent(QHideEvent *e)
+{
+    QWidget::hideEvent(e);
+    scheduleTick();
+}
+
+bool StatusPage::eventFilter(QObject *o, QEvent *e)
+{
+    if (o == window() && o != this && (e->type() == QEvent::WindowStateChange || e->type() == QEvent::Hide || e->type() == QEvent::Show)) scheduleTick();
+    return QWidget::eventFilter(o, e);
+}
+
+// The text that depends on the time is asked again at the moment it changes (not on a fixed beat, which can skip a second), and
+// only while someone can see it: not while the page or its window is hidden or minimized.
+void StatusPage::scheduleTick()
+{
+    if (!m_timer) return;   // (still being built)
+    const bool seen = isVisible() && window() && !window()->isMinimized();
+    if (!seen || m_nextChangeMs < 0) {
+        m_timer->stop();
+        return;
+    }
+    const qint64 due = m_controller->now().toMSecsSinceEpoch() + m_nextChangeMs;
+    if (m_timer->isActive() && qAbs(due - m_dueMs) < 50) return;   // (already set for this moment)
+    m_dueMs = due;
+    m_timer->start(int(qMin<qint64>(m_nextChangeMs, 24 * 3600 * 1000)) + 20);
+}
+
+void StatusPage::requestRetry()
+{
+    if (m_retrying) return;   // (one at a time: another click would only start it again)
+    setRetrying(true);
+    Q_EMIT retryRequested();
+}
+
+void StatusPage::setRetrying(bool on)
+{
+    if (!m_retryTimer) return;
+    if (m_retrying == on && !on) return;
+    m_retrying = on;
+    if (on) m_retryTimer->start(5000);   // (in case no status comes of it)
+    else m_retryTimer->stop();
+    applyRetryLook();
+}
+
+void StatusPage::applyRetryLook()
+{
+    const QString tryAgain = QCoreApplication::translate("jd::StatusPage", "Try Again");
+    m_retry->setEnabled(!m_retrying);
+    m_retry->setText(m_retrying ? StatusModel::busyLabel() : tryAgain);
+    for (size_t i = 0; i < m_problemRows.size() && i < m_view.problems.size(); ++i) {
+        const ProblemRow &row = m_view.problems[i];
+        for (size_t j = 0; j < m_problemRows[i].buttons.size() && j < row.actions.size(); ++j) {
+            if (row.actions[j].action != RowAction::TryAgain) continue;
+            m_problemRows[i].buttons[j]->setEnabled(!m_retrying);
+            m_problemRows[i].buttons[j]->setText(m_retrying ? StatusModel::busyLabel() : row.actions[j].label);
+        }
     }
 }
 
@@ -241,7 +356,11 @@ void StatusPage::refresh()
 {
     const SyncStatus &st = m_controller->status();
     const StatusView v = StatusModel::view(st, m_controller->now(), m_controller->folder());
-    if (m_haveView && v == m_view) return;   // nothing anyone can see changed: no work, no repaint
+    m_nextChangeMs = v.nextChangeMs;
+    if (m_haveView && v == m_view) {   // nothing anyone can see changed: no work, no repaint
+        scheduleTick();
+        return;
+    }
     const StatusView old = m_view;
     const bool had = m_haveView;
     m_view = v;
@@ -274,17 +393,15 @@ void StatusPage::refresh()
     m_reenter->setVisible(v.reenterVisible);
     if (!had || v.pauseIsResume != old.pauseIsResume) buildPauseButton(v.pauseIsResume);
 
-    if (!had || v.problems != old.problems) buildProblems();
+    syncProblems(false);
     m_driveHeading->setVisible(!v.folder.isEmpty());
     m_driveCard->setVisible(!v.folder.isEmpty());
     m_folderValue->setText(v.folder);
     m_filesValue->setText(v.files);
     m_filesValue->setVisible(!v.files.isEmpty());
     if (QLabel *k = m_driveCard->findChild<QLabel *>("filesKey")) k->setVisible(!v.files.isEmpty());
-    if (!had || v.recent != old.recent) buildRecent();
-
-    if (v.ticks) m_timer->start(v.fastTicks ? 1000 : 20000);
-    else m_timer->stop();
+    syncRecent(false);
+    scheduleTick();
 }
 
 void StatusPage::buildPauseButton(bool isResume)
@@ -324,128 +441,162 @@ void clearLayout(QLayout *l)
 }
 }
 
-void StatusPage::buildProblems()
+namespace {
+QString problemKey(const ProblemRow &r)
 {
-    clearLayout(m_problems);
-    for (const ProblemRow &r : m_view.problems) {
-        auto *card = new Card(this);
-        card->setObjectName(QStringLiteral("problemCard"));
-        card->setDanger(r.needsYou);
-        auto *cv = new QVBoxLayout(card);
-        cv->setContentsMargins(14, 12, 14, 12);
-        cv->setSpacing(6);
-        QLabel *sentence = plainLabel(r.sentence, card, "problemSentence");
-        QFont f = sentence->font();
-        f.setWeight(QFont::DemiBold);
-        sentence->setFont(f);
-        cv->addWidget(sentence);
-        if (!r.file.isEmpty()) {
-            QLabel *file = plainLabel(r.file, card, "problemFile");
-            file->setProperty("elided", false);
-            file->setTextInteractionFlags(Qt::TextSelectableByMouse);
-            setColor(file, jp::uiMuted());
-            cv->addWidget(file);
-        } else {   // (kept, so a page can tell there is none)
-            QLabel *file = plainLabel(QString(), card, "problemFile");
-            file->hide();
-            cv->addWidget(file);
-        }
-        QLabel *advice = plainLabel(r.advice, card, "problemAdvice");
-        cv->addWidget(advice);
-        if (!r.actions.empty()) {
-            auto *bh = new QHBoxLayout;
-            bh->setSpacing(8);
-            int n = 0;
-            for (const ActionButton &a : r.actions) {
-                auto *b = new QPushButton(a.label, card);
-                b->setObjectName(QStringLiteral("problemAction%1").arg(n));
-                b->setAutoDefault(false);
-                if (n == 0) b->setProperty("primary", true);
-                const RowAction action = a.action;
-                const QString file = r.file;
-                connect(b, &QPushButton::clicked, this, [this, action, r] { act(action, r); });
-                bh->addWidget(b);
-                ++n;
+    QStringList labels;
+    for (const ActionButton &a : r.actions) labels << QString::number(int(a.action)) + QLatin1Char(':') + a.label;
+    return QString::number(int(r.kind)) + QLatin1Char('|') + labels.join(QLatin1Char(',')) + (r.file.isEmpty() ? QLatin1String("|0") : QLatin1String("|1"));
+}
+void setTextIfChanged(QLabel *l, const QString &t)
+{
+    if (l->text() != t) l->setText(t);
+}
+}
+
+// The cards are made again only when the set or order of them changes; otherwise their words are changed where they stand.
+void StatusPage::syncProblems(bool force)
+{
+    QStringList key;
+    for (const ProblemRow &r : m_view.problems) key << problemKey(r);
+    if (force || key != m_problemKey) {
+        m_problemKey = key;
+        clearLayout(m_problems);
+        m_problemRows.clear();
+        for (size_t i = 0; i < m_view.problems.size(); ++i) {
+            const ProblemRow &r = m_view.problems[i];
+            ProblemWidgets w;
+            auto *card = new Card(this);
+            card->setObjectName(QStringLiteral("problemCard"));
+            card->setDanger(r.needsYou);
+            w.card = card;
+            auto *cv = new QVBoxLayout(card);
+            cv->setContentsMargins(14, 12, 14, 12);
+            cv->setSpacing(6);
+            w.sentence = plainLabel(QString(), card, "problemSentence");
+            QFont f = w.sentence->font();
+            f.setWeight(QFont::DemiBold);
+            w.sentence->setFont(f);
+            cv->addWidget(w.sentence);
+            w.file = plainLabel(QString(), card, "problemFile");   // (kept hidden when there is none, so a page can tell)
+            w.file->setProperty("elided", false);
+            w.file->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            setColor(w.file, jp::uiMuted());
+            cv->addWidget(w.file);
+            w.advice = plainLabel(QString(), card, "problemAdvice");
+            cv->addWidget(w.advice);
+            if (!r.actions.empty()) {
+                auto *bh = new QHBoxLayout;
+                bh->setSpacing(8);
+                for (size_t j = 0; j < r.actions.size(); ++j) {
+                    auto *b = new QPushButton(r.actions[j].label, card);
+                    b->setObjectName(QStringLiteral("problemAction%1").arg(j));
+                    b->setAutoDefault(false);
+                    if (j == 0) b->setProperty("primary", true);
+                    connect(b, &QPushButton::clicked, this, [this, i, j] {   // (what the row says when it is clicked: it may have changed)
+                        if (i < m_view.problems.size() && j < m_view.problems[i].actions.size()) act(m_view.problems[i].actions[j].action, m_view.problems[i]);
+                    });
+                    bh->addWidget(b);
+                    w.buttons.push_back(b);
+                }
+                bh->addStretch(1);
+                cv->addLayout(bh);
             }
-            bh->addStretch(1);
-            cv->addLayout(bh);
+            m_problems->addWidget(card);
+            m_problemRows.push_back(w);
         }
-        m_problems->addWidget(card);
     }
+    for (size_t i = 0; i < m_problemRows.size() && i < m_view.problems.size(); ++i) {
+        const ProblemRow &r = m_view.problems[i];
+        ProblemWidgets &w = m_problemRows[i];
+        setTextIfChanged(w.sentence, r.sentence);
+        setTextIfChanged(w.file, r.file);
+        w.file->setVisible(!r.file.isEmpty());
+        setTextIfChanged(w.advice, r.advice);
+    }
+    applyRetryLook();
 }
 
 void StatusPage::act(RowAction action, const ProblemRow &row)
 {
     switch (action) {
     case RowAction::None: break;
-    case RowAction::TryAgain: Q_EMIT retryRequested(); break;
+    case RowAction::TryAgain: requestRetry(); break;
     case RowAction::EnterKeys: Q_EMIT reenterKeysRequested(); break;
-    case RowAction::OpenFolder: {
-        // a row about one file shows that file's folder; one about many (or none) shows the drive's
-        const QString first = row.count > 1 ? QString() : row.file;
-        if (first.isEmpty() || m_controller->folder().isEmpty()) Q_EMIT openFolderRequested();
-        else Q_EMIT showInFolderRequested(m_controller->folder() + QLatin1Char('/') + first);
+    case RowAction::OpenFolder:
+        // (the model decides: one file shows that file's folder, many or none the drive's)
+        if (row.target.isEmpty() || m_controller->folder().isEmpty()) Q_EMIT openFolderRequested();
+        else Q_EMIT showInFolderRequested(row.target);
         break;
-    }
     }
 }
 
-void StatusPage::buildRecent()
+void StatusPage::syncRecent(bool force)
 {
-    clearLayout(m_recentList);
+    QStringList key;
+    for (const RecentRow &r : m_view.recent) key << r.name;
     const bool any = !m_view.recent.empty();
     m_recentHeading->setVisible(any);
     m_recentCard->setVisible(any);
-    for (const RecentRow &r : m_view.recent) {
-        auto *b = new QPushButton(m_recentCard);
-        b->setObjectName(QStringLiteral("recentRow"));
-        b->setFlat(true);
-        b->setAutoDefault(false);
-        b->setCursor(Qt::PointingHandCursor);
-        b->setToolTip(r.name);
-        auto *h = new QHBoxLayout(b);
-        h->setContentsMargins(10, 7, 10, 7);
-        h->setSpacing(10);
-        auto label = [&](const QString &text, const char *name, bool muted) {
-            auto *l = new QLabel(text, b);
-            l->setObjectName(QLatin1String(name));
-            l->setTextFormat(Qt::PlainText);
-            l->setAttribute(Qt::WA_TransparentForMouseEvents);
-            if (muted) {
-                QFont f = l->font();
-                f.setPixelSize(12);
-                l->setFont(f);
-                setColor(l, jp::uiMuted());
+    if (force || key != m_recentKey) {
+        m_recentKey = key;
+        clearLayout(m_recentList);
+        m_recentRows.clear();
+        for (size_t i = 0; i < m_view.recent.size(); ++i) {
+            RecentWidgets w;
+            auto *b = new QPushButton(m_recentCard);
+            b->setObjectName(QStringLiteral("recentRow"));
+            b->setFlat(true);
+            b->setAutoDefault(false);
+            b->setCursor(Qt::PointingHandCursor);
+            w.row = b;
+            auto *h = new QHBoxLayout(b);
+            h->setContentsMargins(10, 7, 10, 7);
+            h->setSpacing(10);
+            auto label = [&](const char *name, bool muted) {
+                auto *l = new QLabel(b);
+                l->setObjectName(QLatin1String(name));
+                l->setTextFormat(Qt::PlainText);
+                l->setAttribute(Qt::WA_TransparentForMouseEvents);
+                if (muted) {
+                    QFont f = l->font();
+                    f.setPixelSize(12);
+                    l->setFont(f);
+                    setColor(l, jp::uiMuted());
+                }
+                return l;
+            };
+            w.name = label("recentName", false);
+            w.name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);   // (a long name gives way to the other two)
+            w.what = label("recentWhat", true);
+            w.when = label("recentWhen", true);
+            h->addWidget(w.name, 1);
+            h->addWidget(w.what);
+            h->addWidget(w.when);
+            connect(b, &QPushButton::clicked, this, [this, i] {
+                if (i < m_view.recent.size() && !m_view.recent[i].path.isEmpty()) Q_EMIT showInFolderRequested(m_view.recent[i].path);
+            });
+            if (m_recentList->count() > 0) {   // a line between rows
+                auto *line = new QWidget(m_recentCard);
+                line->setObjectName(QStringLiteral("recentLine"));
+                line->setFixedHeight(1);
+                line->setAutoFillBackground(true);
+                QPalette pal = line->palette();
+                pal.setColor(QPalette::Window, jp::uiLine());
+                line->setPalette(pal);
+                m_recentList->addWidget(line);
             }
-            return l;
-        };
-        QLabel *name = label(r.name, "recentName", false);
-        name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);   // (a long name gives way to the other two)
-        h->addWidget(name, 1);
-        h->addWidget(label(r.what, "recentWhat", true));
-        h->addWidget(label(r.when, "recentWhen", true));
-        // (a button with no text of its own is as high as what is laid in it; the program's style sheet gives buttons a minimum
-        // height of its own, so this one says its own too)
-        const int height = h->sizeHint().height();
-        b->setMinimumHeight(height);
-        b->setStyleSheet(QStringLiteral("QPushButton { border: none; border-radius: 0; background: transparent; text-align: left; padding: 0; min-height: %2px; }"
-                                        "QPushButton:hover, QPushButton:focus { background: %1; }").arg(jp::uiCardPressed().name()).arg(height));
-        const QString path = r.path;
-        connect(b, &QPushButton::clicked, this, [this, path] {
-            if (!path.isEmpty()) Q_EMIT showInFolderRequested(path);
-        });
-        if (m_recentList->count() > 0) {   // a line between rows
-            auto *line = new QWidget(m_recentCard);
-            line->setObjectName(QStringLiteral("recentLine"));
-            line->setFixedHeight(1);
-            line->setAutoFillBackground(true);
-            setColor(line, jp::uiLine());
-            QPalette pal = line->palette();
-            pal.setColor(QPalette::Window, jp::uiLine());
-            line->setPalette(pal);
-            m_recentList->addWidget(line);
+            m_recentList->addWidget(b);
+            m_recentRows.push_back(w);
         }
-        m_recentList->addWidget(b);
+    }
+    for (size_t i = 0; i < m_recentRows.size() && i < m_view.recent.size(); ++i) {
+        const RecentRow &r = m_view.recent[i];
+        RecentWidgets &w = m_recentRows[i];
+        setTextIfChanged(w.name, r.name);
+        setTextIfChanged(w.what, r.what);
+        setTextIfChanged(w.when, r.when);
+        if (w.row->toolTip() != r.name) w.row->setToolTip(r.name);
     }
 }
 
