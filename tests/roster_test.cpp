@@ -60,7 +60,7 @@ struct Node {
     std::unique_ptr<Device> dev;
     int64_t *clock = nullptr;
     Node(const fs::path &base, const std::string &name, MemStore &mem, int64_t *now,
-         std::shared_ptr<const OwnedCrypto> crypto = nullptr) {
+         std::shared_ptr<const OwnedCrypto> crypto = nullptr, size_t changesPerBatch = 0) {
         root = base / name / "folder";
         state = base / name / "state";
         fs::create_directories(root);
@@ -72,6 +72,7 @@ struct Node {
         o.checkpointEveryBatches = ~0ull;
         o.checkpointEveryMs = 0;
         o.crypto = std::move(crypto);
+        if (changesPerBatch) o.changesPerBatch = changesPerBatch;
         dev.reset(new Device(*store, root, state, o));
         clock = now;
         dev->hooks.clock = [now]() { return *now; };
@@ -308,7 +309,7 @@ TEST(a_roster_name_whose_journal_appears_on_a_later_probation_poll_is_kept) {
 }
 
 TEST(a_store_that_refuses_roster_writes_does_not_stop_a_publish_and_is_not_asked_again) {
-    for (int how = 0; how < 3; ++how) {
+    for (int how = 0; how < 1; ++how) {   // access refused: it will not go away (a lost connection is the next two tests)
         const fs::path base = freshBase("roster_refused" + std::to_string(how));
         MemStore mem;
         int64_t now = kStart;
@@ -332,6 +333,67 @@ TEST(a_store_that_refuses_roster_writes_does_not_stop_a_publish_and_is_not_asked
         CHECK(a.dev->sync().ok());
         CHECK_EQ(a.hook->rosterPuts, puts);  // not asked again in this run
         CHECK_EQ(a.hook->rosterRanges, reads);
+    }
+}
+
+TEST(a_lost_connection_on_the_join_write_is_retried_and_the_roster_still_finds_a_newcomer) {
+    for (int how = 0; how < 2; ++how) {
+        const fs::path base = freshBase("roster_lost" + std::to_string(how));
+        MemStore mem;
+        int64_t now = kStart;
+        Node a(base, "A", mem, &now);
+        int lost = 1;
+        a.hook->failPutIfAbsent = [&](const std::string &k, Status &s) {
+            if (k.compare(0, 7, "roster/") != 0 || lost == 0) return false;
+            --lost;
+            s = Status::error(how == 0 ? Status::IoError : Status::Unavailable, "connection lost");
+            return true;
+        };
+        a.write("one.txt", "1");
+        CHECK(a.dev->sync().ok());
+        CHECK_EQ(a.hook->rosterPuts, 1);
+        CHECK(rosterKeys(mem).empty());   // not in the roster yet
+        bool findDue = false;
+        auto first = appPoll(a, findDue);
+        CHECK(first.ok());
+        // A newcomer joins the roster and publishes its first files.
+        Node c(base, "C", mem, &now);
+        c.write("hello.txt", "from the newcomer");
+        CHECK(c.dev->sync().ok());
+        // The ordinary poll (no search of the journal folders) still learns of it from the roster, with no restart.
+        now = first.value.nextPollAtMs;
+        auto p = appPoll(a, findDue);
+        CHECK(p.ok());
+        CHECK(!p.value.listed);
+        CHECK(p.value.somethingNew);   // before the fix: the failed join had turned roster reads off for the run
+        if (p.value.somethingNew) CHECK(a.dev->pull().ok());
+        CHECK(a.has("hello.txt"));
+        // The next publish joins again: one more write, and now A is named.
+        a.write("two.txt", "2");
+        CHECK(a.dev->sync().ok());
+        CHECK_EQ(a.hook->rosterPuts, 2);
+        CHECK_EQ(rosterKeys(mem).size(), size_t(2));
+        a.write("three.txt", "3");
+        CHECK(a.dev->sync().ok());
+        CHECK_EQ(a.hook->rosterPuts, 2);   // named now: no more writes
+    }
+}
+
+TEST(a_join_that_keeps_failing_for_a_temporary_reason_is_tried_once_per_publish) {
+    const fs::path base = freshBase("roster_lost_again");
+    MemStore mem;
+    int64_t now = kStart;
+    Node a(base, "A", mem, &now, nullptr, 1);   // one change to a batch: several batches in a publish
+    a.hook->failPutIfAbsent = [&](const std::string &k, Status &s) {
+        if (k.compare(0, 7, "roster/") != 0) return false;
+        s = Status::error(Status::Unavailable, "no connection");
+        return true;
+    };
+    for (int i = 0; i < 3; ++i) {
+        a.write("f" + std::to_string(i) + ".txt", std::to_string(i));
+        a.write("g" + std::to_string(i) + ".txt", std::to_string(i));
+        CHECK(a.dev->sync().ok());
+        CHECK_EQ(a.hook->rosterPuts, i + 1);   // one try for the publish, not one for each of its batches
     }
 }
 

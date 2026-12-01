@@ -528,7 +528,8 @@ private:
     uint64_t devicesFound_ = 0;
     uint64_t rosterNext_ = 1;        // the roster number to ask for next (roster.h)
     bool rosterHasSelf_ = false;
-    bool rosterUnusable_ = false;    // this run: a write was refused or the roster is too long; the list alone finds computers
+    bool rosterUnusable_ = false;    // this run: a write was refused for good (access refused) or the roster is too long; the list alone finds computers
+    bool rosterJoinTried_ = false;   // this publish: the join write failed for a temporary reason; the next publish tries again
     bool rosterJoinGaveUp_ = false;  // this run: the join could not finish; it is not tried again
     uint32_t rosterFailStreak_ = 0;  // polls in a row that the entry at rosterNext_ could not be read
     std::map<DeviceId, uint32_t> probation_;  // computers only the roster names: asks left for their journal     // this computer's own entry has been read or written

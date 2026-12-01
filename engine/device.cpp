@@ -1374,12 +1374,13 @@ void Device::settleProbation(bool asked) {
     }
 }
 
-// Puts this computer in the roster, once, before its first batch of this run: at the next free number, never
-// over another's. Whatever goes wrong, the batch is still written: a roster that cannot be kept up costs the
-// others a list. A refused or failed write turns the roster off for the run; a join that cannot find a free
-// number is not tried again in this run.
+// Puts this computer in the roster, before its first batch of this run: at the next free number, never over
+// another's. Whatever goes wrong, the batch is still written: a roster that cannot be kept up costs the others a
+// list. A write the service refuses for good (access refused) turns the roster off for the run; a temporary failure
+// (a lost connection, a time-out, an I/O error, the service unavailable) leaves it on and the join is tried again at
+// the next publish, once per publish. A join that cannot find a free number is not tried again in this run.
 void Device::joinRoster() {
-    if (rosterHasSelf_ || rosterUnusable_ || rosterJoinGaveUp_) return;
+    if (rosterHasSelf_ || rosterUnusable_ || rosterJoinGaveUp_ || rosterJoinTried_) return;
     for (int tries = 0; tries < 16; ++tries) {
         readRoster();
         if (rosterHasSelf_ || rosterUnusable_) return;
@@ -1391,7 +1392,12 @@ void Device::joinRoster() {
             rosterNext_ = number + 1;
             return;
         }
-        if (s.code != Status::Exists) { rosterUnusable_ = true; return; }
+        if (s.code != Status::Exists) {
+            rosterJoinTried_ = true;
+            const bool temporary = s.code == Status::IoError || s.code == Status::Unavailable || s.code == Status::Paused;
+            if (!temporary) rosterUnusable_ = true;
+            return;
+        }
     }
     rosterJoinGaveUp_ = true;
 }
@@ -1485,6 +1491,7 @@ Result<PublishSummary> Device::publish(const std::set<std::string> &leaveOut) {
     Result<PublishSummary> r;
     const uint64_t req0 = store_->requests, put0 = store_->bytesPut, resc0 = store_->rescues();
     killed_ = false;
+    rosterJoinTried_ = false;
     bool rebuilt = false;
     Status st;
     beginProgress(1);

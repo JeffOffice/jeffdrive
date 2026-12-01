@@ -104,7 +104,6 @@ public:
     uint64_t puts = 0, removes = 0, requests = 0;
     int staleRoster = 0;  // roster reads that still answer "not there" (stale reads of the bucket)
     bool ignoreCondition = false;  // a store that does not honor "put only if absent" for the roster
-    bool rosterWriteFailed = false;  // a roster write failed (not "taken"): the program's roster is off until it starts again
 
     Status put(const std::string &k, const Bytes &d) override {
         int a = before();
@@ -118,7 +117,6 @@ public:
     Status putIfAbsent(const std::string &k, const Bytes &d) override {
         int a = before();
         ++puts;
-        if (a != 0 && k.compare(0, 7, "roster/") == 0) rosterWriteFailed = true;
         if (a == 1) return bad<Status>();
         Status s = ignoreCondition && k.compare(0, 7, "roster/") == 0 ? inner_.put(k, d) : inner_.putIfAbsent(k, d);
         if (a == 2) return bad<Status>();
@@ -581,7 +579,6 @@ struct Sim {
         // request comes out where the program stands. A started program has an empty pool.
         d.opts.pool = makeDeferredPool(d.opts.transfers);
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
-        d.store->rosterWriteFailed = false;
         Dev *dp = &d;
         auto hit = [dp](const char *name) {
             if (dp->cutHook == name && --dp->cutCount == 0) {
@@ -1559,9 +1556,6 @@ struct Sim {
     void checkOwed(Dev &d) {
         std::set<DeviceId> due;
         due.swap(owed[d.idx]);
-        // A failed roster write (docs/format.md, "Writing") turns the roster off for the rest of the run, for
-        // reading too: this computer finds others by the list until it starts again.
-        if (d.store->rosterWriteFailed) return;
         for (const DeviceId &p : due) {
             uint64_t seq;
             if (p == d.dev->id() || d.dev->knownSequence(p, seq)) { ++nRosterOwed; continue; }
