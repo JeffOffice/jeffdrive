@@ -57,8 +57,6 @@ QString availText(Avail a)
     return {};
 }
 
-bool isStale(const Status &s) { return s.code == Status::BadArgument && s.message.find("plan") != std::string::npos; }
-
 Fate fateOfStatus(const Status &s) { return s.code == Status::Paused ? Fate::NotRunning : Fate::Failed; }
 
 // What a worker hands back for each kind of request.
@@ -153,7 +151,7 @@ namespace {
 // The progress of one restore: the engine's callback (runner thread) writes it; the window reads it.
 struct Prog {
     std::atomic<quint64> filesDone{0}, bytesDone{0};
-    quint64 filesTotal = 0, bytesTotal = 0;
+    std::atomic<quint64> filesTotal{0}, bytesTotal{0};   // the engine may say them (restoreDeletedFolder) after the job started
     std::mutex m;
     QString current;
     std::vector<std::pair<QString, QString>> kept;   // path, keptAs
@@ -318,6 +316,8 @@ QString HistoryModel::outcomeSentence(const RestoreOutcome &o)
         return tr("%1 could not be restored: %2").arg(name, QString::fromStdString(o.detail));
     case RestoreResult::Cancelled:
     case RestoreResult::Killed: return tr("Stopped before %1 was restored.").arg(name);
+    case RestoreResult::MovedToDeleted: return tr("%1 moved to Deleted Files.").arg(name);
+    case RestoreResult::NewerKept: return tr("%1 has changes that are not saved to the drive yet, so it stays in place.").arg(name);
     }
     return tr("%1 could not be restored.").arg(name);
 }
@@ -635,13 +635,12 @@ void HistoryModel::finishRestore(const RestoreReport &report)
 
 namespace {
 
-// NEXT HELPER: what the engine says it did with newer files. Fill these from FolderRestore::movedToDeleted and ::newerKept
-// (see buildReport, where the lines marked NEXT HELPER read them); until then they are 0 and no sentence claims a move.
+// What the engine says it did with newer files (FolderRestore::movedToDeleted and ::newerKept).
 struct NewerCounts {
     quint64 movedToDeleted = 0;
     quint64 newerKept = 0;
 };
-NewerCounts newerCountsOf(const FolderRestore &) { return {}; /* NEXT HELPER: return {f.movedToDeleted, f.newerKept}; */ }
+NewerCounts newerCountsOf(const FolderRestore &f) { return {f.movedToDeleted, f.newerKept}; }
 
 QString keptSentence(const QString &path, const QString &keptAs)
 {
@@ -691,7 +690,7 @@ RestoreReport buildReport(RestoreReport::Kind kind, Fate fate, const QString &de
     if (!f.status.ok()) {
         rep.restored = 0;
         rep.bytes = 0;
-        if (isStale(f.status)) {
+        if (f.driveChanged) {
             rep.state = RestoreReport::State::Refused;
             rep.headline = tr("Your drive changed after the preview, so nothing was restored. Preview again, then restore.");
         } else if (f.status.code == Status::Paused) {
@@ -743,7 +742,7 @@ RestoreReport buildReport(RestoreReport::Kind kind, Fate fate, const QString &de
         }
         if (f.otherFailures > shown) rep.details << tr("%1 more could not be restored.").arg(HistoryModel::filesText(f.otherFailures - shown, locale));
     }
-    {   // NEXT HELPER: these read the engine's counts (newerCountsOf); both are 0 until then, so nothing claims a move
+    {
         const NewerCounts nc = newerCountsOf(f);
         if (nc.movedToDeleted > 0) rep.details << HistoryModel::movedSentence(nc.movedToDeleted, locale);
         if (nc.newerKept > 0) rep.details << HistoryModel::newerKeptSentence(nc.newerKept, locale);
@@ -758,10 +757,9 @@ RestoreReport buildReport(RestoreReport::Kind kind, Fate fate, const QString &de
 
 // ---- Restore to a Day: the words of the preview, and what the apply asks of the engine
 
-// NEXT HELPER (newer files move to Deleted Files): set this true once the engine has ApplyOptions::removeNewer. It makes the preview
-// say the files "will move to Deleted Files" (instead of "are left as they are") and count them as a change. It must be true only
-// together with applyOptions() below setting removeNewer, or the preview would promise what the apply does not do.
-static constexpr bool kNewerFilesMove = false;
+// Newer files (files that did not exist then) move to Deleted Files. The preview says so, and applyOptions() below asks the engine
+// for it: the two go together, or the preview would promise what the apply does not do.
+static constexpr bool kNewerFilesMove = true;
 
 // The one place the apply call's options are made.
 static ApplyOptions applyOptions(const DriveStamp &stamp)
@@ -769,7 +767,7 @@ static ApplyOptions applyOptions(const DriveStamp &stamp)
     ApplyOptions ao;
     ao.checkStamp = true;
     ao.stamp = stamp;
-    // NEXT HELPER: ao.removeNewer = true;   (and flip kNewerFilesMove above)
+    ao.removeNewer = kNewerFilesMove;
     return ao;
 }
 
@@ -832,15 +830,13 @@ Started HistoryModel::launchRestore(RestoreReport::Kind kind, quint64 filesTotal
         [act = std::move(act), token, prog, locale, steady, gap, self](History &h) {
             RestoreControl c;
             c.cancelled = [token] { return token->stop.load(); };
-            c.onFile = [prog, locale, steady, gap, self](const RestoreOutcome &o) {
-                if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) return;
-                ++prog->filesDone;
-                if (o.result == RestoreResult::Restored) prog->bytesDone += o.bytes;
+            // The file being worked on is named as it starts, and again as it finishes; the count moves only as files finish.
+            auto note = [prog, locale, steady, gap, self](const QString &current, const RestoreOutcome *o) {
                 bool send = false;
                 {
                     std::lock_guard<std::mutex> lock(prog->m);
-                    prog->current = QString::fromStdString(o.path);
-                    if (!o.keptAs.empty()) prog->kept.emplace_back(QString::fromStdString(o.path), QString::fromStdString(o.keptAs));
+                    prog->current = current;
+                    if (o && !o->keptAs.empty()) prog->kept.emplace_back(QString::fromStdString(o->path), QString::fromStdString(o->keptAs));
                     const qint64 now = steady();
                     if (prog->lastPost < 0 || now - prog->lastPost >= gap) {
                         prog->lastPost = now;
@@ -851,6 +847,17 @@ Started HistoryModel::launchRestore(RestoreReport::Kind kind, quint64 filesTotal
                     const RestoreProgress s = snapshot(*prog, locale);
                     self->post([self, s] { self->deliverProgress(s); });
                 }
+            };
+            c.onStart = [note](const std::string &path, uint64_t) { note(QString::fromStdString(path), nullptr); };
+            c.onTotal = [prog](uint64_t files, uint64_t bytes) {
+                prog->filesTotal = files;
+                prog->bytesTotal = bytes;
+            };
+            c.onFile = [prog, note](const RestoreOutcome &o) {
+                if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) return;
+                if (o.result != RestoreResult::MovedToDeleted && o.result != RestoreResult::NewerKept) ++prog->filesDone;   // the total counts files restored
+                if (o.result == RestoreResult::Restored) prog->bytesDone += o.bytes;
+                note(QString::fromStdString(o.path), &o);
             };
             if (token->stop) {   // stopped while it waited its turn
                 RestoreR r;
@@ -1017,10 +1024,10 @@ Started HistoryModel::previewDay(const QDateTime &moment, const QString &folder)
             p.downloadBytes = want > t.unavailableBytes ? want - t.unavailableBytes : 0;
             p.unavailablePaths = r.unavailable;
             p.stamp = t.stamp;
-            p.nothingToDo = t.goBackFiles + t.bringBackFiles == 0 && !(kNewerFilesMove && t.newerFiles > 0);
+            const quint64 moves = kNewerFilesMove ? t.newerFiles - std::min(t.newerFiles, t.newerUnsavedFiles) : 0;   // those that stay are counted apart
+            p.nothingToDo = t.goBackFiles + t.bringBackFiles == 0 && moves == 0;
             p.canApply = !p.nothingToDo;
-            // NEXT HELPER: pass the engine's count of newer files with unsaved changes (0 until the preview has one)
-            p.explanation = previewLines(p, t.goBackFiles, t.bringBackFiles, t.newerFiles, 0, t.unavailableFiles, kNewerFilesMove, loc);
+            p.explanation = previewLines(p, t.goBackFiles, t.bringBackFiles, kNewerFilesMove ? moves : t.newerFiles, t.newerUnsavedFiles, t.unavailableFiles, kNewerFilesMove, loc);
             for (const PreviewLine &pl : p.explanation) p.lines << pl.text;
             Q_EMIT previewReady(p);
         });

@@ -443,7 +443,7 @@ private Q_SLOTS:
         want << QString("Your JeffDrive folder will look the way it did on %1.").arg(p.momentText);
         want << QString("1 file goes back to an older version.");
         want << QString("1 deleted file comes back.");
-        want << QString("1 file that did not exist then is left as it is.");   // (until the engine can move newer files: see kNewerFilesMove)
+        want << QString("1 file that did not exist then will move to Deleted Files. You can restore it from there.");
         want << QString("%1 will be downloaded.").arg(us().formattedDataSize(10100, 1, QLocale::DataSizeTraditionalFormat));
         want << QString("Nothing is removed for good. Today's versions stay in Version History, so you can undo this.");
         QVERIFY(p.canApply);
@@ -458,8 +458,62 @@ private Q_SLOTS:
         QCOMPARE(r.headline, QString("Restored 2 files."));
         QVERIFY(a.has("d0/f0.bin", data(5000, 20)));
         QVERIFY(a.has("d1/f1.bin", data(5100, 21)));
-        QVERIFY(a.has("d0/new.bin", data(500, 99)));   // newer files stay
+        QVERIFY(!QFile::exists(a.file("d0/new.bin")));   // a newer file moves to Deleted Files
+        QCOMPARE(r.details, QStringList{QString("1 newer file moved to Deleted Files.")});
         QTRY_VERIFY_WITH_TIMEOUT(b.has("d0/f0.bin", data(5000, 20)) && b.has("d1/f1.bin", data(5100, 21)), kWait);
+    }
+
+    // Two computers: the preview counts what moves and what stays (a change not saved to the drive), the result says what the engine did,
+    // the other computer loses the files too, and Deleted Files lists them and brings one back on both.
+    void newerFilesMoveToDeletedFilesAndOneWithUnsavedChangesStays()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        const qint64 then = twoDays(a, b);
+        put(a, b, "n/x.bin", data(410, 71));
+        put(a, b, "n/y.bin", data(420, 72));
+        put(a, b, "d0/edited.bin", data(430, 73));
+        a.runner()->pause();
+        QTRY_VERIFY_WITH_TIMEOUT(a.runner()->status().state == jd::RunState::Paused, kWait);
+        writeFile(a.file("d0/edited.bin"), data(321, 74));   // changed here, not saved to the drive
+        HistoryModel m(a.runner(), opts());
+        const jd::DayPreview p = preview(m, then);
+        QVERIFY(p.valid);
+        QCOMPARE(p.newerFiles, quint64(4));
+        int moves = 0, kept = 0;
+        for (const jd::PreviewLine &l : p.explanation) {
+            if (l.kind == jd::PreviewLine::MovesToDeleted) {
+                ++moves;
+                QVERIFY(l.emphasized);
+                QCOMPARE(l.text, QString("3 files that did not exist then will move to Deleted Files. You can restore each of them from there."));
+            }
+            if (l.kind == jd::PreviewLine::NewerKept) {
+                ++kept;
+                QVERIFY(!l.emphasized);
+                QCOMPARE(l.text, QString("1 newer file has changes that are not saved to the drive yet, so it stays in place."));
+            }
+        }
+        QCOMPARE(moves, 1);
+        QCOMPARE(kept, 1);
+        QSignalSpy done(&m, &HistoryModel::restoreFinished);
+        QVERIFY(m.applyDay(p).ok);
+        const RestoreReport r = finished(done);
+        QVERIFY(r.state == RestoreReport::State::Done);
+        QCOMPARE(r.headline, QString("Restored 2 files."));
+        QVERIFY(r.details.contains("3 newer files moved to Deleted Files."));
+        QVERIFY(r.details.contains("1 newer file has changes that are not saved to the drive yet, so it was left in place."));
+        for (const char *n : {"d0/new.bin", "n/x.bin", "n/y.bin"}) QVERIFY(!QFile::exists(a.file(n)));
+        QVERIFY(a.has("d0/edited.bin", data(321, 74)));
+        a.runner()->resume();
+        for (const char *n : {"d0/new.bin", "n/x.bin", "n/y.bin"}) QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(b.file(n)), kWait);
+        QTRY_VERIFY_WITH_TIMEOUT(b.has("d0/edited.bin", data(321, 74)), kWait);   // the unsaved change was kept and is now published
+        m.openDeleted();
+        QTRY_VERIFY_WITH_TIMEOUT(!m.deletedLoading() && m.deleted().size() == 3, kWait);
+        QVERIFY(deletedRow(m, "d0/new.bin") >= 0 && deletedRow(m, "n/x.bin") >= 0 && deletedRow(m, "n/y.bin") >= 0);
+        QVERIFY(m.restoreDeleted(deletedRow(m, "n/x.bin")).ok);
+        QVERIFY(finished(done).state == RestoreReport::State::Done);
+        QVERIFY(a.has("n/x.bin", data(410, 71)));
+        QTRY_VERIFY_WITH_TIMEOUT(b.has("n/x.bin", data(410, 71)), kWait);
+        QVERIFY(!QFile::exists(b.file("n/y.bin")));
     }
 
     void applyWithAStalePreviewIsRefusedAndChangesNothing()
