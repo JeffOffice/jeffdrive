@@ -352,6 +352,13 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
         return it != m.end() && (from.empty() || it->first.compare(0, from.size(), from) == 0);
     };
     bool go = true;
+    const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
+    // A name on this computer's list is not part of a plan: an apply skips it, and counts it.
+    auto skipped = [&](const std::string &path) {
+        if (left->empty() || !left->matchesPath(path)) return false;
+        ++t.leftOutFiles;
+        return true;
+    };
     auto emit = [&](DiffItem::Kind kind, const FileEntry &e, const FileEntry *nowE) {
         DiffItem it;
         it.kind = kind;
@@ -388,14 +395,14 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
         const bool haveA = live(a, then.files), haveB = live(b, now.files);
         const int c = !haveA ? 1 : !haveB ? -1 : a->first.compare(b->first);
         if (c < 0) {
-            emit(DiffItem::BringBack, a->second, nullptr);
+            if (!skipped(a->first)) emit(DiffItem::BringBack, a->second, nullptr);
             ++a;
         } else if (c > 0) {
-            emit(DiffItem::Newer, b->second, nullptr);
+            if (!skipped(b->first)) emit(DiffItem::Newer, b->second, nullptr);
             ++b;
         } else {
             if (sameFile(a->second, b->second)) ++t.sameFiles;
-            else emit(DiffItem::GoBack, a->second, &b->second);
+            else if (!skipped(a->first)) emit(DiffItem::GoBack, a->second, &b->second);
             ++a;
             ++b;
         }
@@ -416,6 +423,7 @@ void History::tally(FolderRestore &f, const RestoreOutcome &o) const {
     case RestoreResult::MissingPiece: ++f.missingPiece; break;
     case RestoreResult::NoSpace: ++f.noSpace; break;
     case RestoreResult::NameNotAllowed: ++f.badName; break;
+    case RestoreResult::LeftOut: ++f.leftOut; break;
     case RestoreResult::Cancelled: case RestoreResult::Killed: break;
     default: ++f.otherFailures; break;
     }
@@ -442,6 +450,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     uint64_t room = space.available;
     const uint64_t reserve = d_.options_.reserveBytes ? d_.options_.reserveBytes : std::max<uint64_t>(uint64_t(1) << 30, space.total / 20);
     uint64_t stateRoom = stateSpace.available;
+    const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
     constexpr uint64_t kChunkBytes = uint64_t(256) << 20;
     constexpr size_t kChunkFiles = 32;
     bool killed = false;
@@ -459,6 +468,12 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             const Change &c = w.ref.change();
             if (w.ref.kind != Change::Put) { o.result = RestoreResult::NoSuchVersion; o.detail = "that version is a deletion"; continue; }
             o.bytes = c.recipe.size;
+            // A name on this computer's list never goes onto this disk, whichever path it is the version of or is put at.
+            if (!left->empty() && (left->matchesPath(w.target) || left->matchesPath(c.path))) {
+                o.result = RestoreResult::LeftOut;
+                o.detail = "the name is on this computer's Leave Out list";
+                continue;
+            }
             o.fault = pathFault(w.target);
             if (o.fault != PathFault::None) { o.result = RestoreResult::NameNotAllowed; o.detail = faultText(o.fault); continue; }
             // Every folder above the name must be a folder here (not a link, which could lead out of the drive).
@@ -846,10 +861,15 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
     auto stop = [&]() { return d_.pause_.load() || (control.cancelled && control.cancelled()); };
     const std::string from = folder.empty() ? std::string() : folder + "/";
     const std::set<std::string> contested = contestedPaths(now);
+    const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
     std::set<std::string> parents;
     for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
         if (!from.empty() && b->first.compare(0, from.size(), from) != 0) break;
         if (then.files.count(b->first)) continue;
+        if (!left->empty() && left->matchesPath(b->first)) {   // left out here: never taken out of this folder
+            if (!(options.afterInRemovals && !options.after.empty() && b->first <= options.after)) ++f.leftOut;
+            continue;
+        }
         for (size_t slash = b->first.find('/'); slash != std::string::npos; slash = b->first.find('/', slash + 1)) {
             const std::string dir = b->first.substr(0, slash);
             if (dir.size() + 1 >= from.size() && (folder.empty() || dir.size() >= folder.size())) parents.insert(dir);
@@ -938,12 +958,17 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     const std::shared_ptr<AsOfKept> keep = asOf_;
     const State &then = keep->view;
     const State &now = d_.currentState();
+    const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
     const std::string from = folder.empty() ? std::string() : folder + "/";
     for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end() && !options.afterInRemovals; ++a) {
         if (!from.empty() && a->first.compare(0, from.size(), from) != 0) break;
         if (!options.after.empty() && a->first <= options.after) continue;
         auto b = now.files.find(a->first);
         if (b != now.files.end() && sameFile(a->second, b->second)) continue;
+        if (!left->empty() && left->matchesPath(a->first)) {   // left out here: neither brought back nor put back
+            ++f.leftOut;
+            continue;
+        }
         Want w;
         w.target = a->first;
         w.ref.version = a->second.version;

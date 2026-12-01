@@ -2,7 +2,7 @@
 // line; on a failure prints the seed, step, check, path, and the last steps,
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
-//            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster]...
+//            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
 //            [--encrypted | --plain] [--restore-heavy]
 #include <cstdio>
 #include <cstdlib>

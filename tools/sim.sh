@@ -14,7 +14,8 @@
 #   --timeout  seconds one seed may take (default 1200)
 #   --encrypted / --plain  force every seed to one kind (default: the seed decides, about half each)
 #   --restore-heavy  the restore step is about 30 times as frequent (a dedicated run; the default mix is unchanged)
-#   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, and on
+#   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, leave-out
+#              (the changes of a computer's Leave Out list, in the default mix at about 6 steps in 1000), and on
 #              encrypted drives moved, plain-plant, flip); may be given several times
 #   --replay-check  runs 4 seeds (first, first+1, ...; the first and third forced encrypted, the
 #              others plain; 2000 steps unless --steps) twice in a row and compares the two summary

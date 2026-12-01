@@ -41,6 +41,7 @@ add_library(driveengine STATIC
   engine/drivestate.cpp
   engine/export.cpp
   engine/journal.cpp
+  engine/leaveout.cpp
   engine/pack.cpp
   engine/pieceindex.cpp
   engine/pollschedule.cpp
@@ -120,6 +121,7 @@ add_executable(drivetests
   tests/checkpoint_test.cpp
   tests/history_test.cpp
   tests/platform_test.cpp
+  tests/leaveout_test.cpp
   tests/export_test.cpp
   tests/drivexport_test.cpp
   tests/pollschedule_test.cpp

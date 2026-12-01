@@ -360,6 +360,7 @@ struct MakeOptions {
     int64_t settleMs = 1000, busyLimitMs = 30000;
     std::function<void()> badNameStep;
     std::function<bool()> maySyncNow;
+    std::vector<std::string> leaveOut;   // the Leave Out list the device starts with
 };
 
 std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket, const std::string &testName, MakeOptions mo = {}) {
@@ -372,6 +373,7 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
     Device::Options dopt;
     dopt.displayName = name;
     if (mo.packTarget) dopt.packTarget = mo.packTarget;
+    dopt.leaveOut = mo.leaveOut;
     auto device = std::make_unique<Device>(*c->mode, c->folder, c->state, dopt);
     c->device = device.get();
     RunnerOptions ro;
@@ -1968,5 +1970,30 @@ TEST(runner_status_says_restoring_and_names_the_file) {
     CHECK_EQ(file, std::string("f.txt"));
     CHECK(a->st().currentFile.empty());
     CHECK(a->st().state != RunState::Restoring);
+    a->runner->stop();
+}
+
+TEST(runner_a_changed_leave_out_list_takes_effect_at_the_next_sync_without_a_restart) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.leaveOut = {"*.tmp"};
+    auto a = makeComputer("Alpha", bucket, "runner_leaveout", mo);
+    writeFile(a->folder / "keep.txt", body(90, 800));
+    writeFile(a->folder / "n.tmp", body(91, 800));
+    CHECK(startAndSettle(*a));
+    CHECK_EQ(a->st().filesKnown, uint64_t(1));
+    // The name comes off the list while the program runs: the next sync takes the file like any other new file.
+    a->runner->setLeaveOut({});
+    CHECK(untilTrue([&] { return a->st().filesKnown == 2; }));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().state == RunState::UpToDate);
+    CHECK(a->device->knownDriveState().files.count("n.tmp") == 1);
+    // And back on it: the file stays where it is, and nothing is deleted from the drive.
+    a->runner->setLeaveOut({"*.tmp"});
+    CHECK(a->clock->awaitIdle());
+    fs::remove(a->folder / "n.tmp");
+    a->manual->push("n.tmp");
+    CHECK(a->clock->advance(1000));
+    CHECK(a->device->knownDriveState().files.count("n.tmp") == 1);
     a->runner->stop();
 }

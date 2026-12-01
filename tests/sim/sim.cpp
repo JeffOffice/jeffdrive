@@ -22,6 +22,7 @@
 #include "fingerprint.h"
 #include "history.h"
 #include "journal.h"
+#include "leaveout.h"
 #include "roster.h"
 #include "memstore.h"
 #include "pack.h"
@@ -530,6 +531,7 @@ struct Dev {
     int cutCount = 0;
     bool hookFired = false, diskFail = false;
     std::map<std::string, Entry> ledger;  // unpublished user versions, by path
+    LeaveOutList left;                    // this computer's Leave Out list now (also in opts.leaveOut, for a program that starts again)
     // Faults of the system under this computer's program.
     std::map<std::string, int> refused;  // paths the system will not describe, with network steps left
     bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
@@ -562,7 +564,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0;
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0;
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
     // name standing in the roster), each other computer's next undisturbed poll without a search must know it.
@@ -588,8 +590,29 @@ struct Sim {
     std::set<Fingerprint> lost;  // rotted pieces no computer holds and no pack has good: allowed to stay lost
     std::set<DeviceId> junkIds;  // journal folders made for computers that do not exist
     bool faultOn(const char *name) const { return opt.off.count(name) == 0; }
+    // ---- the Leave Out lists (engine/leaveout.h): names a computer does not sync, each computer its own, changed now and then.
+    // A name on a computer's list is never uploaded from it, never brought to it, and never changed, moved, or removed there by
+    // a sync, a pull, or a restore; and leaving a name out deletes nothing anywhere. What every check expects of a computer
+    // that has a list is the drive minus its left-out names, plus its own left-out files as the person left them.
+    bool isLeft(const Dev &d, const std::string &path) const { return !d.left.empty() && d.left.matchesPath(path); }
+    // A pattern for a name of the pool (the names of an encrypted drive carry a prefix).
+    std::string pat(const std::string &name) const { return encrypted ? "private-" + name : name; }
+    std::vector<std::string> someList() {
+        const std::vector<std::vector<std::string>> lists = {
+            {},
+            {"*.dat"},
+            {"*.DAT", "*.bin"},
+            {pat("g")},
+            {pat("d3")},
+            {pat("d1"), "*.hid"},
+            {"*.gz", pat("d2")},
+            {"?.dat", pat("d3"), "*.txt"},
+            {"*.tmp", "~$*", "Thumbs.db", "*.bin", pat("d0")},
+        };
+        return lists[size_t(rnd(lists.size()))];
+    }
     bool anyFaultOn() const {
-        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster"})
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "leave-out"})
             if (faultOn(n)) return true;
         return false;
     }
@@ -761,6 +784,7 @@ struct Sim {
         // for it (in order), on the thread that waits, so a replay is exact and a power cut thrown from a
         // request comes out where the program stands. A started program has an empty pool.
         d.opts.pool = makeDeferredPool(d.opts.transfers);
+        d.opts.leaveOut = d.left.patterns();
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
         Dev *dp = &d;
         auto hit = [dp](const char *name) {
@@ -814,8 +838,12 @@ struct Sim {
         for (auto &kv : moved) d.ledger[kv.first] = kv.second;
     }
     void commitLedger(Dev &d) {
-        for (const auto &kv : d.ledger) published.insert({kv.first, kv.second.key});
-        d.ledger.clear();
+        // A left-out version is never saved: it stays in the ledger, and checkLedger holds the computer to leaving it alone.
+        for (auto it = d.ledger.begin(); it != d.ledger.end();) {
+            if (isLeft(d, it->first)) { ++it; continue; }
+            published.insert({it->first, it->second.key});
+            it = d.ledger.erase(it);
+        }
     }
     // Is this version in some journal batch in the bucket?
     bool inJournals(const std::string &path, const std::string &key) {
@@ -867,6 +895,8 @@ struct Sim {
             // A change that keeps size and time (the quiet-edit step) is a different version all the same.
             if (same && keyOfBytes(readFile(d.root / it->first)) != it->second.key) same = false;
             if (same) { ++it; continue; }
+            if (isLeft(d, it->first))
+                fail("leave-out", it->first, std::string(when) + ": " + d.name + " changed, moved, or removed a file that is on its Leave Out list", 1u << d.idx);
             if (!inJournals(it->first, it->second.key)) {
                 // What each side saw, so that a failure on a system that cannot be run here says which part changed.
                 std::string why = std::string(when) + ": " + d.name + " lost a version that was never published; noted: size " +
@@ -1274,6 +1304,17 @@ struct Sim {
         net(d, "sp"[rnd(2)], Fault::None);
         d.listBreakArmed = false;
     }
+    // A computer's Leave Out list changes (a name goes on it, or comes off it) while its program runs, and it syncs once. Nothing it
+    // holds, and nothing in the drive, may be deleted or changed because of the new list: the checks that follow say so.
+    void leaveOutStep(Dev &d) {
+        const std::vector<std::string> now = someList();
+        d.left = LeaveOutList(now);
+        d.opts.leaveOut = d.left.patterns();
+        if (d.dev) d.dev->setLeaveOut(d.left.patterns());
+        ++nLeaveOut;
+        logDev(d, d.left.empty() ? std::string("leaves nothing out") : "leaves out " + [&] { std::string t; for (const std::string &x : d.left.patterns()) t += (t.empty() ? "" : " ") + x; return t; }());
+        net(d, "sprg"[rnd(4)], Fault::None);
+    }
     // ---- restores (engine/history.h): one version, a deleted file, a copy under another name, and the drive as of a
     // moment. The drive is made quiet first (as at a check), so the only thing that happens to the path is the
     // restore. Half the time the restore is stopped at a chosen point (as if the program were killed) or its
@@ -1345,6 +1386,22 @@ struct Sim {
         std::map<std::string, std::string> newerUnsafe;   // removeNewer: path -> key of the unpublished bytes the person put there since
         if (kind == 3) {
             saveAs = join(parentOf(target0), "Copy of " + leafOf(target0));
+        }
+        if (kind != 2 && (isLeft(d, target0) || (!saveAs.empty() && isLeft(d, saveAs)))) {
+            // A name on this computer's list is refused, whatever else is asked: nothing is put on the disk, and nothing changes.
+            const std::string at = saveAs.empty() ? target0 : saveAs;
+            const FileFacts f0 = fileFacts(d.root / at);
+            const Bytes b0 = f0.kind == FileFacts::File ? readFile(d.root / at) : Bytes();
+            RestoreOutcome refused;
+            if (kind == 0 || kind == 3) refused = h.restoreVersion(target0, ver.version, saveAs);
+            else refused = h.restoreDeleted(target0, std::string());
+            if (refused.result != RestoreResult::LeftOut)
+                fail("restore", at, d.name + " restored a name that is on its Leave Out list (result " + std::to_string(int(refused.result)) + ")", 1u << d.idx);
+            const FileFacts f1 = fileFacts(d.root / at);
+            if (f1.kind != f0.kind || (f0.kind == FileFacts::File && (f1.size != f0.size || readFile(d.root / at) != b0)))
+                fail("restore", at, d.name + " changed a file on its Leave Out list while refusing to restore it", 1u << d.idx);
+            ++nLeaveOutRefused;
+            return;
         }
         std::map<std::string, Bytes> beforeDisk;  // d's own files before, to see "whole, old or new" afterward
         for (const auto &kv : scan(d.root))
@@ -1473,6 +1530,7 @@ struct Sim {
         }
         ++nRestoreFinished;
         if (kind == 2 && !many.status.ok()) fail("restore", "", "applying the plan failed: " + many.status.message);
+        if (kind == 2 && many.leftOut != 0 && d.left.empty()) fail("restore", "", d.name + " counted left-out files with an empty Leave Out list", 1u << d.idx);
         const bool placedOne = kind != 2 && (outcome.result == RestoreResult::Restored || outcome.result == RestoreResult::AlreadyThere);
         if (editFirst) {
             // However often it was stopped and tried again, the unpublished bytes were kept once, never twice.
@@ -1514,7 +1572,7 @@ struct Sim {
             const State then = ds.stateAsOf(moment);
             for (const auto &kv : then.files) {
                 const FileFacts f = fileFacts(d.root / kv.first);
-                if (f.kind == FileFacts::File && !isTempName(kv.first)) expect[kv.first] = keyOfRecipe(kv.second.recipe());
+                if (f.kind == FileFacts::File && !isTempName(kv.first) && !isLeft(d, kv.first)) expect[kv.first] = keyOfRecipe(kv.second.recipe());
             }
             if (!removeNewer)
                 for (const std::string &n : newerBefore)
@@ -1567,7 +1625,14 @@ struct Sim {
         }  // a file of the drive needs a piece lost for good: the folders may differ for that reason
         for (const auto &e : expect) {
             for (auto &dp : devs) {
+                if (isLeft(*dp, e.first)) continue;   // that computer leaves the name out: it neither got the restored file nor lost its own
                 const FileFacts f = fileFacts(dp->root / e.first);
+                if (f.kind == FileFacts::Folder) {   // a folder that holds the computer's own left-out files stays, and the drive's file waits
+                    bool holds = false;
+                    for (const auto &kv : scan(dp->root))
+                        if (under(kv.first, e.first) && isLeft(*dp, kv.first)) holds = true;
+                    if (holds) continue;
+                }
                 if (f.kind != FileFacts::File) {
                     std::string hist;
                     {
@@ -1615,6 +1680,7 @@ struct Sim {
                 if (cameBack.count(kv.first)) continue;
                 if (!inJournals(kv.first, kv.second)) fail("restore", kv.first, "the bytes of a file taken out by a restore to a moment are in no version");
                 for (auto &dp : devs) {
+                    if (isLeft(*dp, kv.first)) continue;   // it leaves the name out: its own file there is not touched
                     ++nNewerChecked;
                     if (fileFacts(dp->root / kv.first).kind == FileFacts::File)
                     {
@@ -1647,6 +1713,7 @@ struct Sim {
         }
         if (!kept.empty()) {
             for (auto &dp : devs) {
+                if (isLeft(*dp, kept)) continue;
                 if (fileFacts(dp->root / kept).kind != FileFacts::File || keyOfBytes(readFile(dp->root / kept)) != keptBytesKey)
                     fail("restore", kept, dp->name + " lost the unpublished bytes that a restore kept as a copy", 1u << dp->idx);
             }
@@ -2054,7 +2121,7 @@ struct Sim {
         if (!before || !after) return;
         if (!deleted.empty())
             for (auto &dp : devs)
-                if (fileFacts(dp->root / deleted).kind != FileFacts::File)
+                if (!isLeft(*dp, deleted) && fileFacts(dp->root / deleted).kind != FileFacts::File)   // (a computer that leaves the name out never held the drive's file)
                     fail("planted", deleted, "a file was deleted by a planted batch on " + dp->name, 1u << dp->idx);
         checkSame();
         checkState();
@@ -2224,6 +2291,7 @@ struct Sim {
         for (auto &dp : devs)
             for (const auto &kv : scan(dp->root)) {
                 if (kv.second.dir || isTempName(kv.first)) continue;
+                if (isLeft(*dp, kv.first)) continue;   // a left-out file is not looked at: it is not a source for the drive's pieces
                 auto cut = cutRecipe(dp->root / kv.first, cr());
                 if (!cut.ok()) continue;
                 for (const RecipePiece &p : cut.value.pieces)
@@ -2273,13 +2341,14 @@ struct Sim {
         Dev &d = *up[size_t(rnd(up.size()))];
         if (anyFaultOn()) {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
-            static const char *const names[12] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "restore"};
-            static const uint64_t weight[12] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12, 14, 5};
+            // The last is not a fault: a computer's Leave Out list changes (about 6 in 1000 steps).
+            static const char *const names[13] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "restore", "leave-out"};
+            static const uint64_t weight[13] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12, 14, 5, 6};
             const uint64_t restoreWeight = opt.restoreHeavy ? 150 : weight[11];
-            uint64_t w[12];
-            for (int k = 0; k < 12; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? (k == 11 ? restoreWeight : weight[k]) : 0;
+            uint64_t w[13];
+            for (int k = 0; k < 13; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? (k == 11 ? restoreWeight : weight[k]) : 0;
             uint64_t f = rnd(1000);
-            for (int k = 0; k < 12; ++k) {
+            for (int k = 0; k < 13; ++k) {
                 if (f < w[k]) {
                     if (k == 0) unknownStep(d);
                     else if (k == 1) listingStep(d);
@@ -2292,6 +2361,7 @@ struct Sim {
                     else if (k == 8) cacheRotStep(d);
                     else if (k == 9) checkpointRotStep();
                     else if (k == 10) rosterStep(d);
+                    else if (k == 12) leaveOutStep(d);
                     else restoreStep(d);
                     return;
                 }
@@ -2432,52 +2502,133 @@ struct Sim {
                g.value.foldersMade + g.value.foldersRemoved;
     }
 
+    // One computer's disk and the Leave Out list that goes with it (null: it leaves nothing out).
+    struct Side {
+        const std::map<std::string, Facts> &disk;
+        const fs::path &root;
+        const LeaveOutList *list;
+        std::string name;
+        bool left(const std::string &p) const { return list && !list->empty() && list->matchesPath(p); }
+        std::string said() const {   // for a failure's words: the name and what it leaves out
+            std::string t = name + " (leaves out";
+            if (!list || list->empty()) return t + " nothing)";
+            for (const std::string &x : list->patterns()) t += " " + x;
+            return t + ")";
+        }
+        // Every name under the folder, here, is left out by `other`: the drive's folder is not made there.
+        bool allBelowLeftBy(const Side &other, const std::string &dir) const {
+            const std::string from = dir + "/";
+            bool any = false;
+            for (auto it = disk.lower_bound(from); it != disk.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
+                if (!other.left(it->first) && (!it->second.dir || !holdsLeftFor(other, it->first))) return false;
+                any = true;
+            }
+            return any;
+        }
+        // The folder holds something this computer leaves out (so it may be there when the drive has no such folder).
+        bool holdsLeft(const std::string &dir) const {
+            if (!list || list->empty()) return false;
+            const std::string from = dir + "/";
+            for (auto it = disk.lower_bound(from); it != disk.end() && it->first.compare(0, from.size(), from) == 0; ++it)
+                if (left(it->first)) return true;
+            return false;
+        }
+        bool holdsLeftFor(const Side &other, const std::string &dir) const {   // a folder here with something under it that `other` leaves out
+            const std::string from = dir + "/";
+            for (auto it = disk.lower_bound(from); it != disk.end() && it->first.compare(0, from.size(), from) == 0; ++it)
+                if (other.left(it->first)) return true;
+            return false;
+        }
+    };
+    // The drive has things under the folder, and all of them are left out by this computer: it does not make the folder.
+    static bool onlyLeftBelowInState(const State &s, const Side &side, const std::string &dir) {
+        const std::string from = dir + "/";
+        bool any = false;
+        for (auto it = s.files.lower_bound(from); it != s.files.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
+            if (!side.left(it->first)) return false;
+            any = true;
+        }
+        // A folder of the drive under it with no file under that one is an empty folder the drive keeps: this computer makes it.
+        for (auto it = s.folders.lower_bound(from); it != s.folders.end() && it->compare(0, from.size(), from) == 0; ++it) {
+            if (side.left(*it)) { any = true; continue; }
+            const std::string inner = *it + "/";
+            auto f = s.files.lower_bound(inner);
+            if (!(f != s.files.end() && f->first.compare(0, inner.size(), inner) == 0)) return false;
+        }
+        return any;
+    }
+    // Two computers hold the same files, except for the names either leaves out (a name on a computer's list is its own business:
+    // neither is held to what the other has there), and except that a folder stays where it holds left-out files.
+    void samePair(const char *check, const Side &x, const Side &y, unsigned mask, const State &drive) {
+        std::set<std::string> names;
+        for (const auto &kv : x.disk) names.insert(kv.first);
+        for (const auto &kv : y.disk) names.insert(kv.first);
+        for (const std::string &p : names) {
+            if (x.left(p) || y.left(p)) continue;
+            auto a = x.disk.find(p), b = y.disk.find(p);
+            if (a == x.disk.end() || b == y.disk.end()) {
+                const bool onX = a != x.disk.end();
+                const Side &has = onX ? x : y;
+                const Side &lack = onX ? y : x;
+                if ((onX ? a->second : b->second).dir && (has.holdsLeft(p) || has.allBelowLeftBy(lack, p) || (drive.folders.count(p) && onlyLeftBelowInState(drive, lack, p)))) continue;
+                std::string below;
+                for (auto it = has.disk.lower_bound(p + "/"); it != has.disk.end() && it->first.compare(0, p.size() + 1, p + "/") == 0 && below.size() < 300; ++it)
+                    below += " " + it->first.substr(p.size() + 1) + (it->second.dir ? "/" : "");
+                fail(check, p, "only on " + has.said() + ", missing on " + lack.said() + (below.empty() ? "; nothing below it" : "; below it:" + below), mask);
+            }
+            // A folder that holds left-out files stays where it is; the drive's file at that name waits on the other computer's side only.
+            if (a->second.dir != b->second.dir && (a->second.dir ? x : y).holdsLeft(p)) continue;
+            if (a->second.dir != b->second.dir) fail(check, p, "a folder on one and a file on the other: " + x.said() + " has a " + (a->second.dir ? "folder" : "file") + ", " + y.said() + " a " + (b->second.dir ? "folder" : "file"), mask);
+            if (a->second.dir) continue;
+            if (a->second.size != b->second.size || readFile(x.root / p) != readFile(y.root / p))
+                fail(check, p, "bytes differ between " + x.name + " and " + y.name, mask);
+            if (a->second.exec != b->second.exec) fail(check, p, "executable flag differs between " + x.name + " and " + y.name, mask);
+        }
+    }
     void checkSame() {
         Scope prof("checkSame");
         if (skipped("same")) return;
-        std::map<std::string, Facts> first = scan(devs[0]->root);
-        for (size_t i = 1; i < devs.size(); ++i) {
-            std::map<std::string, Facts> other = scan(devs[i]->root);
-            unsigned mask = 1u | (1u << i);
-            for (const auto &kv : first) {
-                auto o = other.find(kv.first);
-                if (o == other.end()) fail("same", kv.first, "only on " + devs[0]->name + ", missing on " + devs[i]->name, mask);
-                if (o->second.dir != kv.second.dir) fail("same", kv.first, "a folder on one and a file on the other", mask);
-                if (kv.second.dir) continue;
-                if (o->second.size != kv.second.size || readFile(devs[0]->root / kv.first) != readFile(devs[i]->root / kv.first))
-                    fail("same", kv.first, "bytes differ between " + devs[0]->name + " and " + devs[i]->name, mask);
-                if (o->second.exec != kv.second.exec)
-                    fail("same", kv.first, "executable flag differs between " + devs[0]->name + " and " + devs[i]->name, mask);
-            }
-            for (const auto &kv : other)
-                if (!first.count(kv.first)) fail("same", kv.first, "only on " + devs[i]->name + ", missing on " + devs[0]->name, mask);
-        }
+        DriveState dstate;
+        readAll(dstate);
+        const State drive = dstate.state();
+        std::vector<std::map<std::string, Facts>> disks;
+        for (auto &dp : devs) disks.push_back(scan(dp->root));
+        for (size_t i = 0; i < devs.size(); ++i)
+            for (size_t j = i + 1; j < devs.size(); ++j)
+                samePair("same", Side{disks[i], devs[i]->root, &devs[i]->left, devs[i]->name}, Side{disks[j], devs[j]->root, &devs[j]->left, devs[j]->name},
+                         (1u << i) | (1u << j), drive);
     }
+    // Each computer holds the drive's state, except for the names it leaves out.
     void checkState() {
         Scope prof("checkState");
         if (skipped("state")) return;
         DriveState ds;
         readAll(ds);
         State s = ds.state();
-        std::map<std::string, Facts> disk = scan(devs[0]->root);
-        std::set<std::string> dirs;
-        size_t files = 0;
-        for (const auto &kv : disk) {
-            if (kv.second.dir) { dirs.insert(kv.first); continue; }
-            ++files;
-            auto f = s.files.find(kv.first);
-            if (f == s.files.end()) fail("state", kv.first, "the folders have this file; the drive state has not");
-            if (f->second.size != kv.second.size) fail("state", kv.first, "size differs from the drive state");
-            if (keyOfRecipe(f->second.recipe()) != keyOfBytes(readFile(devs[0]->root / kv.first)))
-                fail("state", kv.first, "contents differ from the drive state");
-            if (f->second.executable != kv.second.exec) fail("state", kv.first, "executable flag differs from the drive state");
+        for (auto &dp : devs) {
+            const Dev &d = *dp;
+            std::map<std::string, Facts> disk = scan(d.root);
+            const Side side{disk, d.root, &d.left, d.name};
+            std::set<std::string> dirs;
+            for (const auto &kv : disk) {
+                if (side.left(kv.first)) continue;
+                if (kv.second.dir) { dirs.insert(kv.first); continue; }
+                auto f = s.files.find(kv.first);
+                if (f == s.files.end()) fail("state", kv.first, "the folders have this file; the drive state has not", 1u << d.idx);
+                if (f->second.size != kv.second.size) fail("state", kv.first, "size differs from the drive state", 1u << d.idx);
+                if (keyOfRecipe(f->second.recipe()) != keyOfBytes(readFile(d.root / kv.first)))
+                    fail("state", kv.first, "contents differ from the drive state", 1u << d.idx);
+                if (f->second.executable != kv.second.exec) fail("state", kv.first, "executable flag differs from the drive state", 1u << d.idx);
+            }
+            for (const auto &kv : s.files)
+                if (!side.left(kv.first) && !disk.count(kv.first)) fail("state", kv.first, "the drive state has this file; the folders have not", 1u << d.idx);
+            // A folder of the drive that holds nothing this computer keeps need not be here, and a folder here that holds left-out files need not be in the drive.
+            for (const std::string &dname : s.folders)
+                if (!side.left(dname) && !dirs.count(dname) && !onlyLeftBelowInState(s, side, dname))
+                    fail("state", dname, "the drive state has this folder; the folders have not", 1u << d.idx);
+            for (const std::string &dname : dirs)
+                if (!s.folders.count(dname) && !side.holdsLeft(dname)) fail("state", dname, "the folders have this folder; the drive state has not", 1u << d.idx);
         }
-        for (const auto &kv : s.files)
-            if (!disk.count(kv.first)) fail("state", kv.first, "the drive state has this file; the folders have not");
-        for (const std::string &dname : s.folders)
-            if (!dirs.count(dname)) fail("state", dname, "the drive state has this folder; the folders have not");
-        for (const std::string &dname : dirs)
-            if (!s.folders.count(dname)) fail("state", dname, "the folders have this folder; the drive state has not");
         size_t copies = 0;
         for (const auto &kv : s.files) copies += kv.second.conflictCopy;
         maxCopies = std::max(maxCopies, copies);
@@ -2692,16 +2843,10 @@ struct Sim {
                     fail("join", "", "a computer with a new state folder has another view of the drive than one that read every journal");
             }
         }
+        // The new computer leaves nothing out; the first computer's own left-out names are its own business.
         std::map<std::string, Facts> mine = scan(base / "folder"), theirs = scan(devs[0]->root);
-        for (const auto &kv : theirs) {
-            auto o2 = mine.find(kv.first);
-            if (o2 == mine.end()) fail("join", kv.first, "missing on the new computer");
-            if (o2->second.dir != kv.second.dir) fail("join", kv.first, "folder and file mixed up on the new computer");
-            if (!kv.second.dir && (o2->second.size != kv.second.size || readFile(base / "folder" / kv.first) != readFile(devs[0]->root / kv.first)))
-                fail("join", kv.first, "bytes differ on the new computer");
-        }
-        for (const auto &kv : mine)
-            if (!theirs.count(kv.first)) fail("join", kv.first, "only on the new computer");
+        const fs::path newRoot = base / "folder";
+        samePair("join", Side{theirs, devs[0]->root, &devs[0]->left, devs[0]->name}, Side{mine, newRoot, nullptr, "the new computer"}, ~0u, [&] { DriveState dj; readAll(dj); return dj.state(); }());
         fs::remove_all(base, ec);
         for (const std::string &k : tempForged) {
             mem.objects.erase(k);
@@ -2812,7 +2957,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (" << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);

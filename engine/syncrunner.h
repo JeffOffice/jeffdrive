@@ -185,6 +185,10 @@ public:
     // words. Tasks run one after another in the order they were given; stop() releases the ones not yet started as NotRun.
     TaskResult runTask(const std::function<void(Device &)> &task, std::string *failure = nullptr);
 
+    // The Leave Out list (leaveout.h) from now on, without a restart: the device takes it for its next pass, and the runner looks at
+    // the whole folder once more, so a name that came off the list is picked up like any new file. Any thread. Deletes nothing.
+    void setLeaveOut(const std::vector<std::string> &patterns);
+
     RunnerStatus status() const;
     // Forgets the informational problems (ConflictKept).
     void clearNotices();
@@ -267,6 +271,7 @@ private:
     bool passIsPublish_ = false;
     bool retryNow_ = false;
     bool recheckNow_ = false;
+    bool leaveOutChanged_ = false;  // the list was changed: look at everything once more
     bool bridging_ = false;   // a publish ended and the pull that follows it has not begun: still one pass from outside
     bool everSynced_ = false;
     std::function<bool()> mayNow_;

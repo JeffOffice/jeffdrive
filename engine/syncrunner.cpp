@@ -287,6 +287,15 @@ void SyncRunner::recheck() {
     clock_->kick(*watcher_);
 }
 
+void SyncRunner::setLeaveOut(const std::vector<std::string> &patterns) {
+    device_->setLeaveOut(patterns);
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        leaveOutChanged_ = true;
+    }
+    clock_->kick(*watcher_);
+}
+
 void SyncRunner::setMaySyncNow(std::function<bool()> fn) {
     {
         std::lock_guard<std::mutex> lock(m_);
@@ -559,6 +568,7 @@ void SyncRunner::succeeded(bool keepBackoff) {
 
 void SyncRunner::findBadNames() {
     std::vector<Problem> found;
+    const std::shared_ptr<const LeaveOutList> left = device_->leaveOut();
     std::error_code ec;
     std::vector<std::string> pending{std::string()};
     size_t looked = 0;
@@ -576,6 +586,7 @@ void SyncRunner::findBadNames() {
             }
             const std::string name = it->path().filename().u8string();
             if (name.compare(0, 4, ".jd-") == 0) continue;
+            if (left->matches(name)) continue;   // left out: its name is nobody's problem
             const std::string child = rel.empty() ? name : rel + "/" + name;
             if (pathFault(child) != PathFault::None) {
                 Problem p;
@@ -595,6 +606,7 @@ void SyncRunner::findBadNames() {
 // it leaves out on purpose: found by looking, because the summary only counts.
 SyncRunner::Unreadable SyncRunner::findUnreadable() {
     Unreadable out;
+    const std::shared_ptr<const LeaveOutList> left = device_->leaveOut();
     std::error_code ec;
     std::vector<std::string> pending{std::string()};
     size_t looked = 0;
@@ -619,6 +631,7 @@ SyncRunner::Unreadable SyncRunner::findUnreadable() {
                 ++out.expected;
                 continue;
             }
+            if (left->matches(name)) continue;   // left out on purpose: not looked at, and not counted among the skipped
             const std::string child = rel.empty() ? name : rel + "/" + name;
             if (pathFault(child) != PathFault::None) continue;  // counted by the engine as refused names
             const FileFacts f = fileFacts(it->path());
@@ -1015,6 +1028,10 @@ void SyncRunner::loop() {
             retryNow_ = false;
             recheck = recheckNow_;
             recheckNow_ = false;
+            if (leaveOutChanged_) {
+                leaveOutChanged_ = false;
+                fullScan_ = true;
+            }
         }
         if (retryNow) retryAt_ = 0;
         int64_t deadline = INT64_MAX;

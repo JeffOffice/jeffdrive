@@ -61,6 +61,10 @@ struct Options {
     //              (the wrong kind for the drive, huge counts, or ahead of a journal); every computer that
     //              joins must skip it, and end with the view of one that reads every journal
     //   roster     a roster entry is lost, damaged, cut short, names a computer that is not there, or is read stale
+    //   leave-out  not a fault: now and then a computer's Leave Out list changes while its program runs (about 6 steps in 1000).
+    //              A name on a computer's list is never uploaded from it, never brought to it, never changed, moved, or removed
+    //              there by a sync, pull, or restore, and deletes nothing in the drive; a restore of such a name is refused.
+    //              The checks that compare computers leave each computer's own left-out names out.
     // Encrypted drives only:
     //   moved      a sealed batch of a computer is copied into the journal folder of another
     //              computer; no computer may apply it

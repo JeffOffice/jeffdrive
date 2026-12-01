@@ -130,6 +130,7 @@ struct DiffTotals {
     uint64_t newerFiles = 0, newerBytes = 0;     // exist now, did not then
     uint64_t newerUnsavedFiles = 0;              // of those: on this computer, not known to be saved to the drive (removeNewer keeps them)
     uint64_t sameFiles = 0;                      // already as they were
+    uint64_t leftOutFiles = 0;                   // not counted above: their names are on this computer's Leave Out list (an apply skips them)
     uint64_t unavailableFiles = 0, unavailableBytes = 0;  // of the first two: a piece is missing or not found
     uint64_t batchesAsOf = 0;                    // batches written at or before the moment
     DriveStamp stamp;
@@ -152,7 +153,8 @@ enum class RestoreResult {
     Cancelled,        // stopped before this file was touched
     Killed,           // a test stopped the run here, as if the program had been killed
     MovedToDeleted,   // applyAsOf with removeNewer: a file that did not exist then was taken out of the folder (its bytes are in the drive)
-    NewerKept         // applyAsOf with removeNewer: a file that did not exist then stays, because its bytes are not safe in the drive
+    NewerKept,        // applyAsOf with removeNewer: a file that did not exist then stays, because its bytes are not safe in the drive
+    LeftOut           // the name is on this computer's Leave Out list (leaveout.h): nothing was put on this disk, and nothing was changed
 };
 
 struct RestoreOutcome {
@@ -180,6 +182,7 @@ struct FolderRestore {
     uint64_t bytes = 0;
     uint64_t movedToDeleted = 0;   // removeNewer: files taken out of the folder (the next publish records them as deleted)
     uint64_t newerKept = 0;        // removeNewer: files that did not exist then and stay (see RestoreResult::NewerKept; listed in failures)
+    uint64_t leftOut = 0;          // files skipped, in either direction, because their names are on this computer's Leave Out list
     uint64_t filesTotal = 0, bytesTotal = 0;   // restoreDeletedFolder: what it set out to restore
     bool cancelled = false;
     bool driveChanged = false; // refused: checkStamp was set and the plan no longer fits the drive (it changed, or the plan is for another moment)

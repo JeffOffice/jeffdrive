@@ -18,6 +18,7 @@
 #include "filestore.h"
 #include "drivestate.h"
 #include "journal.h"
+#include "leaveout.h"
 #include "checkpoint.h"
 #include "pieceindex.h"
 #include "platform.h"
@@ -39,7 +40,8 @@ struct PublishSummary {
     uint64_t deletesJournaled = 0;
     uint64_t foldersJournaled = 0;  // folder records written or removed
     uint64_t batchesWritten = 0;
-    uint64_t skipped = 0;  // every name left out, whatever the reason
+    uint64_t skipped = 0;  // every name left out, whatever the reason (not the names on the Leave Out list: see skippedLeftOut)
+    uint64_t skippedLeftOut = 0;      // files and folders whose names are on this computer's Leave Out list (a folder counts once)
     uint64_t skippedInvalidName = 0;  // every name the path rules refuse, whatever the reason
     uint64_t skippedTooLong = 0;      // of those: too many parts, a part over 255 bytes, or a path over 4,096
     uint64_t skippedSystemName = 0;   // of those: a character, an ending, or a device name some system refuses
@@ -76,6 +78,7 @@ struct PullSummary {
     uint64_t deleted = 0;
     uint64_t adopted = 0;  // disk already had the right bytes: only the record changed
     uint64_t waiting = 0;  // paths left alone because of a local change not published yet
+    uint64_t leftOut = 0;  // the drive's files, and folders, not brought here because their names are on this computer's Leave Out list
     uint64_t foldersMade = 0;
     uint64_t foldersRemoved = 0;
     uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces, or written here
@@ -223,6 +226,8 @@ public:
         // The workers themselves, when the caller supplies them (tests and the simulation give a
         // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
         std::shared_ptr<TransferPool> pool;
+        // The names this computer leaves out (leaveout.h; setLeaveOut() changes it later). Empty: nothing is left out.
+        std::vector<std::string> leaveOut;
     };
     // Only for tests: ways to stop or disturb publish() at exact moments.
     struct TestHooks {
@@ -324,6 +329,11 @@ public:
         pause_ = true;
         pauseWake_.notify();
     }
+
+    // This computer's Leave Out list (leaveout.h), from now on: the next publish, pull, or restore uses it. Callable from any
+    // thread; a pass that is running goes on with the list it began with. Leaving a name out deletes nothing anywhere.
+    void setLeaveOut(const std::vector<std::string> &patterns);
+    std::shared_ptr<const LeaveOutList> leaveOut() const;
 
     // The last batch of `device` this computer has read; false if it does not know the computer.
     bool knownSequence(const DeviceId &device, uint64_t &sequence) const {
@@ -457,6 +467,9 @@ private:
     // flag agree and, when the facts are not trusted, a fresh cut of the file
     // gives the recorded recipe. `rechecked` is counted up if the file was read.
     bool unchangedOnDisk(const std::filesystem::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked = nullptr) const;
+    // Drops from the snapshot every entry (file, folder, known folder) whose name, or a folder's name above it, is on the list, once
+    // for each list: this computer stops looking at them. Nothing is journaled, deleted, or moved; the drive keeps its copy.
+    void forgetLeftOut(const LeaveOutList &list);
     Status publishInner(PublishSummary &sum, const std::set<std::string> &leaveOut);
     Status verifyInner(VerifySummary &sum);
     // The newest checkpoint against this computer's own folded state (read from the journals in full).
@@ -531,6 +544,9 @@ private:
     std::atomic<bool> pause_{false};
     FileStore::Wake pauseWake_;
     std::unique_ptr<Counted> store_;
+    mutable std::mutex leaveOutM_;
+    std::shared_ptr<const LeaveOutList> leaveOut_;
+    uint64_t leaveOutApplied_ = 0;  // the stamp of the list whose names the snapshot has been cleared of
     std::filesystem::path folder_, state_;
     Options options_;
     DeviceId id_{};

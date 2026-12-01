@@ -295,6 +295,7 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
     if (options_.changesPerBatch > kMaxChangesPerBatch) options_.changesPerBatch = kMaxChangesPerBatch;
     if (options_.maxReplacesPerBatch == 0) options_.maxReplacesPerBatch = 1;
     if (options_.maxReplacesPerBatch > kMaxReplacesPerBatch) options_.maxReplacesPerBatch = kMaxReplacesPerBatch;
+    leaveOut_ = std::make_shared<const LeaveOutList>(options_.leaveOut);
     // A pack this program has just put is written down at once, before any batch can announce it.
     index_.onPackWritten = [this](const std::string &key) {
         Fingerprint name;
@@ -306,6 +307,32 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
 }
 
 Device::~Device() = default;
+
+void Device::setLeaveOut(const std::vector<std::string> &patterns) {
+    auto next = std::make_shared<const LeaveOutList>(patterns);
+    std::lock_guard<std::mutex> lock(leaveOutM_);
+    leaveOut_ = std::move(next);
+}
+
+std::shared_ptr<const LeaveOutList> Device::leaveOut() const {
+    std::lock_guard<std::mutex> lock(leaveOutM_);
+    return leaveOut_;
+}
+
+void Device::forgetLeftOut(const LeaveOutList &list) {
+    if (list.stamp() == leaveOutApplied_) return;
+    leaveOutApplied_ = list.stamp();
+    if (list.empty()) return;
+    for (auto it = snap_.files.begin(); it != snap_.files.end();) {
+        if (list.matchesPath(it->first)) { it = snap_.files.erase(it); dirty_ = true; }
+        else ++it;
+    }
+    for (std::set<std::string> *names : {&snap_.folders, &snap_.dirs})
+        for (auto it = names->begin(); it != names->end();) {
+            if (list.matchesPath(*it)) { it = names->erase(it); dirty_ = true; }
+            else ++it;
+        }
+}
 
 uint64_t Device::storeRequestCount() const { return store_->requests; }
 uint64_t Device::storeBytesDownloaded() const { return store_->bytesGot; }
@@ -554,6 +581,7 @@ Status Device::retireIdentity(const std::string &damagedKey) {
 // is missing or damaged it is simply empty, and open() rebuilds it from the
 // device's own journal.
 void Device::loadSnapshot() {
+    leaveOutApplied_ = 0;  // what this snapshot holds of the left-out names has not been dropped yet
     snap_ = Snapshot();
     Bytes raw;
     if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8) return;
@@ -1822,6 +1850,10 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // rules that differ between systems (letter case, Unicode forms of a name).
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
     if (options_.packAhead > 0) fstore.setPackAhead(size_t(options_.packAhead));
+    // The names this computer leaves out are not looked at: not uploaded, and not noticed when they go. What the snapshot
+    // knew of them is dropped, so nothing about them can look like a delete; the drive keeps its copy.
+    const std::shared_ptr<const LeaveOutList> left = this->leaveOut();
+    forgetLeftOut(*left);
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
     std::vector<Change> puts;
@@ -1862,6 +1894,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             const std::string name = entry.filename().u8string();
             const std::string childRel = rel.empty() ? name : rel + "/" + name;
             if (ignoredName(name)) { ++sum.skipped; continue; }
+            if (!left->empty() && left->matches(name)) {
+                ++children;  // the folder holds something: it is not an empty folder, and is never recorded as one
+                ++sum.skippedLeftOut;
+                continue;
+            }
             if (const PathFault fault = pathFault(childRel); fault != PathFault::None) {
                 ++sum.skipped;
                 ++sum.skippedInvalidName;
@@ -2273,6 +2310,12 @@ bool emptyFolder(const fs::path &p) {
 
 Status Device::pullInner(PullSummary &sum) {
     const State &drive = currentState();
+    // Names on this computer's list are not brought here, and nothing here is removed, replaced, or recorded because of them.
+    const std::shared_ptr<const LeaveOutList> left = leaveOut();
+    forgetLeftOut(*left);
+    const bool anyLeftOut = !left->empty();
+    auto leftOut = [&](const std::string &path) { return anyLeftOut && left->matchesPath(path); };
+    std::set<std::string> keptFolders;  // folders a delete by another computer did not remove, because they hold left-out files
     std::set<std::string> waiting;  // paths left alone, counted once each
     size_t sinceSave = 0;
     auto diskPath = [&](const std::string &rel) { return folder_ / fs::u8path(rel); };
@@ -2384,6 +2427,19 @@ Status Device::pullInner(PullSummary &sum) {
         if (Status st = applied(); !st.ok()) return finish(st, false);
     }
 
+    // True if everything in the folder is a name on the list (or a folder kept for holding some).
+    auto holdsOnlyLeftOut = [&](const std::string &folder, const std::set<std::string> &kept) {
+        std::error_code ec;
+        fs::directory_iterator it(diskPath(folder), ec), end;
+        if (ec) return false;
+        for (; it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().u8string();
+            if (left->matches(name) || kept.count(folder + "/" + name)) continue;
+            return false;
+        }
+        return !ec;
+    };
+
     // 2. Folders the drive no longer has, deepest first, only if empty.
     for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
         const std::string &f = *it;
@@ -2395,6 +2451,10 @@ Status Device::pullInner(PullSummary &sum) {
         }
         if (facts.kind != FileFacts::Folder) continue;
         if (!emptyFolder(diskPath(f))) {
+            if (anyLeftOut && holdsOnlyLeftOut(f, keptFolders)) {  // not waiting for anything: it stays, with what it holds
+                keptFolders.insert(f);
+                continue;
+            }
             waiting.insert(f);
             continue;
         }
@@ -2428,6 +2488,7 @@ Status Device::pullInner(PullSummary &sum) {
     // 3. Folders of the drive that have nothing under them, parents first.
     for (const std::string &f : drive.folders) {
         if (parents.count(f) || drive.files.count(f)) continue;
+        if (leftOut(f)) { ++sum.leftOut; continue; }
         if (!makeFolders(f, true)) {
             waiting.insert(f);
             continue;
@@ -2713,6 +2774,7 @@ Status Device::pullInner(PullSummary &sum) {
             if (have->second.conflictCopy != fe.conflictCopy) { have->second.conflictCopy = fe.conflictCopy; dirty_ = true; }
             continue;
         }
+        if (leftOut(path)) { ++sum.leftOut; continue; }
         const fs::path dest = diskPath(path);
         // Safe to replace: the very file this device synced, or nothing at all
         // when this device has no record of the path.
