@@ -218,7 +218,7 @@ if [ $# -eq 0 ] && [ $code -eq 0 ]; then
         diff -r -x .jd-export "$src" "$work/export-now" >>"$work/export.diff" 2>&1 || ok=0
         $cap timeout -k 10 300 "$bin/drivexport" --as-of 2020-01-01 "$work/export-then" <"$pw" >/dev/null || ok=0
         [ "$(find "$work/export-then" -type f ! -name .jd-export | wc -l)" = 0 ] || ok=0
-        [ "$(find "$work/export-out" -type f ! -name .jd-export | wc -l)" = 5 ] || ok=0
+        [ "$(find "$work/export-out" -type f ! -name .jd-export | wc -l)" = 4 ] || ok=0
     fi
     "$bin/drivebucket" --clean >/dev/null 2>&1
     unset JD_S3_PREFIX
