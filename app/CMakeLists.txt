@@ -8,6 +8,7 @@ add_library(jdapp STATIC
   bucketcheck.cpp
   driveconfig.cpp
   drivestore.cpp
+  historymodel.cpp
   look.cpp
   runnerbridge.cpp
   secretstore.cpp
@@ -57,6 +58,7 @@ add_executable(jeffdriveapptests
   tests/statusmodel_test.cpp
   tests/statuspage_test.cpp
   tests/statusreal_test.cpp
+  tests/historymodel_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp
   tests/runnerbridge_test.cpp
