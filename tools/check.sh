@@ -53,9 +53,26 @@ if [ -x "$dir/b/app/jeffdriveapptests" ]; then
     } | head -c 50000000 >"$dir/app.log"
     appcode=$(cat "$dir/appcode" 2>/dev/null)
     [ -n "$appcode" ] || appcode=1
-    grep -E "^FAIL|^Totals" "$dir/app.log" | tail -n 14
+    grep -E "^FAIL" "$dir/app.log" | tail -n 14
+    # Every test class prints a "Start testing" line and a "Totals" line. A class that ran no test at all (0 passed, 0 failed)
+    # is a failure unless it is one of the picture or live-server classes, which skip by design when their folder or server is not
+    # given. (A skipping class once silenced every class after it, and the run still ended OK.)
+    awk -v by_design=" SettingsShotTests ExportShotTests StatusShotTests HistoryShotTests ShotTests SetupShotTests BucketCheckLiveTests " '
+        /^\*\*\*\*\*\*\*\*\* Start testing of / { cls = $5; started++ }
+        /^Totals:/ {
+            gsub(",", "", $0)
+            p += $2; f += $4; k += $6; ended++
+            if ($2 + $4 == 0 && index(by_design, " " cls " ") == 0) { print "check: the test class " cls " ran 0 tests"; bad++ }
+        }
+        END {
+            printf "app tests: %d passed, %d failed, %d skipped in %d classes\n", p, f, k, ended
+            if (started != ended) { print "check: " started " test classes began and " ended " finished"; bad++ }
+            exit bad ? 1 : 0
+        }' "$dir/app.log"
+    emptycode=$?
     echo "app tests: exit $appcode"
     [ "$appcode" -eq 0 ] || code=$appcode
+    [ "$emptycode" -eq 0 ] || { [ "$code" -ne 0 ] || code=1; }
 fi
 secs=$(( $(date +%s) - start ))
 if [ "$code" -eq 0 ]; then echo "check: OK in $secs s"; else echo "check: FAILED (exit $code) after $secs s"; fi

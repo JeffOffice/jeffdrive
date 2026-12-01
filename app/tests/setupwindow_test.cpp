@@ -22,6 +22,8 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include "app/theme.h"
+
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
@@ -40,6 +42,9 @@ class SetupWindowTests : public QObject {
     Q_OBJECT
 
 private Q_SLOTS:
+    // The window's size follows the style sheet, which a bare program has not applied yet: the light theme is the known state to start from
+    // (before, a class that ran earlier happened to apply it).
+    void initTestCase() { jp::applyUiTheme(1); }
     void aNewEncryptedDriveThroughTheWholeWindow()
     {
         WinRig r;
