@@ -80,6 +80,10 @@ public:
         // and how long cancel or the destructor waits for the finish to take its work back. In milliseconds.
         int callLimitMs = 30000;
         int cancelGraceMs = 5000;
+        // Set up again, for the drive the settings already name, whose keys are gone from the password store: only the keys are
+        // typed again, and finishing stores them (the settings, the folder, and the bucket are not touched).
+        bool reenterKeys = false;
+        bool trayAvailable = true;              // the closing sentence points to the tray only when there is one
     };
     explicit SetupModel(Services services, QObject *parent = nullptr);
     ~SetupModel() override;   // cancels what runs and waits for it
@@ -98,6 +102,13 @@ public:
     bool cancelled() const { return m_cancelled.load(); }
     // This computer already has a drive: setup does not begin (problem() says so; one drive per computer)
     bool computerHasDrive() const { return m_hasDrive; }
+    // Only the keys of the drive this computer already has are asked for (see Services::reenterKeys)
+    bool reenteringKeys() const { return m_reenter; }
+    DriveConfig existingDrive() const { return m_existing; }   // what the settings say (never a secret)
+    static QString keysMissingSentence();            // "JeffDrive cannot find this drive's keys in this computer's password store."
+    bool finishing() const { return m_finishing; }
+    bool continueFinishes() const;                   // the Continue button ends the setup here (it is labeled Finish)
+    bool completed() const { return m_done; }        // everything is saved (the Done step follows)
 
     // ---- Start
     SetupIntent intent() const { return m_intent; }
@@ -111,6 +122,7 @@ public:
     StorageInput input() const { return m_input; }
     void setInput(const StorageInput &input);
     StorageCheck storageCheck() const;               // what is wrong with the boxes now
+    QStringList storageProblemLines() const;         // the sentences to show: a box that is still empty only keeps Continue off
 
     // ---- Test
     bool testRunning() const { return m_testRunning; }
@@ -122,6 +134,8 @@ public:
     bool joiningExisting() const { return m_joining; }   // the bucket holds a drive: this computer is added to it
     QString notice() const { return m_notice; }          // a sentence that goes with the choice above ("" for none)
     void retryTest();
+    bool canRetryTest() const;                           // a test that ended and cannot be gone on from
+    QString testAdvice() const;                          // the service's advice, once the test passed ("" for none)
     // Another computer made the drive while this one finished: the way on is to join it
     bool canJoinInstead() const { return m_joinOffered; }
     void joinInstead();
@@ -167,6 +181,7 @@ public:
 
     // ---- Done
     DriveConfig result() const { return m_result; }
+    QString closingSentence() const;                 // what the last page says; it points to the tray only when there is one
 
 Q_SIGNALS:
     void changed();                              // anything a screen shows may have changed
@@ -202,6 +217,8 @@ private:
     QString prefixInUse() const { return m_prefix; }
 
     Services m_s;
+    bool m_reenter = false;
+    DriveConfig m_existing;
     SetupStep m_step = SetupStep::Start;
     SetupIntent m_intent = SetupIntent::None;
     PasswordStore m_passwordStore = PasswordStore::Checking;

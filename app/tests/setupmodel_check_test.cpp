@@ -126,7 +126,11 @@ private Q_SLOTS:
         m->next();
         QTRY_VERIFY_WITH_TIMEOUT(m->testDone(), 30000);
         QVERIFY(!m->canContinue());
-        QCOMPARE(m->problem(), QString("These keys can look at the bucket, but not change it. At Cloudflare, give the keys permission to write and delete files, not only to read them."));
+        QVERIFY(m->problem().isEmpty());   // the failed row says it
+        QStringList said;
+        for (const jd::BucketRow &row : m->testRows())
+            if (row.kind == jd::BucketRow::Kind::Problem) said << row.text + " " + row.whatToDo;
+        QVERIFY2(said.join(" ").contains("These keys can look at the bucket, but not change it."), qPrintable(said.join("|")));
         QVERIFY(o.fake.objects.empty());
         m->cancel();
     }

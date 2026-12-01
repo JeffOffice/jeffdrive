@@ -254,7 +254,7 @@ private Q_SLOTS:
         QCOMPARE(textOf(&w, "testTitle"), QString("This bucket cannot be used yet"));
         QVERIFY(!shown(&w, "testSummary"));
         QCOMPARE(textOf(&w, "problem"), w.model()->problem());
-        QVERIFY(textOf(&w, "problem").startsWith("The keys are not accepted"));
+        QVERIFY(!shown(&w, "problem"));   // the failed row says it; the bottom line does not say it again
         QVERIFY(!enabled(&w, "continue"));
         QVERIFY(shown(&w, "testRetry"));
         QStringList todo;

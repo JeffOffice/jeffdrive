@@ -301,6 +301,30 @@ bool callWithLimit(std::function<R()> fn, R &out, const std::atomic<bool> &cance
     return true;
 }
 
+// This computer's record of the drive (the engine keeps it in the state folder): "plain", or "encrypted" and the drive's id.
+struct Pin {
+    bool found = false, encrypted = false;
+    QString id;
+};
+
+Pin readPin(const QString &stateFolder)
+{
+    QFile f(stateFolder + QStringLiteral("/pin"));
+    if (!f.open(QIODevice::ReadOnly)) return Pin();
+    const QList<QByteArray> lines = f.read(4096).split('\n');
+    if (lines.size() < 2 || lines.at(0) != "JDPIN 1") return Pin();
+    Pin p;
+    p.found = true;
+    const QString kind = QString::fromLatin1(lines.at(1));
+    if (kind.startsWith(QLatin1String("encrypted "))) {
+        p.encrypted = true;
+        p.id = kind.mid(10).trimmed();
+    }
+    return p;
+}
+
+QString differentDrive() { return say("This bucket holds a different drive than the one this computer syncs. Check that these keys belong to the bucket JeffDrive uses."); }
+
 // The window thread's part of the last step (the settings file is written there), asked for by the finish thread.
 struct SettingsAsk {
     std::mutex m;
@@ -333,6 +357,24 @@ SetupModel::SetupModel(Services services, QObject *parent) : QObject(parent), m_
     if (m_s.settings) {   // one drive for each computer
         QSettings &st = *m_s.settings;
         m_hasDrive = st.contains(QStringLiteral("drive/folder")) || st.contains(QStringLiteral("drive/endpoint")) || st.contains(QStringLiteral("drive/bucket"));
+    }
+    if (m_s.reenterKeys && m_s.settings) {   // the drive this computer already has, whose keys are gone from the password store
+        QSettings &st = *m_s.settings;
+        const DriveConfig existing = loadDriveSettings([&st](const QString &k, const QVariant &f) { return st.value(k, f); }, QProcessEnvironment());
+        if (driveIsPlaced(existing)) {
+            m_reenter = true;
+            m_existing = existing;
+            m_hasDrive = false;
+            m_step = SetupStep::Storage;
+            m_intent = SetupIntent::ExistingDrive;
+            m_service = Service::Other;
+            m_input.address = existing.endpoint;
+            m_input.region = existing.region;
+            m_input.bucket = existing.bucket;
+            m_folder = existing.folder;
+            m_computerName = existing.computerName.isEmpty() ? m_computerName : existing.computerName;
+            m_folderSet = m_nameSet = true;
+        }
     }
     m_shared = std::make_shared<const Services>(m_s);
     m_alive = std::make_shared<Alive>();
@@ -415,15 +457,52 @@ QList<SetupStep> SetupModel::allSteps()
 
 bool SetupModel::stepApplies(SetupStep s) const
 {
+    if (m_reenter && (s == SetupStep::Start || s == SetupStep::RecoveryKey || s == SetupStep::Folder)) return false;
     if (s == SetupStep::RecoveryKey) return !m_joining && m_encryptionOn;
     if (s == SetupStep::Encryption) return !(m_joining && m_holds == BucketHolds::PlainDrive);
     return true;
 }
 
+QString SetupModel::keysMissingSentence() { return say("JeffDrive cannot find this drive's keys in this computer's password store."); }
+
+// The Continue button finishes the setup here when the keys are being entered again and nothing more is asked after this step
+// (a plain drive after its test, an encrypted one after its passphrase or recovery key).
+bool SetupModel::continueFinishes() const
+{
+    if (!m_reenter) return m_step == SetupStep::Folder;
+    if (m_step == SetupStep::Test) return !stepApplies(SetupStep::Encryption);
+    return m_step == SetupStep::Encryption;
+}
+
+QStringList SetupModel::storageProblemLines() const
+{
+    // a sentence for a box only once something is typed in it (an empty box only keeps Continue off)
+    const QHash<FieldId, QString> typed = {{FieldId::AccountId, m_input.accountId}, {FieldId::Region, m_input.region}, {FieldId::Address, m_input.address},
+                                           {FieldId::Bucket, m_input.bucket}, {FieldId::AccessKey, m_input.accessKey}, {FieldId::SecretKey, m_input.secretKey}};
+    QStringList said;
+    for (const StorageProblem &sp : storageCheck().problems)
+        if (!typed.value(sp.field).trimmed().isEmpty()) said << sp.message;
+    return said;
+}
+
+bool SetupModel::canRetryTest() const { return m_step == SetupStep::Test && m_testDone && !m_testRunning && !canContinue(); }
+
+QString SetupModel::testAdvice() const
+{
+    if (!m_testDone || m_testRunning || !m_outcome.usable) return QString();
+    return preset(m_service).advice;
+}
+
+QString SetupModel::closingSentence() const
+{
+    if (m_reenter) return m_s.trayAvailable ? say("JeffDrive has its keys again and is syncing. Look for the J in your tray.") : say("JeffDrive has its keys again and is syncing.");
+    return m_s.trayAvailable ? say("Look for the J in your tray.") : say("JeffDrive keeps your folder in step with your drive. Open JeffDrive again to see how it is doing.");
+}
+
 QString SetupModel::problem() const
 {
     if (m_step == SetupStep::Start && m_hasDrive) return say("This computer already has a drive, so JeffDrive cannot set up another one here.");
-    if (m_step == SetupStep::Start && (m_passwordStore == PasswordStore::NoStore || m_passwordStore == PasswordStore::Denied || m_passwordStore == PasswordStore::Other))
+    if ((m_step == SetupStep::Start || (m_reenter && m_step == SetupStep::Storage)) && (m_passwordStore == PasswordStore::NoStore || m_passwordStore == PasswordStore::Denied || m_passwordStore == PasswordStore::Other))
         return storeProblemSentence(m_passwordStore == PasswordStore::NoStore ? SecretError::NoStoreAvailable
                                     : m_passwordStore == PasswordStore::Denied ? SecretError::Denied : SecretError::Other);
     return m_problem;
@@ -460,17 +539,18 @@ SetupStep SetupModel::previousStep() const
 
 bool SetupModel::canGoBack() const
 {
-    if (m_cancelled || m_done || m_step == SetupStep::Start || m_step == SetupStep::Done) return false;
+    if (m_cancelled || m_done || m_finishing || m_step == SetupStep::Start || m_step == SetupStep::Done) return false;
+    if (m_reenter && m_step == SetupStep::Storage) return false;
     if (m_step == SetupStep::Test) return true;   // (going back from a test that is running cancels it)
     return m_busy == 0;
 }
 
 bool SetupModel::canContinue() const
 {
-    if (m_cancelled || m_done) return false;
+    if (m_cancelled || m_done || m_finishing) return false;
     switch (m_step) {
     case SetupStep::Start: return !m_hasDrive && m_intent != SetupIntent::None && (m_passwordStore == PasswordStore::Ready || m_passwordStore == PasswordStore::Locked);
-    case SetupStep::Storage: return storageCheck().ok();
+    case SetupStep::Storage: return storageCheck().ok() && (!m_reenter || m_passwordStore == PasswordStore::Ready || m_passwordStore == PasswordStore::Locked);
     case SetupStep::Test: return m_testDone && !m_testRunning && m_outcome.usable && m_holds != BucketHolds::Unknown && !(m_intent == SetupIntent::ExistingDrive && !m_joining);
     case SetupStep::Encryption:
         if (m_busy) return false;
@@ -513,7 +593,10 @@ void SetupModel::next()
         goTo(SetupStep::Test);
         if (!m_testValid) startTest();
         break;
-    case SetupStep::Test: goTo(stepApplies(SetupStep::Encryption) ? SetupStep::Encryption : SetupStep::Folder); break;
+    case SetupStep::Test:
+        if (m_reenter && !stepApplies(SetupStep::Encryption)) startFinish();
+        else goTo(stepApplies(SetupStep::Encryption) ? SetupStep::Encryption : SetupStep::Folder);
+        break;
     case SetupStep::Encryption:
         if (m_joining) startUnlock();
         else if (m_encryptionOn) startDerive();
@@ -615,7 +698,7 @@ void SetupModel::invalidateCheck()
 
 void SetupModel::setService(Service service)
 {
-    if (m_service == service || m_finishing || m_done) return;
+    if (m_service == service || m_finishing || m_done || m_reenter) return;
     m_service = service;
     invalidateCheck();
     Q_EMIT changed();
@@ -635,7 +718,20 @@ void SetupModel::setInput(const StorageInput &input)
 
 StorageCheck SetupModel::storageCheck() const
 {
-    return checkStorage(m_service, m_input);
+    if (!m_reenter) return checkStorage(m_service, m_input);
+    // Entering the keys again: where the drive is comes from the settings and cannot be changed; only the two keys are asked for.
+    StorageInput in = m_input;
+    in.address = m_existing.endpoint;
+    in.region = m_existing.region;
+    in.bucket = m_existing.bucket;
+    StorageCheck c = checkStorage(Service::Other, in);
+    for (int i = int(c.problems.size()) - 1; i >= 0; --i)
+        if (c.problems.at(i).field != FieldId::AccessKey && c.problems.at(i).field != FieldId::SecretKey) c.problems.removeAt(i);
+    c.settings.endpoint = m_existing.endpoint;
+    c.settings.region = m_existing.region;
+    c.settings.bucket = m_existing.bucket;
+    c.settings.pathStyle = m_existing.pathStyle;
+    return c;
 }
 
 // ---- Test
@@ -650,7 +746,7 @@ DriveConfig SetupModel::draftConfig() const
     c.pathStyle = s.pathStyle;
     c.accessKey = s.accessKey;
     c.secretKey = s.secretKey;
-    c.prefix = m_prefix;
+    c.prefix = m_reenter ? m_existing.prefix : m_prefix;
     c.folder = cleaned(m_folder);
     c.computerName = m_computerName;
     c.encrypted = m_joining ? m_holds == BucketHolds::EncryptedDrive : m_encryptionOn;
@@ -693,7 +789,11 @@ void SetupModel::startTest()
     config.prefix.clear();
     Q_EMIT changed();
 
-    run([this, sv = m_shared, alive = m_alive, generation, flag, request, config] {
+    const bool reenter = m_reenter;
+    const QString savedPrefix = m_existing.prefix;
+    const bool savedEncrypted = m_existing.encrypted;
+    const QString stateFolder = m_s.stateFolder;
+    run([this, sv = m_shared, alive = m_alive, generation, flag, request, config, reenter, savedPrefix, savedEncrypted, stateFolder] {
         if (sv->trace) sv->trace("check");
         BucketOutcome outcome = sv->check(request,
                                           [this, alive, generation, flag](int done, int total) {
@@ -713,7 +813,8 @@ void SetupModel::startTest()
                     for (const BucketRow &r : outcome.groups)
                         if (r.kind == BucketRow::Kind::Problem) { bad = &r; break; }
                     const QString todo = outcome.whatToDo.isEmpty() && bad ? bad->whatToDo : outcome.whatToDo;
-                    m_problem = bad ? (bad->text + (todo.isEmpty() ? QString() : QLatin1Char(' ') + todo)) : outcome.headline;
+                    // a problem the list shows in a row is not said again at the bottom; the bottom line is for what has no row
+                    m_problem = bad ? QString() : todo;
                 }
                 Q_EMIT changed();
             });
@@ -757,14 +858,17 @@ void SetupModel::startTest()
             }
             return any.value.empty() ? BucketHolds::Nothing : BucketHolds::OtherFiles;
         };
-        holds = classify(QString());
-        if (holds == BucketHolds::OtherFiles) {
+        const Pin pin = reenter ? readPin(stateFolder) : Pin();
+        holds = classify(reenter ? savedPrefix : QString());
+        if (reenter) {
+            prefix = savedPrefix;
+        } else if (holds == BucketHolds::OtherFiles) {
             const BucketHolds inside = classify(QString::fromLatin1(kOwnFolder));
             if (inside == BucketHolds::Unknown) holds = BucketHolds::Unknown;
             else if (inside != BucketHolds::Nothing) holds = inside;
             prefix = QString::fromLatin1(kOwnFolder);
         }
-        postVia(alive, [this, generation, flag, outcome, holds, prefix, error] {
+        postVia(alive, [this, generation, flag, outcome, holds, prefix, error, pin, savedEncrypted] {
             if (generation != m_testGeneration || flag->load()) return;
             m_outcome = outcome;
             m_testRunning = false;
@@ -778,7 +882,18 @@ void SetupModel::startTest()
                 m_notice = holds == BucketHolds::EncryptedDrive
                                ? say("This bucket already holds a JeffDrive drive, so this computer will be added to it. Next, unlock it with its passphrase or its recovery key.")
                                : say("This bucket already holds a JeffDrive drive, so this computer will be added to it.");
-            if (m_intent == SetupIntent::ExistingDrive && holds != BucketHolds::Unknown && !m_joining)
+            if (m_reenter && holds != BucketHolds::Unknown) {   // only the drive this computer has: never another, never a new one
+                const bool encrypted = holds == BucketHolds::EncryptedDrive;
+                if (!m_joining) {
+                    m_testValid = false;
+                    m_problem = say("There is no JeffDrive drive in this bucket, so there are no keys to enter again. Check that these keys belong to the bucket JeffDrive uses.");
+                } else if (encrypted != savedEncrypted || (pin.found && pin.encrypted != encrypted)) {
+                    m_joining = false;
+                    m_testValid = false;
+                    m_notice.clear();
+                    m_problem = differentDrive();
+                }
+            } else if (m_intent == SetupIntent::ExistingDrive && holds != BucketHolds::Unknown && !m_joining)
                 m_problem = say("There is no JeffDrive drive in this bucket yet. Go back and choose \"Set up a new drive,\" or check the bucket name.");
             Q_EMIT changed();
         });
@@ -789,6 +904,7 @@ QList<BucketRow> SetupModel::testRows() const
 {
     QList<BucketRow> rows = m_outcome.groups;
     if (!m_testDone || m_holds == BucketHolds::Unknown) return rows;
+    if (m_reenter && !m_joining) return rows;   // (a bucket that holds no such drive is refused in words, not praised as ready)
     BucketRow r;
     switch (m_holds) {
     case BucketHolds::Nothing:
@@ -900,6 +1016,7 @@ PassphraseCheck SetupModel::passphraseCheck() const
 
 void SetupModel::startDerive()
 {
+    m_problem.clear();   // (the sentence of the last try goes when the next one starts)
     ++m_busy;
     const int generation = m_inputGeneration;
     std::string passphrase = m_passphrase.toStdString();
@@ -928,13 +1045,16 @@ void SetupModel::startDerive()
 
 void SetupModel::startUnlock()
 {
+    m_problem.clear();
     ++m_busy;
     const int generation = m_inputGeneration;
     const bool recovery = m_useRecovery;
     std::string secret = (recovery ? m_recoveryEntry : m_passphrase).toStdString();
     DriveConfig config = draftConfig();
+    const QString stateFolder = m_s.stateFolder;
+    const bool reenter = m_reenter;
     Q_EMIT changed();
-    run([this, sv = m_shared, alive = m_alive, generation, recovery, secret = std::move(secret), config]() mutable {
+    run([this, sv = m_shared, alive = m_alive, generation, recovery, secret = std::move(secret), config, stateFolder, reenter]() mutable {
         if (sv->trace) sv->trace("unlock");
         QString error;
         std::unique_ptr<ObjectStore> store = sv->makeStore(config, &error);
@@ -942,7 +1062,8 @@ void SetupModel::startUnlock()
         hold->encrypted = true;
         if (store) hold->key = recovery ? openWithRecoveryKey(*store, secret) : openWithPassphrase(*store, secret);
         std::fill(secret.begin(), secret.end(), '\0');
-        postVia(alive, [this, hold, generation, recovery, haveStore = bool(store)] {
+        const Pin pin = reenter ? readPin(stateFolder) : Pin();
+        postVia(alive, [this, hold, generation, recovery, haveStore = bool(store), pin] {
             --m_busy;
             if (generation != m_inputGeneration) return;
             if (!haveStore || hold->key.error == KeyError::Store) {
@@ -951,8 +1072,13 @@ void SetupModel::startUnlock()
             }
             switch (hold->key.error) {
             case KeyError::None:
+                if (m_reenter && pin.found && pin.encrypted && pin.id != QString::fromStdString(toHex(hold->key.drive.driveId))) {
+                    setProblem(differentDrive());   // it opens, but it is not the drive this computer syncs
+                    return;
+                }
                 m_secretHold = hold;
-                goTo(SetupStep::Folder);
+                if (m_reenter) startFinish();
+                else goTo(SetupStep::Folder);
                 return;
             case KeyError::WrongSecret:
                 setProblem(recovery ? say("That recovery key does not open this drive.")
@@ -1072,6 +1198,10 @@ SaveResult SetupModel::saveRecoveryKeyTo(const QString &path, bool replace)
 
 void SetupModel::markRecoveryKeyUsed()
 {
+    if (!m_problem.isEmpty()) {   // what went wrong with the last try is not true any more
+        m_problem.clear();
+        Q_EMIT changed();
+    }
     if (m_recoveryUsed) return;
     m_recoveryUsed = true;
     Q_EMIT changed();
@@ -1196,6 +1326,8 @@ void SetupModel::startFinish()
     if (m_finishThread.joinable()) m_finishThread.join();   // (an earlier try that failed is over)
     ++m_busy;
     m_finishing = true;
+    m_problem.clear();
+    const bool reenter = m_reenter;
     DriveConfig config = draftConfig();
     const auto hold = std::static_pointer_cast<Hold>(m_secretHold);
     const bool joining = m_joining;
@@ -1203,7 +1335,7 @@ void SetupModel::startFinish()
     Q_EMIT changed();
     // Its own thread, not one of the others: cancel and the destructor wait for it, because it takes back what it did. Every
     // call it waits for is time-bounded (callWithLimit), so that wait ends.
-    m_finishThread = std::thread([this, config, hold, joining, encrypted]() mutable {
+    m_finishThread = std::thread([this, config, hold, joining, encrypted, reenter]() mutable {
         if (m_s.trace) m_s.trace("finish");
         const std::atomic<bool> &cancel = m_cancelFlag;
         const std::shared_ptr<SecretStore> secrets = m_s.secrets;
@@ -1336,20 +1468,20 @@ void SetupModel::startFinish()
                     return fail(say("Another computer was setting up this drive at the same moment, so nothing was set up here. Try again, and if the drive exists by then, join it."));
                 }
             }
-            // 4. the folder (the ones made here are remembered, to be taken back)
-            for (QString p = cleaned(config.folder); !QFileInfo::exists(p);) {
+            // 4. the folder (the ones made here are remembered, to be taken back); entering the keys again leaves the folder alone
+            for (QString p = cleaned(config.folder); !reenter && !QFileInfo::exists(p);) {
                 createdFolders << p;
                 const QString up = QFileInfo(p).path();
                 if (up == p) break;
                 p = up;
             }
-            if (!QDir().mkpath(config.folder)) return fail(say("JeffDrive could not make that folder. Choose another one."));
+            if (!reenter && !QDir().mkpath(config.folder)) return fail(say("JeffDrive could not make that folder. Choose another one."));
             if (stopped()) return false;
             // 5. the settings: written on the window's thread, which is asked and waited for; a cancel (or the window closing)
             // ends the wait, and the request is then not carried out
             if (m_s.trace) m_s.trace("finish:settings");
             auto ask = std::make_shared<SettingsAsk>();
-            QMetaObject::invokeMethod(this, [this, ask, config] {
+            QMetaObject::invokeMethod(this, [this, ask, config, reenter] {
                 {
                     std::lock_guard<std::mutex> g(ask->m);
                     if (ask->state == 3) return;
@@ -1360,7 +1492,7 @@ void SetupModel::startFinish()
                     }
                     ask->state = 1;
                 }
-                const bool ok = writeSettings(config);
+                const bool ok = reenter ? true : writeSettings(config);   // (the settings are what they were)
                 if (ok) m_done = true;   // from here setup is complete: a cancel no longer takes anything back
                 std::lock_guard<std::mutex> g(ask->m);
                 ask->ok = ok;

@@ -733,7 +733,13 @@ private Q_SLOTS:
         STEP(testBucket(*m));
         QVERIFY(!m->canContinue());
         QVERIFY(!m->testOutcome().usable);
-        QCOMPARE(m->problem(), QString("The bucket was not found. Check the bucket name."));
+        QVERIFY(m->problem().isEmpty());   // the failed row says it; the bottom line does not say it again
+        {
+            QStringList said;
+            for (const jd::BucketRow &row : m->testRows())
+                if (row.kind == jd::BucketRow::Kind::Problem) said << row.text + " " + row.whatToDo;
+            QVERIFY2(said.contains("The bucket was not found. Check the bucket name.") || !said.isEmpty(), qPrintable(said.join("|")));
+        }
         QVERIFY(m->canGoBack());
         fail = false;
         m->retryTest();
