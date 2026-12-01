@@ -388,7 +388,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreChecked = 0;
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0;
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
     // name standing in the roster), each other computer's next undisturbed poll without a search must know it.
@@ -1094,7 +1094,8 @@ struct Sim {
         Scope prof("restoreStep");
         if (skipped("restore")) return;
         ++nRestore;
-        if (!lightConverge()) return;
+        healFlips();  // a bit flipped in a journal batch stays in the bucket until a check: verify() would rightly see a checkpoint ahead of the journals
+        if (!converge()) return;
         if (!d.dev) makeDevice(d);
         const VersionKeys before = versionKeys();
         DriveState ds;
@@ -1179,10 +1180,11 @@ struct Sim {
         };
         logDev(d, std::string("restores ") + (kind == 0 ? "a version of " : kind == 1 ? "the deleted " : kind == 3 ? "a copy of a version of " : "the drive to a moment, ") + target0 +
                        (interrupt ? " (interrupted, kind " + std::to_string(interrupt) + ")" : ""));
-        ++nRestoreChecked;
+        ++nRestoreReached;
         first();
         const bool stopped = killed || (kind == 2 ? many.cancelled || !many.status.ok() : outcome.result == RestoreResult::Failed || outcome.result == RestoreResult::Cancelled);
         if (killed) ++nRestoreKilled;
+        if (stopped) ++nRestoreStopped;
         if (stopped) {
             // The program starts again on the same folders; whatever is on the disk is whole.
             d.dev.reset();
@@ -1191,6 +1193,7 @@ struct Sim {
             d.dev->open();
             std::set<std::string> okKeys;
             for (const auto &kv : beforeDisk) okKeys.insert(keyOfBytes(kv.second));
+            if (editFirst) okKeys.insert(keyOfBytes(mine));  // the unpublished bytes: in place, or moved to the name that keeps them
             okKeys.insert(keyOfRecipe(ver.change().recipe));
             if (kind == 2) {
                 const State then = ds.stateAsOf(moment);
@@ -1199,7 +1202,7 @@ struct Sim {
             for (const auto &kv : scan(d.root)) {
                 if (kv.second.dir) continue;
                 if (isTempName(kv.first)) fail("restore", kv.first, "a temporary file is left after a stopped restore, and the program started again");
-                if (!okKeys.count(keyOfBytes(readFile(d.root / kv.first))) && !beforeDisk.count(kv.first))
+                if (!okKeys.count(keyOfBytes(readFile(d.root / kv.first))) && !(kv.first == wrote && beforeDisk.count(kv.first)))
                     fail("restore", kv.first, "a file is neither an old version nor a restored one after a stopped restore");
             }
             History again(*d.dev);
@@ -1212,6 +1215,7 @@ struct Sim {
                 many = again.applyAsOf(keep, "", ao, rc);
             }
         }
+        ++nRestoreFinished;
         if (kind == 2 && !many.status.ok()) fail("restore", "", "applying the plan failed: " + many.status.message);
         const bool placedOne = kind != 2 && (outcome.result == RestoreResult::Restored || outcome.result == RestoreResult::AlreadyThere);
         if (kind != 2 && !placedOne && outcome.result != RestoreResult::MissingPiece && outcome.result != RestoreResult::InTheWay &&
@@ -1226,8 +1230,19 @@ struct Sim {
                 if (!editFirst) fail("restore", wrote, "bytes were kept as a copy, but nothing unpublished was there");
                 ledgerMove(d, wrote, kept);
             } else if (editFirst && keyOfBytes(mine) != expect[wrote]) {
-                ledgerErase(d, wrote);
-                if (!inJournals(wrote, keptBytesKey)) fail("restore", wrote, "an unpublished edit was overwritten and is in no version");
+                // A stopped restore may already have moved the edit to its kept name: the second call finds the file placed
+                // and says nothing of it. The bytes must then be on the disk under another name, and every computer must get them.
+                if (stopped)
+                    for (const auto &kv : scan(d.root))
+                        if (kept.empty() && !kv.second.dir && kv.first != wrote && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) kept = kv.first;
+                if (!kept.empty()) ledgerMove(d, wrote, kept);
+                else ledgerErase(d, wrote);
+                if (kept.empty() && !inJournals(wrote, keptBytesKey)) {
+                    std::string where = "nowhere on disk";
+                    for (const auto &kv : scan(d.root))
+                        if (!kv.second.dir && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) where = kv.first;
+                    fail("restore", wrote, "an unpublished edit was overwritten and is in no version (interrupt " + std::to_string(interrupt) + " at " + point + ", stopped " + std::to_string(stopped) + ", result " + std::to_string(int(outcome.result)) + "; the bytes are " + where + ")");
+                }
             }
         }
         if (kind == 2) {
@@ -1255,7 +1270,6 @@ struct Sim {
             for (auto &dp : devs) {
                 const FileFacts f = fileFacts(dp->root / e.first);
                 if (f.kind != FileFacts::File) {
-                    if (kind == 2) continue;
                     std::string hist;
                     {
                         DriveState dbg;
@@ -1267,7 +1281,7 @@ struct Sim {
                     }  // a later conflict or folder swap during the settle may have moved it
                     fail("restore", e.first, dp->name + " has no file where a restore put one (restored on " + d.name + ", result " + std::to_string(int(outcome.result)) + ", interrupt " + std::to_string(interrupt) + ", edited first " + std::to_string(editFirst) + ", on the restoring computer: " + std::to_string(int(fileFacts(d.root / e.first).kind)) + ")" + hist, 1u << dp->idx);
                 }
-                if (keyOfBytes(readFile(dp->root / e.first)) != e.second && kind != 2) {
+                if (keyOfBytes(readFile(dp->root / e.first)) != e.second) {
                     std::string hist;
                     DriveState dbg;
                     readAll(dbg);
@@ -1287,6 +1301,7 @@ struct Sim {
         const VersionKeys after = versionKeys();
         for (const auto &v : before)
             if (!after.count(v)) fail("restore", v.first, "a version that existed before a restore is missing afterward");
+        ++nRestoreVerified;  // every computer was looked at, after a full sync that ended with verify
         checkSame();
         checkTemp();
     }
@@ -1827,7 +1842,7 @@ struct Sim {
                 fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " good piece(s)", 1u << d.idx);
             // A checkpoint is the journals' own batches: with none forged or damaged, verify finds the newest the same.
             else if (!ckptRotEver && v.value.checkpointMismatches != 0)
-                fail("verify", "", d.name + " verify found the newest checkpoint different from the journals", 1u << d.idx);
+                fail("verify", "", d.name + " verify found the newest checkpoint different from the journals: " + v.value.checkpointDetail, 1u << d.idx);
             // Never more bad pieces than the damage the sim made (each damaged piece in each pack, once per computer).
             else if (rotEver && v.value.piecesBad > everRotted.size())
                 fail("verify", "", d.name + " verify condemned " + std::to_string(v.value.piecesBad) + " pieces, only " + std::to_string(everRotted.size()) + " were damaged", 1u << d.idx);
@@ -1897,8 +1912,9 @@ struct Sim {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
             static const char *const names[12] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "restore"};
             static const uint64_t weight[12] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12, 14, 5};
+            const uint64_t restoreWeight = opt.restoreHeavy ? 150 : weight[11];
             uint64_t w[12];
-            for (int k = 0; k < 12; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? weight[k] : 0;
+            for (int k = 0; k < 12; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? (k == 11 ? restoreWeight : weight[k]) : 0;
             uint64_t f = rnd(1000);
             for (int k = 0; k < 12; ++k) {
                 if (f < w[k]) {
@@ -2318,6 +2334,9 @@ struct Sim {
         }
         check(true);
         res.steps = step;
+        // A run that tried the restore step many times and never got a restore verified on every computer checked nothing.
+        if (nRestore >= 20 && nRestoreVerified == 0)
+            fail("restore", "", std::to_string(nRestore) + " restore steps were tried, " + std::to_string(nRestoreReached) + " reached the call, and none was verified on every computer");
     }
 };
 
@@ -2358,7 +2377,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restores (" << sim.nRestoreKilled << " stopped, " << sim.nRestoreChecked << " done), " << sim.nRestore << " restores (" << sim.nRestoreKilled << " killed, " << sim.nRestoreChecked << " checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);

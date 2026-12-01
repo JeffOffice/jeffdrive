@@ -3,7 +3,7 @@
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster]...
-//            [--encrypted | --plain]
+//            [--encrypted | --plain] [--restore-heavy]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
         else if (const char *v7 = value("--no-fault")) o.off.insert(v7);
         else if (!std::strcmp(argv[i], "--encrypted")) o.crypt = jdsim::Options::Crypt::Encrypted;
         else if (!std::strcmp(argv[i], "--plain")) o.crypt = jdsim::Options::Crypt::Plain;
+        else if (!std::strcmp(argv[i], "--restore-heavy")) o.restoreHeavy = true;
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
         else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
         else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;  // the default; kept for old scripts
@@ -38,7 +39,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (o.dir.empty()) o.dir = std::filesystem::temp_directory_path() / "drivesim-out" / std::to_string(o.seed);  // never inside the source tree
+    if (o.dir.empty()) o.dir = std::filesystem::path("build") / "sim" / std::to_string(o.seed);  // build/ is not tracked; the same place sim.sh uses (the file system changes how directories list, so a replay must use it too)
     jdsim::RunResult r = jdsim::run(o);
     if (!r.ok) std::printf("%s\n", r.report.c_str());
     std::printf("%s\n", r.summary.c_str());

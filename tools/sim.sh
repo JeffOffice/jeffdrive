@@ -5,7 +5,7 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain]
+#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy]
 #                     [--no-fault NAME]... | --replay-check [--steps N] [--first N]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
@@ -13,6 +13,7 @@
 #   --jobs     processes at once (default 8, at most 8)
 #   --timeout  seconds one seed may take (default 1200)
 #   --encrypted / --plain  force every seed to one kind (default: the seed decides, about half each)
+#   --restore-heavy  the restore step is about 30 times as frequent (a dedicated run; the default mix is unchanged)
 #   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, and on
 #              encrypted drives moved, plain-plant, flip); may be given several times
 #   --replay-check  runs 4 seeds (first, first+1, ...; the first and third forced encrypted, the
@@ -71,6 +72,7 @@ while [ $# -gt 0 ]; do
         --no-kind-swaps) kindswaps=1; shift ;;
         --encrypted) crypt="--encrypted"; shift ;;
         --plain) crypt="--plain"; shift ;;
+        --restore-heavy) crypt="$crypt --restore-heavy"; shift ;;
         --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
         --replay-check) replay=1; shift ;;
         --kind-swaps) shift ;;

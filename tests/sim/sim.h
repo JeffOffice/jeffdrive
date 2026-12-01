@@ -43,6 +43,9 @@ struct Options {
     // plain-plant, and flip, and a check that no object of the bucket holds a file or computer name.
     enum class Crypt { Auto, Plain, Encrypted };
     Crypt crypt = Crypt::Auto;
+    // A dedicated run of the restore step (about 30 times as often as the default mix; the default weights, and so the
+    // request ledger caps, do not change).
+    bool restoreHeavy = false;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps
     //   listing    a folder's listing breaks off part way
