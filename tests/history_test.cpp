@@ -690,3 +690,83 @@ TEST(history_a_restore_stopped_anywhere_leaves_the_folder_sound_and_can_be_tried
         }
     }
 }
+
+// ---- what the queries cost on a big drive
+
+SLOW_TEST(history_query_costs_on_a_100000_file_drive) {
+    const fs::path base = fs::path(JD_TEST_TMP) / "hist_big";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base / "a");
+    MemStore mem;
+    int64_t now = kStart;
+    Device::Options o;
+    o.reserveBytes = 1 << 20;
+    o.packTarget = 64 * 1024;   // about 300 packs for 100,000 files of 200 bytes
+    o.displayName = "Laptop";
+    const size_t kFiles = 100000;
+    {
+        for (size_t i = 0; i < kFiles; ++i) {
+            const fs::path f = base / "a" / ("d" + std::to_string(i / 1000)) / ("f" + std::to_string(i) + ".txt");
+            if (i % 1000 == 0) fs::create_directories(f.parent_path());
+            std::ofstream out(f, std::ios::binary);
+            const Bytes b = bytesOf(i + 1, 150 + i % 100);
+            out.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+        }
+        Device a(mem, base / "a", base / "a-state", o);
+        a.hooks.clock = [&]() { return now; };
+        auto p = a.publish();
+        CHECK(p.ok());
+        CHECK_EQ(p.value.putsJournaled, uint64_t(kFiles));
+        now += 1000;
+        for (size_t i = 0; i < 2000; ++i) fs::remove(base / "a" / ("d" + std::to_string(i / 1000)) / ("f" + std::to_string(i) + ".txt"));
+        CHECK(a.publish().ok());
+        // Another computer that has the journals and no pack indexes: the worst case for a first question.
+        Device::Options ob = o;
+        ob.displayName = "Desktop";
+        fs::create_directories(base / "b");
+        CountingStore counted(mem);
+        Device b(counted, base / "b", base / "b-state", ob);
+        b.hooks.clock = [&]() { return now; };
+        CHECK(b.open().ok());
+        const uint64_t afterOpen = b.storeRequestCount();
+        History h(b);
+        HistoryOptions ho;
+        ho.packsExist = false;
+        h.setOptions(ho);
+        auto v = h.versions("d50/f50500.txt", 0, 25);
+        CHECK(v.ok() && v.value.items.size() == 1);
+        std::printf("  COST versions of one file, indexes unread: %llu requests (%llu bytes)\n", (unsigned long long)v.value.cost.requests, (unsigned long long)v.value.cost.bytesDownloaded);
+        CHECK(v.value.cost.requests <= 4);
+        auto v2 = h.versions("d50/f50500.txt", 0, 25);
+        std::printf("  COST the same again: %llu requests\n", (unsigned long long)v2.value.cost.requests);
+        CHECK_EQ(v2.value.cost.requests, uint64_t(0));
+        auto del = h.deleted("", DeletedCursor(), 25);
+        CHECK(del.ok());
+        CHECK_EQ(del.value.total, uint64_t(2000));
+        CHECK_EQ(del.value.items.size(), size_t(25));
+        std::printf("  COST first page of 25 deleted files (of 2,000): %llu requests (%llu bytes)\n", (unsigned long long)del.value.cost.requests, (unsigned long long)del.value.cost.bytesDownloaded);
+        CHECK(del.value.cost.requests <= 2 * 25);
+        ho.packsExist = true;
+        h.setOptions(ho);
+        auto del2 = h.deleted("", del.value.next, 25);
+        std::printf("  COST next page with the packs checked: %llu requests\n", (unsigned long long)del2.value.cost.requests);
+        CHECK(del2.value.cost.requests <= 4 * 25);
+        ho.packsExist = false;
+        h.setOptions(ho);
+        uint64_t items = 0;
+        auto d = h.diffAsOf(kStart + 500, "", false, [&](const DiffItem &) { ++items; return true; });
+        CHECK(d.ok());
+        CHECK_EQ(d.value.sameFiles, uint64_t(kFiles - 2000));
+        CHECK_EQ(d.value.bringBackFiles, uint64_t(2000));   // the files deleted since come back
+        std::printf("  COST the drive as of a moment against now (%llu files as of then, 2,000 deleted since): %llu requests (%llu bytes), view about %llu MB\n",
+                    (unsigned long long)(d.value.sameFiles + d.value.bringBackFiles), (unsigned long long)d.value.cost.requests, (unsigned long long)d.value.cost.bytesDownloaded,
+                    (unsigned long long)(d.value.peakIndexBytes >> 20));
+        (void)afterOpen;
+        const uint64_t packs = mem.list("packs/", "", 100000).value.size();
+        CHECK(d.value.cost.requests <= 2 * packs);   // two per pack at the very most
+        CHECK_EQ(d.value.cost.bytesDownloaded < (uint64_t(8) << 20), true);
+        std::printf("  COST packs on this drive: %zu\n", mem.list("packs/", "", 100000).value.size());
+    }
+    fs::remove_all(base, ec);
+}
