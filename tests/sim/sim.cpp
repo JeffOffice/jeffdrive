@@ -1094,7 +1094,7 @@ struct Sim {
         Scope prof("restoreStep");
         if (skipped("restore")) return;
         ++nRestore;
-        if (!converge()) return;
+        if (!lightConverge()) return;
         if (!d.dev) makeDevice(d);
         const VersionKeys before = versionKeys();
         DriveState ds;
@@ -1242,7 +1242,7 @@ struct Sim {
             for (auto it = expect.begin(); it != expect.end();)
                 it = (fileFacts(d.root / it->first).kind == FileFacts::File && keyOfBytes(readFile(d.root / it->first)) == it->second) ? std::next(it) : expect.erase(it);
         }
-        if (!converge()) return;  // a file of the drive needs a piece lost for good: the folders may differ for that reason
+        if (!lightConverge()) return;  // a file of the drive needs a piece lost for good: the folders may differ for that reason
         for (const auto &e : expect) {
             for (auto &dp : devs) {
                 const FileFacts f = fileFacts(dp->root / e.first);
