@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (o.dir.empty()) o.dir = std::filesystem::path("drivesim-out") / std::to_string(o.seed);
+    if (o.dir.empty()) o.dir = std::filesystem::temp_directory_path() / "drivesim-out" / std::to_string(o.seed);  // never inside the source tree
     jdsim::RunResult r = jdsim::run(o);
     if (!r.ok) std::printf("%s\n", r.report.c_str());
     std::printf("%s\n", r.summary.c_str());
