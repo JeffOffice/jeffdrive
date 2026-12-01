@@ -610,7 +610,7 @@ public:
         m_wasDone = done;
         if (running) m_all = false;
         const BucketOutcome o = m->testOutcome();
-        m_title->setText(running ? tr1("Testing your bucket") : done ? o.headline : QString());
+        m_title->setText(running ? tr1("Testing your bucket") : done ? m->testHeading() : QString());
         m_bar->setVisible(running);
         m_summary->setText(m->testSummary());
         m_summary->setVisible(!m_summary->text().isEmpty());

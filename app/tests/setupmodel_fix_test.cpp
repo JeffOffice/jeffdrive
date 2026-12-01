@@ -320,6 +320,7 @@ private Q_SLOTS:
         QVERIFY(waitFor([&] { return m.testDone() && m.canContinue(); }));
         QVERIFY(m.joiningExisting());
         QVERIFY(m.continueFinishes());
+        QCOMPARE(m.testHeading(), QString("This bucket works with JeffDrive"));
         m.next();   // nothing more is asked: the keys are kept
         QVERIFY(waitFor([&] { return m.step() == Step::Done; }));
         QCOMPARE(r.secrets->value("drive/accessKey"), kAccess32);
@@ -342,6 +343,7 @@ private Q_SLOTS:
         QVERIFY(!m.canContinue());
         QVERIFY(!m.problem().isEmpty());
         QVERIFY(!m.joiningExisting());
+        QCOMPARE(m.testHeading(), QString("This bucket cannot be used for this drive"));
         m.next();   // refused
         QCOMPARE(m.step(), Step::Test);
         QVERIFY(r.bucketFiles().isEmpty());
@@ -367,6 +369,7 @@ private Q_SLOTS:
             QVERIFY(!m.canContinue());
             QVERIFY(!m.problem().isEmpty());
             QVERIFY(r.secrets->names().isEmpty());
+            QCOMPARE(m.testHeading(), QString("This bucket cannot be used for this drive"));
         }
         {   // this computer's record names another encrypted drive: unlocking works, finishing is refused
             WinRig r;

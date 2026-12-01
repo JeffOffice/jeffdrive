@@ -129,6 +129,7 @@ public:
     bool testDone() const { return m_testDone; }
     BucketOutcome testOutcome() const { return m_outcome; }
     QList<BucketRow> testRows() const;               // the Test screen's rows, with the bucket's own row last
+    QString testHeading() const;                     // the Test screen's headline ("" before a test is done): says so when the bucket cannot be used for this drive
     QString testSummary() const;                     // the sentence under the Test screen's headline: what a good test did ("" for none)
     BucketHolds bucketHolds() const { return m_holds; }
     bool joiningExisting() const { return m_joining; }   // the bucket holds a drive: this computer is added to it
@@ -236,6 +237,7 @@ private:
 
     bool m_testRunning = false, m_testDone = false;
     std::shared_ptr<std::atomic<bool>> m_testFlag;   // tells the test that runs now to stop
+    bool m_wrongDrive = false;                        // the test found a drive that is not the one this computer syncs (keys entered again)
     bool m_testValid = false;                         // the test's answer fits what is typed
     BucketOutcome m_outcome;
     BucketHolds m_holds = BucketHolds::Unknown;

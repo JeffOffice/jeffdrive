@@ -572,6 +572,7 @@ void SetupModel::back()
         m_testRunning = false;
         m_testDone = false;
         m_testValid = false;
+        m_wrongDrive = false;
     }
     if (m_step == SetupStep::RecoveryKey || m_step == SetupStep::Folder) {
         // the made key is dropped; a new one is made if the person comes forward again
@@ -681,6 +682,7 @@ void SetupModel::invalidateCheck()
     m_testRunning = false;
     m_testDone = false;
     m_testValid = false;
+    m_wrongDrive = false;
     m_outcome = BucketOutcome();
     m_holds = BucketHolds::Unknown;
     m_joining = false;
@@ -763,6 +765,7 @@ void SetupModel::joinInstead()
 {
     if (!m_joinOffered || m_finishing || m_cancelled || m_done) return;
     m_testValid = false;
+    m_wrongDrive = false;
     goTo(SetupStep::Test);   // the test finds the other computer's drive, and this computer is added to it; if there is none (both
                              // stepped back), it finds an empty bucket and the person goes on with a new drive
     startTest();
@@ -776,6 +779,7 @@ void SetupModel::startTest()
     m_testRunning = true;
     m_testDone = false;
     m_testValid = false;
+    m_wrongDrive = false;
     m_outcome = BucketOutcome();
     m_holds = BucketHolds::Unknown;
     m_joining = false;
@@ -886,10 +890,12 @@ void SetupModel::startTest()
                 const bool encrypted = holds == BucketHolds::EncryptedDrive;
                 if (!m_joining) {
                     m_testValid = false;
+                    m_wrongDrive = true;
                     m_problem = say("There is no JeffDrive drive in this bucket, so there are no keys to enter again. Check that these keys belong to the bucket JeffDrive uses.");
                 } else if (encrypted != savedEncrypted || (pin.found && pin.encrypted != encrypted)) {
                     m_joining = false;
                     m_testValid = false;
+                    m_wrongDrive = true;
                     m_notice.clear();
                     m_problem = differentDrive();
                 }
@@ -922,6 +928,13 @@ QList<BucketRow> SetupModel::testRows() const
     }
     rows << r;
     return rows;
+}
+
+QString SetupModel::testHeading() const
+{
+    if (!m_testDone) return QString();
+    if (m_wrongDrive) return say("This bucket cannot be used for this drive");
+    return m_outcome.headline;
 }
 
 QString SetupModel::testSummary() const
