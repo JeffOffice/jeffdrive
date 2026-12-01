@@ -1,5 +1,6 @@
 #include "testmain.h"
 
+#include "statusmodel.h"
 #include "teststore.h"
 
 #include <QDir>
@@ -213,6 +214,23 @@ private Q_SLOTS:
         QCOMPARE(s.sentence(en), QString::fromUtf8("Syncing 214 files · about 6 minutes left"));
         st.secondsLeft = -1;
         QCOMPARE(RunnerBridge::toStatus(st, 0, QDateTime()).secondsLeft, qint64(-1));
+    }
+    void aRestoreShowsAsRestoringNotSyncing()
+    {
+        jd::RunnerStatus st;
+        st.state = jd::RunState::Restoring;
+        st.filesKnown = 10;
+        const QDateTime now(QDate(2026, 11, 30), QTime(14, 20));
+        const SyncStatus s = RunnerBridge::toStatus(st, 0, now);
+        QCOMPARE(s.state, S::Syncing);   // (the icons and buttons treat it as busy)
+        QCOMPARE(s.sentence(en), QString::fromUtf8("Restoring\u2026"));
+        QCOMPARE(s.headline(en), QString::fromUtf8("Restoring\u2026"));
+        const jd::StatusView v = jd::StatusModel::view(s, now, QStringLiteral("/home/alex/JeffDrive"), en);   // the Status page and the tray
+        QCOMPARE(v.headline, QString::fromUtf8("Restoring\u2026"));
+        QCOMPARE(v.trayLine, QString::fromUtf8("Restoring\u2026"));
+        QVERIFY(!v.showProgress);
+        st.state = jd::RunState::Syncing;   // (a plain pass still says Syncing)
+        QCOMPARE(RunnerBridge::toStatus(st, 0, now).sentence(en), QString("Syncing"));
     }
     void problemsCountOnlyWhatNeedsThePerson()
     {

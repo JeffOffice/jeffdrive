@@ -42,6 +42,7 @@ SyncStatus RunnerBridge::toStatus(const RunnerStatus &st, qint64 runnerNowMs, co
     case RunState::NotConnected: s.state = State::NotConnected; break;
     case RunState::NeedsAttention: s.state = State::NeedsYou; break;
     }
+    s.restoring = st.state == RunState::Restoring;
     s.fileCount = qint64(st.filesKnown);
     s.filesLeft = qint64(st.filesLeft);
     s.bytesLeft = qint64(st.bytesLeft);

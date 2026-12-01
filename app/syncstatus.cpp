@@ -42,7 +42,7 @@ bool SyncStatus::operator==(const SyncStatus &o) const
            reason == o.reason && uploading == o.uploading && filesTotal == o.filesTotal && bytesTotal == o.bytesTotal && filesDone == o.filesDone && bytesDone == o.bytesDone &&
            currentFile == o.currentFile && lastFile == o.lastFile && lastFileKind == o.lastFileKind && heldByApp == o.heldByApp && heldReason == o.heldReason &&
            lastChecked == o.lastChecked && notConnectedSince == o.notConnectedSince && retryAt == o.retryAt && issues == o.issues && recent == o.recent &&
-           keysMissing == o.keysMissing;
+           keysMissing == o.keysMissing && restoring == o.restoring;
 }
 
 QString SyncStatus::sentence(const QLocale &locale) const
@@ -53,6 +53,7 @@ QString SyncStatus::sentence(const QLocale &locale) const
     case State::UpToDate:
         return QCoreApplication::translate("jd::SyncStatus", "Up to date") + dot + fileCountText(fileCount, locale);
     case State::Syncing: {
+        if (restoring) return QCoreApplication::translate("jd::SyncStatus", "Restoring…");
         QString s = QCoreApplication::translate("jd::SyncStatus", "Syncing");
         if (filesLeft > 0) s += QLatin1Char(' ') + fileCountText(filesLeft, locale);
         if (secondsLeft >= 0) s += dot + QCoreApplication::translate("jd::SyncStatus", "%1 left").arg(timeLeftText(secondsLeft, locale));

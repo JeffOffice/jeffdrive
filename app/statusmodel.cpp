@@ -322,6 +322,7 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
         break;
     }
     case State::Syncing: {
+        if (st.restoring) break;   // (the headline says it; the restore's own screen has the file count)
         v.showProgress = true;
         const bool byBytes = st.bytesTotal > 0;
         const qint64 total = byBytes ? st.bytesTotal : st.filesTotal;
