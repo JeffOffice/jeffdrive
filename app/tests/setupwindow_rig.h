@@ -227,6 +227,10 @@ inline void typeInto(QWidget *root, const char *name, const QString &text)
     e->selectAll();
     if (!e->text().isEmpty()) QTest::keyClick(e, Qt::Key_Delete);
     QTest::keyClicks(e, text);
+    if (qobject_cast<jd::SecretEdit *>(e->parentWidget())) {   // the person goes on to the next box: this one shows its start again
+        QFocusEvent leave(QEvent::FocusOut);
+        QCoreApplication::sendEvent(e, &leave);
+    }
 }
 inline void click(QWidget *root, const char *name)
 {

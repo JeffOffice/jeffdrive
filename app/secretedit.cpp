@@ -36,10 +36,7 @@ QString SecretEdit::text() const { return m_line->text(); }
 
 void SecretEdit::setText(const QString &text)
 {
-    if (m_line->text() == text) {   // (a box nobody is typing in always shows its start)
-        if (!m_line->hasFocus() && m_line->cursorPosition() != 0) m_line->setCursorPosition(0);
-        return;
-    }
+    if (m_line->text() == text) return;   // (what is being typed is never moved under the person's hands)
     m_line->setText(text);
     m_line->setCursorPosition(0);   // (a box nobody is typing in shows its text from the first character, not scrolled to the end)
 }
