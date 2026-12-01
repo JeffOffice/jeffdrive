@@ -406,9 +406,14 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             checkPieces(w.ref, chk, av, missing);
             options_.searchPacks = savedSearch;
             options_.packsExist = savedExists;
-            if (av != Availability::Yes) {
+            if (av == Availability::No) {
                 o.result = RestoreResult::MissingPiece;
                 o.detail = std::to_string(missing) + " piece(s) are not in the bucket";
+                continue;
+            }
+            if (av == Availability::Unknown) {  // the search itself failed (no connection, say): nothing is known yet
+                o.result = RestoreResult::Failed;
+                o.detail = "the bucket could not be searched for the pieces";
                 continue;
             }
             room -= std::min(room, need);
