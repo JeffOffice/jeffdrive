@@ -19,7 +19,10 @@ add_library(jdapp STATIC
   storagepresets.cpp
   mainwindow.cpp
   singleinstance.cpp
+  statuscoalescer.h
+  statusmodel.cpp
   statuspage.cpp
+  statustracker.cpp
   synccontroller.cpp
   syncstatus.cpp
   trayicons.cpp
@@ -51,6 +54,9 @@ target_compile_definitions(jeffdrive PRIVATE JD_VERSION="${PROJECT_VERSION}")
 add_executable(jeffdriveapptests
   tests/main.cpp
   tests/syncstatus_test.cpp
+  tests/statusmodel_test.cpp
+  tests/statuspage_test.cpp
+  tests/statusreal_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp
   tests/runnerbridge_test.cpp
@@ -67,7 +73,8 @@ add_executable(jeffdriveapptests
   tests/setupwindow_test.cpp
   tests/setupmodel_fix_test.cpp
   tests/setupwindow_fix_test.cpp
-  tests/shots_test.cpp)
+  tests/shots_test.cpp
+  tests/statusshots_test.cpp)
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
 target_compile_definitions(jeffdriveapptests PRIVATE JD_VERSION="${PROJECT_VERSION}")

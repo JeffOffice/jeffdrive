@@ -5,8 +5,33 @@
 #include <QDateTime>
 #include <QLocale>
 #include <QString>
+#include <vector>
 
 namespace jd {
+
+// What the Status page can say about one thing that is wrong or worth knowing (the engine's problem kinds, plus the few the
+// app tells apart itself: a file the engine could not read, a full or missing bucket, and no more folder watches).
+enum class IssueKind {
+    AccessDenied, StorageFull, BucketGone, FolderMissing, DiskFull, DamagedPiece, CouldNotRead, NameNotAllowed, Other,
+    TooManyFiles, FileInUse, ConflictKept
+};
+struct Issue {
+    IssueKind kind = IssueKind::Other;
+    QString path;            // relative to the drive's folder ("" when the issue is not about one file)
+    QString otherPath;       // ConflictKept: the other version
+    qint64 count = 0;        // files this issue stands for when the list names only some of them (0: not counted)
+    bool operator==(const Issue &o) const { return kind == o.kind && path == o.path && otherPath == o.otherPath && count == o.count; }
+};
+// A file that was sent or fetched, for the Recent list.
+struct RecentEntry {
+    enum Kind { Added, Changed, Deleted };
+    QString path;            // relative to the drive's folder
+    Kind kind = Changed;
+    bool here = true;        // this computer made the change
+    QString computer;        // the other computer's name, when known
+    QDateTime at;
+    bool operator==(const RecentEntry &o) const { return path == o.path && kind == o.kind && here == o.here && computer == o.computer && at == o.at; }
+};
 
 struct SyncStatus {
     // Starting: the drive's keys are being fetched from the password store (the window is already up). CannotStart: they could not
@@ -23,7 +48,20 @@ struct SyncStatus {
     int problemCount = 0;        // things that need the person (needs you)
     QDateTime pausedUntil;       // invalid: until the person resumes
     QString reason;              // CannotStart: the plain sentence about why
+    // What the Status page shows beyond the tray's line (filled by StatusTracker; all of it may be empty).
+    bool uploading = false;      // syncing: sending (true) or fetching (false)
+    qint64 filesTotal = 0;       // files in this pass, 0 when not known
+    qint64 bytesTotal = 0;       // bytes in this pass, 0 when not known
+    QString lastFile;            // syncing: the file finished last (relative path)
+    QDateTime lastChecked;       // up to date: when the drive was last looked at
+    QDateTime notConnectedSince;
+    QDateTime retryAt;           // not connected: when the next try is made
+    std::vector<Issue> issues;   // everything the runner lists, as the engine reports it
+    std::vector<RecentEntry> recent;   // newest first
     bool keysMissing = false;    // CannotStart: the settings name a drive but its keys are gone from the password store (they can be typed again)
+
+    bool operator==(const SyncStatus &o) const;
+    bool operator!=(const SyncStatus &o) const { return !(*this == o); }
 
     // With no drive set up: "JeffDrive is not set up yet". Otherwise
     // "Up to date · 12,480 files", "Syncing 214 files · about 6 minutes left",

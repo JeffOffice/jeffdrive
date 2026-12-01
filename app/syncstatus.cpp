@@ -35,6 +35,15 @@ QString timeLeftText(qint64 seconds, const QLocale &locale)
                       : QCoreApplication::translate("jd::SyncStatus", "about %1 hours").arg(num);
 }
 
+bool SyncStatus::operator==(const SyncStatus &o) const
+{
+    return state == o.state && setUp == o.setUp && fileCount == o.fileCount && filesLeft == o.filesLeft && bytesLeft == o.bytesLeft &&
+           leftIsEstimate == o.leftIsEstimate && secondsLeft == o.secondsLeft && problemCount == o.problemCount && pausedUntil == o.pausedUntil &&
+           reason == o.reason && uploading == o.uploading && filesTotal == o.filesTotal && bytesTotal == o.bytesTotal && lastFile == o.lastFile &&
+           lastChecked == o.lastChecked && notConnectedSince == o.notConnectedSince && retryAt == o.retryAt && issues == o.issues && recent == o.recent &&
+           keysMissing == o.keysMissing;
+}
+
 QString SyncStatus::sentence(const QLocale &locale) const
 {
     using S = QCoreApplication;

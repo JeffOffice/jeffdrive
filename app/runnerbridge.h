@@ -5,11 +5,15 @@
 // Quit go the other way.
 
 #include "driveconfig.h"
+#include "statuscoalescer.h"
+#include "statustracker.h"
 #include "syncstatus.h"
 
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 #include <memory>
 
 #include "device.h"
@@ -42,6 +46,11 @@ public:
     static std::unique_ptr<RunnerBridge> open(SyncController *controller, const DriveConfig &config, const QString &stateFolder);
 
     void start();
+    // Asks the drive to try again now (after a failure; a person's pause stays).
+    void tryAgain();
+    // Does this status say something new, as against what was last delivered (a state, problems, a pause, a retry time, the
+    // kind of pass)? Progress inside one state is not urgent and is thinned out; this is.
+    static bool isUrgent(const RunnerStatus &previous, const RunnerStatus &next);
     // Stops the runner (it asks the pass in progress to pause) and returns once its thread has ended.
     void quit();
     SyncRunner &runner() { return *m_runner; }
@@ -51,9 +60,19 @@ public:
 
 private:
     void apply(const RunnerStatus &st);
+    // From the runner (already on this thread): thinned out to a few a second, except news.
+    void offer(const RunnerStatus &st);
+    void deliver(const RunnerStatus &st);
+    void flush();
     SyncController *m_controller;
     QString m_folder;
     std::unique_ptr<ObjectStore> m_store;   // (before the runner: the device uses it)
+    StatusTracker m_tracker;
+    Coalescer<RunnerStatus> m_coalescer{200};
+    RunnerStatus m_delivered;
+    bool m_haveDelivered = false;
+    QElapsedTimer m_elapsed;
+    QTimer m_flush, m_refresh;
     std::shared_ptr<RunnerClock> m_clock;
     std::unique_ptr<SyncRunner> m_runner;
 };

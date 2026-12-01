@@ -9,6 +9,7 @@
 #include <QMetaObject>
 
 #include <algorithm>
+#include <optional>
 #include <cmath>
 #include <filesystem>
 
@@ -64,9 +65,17 @@ RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *par
     opt.clock = m_clock;
     // The runner calls this on its own thread: the status is copied by value and handled on this object's thread.
     opt.onStatus = [this](const RunnerStatus &st) {
-        QMetaObject::invokeMethod(this, [this, st] { apply(st); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, st] { offer(st); }, Qt::QueuedConnection);
     };
     m_runner = std::make_unique<SyncRunner>(std::move(device), std::move(opt));
+
+    m_elapsed.start();
+    m_flush.setSingleShot(true);
+    connect(&m_flush, &QTimer::timeout, this, &RunnerBridge::flush);
+    // What shows the time ("checked 5 minutes ago") and what the runner does without saying so (a quiet poll) is looked at
+    // every few seconds; the page and the controller change nothing when it says the same.
+    m_refresh.setInterval(5000);
+    connect(&m_refresh, &QTimer::timeout, this, [this] { offer(m_runner->status()); });
 
     controller->setDriven(true);
     controller->setFolder(setup.folder);
@@ -75,7 +84,7 @@ RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *par
         qint64 ms = 0;
         if (until.isValid()) ms = m_clock->nowMs() + std::max<qint64>(1, m_controller->now().msecsTo(until));
         m_runner->pause(ms);
-        apply(m_runner->status());   // (pausing again while paused changes the end time but sends no status)
+        deliver(m_runner->status());   // (pausing again while paused changes the end time but sends no status)
     });
     connect(controller, &SyncController::resumeRequested, this, [this] { m_runner->resume(); });
 }
@@ -87,12 +96,53 @@ RunnerBridge::~RunnerBridge()
 
 void RunnerBridge::start()
 {
+    m_refresh.start();
     m_runner->start();
+}
+
+void RunnerBridge::tryAgain()
+{
+    m_runner->networkBack();
+    m_runner->recheck();
+}
+
+bool RunnerBridge::isUrgent(const RunnerStatus &a, const RunnerStatus &b)
+{
+    return a.state != b.state || a.leftIsEstimate != b.leftIsEstimate || a.problems != b.problems || a.pausedByUser != b.pausedByUser ||
+           a.pausedUntilMs != b.pausedUntilMs || a.heldByApp != b.heldByApp || a.retryAtMs != b.retryAtMs || a.ranOutOfWatches != b.ranOutOfWatches ||
+           a.scanningWatcher != b.scanningWatcher;
 }
 
 void RunnerBridge::quit()
 {
+    m_refresh.stop();
+    m_flush.stop();
     m_runner->stop();
+}
+
+void RunnerBridge::offer(const RunnerStatus &st)
+{
+    const qint64 t = m_elapsed.elapsed();
+    const bool urgent = !m_haveDelivered || isUrgent(m_delivered, st);
+    if (std::optional<RunnerStatus> now = m_coalescer.offer(st, t, urgent)) {
+        deliver(*now);
+    } else if (!m_flush.isActive()) {
+        m_flush.start(int(m_coalescer.msUntilDue(t)) + 1);
+    }
+}
+
+void RunnerBridge::flush()
+{
+    const qint64 t = m_elapsed.elapsed();
+    if (std::optional<RunnerStatus> st = m_coalescer.take(t)) deliver(*st);
+    if (m_coalescer.waiting()) m_flush.start(int(m_coalescer.msUntilDue(t)) + 1);
+}
+
+void RunnerBridge::deliver(const RunnerStatus &st)
+{
+    m_delivered = st;
+    m_haveDelivered = true;
+    apply(st);
 }
 
 void RunnerBridge::apply(const RunnerStatus &st)
@@ -103,7 +153,8 @@ void RunnerBridge::apply(const RunnerStatus &st)
         recent << m_folder + QLatin1Char('/') + QString::fromStdString(c.path);
     }
     if (recent != m_controller->recentFiles()) m_controller->setRecentFiles(recent);
-    m_controller->setStatus(toStatus(st, m_clock->nowMs(), m_controller->now()));
+    const SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
+    if (status != m_controller->status()) m_controller->setStatus(status);
 }
 
 std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, const DriveConfig &config, const QString &stateFolder)
@@ -113,6 +164,7 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
         s.setUp = true;
         s.state = state;
         s.problemCount = state == SyncStatus::State::NeedsYou ? 1 : 0;
+        if (state == SyncStatus::State::NeedsYou) s.issues.push_back(Issue());   // (an issue of kind Other: the page says something is stopping it)
         controller->setStatus(s);
         return nullptr;
     };

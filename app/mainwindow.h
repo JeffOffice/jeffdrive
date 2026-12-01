@@ -30,6 +30,7 @@ public:
 Q_SIGNALS:
     void quitRequested();
     void openFolderRequested();
+    void showInFolderRequested(const QString &path);
     void retryRequested();
     void setUpRequested();
     void reenterKeysRequested();

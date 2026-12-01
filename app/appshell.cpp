@@ -24,14 +24,17 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_menu, &TrayMenu::openWindowRequested, &m_window, &MainWindow::bringForward);
     connect(&m_menu, &TrayMenu::showStatusRequested, this, [this] { m_window.bringForward(); m_window.showPage(QStringLiteral("status")); });
     connect(&m_menu, &TrayMenu::showSettingsRequested, this, [this] { m_window.bringForward(); m_window.showPage(QStringLiteral("settings")); });
-    connect(&m_menu, &TrayMenu::showInFolderRequested, this, [](const QString &path) {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
-    });
+    auto showInFolder = [](const QString &path) { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath())); };
+    connect(&m_menu, &TrayMenu::showInFolderRequested, this, showInFolder);
+    connect(&m_window, &MainWindow::showInFolderRequested, this, showInFolder);
     connect(&m_menu, &TrayMenu::retryRequested, this, &AppShell::retryStart);
     connect(&m_menu, &TrayMenu::setUpRequested, this, [this] { showSetup(); });
     connect(&m_window, &MainWindow::setUpRequested, this, [this] { showSetup(); });
     connect(&m_window, &MainWindow::reenterKeysRequested, this, [this] { showSetup(true); });
-    connect(&m_window, &MainWindow::retryRequested, this, &AppShell::retryStart);
+    connect(&m_window, &MainWindow::retryRequested, this, [this] {
+        if (m_bridge) m_bridge->tryAgain();   // a running drive tries its trouble again; one that never started starts
+        else retryStart();
+    });
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
 

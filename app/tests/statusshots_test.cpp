@@ -1,0 +1,122 @@
+#include "testmain.h"
+
+#include "mainwindow.h"
+#include "statuspage.h"
+#include "statustestdata.h"
+#include "synccontroller.h"
+
+#include "app/theme.h"
+
+#include <QDir>
+#include <QTest>
+
+using namespace jdtest;
+using jd::StatusModel;
+using jd::SyncController;
+
+// Pictures for people to look at: runs only when JD_STATUS_SHOT_DIR names a folder (applyUiTheme changes the whole program's style).
+class StatusShotTests : public QObject {
+    Q_OBJECT
+    QString m_dir;
+    int m_n = 0;
+
+    void shoot(const QString &name, SyncStatus s, bool recent = false, int height = 640)
+    {
+        ++m_n;
+        for (const int theme : {1, 2}) {
+            jp::applyUiTheme(theme);
+            SyncController c(fixedNow);
+            c.setFolder(kFolder);
+            SyncStatus shown = s;   // (a copy: both themes get the same three files)
+            if (recent) setRecentOn(shown);
+            c.setStatus(shown);
+            jd::MainWindow w(&c, true);
+            w.resize(900, height);
+            w.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&w));
+            QVERIFY(w.grab().save(QStringLiteral("%1/%2-%3-%4.png").arg(m_dir).arg(m_n, 2, 10, QLatin1Char('0')).arg(name, theme == 1 ? "light" : "dark")));
+        }
+    }
+    static void setRecentOn(SyncStatus &s)
+    {
+        for (const RecentEntry &e : sampleRecent()) s.recent.push_back(e);
+    }
+
+private Q_SLOTS:
+    void initTestCase()
+    {
+        m_dir = qEnvironmentVariable("JD_STATUS_SHOT_DIR");
+        if (m_dir.isEmpty()) QSKIP("JD_STATUS_SHOT_DIR is not set");
+        QVERIFY(QDir().mkpath(m_dir));
+    }
+    void cleanupTestCase()
+    {
+        if (!m_dir.isEmpty()) jp::applyUiTheme(1);
+    }
+    void states()
+    {
+        SyncStatus up = make(S::UpToDate);
+        up.lastChecked = fixedNow().addSecs(-120);
+        shoot("up-to-date", up, true);
+        shoot("syncing-upload", syncingUp(), true);
+        SyncStatus down = syncingUp();
+        down.uploading = false;
+        down.filesTotal = 40;
+        down.filesLeft = 31;
+        down.bytesTotal = 250 * 1024 * 1024;
+        down.bytesLeft = 190 * 1024 * 1024;
+        down.lastFile = "Trip photos/IMG_0412.jpg";
+        down.secondsLeft = 360;
+        shoot("syncing-download", down, true);
+        SyncStatus unknown = make(S::Syncing);
+        unknown.uploading = true;
+        shoot("syncing-unknown-size", unknown);
+        SyncStatus paused = make(S::Paused);
+        paused.pausedUntil = QDateTime(fixedNow().date(), QTime(15, 20));
+        shoot("paused-for-an-hour", paused);
+        shoot("paused-until-resumed", make(S::Paused));
+        SyncStatus off = make(S::NotConnected);
+        off.notConnectedSince = QDateTime(fixedNow().date(), QTime(14, 10));
+        off.retryAt = fixedNow().addSecs(12);
+        shoot("not-connected", off);
+        shoot("starting", make(S::Starting));
+        SyncStatus noStart = make(S::CannotStart);
+        noStart.reason = "The password store is locked.";
+        shoot("could-not-start", noStart);
+        noStart.keysMissing = true;
+        noStart.reason = "JeffDrive has no keys for this drive. They may have been removed from the password store.";
+        shoot("keys-missing", noStart);
+        shoot("not-set-up", SyncStatus());
+    }
+    void problems()
+    {
+        struct Case { QString name; Issue issue; };
+        const QList<Case> cases = {
+            {"file-in-use", issue(IssueKind::FileInUse, "Mail.db")},
+            {"could-not-read", issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12)},
+            {"name-not-allowed", issue(IssueKind::NameNotAllowed, "Notes: draft?.txt")},
+            {"folder-missing", issue(IssueKind::FolderMissing)},
+            {"access-denied", issue(IssueKind::AccessDenied)},
+            {"storage-full", issue(IssueKind::StorageFull)},
+            {"bucket-gone", issue(IssueKind::BucketGone)},
+            {"disk-full", issue(IssueKind::DiskFull)},
+            {"too-many-files", issue(IssueKind::TooManyFiles)},
+            {"damaged-piece", issue(IssueKind::DamagedPiece)},
+            {"conflict-kept", issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx")},
+            {"other", issue(IssueKind::Other)},
+        };
+        for (const Case &c : cases) {
+            SyncStatus s = make(StatusModel::needsThePerson(c.issue.kind) ? S::NeedsYou : S::UpToDate);
+            s.issues = {c.issue};
+            if (s.state == S::UpToDate) s.lastChecked = fixedNow().addSecs(-30);
+            shoot("problem-" + c.name, s);
+        }
+        SyncStatus many = make(S::NeedsYou);
+        many.issues = {issue(IssueKind::AccessDenied), issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12), issue(IssueKind::FileInUse, "Mail.db"),
+                       issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx")};
+        shoot("problems-several", many, true, 820);
+    }
+};
+
+JD_TEST(StatusShotTests);
+#include "statusshots_test.moc"

@@ -63,6 +63,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
         if (key == QLatin1String("status")) {
             auto *page = new StatusPage(m_controller);
             connect(page, &StatusPage::openFolderRequested, this, &MainWindow::openFolderRequested);
+            connect(page, &StatusPage::showInFolderRequested, this, &MainWindow::showInFolderRequested);
             connect(page, &StatusPage::retryRequested, this, &MainWindow::retryRequested);
             connect(page, &StatusPage::setUpRequested, this, &MainWindow::setUpRequested);
             connect(page, &StatusPage::reenterKeysRequested, this, &MainWindow::reenterKeysRequested);
