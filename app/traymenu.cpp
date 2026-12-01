@@ -1,5 +1,6 @@
 #include "traymenu.h"
 
+#include "statusmodel.h"
 #include "trayicons.h"
 
 #include <QAction>
@@ -29,10 +30,12 @@ void TrayMenu::rebuild()
 
     // The status line: plain text that cannot be chosen, except a problem,
     // which opens the Status page.
-    const QString line = st.sentence();
+    // (the Status page's own words: one place says what JeffDrive is doing)
+    const StatusView view = StatusModel::view(st, m_controller->now(), m_controller->folder());
+    const QString line = view.trayLine;
     // (the same picture for a disabled line, which Qt would gray out)
     QIcon mark;
-    const QPixmap pm = markPixmap(markFor(st), 16, 2);
+    const QPixmap pm = markPixmap(view.mark, 16, 2);
     mark.addPixmap(pm, QIcon::Normal);
     mark.addPixmap(pm, QIcon::Disabled);
     QAction *status = m->addAction(mark, line);

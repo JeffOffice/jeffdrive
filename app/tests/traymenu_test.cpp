@@ -69,13 +69,45 @@ private Q_SLOTS:
         c.setStatus(make(S::UpToDate));
         QCOMPARE(describe(m.menu()), common(QString::fromUtf8("Up to date · 12,480 files"), QString()));
         c.setStatus(make(S::Syncing));
-        QCOMPARE(describe(m.menu()), common(QString::fromUtf8("Syncing 214 files · about 6 minutes left"), QString()));
+        QCOMPARE(describe(m.menu()), common(QString::fromUtf8("Syncing · Downloading files · about 6 minutes left"), QString()));
         c.setStatus(make(S::NeedsYou));
         QCOMPARE(describe(m.menu()), common("1 problem needs you", QString(), true));
         c.setStatus(make(S::Paused));
         QCOMPARE(describe(m.menu()), common("Paused", "Resume Syncing"));
         c.setStatus(make(S::NotConnected));
         QCOMPARE(describe(m.menu()), common("Not connected", QString()));
+    }
+    void theStatusLineSaysWhatThePageSays()
+    {
+        SyncController c;
+        c.setFolder("/some/folder");
+        TrayMenu m(&c);
+        SyncStatus s = make(S::Syncing);
+        s.uploading = true;
+        s.filesTotal = 214;
+        s.filesDone = 23;
+        s.filesLeft = 191;
+        s.secondsLeft = -1;
+        c.setStatus(s);
+        QCOMPARE(m.menu()->actions().first()->text(), QString::fromUtf8("Syncing \u00b7 Uploading 23 of 214 files"));
+        s.secondsLeft = 360;
+        c.setStatus(s);
+        QCOMPARE(m.menu()->actions().first()->text(), QString::fromUtf8("Syncing \u00b7 Uploading 23 of 214 files \u00b7 about 6 minutes left"));
+        // a file that waits: never plain "Up to date"
+        s = make(S::UpToDate);
+        s.issues = {jd::Issue{jd::IssueKind::FileLocked, "Budget 2026.xlsx", QString(), 0}};
+        c.setStatus(s);
+        QCOMPARE(m.menu()->actions().first()->text(), QString("Up to date, except 1 file"));
+        s.issues.clear();
+        c.setStatus(s);
+        QCOMPARE(m.menu()->actions().first()->text(), QString::fromUtf8("Up to date \u00b7 12,480 files"));
+        // the picture beside the line is the page's too: no check mark while a file waits
+        s.issues = {jd::Issue{jd::IssueKind::FileInUse, "Mail.db", QString(), 0}};
+        c.setStatus(s);
+        const QImage waiting = m.menu()->actions().first()->icon().pixmap(16).toImage();
+        s.issues.clear();
+        c.setStatus(s);
+        QVERIFY(waiting != m.menu()->actions().first()->icon().pixmap(16).toImage());
     }
     void menuBeforeSetUp()
     {

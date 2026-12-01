@@ -74,7 +74,7 @@ private:
     RunnerStatus m_delivered;
     bool m_haveDelivered = false;
     QElapsedTimer m_elapsed;
-    QTimer m_flush, m_refresh, m_hold;
+    QTimer m_flush, m_refresh;
     bool m_quit = false;
     std::shared_ptr<RunnerClock> m_clock;
     std::unique_ptr<SyncRunner> m_runner;

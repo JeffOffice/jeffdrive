@@ -23,7 +23,8 @@ std::filesystem::path pathOf(const QString &p) { return std::filesystem::u8path(
 bool needsThePerson(ProblemKind k)
 {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other;
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other || k == ProblemKind::FileNoPermission ||
+           k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
 }
 
 } // namespace
@@ -72,8 +73,6 @@ RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *par
 
     m_elapsed.start();
     m_flush.setSingleShot(true);
-    m_hold.setSingleShot(true);
-    connect(&m_hold, &QTimer::timeout, this, [this] { offer(m_runner->status()); });
     connect(&m_flush, &QTimer::timeout, this, &RunnerBridge::flush);
     // What shows the time ("checked 5 minutes ago") and what the runner does without saying so (a quiet poll) is looked at
     // every few seconds; the page and the controller change nothing when it says the same.
@@ -115,7 +114,7 @@ void RunnerBridge::tryAgain()
 
 bool RunnerBridge::isUrgent(const RunnerStatus &a, const RunnerStatus &b)
 {
-    return a.state != b.state || a.leftIsEstimate != b.leftIsEstimate || a.problems != b.problems || a.pausedByUser != b.pausedByUser ||
+    return a.state != b.state || a.leftIsEstimate != b.leftIsEstimate || a.problems != b.problems || a.uploading != b.uploading || a.pausedByUser != b.pausedByUser ||
            a.pausedUntilMs != b.pausedUntilMs || a.heldByApp != b.heldByApp || a.retryAtMs != b.retryAtMs || a.ranOutOfWatches != b.ranOutOfWatches ||
            a.scanningWatcher != b.scanningWatcher;
 }
@@ -123,7 +122,6 @@ bool RunnerBridge::isUrgent(const RunnerStatus &a, const RunnerStatus &b)
 void RunnerBridge::quit()
 {
     m_quit = true;
-    m_hold.stop();
     m_refresh.stop();
     m_flush.stop();
     m_runner->stop();
@@ -164,9 +162,6 @@ void RunnerBridge::apply(const RunnerStatus &st)
     }
     if (recent != m_controller->recentFiles()) m_controller->setRecentFiles(recent);
     const SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
-    // A status held back for a moment (a publish ended and its pull has not begun) is looked at again when the moment is over, even
-    // if the runner says nothing more.
-    if (!m_quit && m_tracker.holding(m_clock->nowMs())) m_hold.start(2100);
     if (status != m_controller->status()) m_controller->setStatus(status);
 }
 

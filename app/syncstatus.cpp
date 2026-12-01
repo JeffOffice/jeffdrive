@@ -40,7 +40,7 @@ bool SyncStatus::operator==(const SyncStatus &o) const
     return state == o.state && setUp == o.setUp && fileCount == o.fileCount && filesLeft == o.filesLeft && bytesLeft == o.bytesLeft &&
            leftIsEstimate == o.leftIsEstimate && secondsLeft == o.secondsLeft && problemCount == o.problemCount && pausedUntil == o.pausedUntil &&
            reason == o.reason && uploading == o.uploading && filesTotal == o.filesTotal && bytesTotal == o.bytesTotal && filesDone == o.filesDone && bytesDone == o.bytesDone &&
-           lastFile == o.lastFile && lastFileKind == o.lastFileKind && heldByApp == o.heldByApp && heldReason == o.heldReason &&
+           currentFile == o.currentFile && lastFile == o.lastFile && lastFileKind == o.lastFileKind && heldByApp == o.heldByApp && heldReason == o.heldReason &&
            lastChecked == o.lastChecked && notConnectedSince == o.notConnectedSince && retryAt == o.retryAt && issues == o.issues && recent == o.recent &&
            keysMissing == o.keysMissing;
 }

@@ -43,6 +43,22 @@ private Q_SLOTS:
         QVERIFY(r.sawBefore(S::Syncing, S::UpToDate));
         QCOMPARE(r.controller.status().sentence(en).left(10), QString("Up to date"));
     }
+    void aSavedFileNeverFlashesUpToDateBetweenItsUploadAndItsDownload()
+    {
+        // The runner's own sequence (no holding in the app): once the save has set it syncing, the next "up to date" is the last word.
+        Rig r;
+        QTRY_VERIFY_WITH_TIMEOUT(r.state() == S::UpToDate, kWait);
+        r.states.clear();
+        writeFile(nameOf(r.folder(), "flash/one.txt"), "hello");
+        QTRY_VERIFY_WITH_TIMEOUT(r.recentHas("flash/one.txt") && r.state() == S::UpToDate, kWait);
+        QVERIFY(r.sawBefore(S::Syncing, S::UpToDate));
+        const auto seen = r.states;
+        int firstUp = -1;
+        for (int i = 0; i < int(seen.size()) && firstUp < 0; ++i)
+            if (seen[i] == S::UpToDate) firstUp = i;
+        QVERIFY(firstUp > 0);
+        for (size_t i = size_t(firstUp); i < seen.size(); ++i) QCOMPARE(seen[i], S::UpToDate);
+    }
     void anUnreachableBucketIsNotConnectedAndComesBack()
     {
         Rig r(0, false);

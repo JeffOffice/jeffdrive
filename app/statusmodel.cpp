@@ -94,6 +94,12 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
         r.advice = QCoreApplication::translate("jd::StatusModel", "Another program may be using it, or JeffDrive may not be allowed to open it. JeffDrive will keep trying.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
+    case IssueKind::FileNoPermission:
+        r.sentence = one ? QCoreApplication::translate("jd::StatusModel", "JeffDrive is not allowed to read it.") : QCoreApplication::translate("jd::StatusModel", "JeffDrive is not allowed to read %1 files.").arg(num);
+        r.advice = one ? QCoreApplication::translate("jd::StatusModel", "Check the file's permissions. Everything else keeps syncing, and JeffDrive will keep trying.")
+                       : QCoreApplication::translate("jd::StatusModel", "Check the files' permissions. Everything else keeps syncing, and JeffDrive will keep trying.");
+        r.actions = {button(RowAction::OpenFolder)};
+        break;
     case IssueKind::NameNotAllowed:
         r.sentence = one ? QCoreApplication::translate("jd::StatusModel", "A name cannot be used on this storage.") : QCoreApplication::translate("jd::StatusModel", "%1 names cannot be used on this storage.").arg(num);
         r.advice = one ? QCoreApplication::translate("jd::StatusModel", "Rename it, and JeffDrive will send it. Everything else keeps syncing.")
@@ -113,6 +119,12 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
         r.sentence = one ? QCoreApplication::translate("jd::StatusModel", "A file is in use and keeps changing.") : QCoreApplication::translate("jd::StatusModel", "%1 files are in use and keep changing.").arg(num);
         r.advice = one ? QCoreApplication::translate("jd::StatusModel", "JeffDrive will send it when it has been still for a few seconds.")
                        : QCoreApplication::translate("jd::StatusModel", "JeffDrive will send them when they have been still for a few seconds.");
+        r.actions = {button(RowAction::OpenFolder)};
+        break;
+    case IssueKind::FileLocked:
+        r.sentence = one ? QCoreApplication::translate("jd::StatusModel", "A file is open in another program.") : QCoreApplication::translate("jd::StatusModel", "%1 files are open in another program.").arg(num);
+        r.advice = one ? QCoreApplication::translate("jd::StatusModel", "JeffDrive will send it when the other program lets go of it.")
+                       : QCoreApplication::translate("jd::StatusModel", "JeffDrive will send them when the other program lets go of them.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
     case IssueKind::ConflictKept:
@@ -168,7 +180,7 @@ bool ProblemRow::operator==(const ProblemRow &o) const
 bool StatusView::operator==(const StatusView &o) const
 {
     return mark == o.mark && headline == o.headline && detail == o.detail && extra == o.extra && showProgress == o.showProgress && permille == o.permille &&
-           activity == o.activity && amount == o.amount && current == o.current && setUpVisible == o.setUpVisible && openFolderVisible == o.openFolderVisible &&
+           trayLine == o.trayLine && activity == o.activity && amount == o.amount && current == o.current && setUpVisible == o.setUpVisible && openFolderVisible == o.openFolderVisible &&
            openFolderEnabled == o.openFolderEnabled && pauseVisible == o.pauseVisible && pauseIsResume == o.pauseIsResume && retryVisible == o.retryVisible &&
            reenterVisible == o.reenterVisible && folder == o.folder && files == o.files && problems == o.problems && recent == o.recent;   // (not nextChangeMs: when the text next changes is not something to see)
 }
@@ -196,7 +208,7 @@ QString StatusModel::busyLabel() { return QCoreApplication::translate("jd::Statu
 
 bool StatusModel::needsThePerson(IssueKind kind)
 {
-    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::ConflictKept;
+    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::ConflictKept;
 }
 
 QString StatusModel::whenText(const QDateTime &at, const QDateTime &now, const QLocale &locale)
@@ -266,13 +278,15 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
     v.headline = forHeadline(st, needYou).headline(locale);
     qint64 waiting = 0;   // files that are not sent (or fetched) yet: in use, or not readable
     for (const ProblemRow &r : v.problems)
-        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::CouldNotRead) waiting += r.count;
+        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::CouldNotRead) waiting += r.count;
     if (st.setUp && st.state == State::UpToDate && waiting > 0) {   // (it is not "everything" while a file waits)
         const QString num = locale.toString(waiting);
         v.headline = waiting == 1 ? QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 file").arg(num)
                                   : QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 files").arg(num);
         v.mark = TrayMark::None;
     }
+    // The tray says what the page says: the headline, and for a drive that is syncing, the line under it too.
+    v.trayLine = st.setUp && st.state == State::UpToDate && waiting == 0 ? st.sentence(locale) : v.headline;
 
     v.setUpVisible = !st.setUp;
     v.openFolderVisible = st.setUp;
@@ -326,9 +340,19 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
             v.amount = QCoreApplication::translate("jd::StatusModel", "%1 of %2").arg(sizeText(done, locale), sizeText(st.bytesTotal, locale)) + QStringLiteral(" · ") +
                        locale.toString(v.permille / 10) + locale.percent();
         }
-        if (!st.lastFile.isEmpty()) {
+        if (!st.currentFile.isEmpty()) {   // (the file in flight; when the engine names none, the one finished last)
+            v.current = st.uploading ? QCoreApplication::translate("jd::StatusModel", "Uploading “%1”").arg(st.currentFile) : QCoreApplication::translate("jd::StatusModel", "Downloading “%1”").arg(st.currentFile);
+        } else if (!st.lastFile.isEmpty()) {
             if (st.lastFileKind == RecentEntry::Deleted) v.current = QCoreApplication::translate("jd::StatusModel", "Removed “%1”").arg(st.lastFile);
             else v.current = st.uploading ? QCoreApplication::translate("jd::StatusModel", "Uploaded “%1”").arg(st.lastFile) : QCoreApplication::translate("jd::StatusModel", "Downloaded “%1”").arg(st.lastFile);
+        }
+        {   // "Syncing · Uploading 23 of 214 files · about 6 minutes left" (the time only when it is steady, as the headline has it)
+            SyncStatus bare = st;
+            bare.filesLeft = 0;
+            bare.secondsLeft = -1;
+            v.trayLine = bare.sentence(locale);
+            if (!v.activity.isEmpty()) v.trayLine += QStringLiteral(" · ") + v.activity;
+            if (st.secondsLeft >= 0 && !st.leftIsEstimate) v.trayLine += QStringLiteral(" · ") + QCoreApplication::translate("jd::SyncStatus", "%1 left").arg(timeLeftText(st.secondsLeft, locale));
         }
         break;
     }

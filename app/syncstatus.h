@@ -10,10 +10,10 @@
 namespace jd {
 
 // What the Status page can say about one thing that is wrong or worth knowing (the engine's problem kinds, plus the few the
-// app tells apart itself: a file the engine could not read, a full or missing bucket, and no more folder watches).
+// app tells apart itself: a file the engine could not read for no reason it knows, and no more folder watches).
 enum class IssueKind {
-    AccessDenied, StorageFull, BucketGone, FolderMissing, DiskFull, DamagedPiece, CouldNotRead, NameNotAllowed, Other,
-    TooManyFiles, FileInUse, ConflictKept
+    AccessDenied, StorageFull, BucketGone, FolderMissing, DiskFull, DamagedPiece, CouldNotRead, FileNoPermission, NameNotAllowed, Other,
+    TooManyFiles, FileInUse, FileLocked, ConflictKept
 };
 struct Issue {
     IssueKind kind = IssueKind::Other;
@@ -54,6 +54,7 @@ struct SyncStatus {
     qint64 bytesTotal = 0;       // bytes in this pass so far (it only grows), 0 when not known
     qint64 filesDone = 0;        // files finished in this pass (it never goes back)
     qint64 bytesDone = 0;        // bytes finished in this pass (it never goes back)
+    QString currentFile;         // syncing: the file being sent or fetched now (relative path; empty between files)
     QString lastFile;            // syncing: the file finished last (relative path)
     RecentEntry::Kind lastFileKind = RecentEntry::Changed;   // ... and what happened to it
     bool heldByApp = false;      // paused: by the program (not by the person); `heldReason` says why when it is known

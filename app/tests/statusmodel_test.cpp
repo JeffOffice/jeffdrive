@@ -116,12 +116,47 @@ private Q_SLOTS:
         QCOMPARE(v.amount, QString::fromUtf8("1.2 MB of 3.4 MB · 35%"));   // (what the bar shows)
         QCOMPARE(v.permille, 352);
         QCOMPARE(v.current, QString::fromUtf8("Uploaded \u201cBudget 2026.xlsx\u201d"));
+        // the file in flight wins over the one finished last, and says what is happening to it now
+        s.currentFile = "Budget 2027.xlsx";
+        QCOMPARE(view(s).current, QString::fromUtf8("Uploading \u201cBudget 2027.xlsx\u201d"));
+        s.currentFile.clear();   // (between files: the last finished one again)
+        QCOMPARE(view(s).current, QString::fromUtf8("Uploaded \u201cBudget 2026.xlsx\u201d"));
         s.uploading = false;
+        s.currentFile = "Trip photos/IMG_0412.jpg";
+        QCOMPARE(view(s).current, QString::fromUtf8("Downloading \u201cTrip photos/IMG_0412.jpg\u201d"));
+        s.currentFile.clear();
         s.lastFile = "Trip photos/IMG_0412.jpg";
         v = view(s);
         QCOMPARE(v.activity, QString("Downloading 23 of 214 files"));
         QCOMPARE(v.current, QString::fromUtf8("Downloaded \u201cTrip photos/IMG_0412.jpg\u201d"));
         QVERIFY(!view(make(S::UpToDate)).showProgress);
+    }
+    void theTrayLineIsThePagesOwnWords()
+    {
+        SyncStatus s = make(S::Syncing);
+        s.uploading = true;
+        s.filesTotal = 214;
+        s.filesDone = 23;
+        s.filesLeft = 191;
+        QCOMPARE(view(s).trayLine, QString::fromUtf8("Syncing \u00b7 Uploading 23 of 214 files"));
+        s.uploading = false;
+        QCOMPARE(view(s).trayLine, QString::fromUtf8("Syncing \u00b7 Downloading 23 of 214 files"));
+        // a drive with nothing waiting is "Up to date" with its file count; while a file waits it never says that
+        s = make(S::UpToDate);
+        QCOMPARE(view(s).trayLine, QString::fromUtf8("Up to date \u00b7 12,480 files"));
+        s.issues = {issue(IssueKind::FileLocked, "Budget 2026.xlsx")};
+        QCOMPARE(view(s).trayLine, QString("Up to date, except 1 file"));
+        QCOMPARE(view(s).trayLine, view(s).headline);
+        s.issues = {issue(IssueKind::FileInUse, "a.db"), issue(IssueKind::FileInUse, "b.db"), issue(IssueKind::CouldNotRead, "c.db", 3)};
+        QCOMPARE(view(s).trayLine, view(s).headline);
+        QVERIFY(view(s).trayLine.startsWith("Up to date, except"));
+        // the other states are the page's headline
+        s = make(S::NeedsYou);
+        s.issues = {issue(IssueKind::AccessDenied)};
+        QCOMPARE(view(s).trayLine, QString("1 problem needs you"));
+        QCOMPARE(view(make(S::Paused)).trayLine, QString("Paused"));
+        QCOMPARE(view(make(S::NotConnected)).trayLine, QString("Not connected"));
+        QCOMPARE(view(SyncStatus()).trayLine, QString("JeffDrive is not set up yet"));
     }
     void syncingWithAnUnknownSizeJustMoves()
     {
@@ -409,6 +444,10 @@ private Q_SLOTS:
              "This computer has no more folder watches to give, so JeffDrive looks for changes every 30 seconds instead of at once. Your files are still syncing.", {}, false},
             {issue(IssueKind::FileInUse, "Mail.db"), "A file is in use and keeps changing.", "Mail.db",
              "JeffDrive will send it when it has been still for a few seconds.", {openFolder}, false},
+            {issue(IssueKind::FileLocked, "Budget 2026.xlsx"), "A file is open in another program.", "Budget 2026.xlsx",
+             "JeffDrive will send it when the other program lets go of it.", {openFolder}, false},
+            {issue(IssueKind::FileNoPermission, "Secret.txt"), "JeffDrive is not allowed to read it.", "Secret.txt",
+             "Check the file's permissions. Everything else keeps syncing, and JeffDrive will keep trying.", {openFolder}, true},
             {issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx"), u8"Both versions of \u201cBudget 2026.xlsx\u201d were kept.",
              QString(), u8"The copy \u201cBudget 2026 (changed on Laptop).xlsx\u201d is saved beside it.", {"Show Both"}, false},
         };
@@ -430,8 +469,8 @@ private Q_SLOTS:
                 QVERIFY2(t.endsWith('.'), qPrintable(t));
             }
         }
-        QCOMPARE(cases.size(), 12);   // every IssueKind
-        QCOMPARE(int(IssueKind::ConflictKept) + 1, 12);
+        QCOMPARE(cases.size(), 14);   // every IssueKind
+        QCOMPARE(int(IssueKind::ConflictKept) + 1, 14);
     }
     void theActionsMeanWhatTheyDo()
     {
@@ -503,22 +542,26 @@ private Q_SLOTS:
         jd::RunnerStatus st;
         st.problems = {problem(PK::AccessDenied), problem(PK::BucketUnreachable), problem(PK::DiskFull), problem(PK::NameNotAllowedHere, "Notes: draft?.txt"),
                        problem(PK::FileInUse, "Mail.db"), problem(PK::FolderMissing), problem(PK::DamagedPiece), problem(PK::ConflictKept, "B (x).xlsx"),
-                       problem(PK::Other, "Trip photos/IMG_0412.jpg", 3, "3 files could not be read; trying again"), problem(PK::Other, std::string(), 0, "something")};
+                       problem(PK::Other, "Trip photos/IMG_0412.jpg", 3, "3 files could not be read; trying again"), problem(PK::Other, std::string(), 0, "something"),
+                       problem(PK::FileLocked, "Budget 2026.xlsx", 1), problem(PK::FileNoPermission, "Secret.txt", 1), problem(PK::BucketGone), problem(PK::StorageFull)};
         st.problems[7].otherPath = "B.xlsx";
         const auto issues = jd::StatusTracker::issuesFrom(st);
         QList<IssueKind> kinds;
         for (const Issue &i : issues) kinds << i.kind;
         // (BucketUnreachable is "not connected", never a problem)
         QCOMPARE(kinds, QList<IssueKind>({IssueKind::AccessDenied, IssueKind::DiskFull, IssueKind::NameNotAllowed, IssueKind::FileInUse, IssueKind::FolderMissing,
-                                          IssueKind::DamagedPiece, IssueKind::ConflictKept, IssueKind::CouldNotRead, IssueKind::Other}));
+                                          IssueKind::DamagedPiece, IssueKind::ConflictKept, IssueKind::CouldNotRead, IssueKind::Other,
+                                          IssueKind::FileLocked, IssueKind::FileNoPermission, IssueKind::BucketGone, IssueKind::StorageFull}));
+        QCOMPARE(issues[9].path, QString("Budget 2026.xlsx"));
+        QCOMPARE(issues[10].path, QString("Secret.txt"));
         QCOMPARE(issues[2].path, QString("Notes: draft?.txt"));
         QCOMPARE(issues[6].otherPath, QString("B.xlsx"));
         QCOMPARE(issues[7].count, qint64(3));
-        // storage that is full, or a bucket that is gone, as the storage service words it
+        // the words of an engine message decide nothing: a message that names a full bucket is still just "something"
         st.problems = {problem(PK::Other, std::string(), 0, "the bucket does not exist (NoSuchBucket)"), problem(PK::Other, std::string(), 0, "QuotaExceeded: the account is full")};
         const auto two = jd::StatusTracker::issuesFrom(st);
-        QCOMPARE(two[0].kind, IssueKind::BucketGone);
-        QCOMPARE(two[1].kind, IssueKind::StorageFull);
+        QCOMPARE(two[0].kind, IssueKind::Other);
+        QCOMPARE(two[1].kind, IssueKind::Other);
         // no more folder watches
         st.problems.clear();
         st.ranOutOfWatches = true;
@@ -526,13 +569,18 @@ private Q_SLOTS:
         st.ranOutOfWatches = false;
         QVERIFY(jd::StatusTracker::issuesFrom(st).empty());
     }
-    void aFileInUseByAnotherProgramIsNotToldApartYet()
+    void aFileTheEngineCannotReadForNoReasonItKnowsIsCouldNotRead()
     {
-        // The engine reports a file it cannot open as ProblemKind::Other with a path and no reason, so it shows as "could not
-        // be read". When the engine says why (a typed reason), this is where "in use" is added. Until then it must not guess.
         jd::RunnerStatus st;
         st.problems = {problem(jd::ProblemKind::Other, "Mail.db", 1, "1 file could not be read; trying again")};
         QCOMPARE(jd::StatusTracker::issuesFrom(st).at(0).kind, IssueKind::CouldNotRead);
+        // a file another program holds, and one this user may not read, are the engine's own kinds
+        st.problems = {problem(jd::ProblemKind::FileLocked, "Mail.db", 1), problem(jd::ProblemKind::FileNoPermission, "Mail.db", 1)};
+        const auto issues = jd::StatusTracker::issuesFrom(st);
+        QCOMPARE(issues.at(0).kind, IssueKind::FileLocked);
+        QCOMPARE(issues.at(1).kind, IssueKind::FileNoPermission);
+        // only the one that needs the person counts as a problem for the headline
+        QCOMPARE(jd::RunnerBridge::toStatus(st, 0, now).problemCount, 1);
     }
 
     // ---- the tracker
@@ -663,20 +711,21 @@ private Q_SLOTS:
     }
     void upToDateIsNotSaidBetweenAnUploadAndItsDownload()
     {
-        // What the runner really sends for a publish that is followed by a pull: the pass ends (UpToDate, one more publish pass), and
-        // only then does the pull start.
+        // What the runner really sends for a publish that is followed by a pull: Syncing all through (the runner keeps the state between
+        // the two), the pass counters going up one at a time, and up to date only when the pull has ended. The tracker adds nothing.
         jd::StatusTracker t;
         jd::RunnerStatus st;
         st.state = jd::RunState::UpToDate;
         t.update(st, 0, now);
         st.state = jd::RunState::Syncing;
         st.leftIsEstimate = true;
+        st.uploading = true;
         st.filesLeft = 5;
         st.bytesLeft = 500;
         QCOMPARE(t.update(st, 1000, now).state, S::Syncing);
+        // the publish has ended and its pull has not begun: the runner still says Syncing, sending, nothing left
         st.filesLeft = st.bytesLeft = 0;
         st.leftIsEstimate = false;
-        st.state = jd::RunState::UpToDate;
         st.publishPasses = 1;
         SyncStatus a = t.update(st, 1500, now);
         QCOMPARE(a.state, S::Syncing);
@@ -684,8 +733,10 @@ private Q_SLOTS:
         QCOMPARE(a.filesDone, qint64(5));
         QCOMPARE(a.filesTotal, qint64(5));
         QCOMPARE(view(a).headline, QString("Syncing"));
+        // and a long time later (nothing holds it for a moment: the runner decides)
+        QCOMPARE(t.update(st, 90000, now).state, S::Syncing);
         // the pull starts: its own pass
-        st.state = jd::RunState::Syncing;
+        st.uploading = false;
         st.filesLeft = 3;
         st.bytesLeft = 30;
         a = t.update(st, 1600, now);
@@ -699,28 +750,38 @@ private Q_SLOTS:
         QCOMPARE(t.update(st, 1800, now).state, S::UpToDate);
         QCOMPARE(t.update(st, 9000, now).state, S::UpToDate);
     }
-    void aPullThatNeverComesDoesNotHoldTheStateForLong()
+    void anUploadWithNoDownloadAfterItIsUpToDateAtOnce()
     {
         jd::StatusTracker t;
         jd::RunnerStatus st;
         st.state = jd::RunState::Syncing;
         st.leftIsEstimate = true;
+        st.uploading = true;
         st.filesLeft = 5;
         t.update(st, 1000, now);
+        // the publish wrote nothing, so no pull follows: the runner says up to date, and so does the page, with no wait
         st.state = jd::RunState::UpToDate;
         st.filesLeft = 0;
+        st.leftIsEstimate = false;
+        st.uploading = false;
         st.publishPasses = 1;
-        QCOMPARE(t.update(st, 1500, now).state, S::Syncing);
-        QVERIFY(t.holding(1500));
-        QCOMPARE(t.update(st, 3400, now).state, S::Syncing);   // (1.9 s after the pass ended)
-        QCOMPARE(t.update(st, 3600, now).state, S::UpToDate);   // (2.1 s: no pull is coming)
-        QVERIFY(!t.holding(3600));
-        QCOMPARE(t.update(st, 3700, now).state, S::UpToDate);
-        // a person's pause, or no connection, is not held back
-        st.publishPasses = 2;
-        st.state = jd::RunState::Paused;
-        st.pausedByUser = true;
-        QCOMPARE(t.update(st, 4000, now).state, S::Paused);
+        QCOMPARE(t.update(st, 1001, now).state, S::UpToDate);
+    }
+    void theFileInFlightIsCarriedAndOnlyWhileSyncing()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::Syncing;
+        st.uploading = true;
+        st.leftIsEstimate = true;
+        st.filesLeft = 3;
+        st.currentFile = "Budget 2026.xlsx";
+        SyncStatus a = t.update(st, 1000, now);
+        QCOMPARE(a.currentFile, QString("Budget 2026.xlsx"));
+        QVERIFY(view(a).current.contains(QString::fromUtf8("Uploading \u201cBudget 2026.xlsx\u201d")));
+        st.state = jd::RunState::UpToDate;
+        st.currentFile.clear();
+        QVERIFY(t.update(st, 2000, now).currentFile.isEmpty());
     }
     void theLastFileLineKnowsWhatHappenedToTheFile()
     {
@@ -768,24 +829,6 @@ private Q_SLOTS:
         QCOMPARE(a.filesDone, qint64(214));
         QCOMPARE(a.filesTotal, qint64(264));
     }
-    void theEnginesWordsForAFullOrMissingBucketAreOneFunction()
-    {
-        using K = IssueKind;
-        const auto kind = [](const char *m, bool file = false) { return jd::StatusTracker::kindOfOther(m, file); };
-        QCOMPARE(kind("NoSuchBucket"), K::BucketGone);
-        QCOMPARE(kind("the specified bucket NoSuchBucket was not found"), K::BucketGone);
-        QCOMPARE(kind("the bucket does not exist"), K::BucketGone);
-        QCOMPARE(kind("The Bucket Does Not Exist"), K::BucketGone);
-        QCOMPARE(kind("QuotaExceeded"), K::StorageFull);
-        QCOMPARE(kind("storage quota reached"), K::StorageFull);
-        QCOMPARE(kind("the storage is full"), K::StorageFull);
-        QCOMPARE(kind("Storage Is Full"), K::StorageFull);
-        QCOMPARE(kind("3 files could not be read; trying again", true), K::CouldNotRead);
-        QCOMPARE(kind("something odd"), K::Other);
-        QCOMPARE(kind("something odd", true), K::CouldNotRead);
-        QCOMPARE(kind("NoSuchBucket", true), K::BucketGone);   // (the words win over a path)
-    }
-
     void theTrackerNamesTheFileFinishedLast()
     {
         jd::StatusTracker t;

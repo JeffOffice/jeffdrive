@@ -52,7 +52,8 @@ struct StatusView {
     int permille = -1;       // 0..1000, or -1 when the amount is not known (the bar then just moves)
     QString activity;        // "Uploading 23 of 214 files"
     QString amount;          // "1.2 MB of 3.4 MB"
-    QString current;         // "Uploaded Budget 2026.xlsx"
+    QString current;         // "Uploading “Budget 2026.xlsx”" while it is sent, else "Uploaded “Budget 2026.xlsx”"
+    QString trayLine;        // what the tray's tooltip and menu say: "Syncing · Uploading 23 of 214 files", "Up to date, except 1 file"
     // Buttons
     bool setUpVisible = false, openFolderVisible = false, openFolderEnabled = false, pauseVisible = false, pauseIsResume = false;
     bool retryVisible = false, reenterVisible = false;

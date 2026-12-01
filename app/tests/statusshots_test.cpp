@@ -59,6 +59,9 @@ private Q_SLOTS:
         up.lastChecked = fixedNow().addSecs(-120);
         shoot("up-to-date", up, true);
         shoot("syncing-upload", syncingUp(), true);
+        SyncStatus flying = syncingUp();   // the file being sent now
+        flying.currentFile = "Budget 2026.xlsx";
+        shoot("syncing-upload-file-in-flight", flying, true);
         SyncStatus down = syncingUp();
         down.uploading = false;
         down.filesTotal = 40;
@@ -70,6 +73,9 @@ private Q_SLOTS:
         down.lastFile = "Trip photos/IMG_0412.jpg";
         down.secondsLeft = 360;
         shoot("syncing-download", down, true);
+        down.currentFile = "Trip photos/IMG_0412.jpg";
+        shoot("syncing-download-file-in-flight", down, true);
+        down.currentFile.clear();
         SyncStatus unknown = make(S::Syncing);
         unknown.uploading = true;
         shoot("syncing-unknown-size", unknown);
@@ -115,6 +121,8 @@ private Q_SLOTS:
         struct Case { QString name; Issue issue; };
         const QList<Case> cases = {
             {"file-in-use", issue(IssueKind::FileInUse, "Mail.db")},
+            {"file-locked", issue(IssueKind::FileLocked, "Budget 2026.xlsx")},
+            {"file-no-permission", issue(IssueKind::FileNoPermission, "Letters/Zoning appeal.docx")},
             {"could-not-read", issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12)},
             {"name-not-allowed", issue(IssueKind::NameNotAllowed, "Notes: draft?.txt")},
             {"folder-missing", issue(IssueKind::FolderMissing)},

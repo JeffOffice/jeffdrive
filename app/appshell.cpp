@@ -212,8 +212,9 @@ void AppShell::quit()
 
 void AppShell::updateTray()
 {
-    m_tray->setIcon(trayIcon(markFor(m_controller.status())));
-    m_tray->setToolTip(QStringLiteral("JeffDrive\n") + m_controller.status().sentence());
+    const StatusView view = StatusModel::view(m_controller.status(), m_controller.now(), m_controller.folder());
+    m_tray->setIcon(trayIcon(view.mark));
+    m_tray->setToolTip(QStringLiteral("JeffDrive\n") + view.trayLine);
 }
 
 } // namespace jd
