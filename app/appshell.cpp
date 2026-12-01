@@ -95,6 +95,13 @@ void AppShell::setAppSettings(AppSettings *settings, Autostart *autostart)
     if (!settings) return;
     m_conflicts.setEnabled(settings->conflictNotice());
     connect(settings, &AppSettings::conflictNoticeChanged, &m_conflicts, &ConflictNotice::setEnabled);
+    // The Leave Out list reaches a running sync at once (its next pass uses it); a drive that starts later is given it at the start.
+    connect(settings, &AppSettings::leaveOutChanged, this, [this] {
+        if (!m_bridge || !m_app) return;
+        std::vector<std::string> names;
+        for (const QString &n : m_app->leaveOutNames()) names.push_back(n.toStdString());
+        m_bridge->runner().setLeaveOut(names);
+    });
 }
 
 void AppShell::noticeClicked()

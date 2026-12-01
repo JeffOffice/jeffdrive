@@ -16,6 +16,9 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -63,6 +66,8 @@ SettingsPage::SettingsPage(AppSettings *settings, Autostart *autostart, QWidget 
     v->addWidget(m_tabs, 1);
     addTab(QStringLiteral("general"), say("General"), scrolling(buildGeneral()));
     addTab(QStringLiteral("syncing"), say("Syncing"), scrolling(buildSyncing()));
+    addTab(QStringLiteral("leaveout"), say("Leave Out"), scrolling(buildLeaveOut()));
+    connect(m_settings, &AppSettings::leaveOutChanged, this, [this] { showLeaveOut(); });
     connect(m_settings, &AppSettings::proxyPasswordSaved, this, [this](bool ok, const QString &reason) {
         if (ok) {
             if (!m_passwordEdited) m_password->clear();   // (what is kept is not kept on the screen)
@@ -381,6 +386,117 @@ QWidget *SettingsPage::buildSyncing()
     return page;
 }
 
+QWidget *SettingsPage::buildLeaveOut()
+{
+    auto *page = new QWidget;
+    auto *v = new QVBoxLayout(page);
+    v->setContentsMargins(0, 8, 0, 8);
+    v->setSpacing(10);
+    v->addWidget(note(say("JeffDrive does not sync files or folders with these names on this computer."), page, "leaveOutNoteSyncs"));
+    v->addWidget(note(say("Leaving a name out never deletes anything. Files already in your drive stay there."), page, "leaveOutNoteSafe"));
+
+    QWidget *c = card(page);
+    auto *cv = new QVBoxLayout(c);
+    cv->setContentsMargins(14, 12, 14, 12);
+    cv->setSpacing(8);
+    m_leaveList = new QListWidget(c);
+    m_leaveList->setObjectName(QStringLiteral("leaveOutList"));
+    m_leaveList->setAccessibleName(say("Names left out"));
+    m_leaveList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_leaveList->setMinimumHeight(180);
+    cv->addWidget(m_leaveList);
+
+    auto *row = new QHBoxLayout;
+    row->setSpacing(8);
+    m_leaveField = new QLineEdit(c);
+    m_leaveField->setObjectName(QStringLiteral("leaveOutField"));
+    m_leaveField->setAccessibleName(say("Name to leave out"));
+    m_leaveField->setPlaceholderText(say("Add a name, such as *.tmp"));
+    m_leaveAdd = new QPushButton(say("Add"), c);
+    m_leaveAdd->setObjectName(QStringLiteral("leaveOutAdd"));
+    m_leaveAdd->setAutoDefault(false);
+    row->addWidget(m_leaveField, 1);
+    row->addWidget(m_leaveAdd);
+    cv->addLayout(row);
+    m_leaveProblem = note(QString(), c, "leaveOutProblem", true);
+    m_leaveProblem->setWordWrap(true);
+    m_leaveProblem->hide();
+    cv->addWidget(m_leaveProblem);
+
+    auto *buttons = new QHBoxLayout;
+    buttons->setSpacing(8);
+    m_leaveRemove = new QPushButton(say("Remove"), c);
+    m_leaveRemove->setObjectName(QStringLiteral("leaveOutRemove"));
+    m_leaveRemove->setAutoDefault(false);
+    m_leaveRemove->setEnabled(false);
+    m_leaveDefaults = new QPushButton(say("Restore Defaults"), c);
+    m_leaveDefaults->setObjectName(QStringLiteral("leaveOutDefaults"));
+    m_leaveDefaults->setAutoDefault(false);
+    buttons->addWidget(m_leaveRemove);
+    buttons->addStretch(1);
+    buttons->addWidget(m_leaveDefaults);
+    cv->addLayout(buttons);
+    v->addWidget(c);
+    v->addStretch(1);
+
+    connect(m_leaveAdd, &QPushButton::clicked, this, [this] { addLeaveOut(); });
+    connect(m_leaveField, &QLineEdit::returnPressed, this, [this] { addLeaveOut(); });
+    connect(m_leaveField, &QLineEdit::textEdited, this, [this] { m_leaveProblem->hide(); });
+    connect(m_leaveList, &QListWidget::currentRowChanged, this, [this](int row) { m_leaveRemove->setEnabled(row >= 0); });
+    connect(m_leaveRemove, &QPushButton::clicked, this, [this] {
+        QListWidgetItem *item = m_leaveList->currentItem();
+        if (item) m_settings->removeLeaveOut(item->text());
+    });
+    connect(m_leaveDefaults, &QPushButton::clicked, this, [this] { askRestoreLeaveOutDefaults(); });
+    return page;
+}
+
+void SettingsPage::showLeaveOut()
+{
+    if (!m_leaveList) return;
+    m_leaveList->clear();
+    for (const QString &n : m_settings->leaveOutNames()) {
+        auto *item = new QListWidgetItem(n);   // (a name is shown as plain text, whatever it holds)
+        item->setToolTip(QString());
+        m_leaveList->addItem(item);
+    }
+    m_leaveRemove->setEnabled(false);
+}
+
+void SettingsPage::addLeaveOut()
+{
+    const QString name = m_leaveField->text().trimmed();
+    QString reason;
+    if (m_settings->addLeaveOut(name, &reason)) {
+        m_leaveField->clear();
+        m_leaveProblem->hide();
+        return;
+    }
+    m_leaveProblem->setText(reason);
+    m_leaveProblem->show();
+}
+
+void SettingsPage::askRestoreLeaveOutDefaults()
+{
+    if (m_leaveConfirm) return;
+    auto *box = new QMessageBox(QMessageBox::Question, say("Restore Default Names?"),
+                                say("The list goes back to the names JeffDrive starts with. Names you added come off the list. No files are deleted."),
+                                QMessageBox::Yes | QMessageBox::Cancel, this);
+    m_leaveConfirm = box;
+    box->setObjectName(QStringLiteral("confirmLeaveOutDefaults"));
+    box->setTextFormat(Qt::PlainText);
+    box->button(QMessageBox::Yes)->setText(say("Restore Defaults"));
+    box->button(QMessageBox::Cancel)->setText(say("Cancel"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    box->setEscapeButton(QMessageBox::Cancel);
+    box->setWindowModality(Qt::WindowModal);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    connect(box, &QMessageBox::finished, this, [this](int result) {
+        if (result == QMessageBox::Yes) m_settings->restoreLeaveOutDefaults();
+    });
+    box->open();
+}
+
 void SettingsPage::showLimit(const LimitRow &row, quint64 bytes)
 {
     const bool wasApplying = m_applying;
@@ -483,6 +599,7 @@ void SettingsPage::refresh()
     showLimit(m_down, m_settings->downloadLimit());
     showProxy();
     updateDrives();
+    showLeaveOut();
 }
 
 void SettingsPage::showEvent(QShowEvent *e)

@@ -1,5 +1,6 @@
 #include "appsettings.h"
 
+#include "leaveout.h"
 #include "transferpool.h"
 
 #include "app/theme.h"
@@ -29,6 +30,8 @@ constexpr char kProxyHost[] = "net/proxyHost";
 constexpr char kProxyPort[] = "net/proxyPort";
 constexpr char kProxyUser[] = "net/proxyUser";
 constexpr char kProxyHasPassword[] = "net/proxyHasPassword";
+constexpr char kLeaveOutEdited[] = "leaveOut/edited";
+constexpr char kLeaveOutNames[] = "leaveOut/names";
 
 QString say(const char *text) { return QCoreApplication::translate("jd::AppSettings", text); }
 
@@ -289,6 +292,80 @@ void AppSettings::setHalfProcessor(bool on)
     Q_EMIT processorChanged(on);
 }
 
+QStringList AppSettings::leaveOutNames() const
+{
+    QStringList out;
+    if (!m_store->value(QLatin1String(kLeaveOutEdited), false).toBool()) {
+        for (const std::string &d : LeaveOutList::defaults()) out << QString::fromStdString(d);
+        return out;
+    }
+    for (const QString &n : m_store->value(QLatin1String(kLeaveOutNames), QStringList()).toStringList()) {   // (a damaged file may hold what is not allowed: that is dropped)
+        if (out.size() >= int(kLeaveOutMaxPatterns)) break;
+        if (LeaveOutList::check(n.toStdString()) == LeaveOutFault::None) out << n;
+    }
+    return out;
+}
+
+bool AppSettings::leaveOutIsDefault() const
+{
+    QStringList d;
+    for (const std::string &x : LeaveOutList::defaults()) d << QString::fromStdString(x);
+    return leaveOutNames() == d;
+}
+
+QString AppSettings::leaveOutReason(const QString &name, const QStringList &current)
+{
+    switch (LeaveOutList::check(name.toStdString())) {
+    case LeaveOutFault::None: break;
+    case LeaveOutFault::Empty: return tr("Type a name first.");
+    case LeaveOutFault::TooLong: return tr("A name can be at most 100 bytes long.");
+    case LeaveOutFault::HasSlash: return tr("A name has no slashes. It matches one file or folder name, not a path.");
+    case LeaveOutFault::HasBackslash: return tr("A name has no backslashes. It matches one file or folder name, not a path.");
+    case LeaveOutFault::HasControl: return tr("A name cannot contain control characters, such as a tab or a line break.");
+    case LeaveOutFault::NotText: return tr("A name must be plain text.");
+    case LeaveOutFault::OnlyWildcards: return tr("A name needs at least one character besides * and ?. Otherwise it would leave out everything.");
+    }
+    std::vector<std::string> have;
+    for (const QString &c : current) have.push_back(c.toStdString());
+    if (LeaveOutList::contains(have, name.toStdString())) return tr("That name is already on the list.");
+    if (current.size() >= int(kLeaveOutMaxPatterns)) return tr("The list can hold at most 200 names.");
+    return QString();
+}
+
+bool AppSettings::addLeaveOut(const QString &name, QString *reason)
+{
+    QStringList now = leaveOutNames();
+    const QString why = leaveOutReason(name, now);
+    if (reason) *reason = why;
+    if (!why.isEmpty()) return false;
+    now << name;
+    m_store->setValue(QLatin1String(kLeaveOutEdited), true);
+    m_store->setValue(QLatin1String(kLeaveOutNames), now);
+    m_store->sync();
+    Q_EMIT leaveOutChanged();
+    return true;
+}
+
+bool AppSettings::removeLeaveOut(const QString &name)
+{
+    QStringList now = leaveOutNames();
+    if (!now.removeOne(name)) return false;
+    m_store->setValue(QLatin1String(kLeaveOutEdited), true);
+    m_store->setValue(QLatin1String(kLeaveOutNames), now);
+    m_store->sync();
+    Q_EMIT leaveOutChanged();
+    return true;
+}
+
+void AppSettings::restoreLeaveOutDefaults()
+{
+    if (leaveOutIsDefault() && !m_store->value(QLatin1String(kLeaveOutEdited), false).toBool()) return;
+    m_store->setValue(QLatin1String(kLeaveOutEdited), false);
+    m_store->setValue(QLatin1String(kLeaveOutNames), QStringList());
+    m_store->sync();
+    Q_EMIT leaveOutChanged();
+}
+
 AppSettings::TuningPlan AppSettings::tuningPlan() const
 {
     TuningPlan p;
@@ -296,6 +373,7 @@ AppSettings::TuningPlan AppSettings::tuningPlan() const
     p.hasPassword = proxyPasswordSet();
     p.transfers = halfProcessor() ? 0 : kMaxTransfers;
     p.limits = m_limits;
+    for (const QString &n : leaveOutNames()) p.leaveOut.push_back(n.toStdString());
     return p;
 }
 
@@ -304,6 +382,7 @@ StoreTuning AppSettings::resolveTuning(const TuningPlan &plan, const QString &en
     StoreTuning t;
     t.limits = plan.limits;
     t.transfers = plan.transfers;
+    t.leaveOut = plan.leaveOut;
     if (plan.proxy.mode == ProxyMode::Manual) {
         if (!validateProxy(plan.proxy).isEmpty()) return t;
         t.proxyUrl = proxyUrlFor(plan.proxy.host, plan.proxy.port);

@@ -18,6 +18,9 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
+class QMessageBox;
+class QPushButton;
 class QSpinBox;
 class QTabWidget;
 
@@ -67,6 +70,10 @@ private:
     };
     QWidget *buildGeneral();
     QWidget *buildSyncing();
+    QWidget *buildLeaveOut();
+    void showLeaveOut();
+    void addLeaveOut();
+    void askRestoreLeaveOutDefaults();
     LimitRow buildLimitRow(QWidget *parent, const char *prefix, const QString &name);
     QWidget *card(QWidget *parent);
     QLabel *note(const QString &text, QWidget *parent, const char *name, bool danger = false);
@@ -94,6 +101,11 @@ private:
     std::shared_ptr<ConnectionRecord> m_record;
     QPointer<DrivesTab> m_drives;
     QLineEdit *m_host = nullptr, *m_port = nullptr, *m_user = nullptr, *m_password = nullptr;
+    QListWidget *m_leaveList = nullptr;
+    QLineEdit *m_leaveField = nullptr;
+    QPushButton *m_leaveAdd = nullptr, *m_leaveRemove = nullptr, *m_leaveDefaults = nullptr;
+    QLabel *m_leaveProblem = nullptr;
+    QPointer<QMessageBox> m_leaveConfirm;
     QList<QLabel *> m_muted, m_danger;
     bool m_applying = false, m_recoloring = false;
     bool m_passwordEdited = false;

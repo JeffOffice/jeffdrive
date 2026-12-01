@@ -14,6 +14,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
+#include <QListWidget>
 #include <QPushButton>
 #include "app/icons.h"
 #include <QSettings>
@@ -142,7 +143,7 @@ private Q_SLOTS:
             s.setProxy(p);
         });
     }
-    // (numbers 06 and 07 are fixed: the folder holds the other pages' pictures under the earlier numbers)
+    // (numbers 06 and 07 are fixed, Leave Out takes 08 and 09: the folder holds the other pages' pictures under the earlier numbers)
     void drivesTab()
     {
         m_n = 5;
@@ -164,6 +165,21 @@ private Q_SLOTS:
         };
         eachTheme("disconnect-confirm", "drives", [](AppSettings &, jd::Autostart &) {});
         m_overlay = nullptr;
+    }
+    void leaveOutTabWithAnAddedName()
+    {
+        m_n = 7;
+        arrange2 = [](jd::SettingsPage &p) { p.findChild<QListWidget *>("leaveOutList")->setCurrentRow(1); };
+        eachTheme("leave-out", "leaveout", [](AppSettings &s, jd::Autostart &) { s.addLeaveOut("*.bak"); });
+    }
+    void leaveOutTabWithARefusedName()
+    {
+        m_n = 8;
+        arrange2 = [](jd::SettingsPage &p) {
+            p.findChild<QLineEdit *>("leaveOutField")->setText("Documents/Old");
+            p.findChild<QPushButton *>("leaveOutAdd")->click();
+        };
+        eachTheme("leave-out-invalid", "leaveout", [](AppSettings &, jd::Autostart &) {});
     }
 };
 

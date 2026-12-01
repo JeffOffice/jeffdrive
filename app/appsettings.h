@@ -16,6 +16,8 @@
 //   net/proxyPort              int     0         manual proxy: 1 to 65535
 //   net/proxyUser              string  ""        manual proxy: the user name, if it asks for one (not a secret)
 //   net/proxyHasPassword       bool    false     a password for the proxy is in the secret store (the password itself never is here)
+//   leaveOut/edited            bool    false     the list below has been edited (false: the list is the defaults of engine/leaveout.h)
+//   leaveOut/names             strings (none)    the names this computer does not sync (one name or pattern each); only read when edited
 //   secret store: "proxy/password"               the manual proxy's password, written there and nowhere else
 //
 // "Start JeffDrive when I sign in" is not a key: the autostart entry's presence on disk is the truth (see autostart.h).
@@ -30,6 +32,7 @@
 #include <QString>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace jd {
 
@@ -97,6 +100,18 @@ public:
     bool halfProcessor() const;
     void setHalfProcessor(bool on);
 
+    // The Leave Out list: names (and patterns with * and ?) this computer does not sync, one name each. It belongs to this computer
+    // (it is never stored in the drive) and leaving a name out deletes nothing. Until it is edited it is the engine's defaults.
+    // addLeaveOut() refuses a name with the reason in `reason` (already there, too many, or a rule of engine/leaveout.h) and changes
+    // nothing. A change reaches the running sync through leaveOutChanged(), and a drive that starts later through tuningPlan().
+    QStringList leaveOutNames() const;
+    bool addLeaveOut(const QString &name, QString *reason = nullptr);
+    bool removeLeaveOut(const QString &name);
+    void restoreLeaveOutDefaults();
+    bool leaveOutIsDefault() const;
+    // The words for a name that cannot be added, or an empty string. `current` is the list it would join.
+    static QString leaveOutReason(const QString &name, const QStringList &current);
+
     // What a drive that starts now is told. plan() is read on the program's thread; resolveTuning() may run on any thread (it asks the
     // password store, and the system for its proxy), and gives the engine the proxy, the workers, and the live limits.
     struct TuningPlan {
@@ -104,6 +119,7 @@ public:
         bool hasPassword = false;
         int transfers = 0;
         std::shared_ptr<TransferLimits> limits;
+        std::vector<std::string> leaveOut;
     };
     TuningPlan tuningPlan() const;
     static StoreTuning resolveTuning(const TuningPlan &plan, const QString &endpoint, SecretStore *secrets, const SystemProxyLookup &lookup = nullptr);
@@ -115,6 +131,7 @@ Q_SIGNALS:
     void proxyChanged();
     void processorChanged(bool half);
     void proxyPasswordSaved(bool ok, const QString &reason);
+    void leaveOutChanged();
 
 private:
     struct PasswordWriter;

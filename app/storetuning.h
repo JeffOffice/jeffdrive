@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace jd {
 
@@ -16,6 +17,7 @@ struct StoreTuning {
     std::string proxyUser, proxyPassword;     // empty for none
     std::shared_ptr<ConnectionRecord> connection;   // where each connection says how it is protected (null: not kept)
     int transfers = 0;                        // workers; 0 is the engine's own rule (half the processor)
+    std::vector<std::string> leaveOut;        // this computer's Leave Out list (engine/leaveout.h): names it does not sync
 };
 
 } // namespace jd

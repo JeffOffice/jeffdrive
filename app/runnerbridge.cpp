@@ -216,6 +216,7 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
     }
     setup.store = std::move(store);
     setup.device.transfers = tuning.transfers;
+    setup.device.leaveOut = tuning.leaveOut;
     setup.folder = config.folder;
     setup.stateFolder = stateFolder;
     setup.computerName = config.computerName;

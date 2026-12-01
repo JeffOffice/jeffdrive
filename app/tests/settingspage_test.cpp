@@ -4,6 +4,10 @@
 #include "autostart.h"
 #include "mainwindow.h"
 #include "settingspage.h"
+#include "leaveout.h"
+#include "driveconfig.h"
+#include "runnerbridge.h"
+#include "synccontroller.h"
 
 #include "app/filescreen.h"
 #include "app/icons.h"
@@ -18,10 +22,13 @@
 #include <QApplication>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QDir>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -114,11 +121,11 @@ private Q_SLOTS:
 
     void onlyTabsWithContentAreShown()
     {
-        QCOMPARE(m_page->tabTitles(), QStringList({"General", "Syncing"}));
-        QCOMPARE(m_page->tabKeys(), QStringList({"general", "syncing"}));
+        QCOMPARE(m_page->tabTitles(), QStringList({"General", "Syncing", "Leave Out"}));
+        QCOMPARE(m_page->tabKeys(), QStringList({"general", "syncing", "leaveout"}));
         auto *tabs = m_page->findChild<QTabWidget *>();
         QVERIFY(tabs);
-        QCOMPARE(tabs->count(), 2);
+        QCOMPARE(tabs->count(), 3);
         for (int i = 0; i < tabs->count(); ++i) {
             tabs->setCurrentIndex(i);
             int controls = 0;
@@ -129,8 +136,8 @@ private Q_SLOTS:
         // a later tab joins the bar when it has its content
         auto *later = new QLabel("later", nullptr);
         m_page->addTab("history", "History", later);
-        QCOMPARE(m_page->tabTitles(), QStringList({"General", "Syncing", "History"}));
-        for (const char *missing : {"Leave Out", "Drives"}) QVERIFY(!m_page->tabTitles().contains(QLatin1String(missing)));
+        QCOMPARE(m_page->tabTitles(), QStringList({"General", "Syncing", "Leave Out", "History"}));
+        for (const char *missing : {"Drives"}) QVERIFY(!m_page->tabTitles().contains(QLatin1String(missing)));
         m_page->showTab("history");
         QCOMPARE(m_page->currentTab(), QString("history"));
     }
@@ -144,7 +151,7 @@ private Q_SLOTS:
         QCOMPARE(w.screen()->currentPage(), QString("settings"));
         auto *page = w.findChild<jd::SettingsPage *>();
         QVERIFY(page);
-        QCOMPARE(page->tabTitles(), QStringList({"General", "Syncing"}));
+        QCOMPARE(page->tabTitles(), QStringList({"General", "Syncing", "Leave Out"}));
     }
     void theAutostartBoxFollowsTheFile()
     {
@@ -391,7 +398,8 @@ private Q_SLOTS:
             QVERIFY2(!c->text().contains("battery", Qt::CaseInsensitive), "battery");
         }
         for (QLabel *l : m_page->findChildren<QLabel *>()) QVERIFY2(!l->text().contains("Language"), "language");
-        QVERIFY(m_page->findChildren<QPushButton *>().isEmpty());   // (no Save, no OK: changes apply at once)
+        for (QPushButton *b : m_page->findChildren<QPushButton *>())   // (no Save, no OK: changes apply at once; the Leave Out list has its own three)
+            QVERIFY2(QStringList({"leaveOutAdd", "leaveOutRemove", "leaveOutDefaults"}).contains(b->objectName()), qPrintable(b->objectName()));
     }
     void everyControlIsReachableByKeyboardAndHasAName()
     {
@@ -406,6 +414,171 @@ private Q_SLOTS:
                 QVERIFY2(!c->accessibleName().isEmpty(), qPrintable(c->objectName()));
             }
         }
+    }
+    // ---- the Leave Out tab
+    QStringList rows()
+    {
+        QStringList r;
+        auto *list = m_page->findChild<QListWidget *>("leaveOutList");
+        for (int i = 0; list && i < list->count(); ++i) r << list->item(i)->text();
+        return r;
+    }
+    void addName(const QString &text)
+    {
+        m_page->showTab("leaveout");
+        QLineEdit *field = edit(*m_page, "leaveOutField");
+        field->setText(text);
+        find<QPushButton>(*m_page, "leaveOutAdd")->click();
+    }
+    QStringList defaults() const
+    {
+        QStringList d;
+        for (const std::string &x : jd::LeaveOutList::defaults()) d << QString::fromStdString(x);
+        return d;
+    }
+
+    void theLeaveOutTabShowsTheDefaultsAndTwoQuietSentences()
+    {
+        m_page->showTab("leaveout");
+        QCOMPARE(m_page->currentTab(), QString("leaveout"));
+        QCOMPARE(rows(), defaults());
+        QCOMPARE(rows(), QStringList({"*.tmp", "~$*", ".~lock.*#", "Thumbs.db", "desktop.ini", ".DS_Store", "node_modules"}));
+        QCOMPARE(label(*m_page, "leaveOutNoteSyncs")->text(), QString("JeffDrive does not sync files or folders with these names on this computer."));
+        QCOMPARE(label(*m_page, "leaveOutNoteSafe")->text(), QString("Leaving a name out never deletes anything. Files already in your drive stay there."));
+        QVERIFY(shown(*m_page, label(*m_page, "leaveOutNoteSyncs")));
+        QVERIFY(!shown(*m_page, label(*m_page, "leaveOutProblem")));
+        QVERIFY(!find<QPushButton>(*m_page, "leaveOutRemove")->isEnabled());   // (nothing chosen)
+    }
+    void aNameAddedJoinsTheListAndIsKept()
+    {
+        addName("  *.bak ");
+        QCOMPARE(rows(), defaults() << "*.bak");
+        QVERIFY(edit(*m_page, "leaveOutField")->text().isEmpty());
+        QVERIFY(!shown(*m_page, label(*m_page, "leaveOutProblem")));
+        QCOMPARE(m_settings->leaveOutNames(), defaults() << "*.bak");
+        // persistence: a new settings object on the same file has it
+        build();
+        m_page->showTab("leaveout");
+        QCOMPARE(rows(), defaults() << "*.bak");
+        // Enter in the field adds too
+        QLineEdit *field = edit(*m_page, "leaveOutField");
+        field->setText("Cache");
+        QTest::keyClick(field, Qt::Key_Return);
+        QCOMPARE(rows(), defaults() << "*.bak" << "Cache");
+    }
+    void aNameThatBreaksARuleIsRefusedWithItsReasonUnderTheField()
+    {
+        const QList<QPair<QString, QString>> cases = {
+            {"a/b", "A name has no slashes. It matches one file or folder name, not a path."},
+            {"a\\b", "A name has no backslashes. It matches one file or folder name, not a path."},
+            {"*", "A name needs at least one character besides * and ?. Otherwise it would leave out everything."},
+            {"*?*", "A name needs at least one character besides * and ?. Otherwise it would leave out everything."},
+            {QString(101, 'a'), "A name can be at most 100 bytes long."},
+            {"THUMBS.DB", "That name is already on the list."},
+            {"", "Type a name first."},
+        };
+        for (const auto &c : cases) {
+            addName(c.first);
+            QCOMPARE(label(*m_page, "leaveOutProblem")->text(), c.second);
+            QVERIFY2(shown(*m_page, label(*m_page, "leaveOutProblem")), qPrintable(c.first));
+            QCOMPARE(rows(), defaults());
+            QCOMPARE(edit(*m_page, "leaveOutField")->text(), c.first);   // (what was typed stays, to be fixed)
+        }
+        // typing again clears the reason; a good name goes in
+        edit(*m_page, "leaveOutField")->clear();
+        QTest::keyClicks(edit(*m_page, "leaveOutField"), "ok");
+        QVERIFY(!shown(*m_page, label(*m_page, "leaveOutProblem")));
+        // 200 names is the most
+        for (int i = rows().size(); i < 200; ++i) QVERIFY(m_settings->addLeaveOut(QString("n%1").arg(i)));
+        addName("one-too-many");
+        QCOMPARE(label(*m_page, "leaveOutProblem")->text(), QString("The list can hold at most 200 names."));
+        QCOMPARE(rows().size(), 200);
+    }
+    void aChosenNameIsRemoved()
+    {
+        m_page->showTab("leaveout");
+        auto *list = m_page->findChild<QListWidget *>("leaveOutList");
+        QPushButton *remove = find<QPushButton>(*m_page, "leaveOutRemove");
+        list->setCurrentRow(1);
+        QVERIFY(remove->isEnabled());
+        remove->click();
+        QStringList want = defaults();
+        want.removeAt(1);
+        QCOMPARE(rows(), want);
+        QCOMPARE(m_settings->leaveOutNames(), want);
+        QVERIFY(!remove->isEnabled());
+        // an empty list is a list the person made: it stays empty after a restart
+        for (const QString &n : m_settings->leaveOutNames()) m_settings->removeLeaveOut(n);
+        build();
+        m_page->showTab("leaveout");
+        QVERIFY(rows().isEmpty());
+        QVERIFY(m_settings->leaveOutNames().isEmpty());
+    }
+    void restoreDefaultsAsksFirstAndCancelIsTheDefault()
+    {
+        addName("*.bak");
+        QPushButton *restore = find<QPushButton>(*m_page, "leaveOutDefaults");
+        QCOMPARE(restore->text(), QString("Restore Defaults"));
+        restore->click();
+        auto *box = m_page->findChild<QMessageBox *>("confirmLeaveOutDefaults");
+        QVERIFY(box);
+        QVERIFY(box->isVisible());
+        QCOMPARE(box->defaultButton(), box->button(QMessageBox::Cancel));
+        QCOMPARE(box->button(QMessageBox::Yes)->text(), QString("Restore Defaults"));
+        QCOMPARE(box->button(QMessageBox::Cancel)->text(), QString("Cancel"));
+        box->button(QMessageBox::Cancel)->click();
+        QCOMPARE(rows(), defaults() << "*.bak");
+        restore->click();
+        box = m_page->findChild<QMessageBox *>("confirmLeaveOutDefaults");
+        QVERIFY(box);
+        box->button(QMessageBox::Yes)->click();
+        QCOMPARE(rows(), defaults());
+        QVERIFY(m_settings->leaveOutIsDefault());
+        build();
+        QCOMPARE(m_settings->leaveOutNames(), defaults());
+    }
+    void theEngineReceivesTheListAtStartAndWhileRunning()
+    {
+        QVERIFY(m_settings->addLeaveOut("*.bak"));
+        const AppSettings::TuningPlan plan = m_settings->tuningPlan();
+        std::vector<std::string> want;
+        const QStringList withBak = defaults() << "*.bak";
+        for (const QString &n : withBak) want.push_back(n.toStdString());
+        QVERIFY(plan.leaveOut == want);
+        const jd::StoreTuning t = AppSettings::resolveTuning(plan, "file:///x", nullptr);
+        QVERIFY(t.leaveOut == want);
+        // a change tells the program, which gives it to the running sync
+        QSignalSpy changed(m_settings.get(), &AppSettings::leaveOutChanged);
+        m_settings->removeLeaveOut("*.bak");
+        m_settings->restoreLeaveOutDefaults();
+        m_settings->addLeaveOut("zzz");
+        QCOMPARE(changed.count(), 3);
+    }
+    void aRunningSyncGetsTheListFromTheSettingsAndLeavesAFileOut()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir().mkpath(dir.filePath("bucket")));
+        QVERIFY(QDir().mkpath(dir.filePath("folder")));
+        jd::SyncController controller;
+        jd::DriveConfig cfg;
+        cfg.folder = dir.filePath("folder");
+        cfg.endpoint = "file://" + dir.filePath("bucket");
+        cfg.accessKey = "TESTACCESSKEY";
+        cfg.secretKey = "TESTSECRETKEY";
+        cfg.computerName = "Desk";
+        const jd::StoreTuning tuning = AppSettings::resolveTuning(m_settings->tuningPlan(), cfg.endpoint, nullptr);
+        auto bridge = jd::RunnerBridge::open(&controller, cfg, dir.filePath("state"), tuning);
+        QVERIFY(bridge);
+        QCOMPARE(int(bridge->runner().device().leaveOut()->patterns().size()), 7);
+        QVERIFY(bridge->runner().device().leaveOut()->matches("scratch.TMP"));
+        // the settings change reaches the device (the shell does this at once for a running sync)
+        QVERIFY(m_settings->addLeaveOut("*.bak"));
+        std::vector<std::string> names;
+        for (const QString &n : m_settings->leaveOutNames()) names.push_back(n.toStdString());
+        bridge->runner().setLeaveOut(names);
+        QVERIFY(bridge->runner().device().leaveOut()->matches("a.bak"));
+        bridge->quit();
     }
     void everyLabelIsPlainText()
     {
