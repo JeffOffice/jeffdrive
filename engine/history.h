@@ -182,7 +182,7 @@ struct FolderRestore {
     uint64_t newerKept = 0;        // removeNewer: files that did not exist then and stay (see RestoreResult::NewerKept; listed in failures)
     uint64_t filesTotal = 0, bytesTotal = 0;   // restoreDeletedFolder: what it set out to restore
     bool cancelled = false;
-    bool driveChanged = false; // refused: checkStamp was set and the drive has changed since the plan was made
+    bool driveChanged = false; // refused: checkStamp was set and the plan no longer fits the drive (it changed, or the plan is for another moment)
     std::string resumeAfter;   // the last path that was dealt with (apply again with this to go on)
     bool resumeInRemovals = false;   // resumeAfter is in the removals of newer files: pass it back as ApplyOptions::afterInRemovals
     Status status;

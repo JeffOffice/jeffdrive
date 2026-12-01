@@ -818,10 +818,12 @@ History::NewerFate History::newerFate(const std::string &path, bool full, std::s
     auto e = d_.snap_.files.find(path);
     // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
     if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) return NewerFate::Safe;
+    // Without a record of it here, taking it out would journal nothing: the next pull would bring it back. It stays.
+    if (e == d_.snap_.files.end()) { why = "this computer has not recorded it as synced yet"; return NewerFate::Keep; }
     why = "it has changes that are not saved to the drive yet";
     if (!full) return NewerFate::Keep;
     Result<Recipe> cut = cutRecipe(dest, d_.crypto());
-    if (cut.ok() && bytesAreSafeInHistory(cut.value, e != d_.snap_.files.end() ? &e->second.recipe : nullptr, d_.drive_->versionRefs(path)))
+    if (cut.ok() && bytesAreSafeInHistory(cut.value, &e->second.recipe, d_.drive_->versionRefs(path)))
         return NewerFate::Safe;
     return NewerFate::Keep;
 }
@@ -904,7 +906,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     if (options.checkStamp && !(options.stamp == mine)) {
         f.status = Status::error(Status::BadArgument, options.stamp.asOfMs != mine.asOfMs ? "the plan was made for another moment"
                                                                                            : "the drive has changed since the plan was made");
-        f.driveChanged = options.stamp.asOfMs == mine.asOfMs;
+        f.driveChanged = true;
         return f;
     }
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();

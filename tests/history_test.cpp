@@ -1108,7 +1108,7 @@ TEST(history_reports_the_file_about_to_start_a_typed_stale_plan_and_the_total_of
     CHECK_EQ(stale.restored, uint64_t(0));
     FolderRestore other = g.applyAsOf(s.then + 1, "", ao);
     CHECK(!other.status.ok());
-    CHECK(!other.driveChanged);   // another moment is not a changed drive
+    CHECK(other.driveChanged);    // a plan for another moment does not fit either
     FolderRestore fine = g.applyAsOf(s.then, "", ApplyOptions());
     CHECK(!fine.driveChanged);
     // The folder restore reports what it will restore before the first file.
