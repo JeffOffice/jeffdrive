@@ -125,7 +125,10 @@ private Q_SLOTS:
         QPushButton *setup = buttonNamed(&w, "setUp");
         QVERIFY(setup->isVisibleTo(&w));
         QCOMPARE(setup->text(), QString("Set Up JeffDrive"));
-        QVERIFY(!setup->isEnabled());
+        QVERIFY(setup->isEnabled());
+        QSignalSpy spy(&w, &MainWindow::setUpRequested);
+        setup->click();
+        QCOMPARE(spy.count(), 1);
         QVERIFY(!buttonNamed(&w, "openFolder")->isVisibleTo(&w));
         QVERIFY(!buttonNamed(&w, "pause")->isVisibleTo(&w));
     }

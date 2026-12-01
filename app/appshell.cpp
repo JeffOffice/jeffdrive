@@ -27,6 +27,8 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
     });
     connect(&m_menu, &TrayMenu::retryRequested, this, &AppShell::retryStart);
+    connect(&m_menu, &TrayMenu::setUpRequested, this, &AppShell::showSetup);
+    connect(&m_window, &MainWindow::setUpRequested, this, &AppShell::showSetup);
     connect(&m_window, &MainWindow::retryRequested, this, &AppShell::retryStart);
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
@@ -68,6 +70,36 @@ void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironm
     retryStart();
 }
 
+// The setup window, made new each time (a cancelled one is gone, with what was typed in it). It is shown above the main window's
+// place; a finished setup starts the drive through the same path as a launch (retryStart), and closing the last page shows the
+// main window, whose Status page then says what the drive is doing.
+void AppShell::showSetup()
+{
+    if (!m_makeServices) return;
+    if (m_setup) {
+        m_setup->show();
+        m_setup->raise();
+        m_setup->activateWindow();
+        return;
+    }
+    SetupModel::Services services = m_makeServices();
+    if (!services.startDrive) services.startDrive = [this] { retryStart(); };
+    m_setup = new SetupWindow(std::move(services));
+    SetupWindow *w = m_setup.data();
+    connect(w, &SetupWindow::setupCancelled, this, [this, w] {
+        w->deleteLater();
+        if (!m_tray) m_window.bringForward();   // with no tray the main window is where the program is
+    });
+    connect(w, &SetupWindow::doneClosed, this, [this, w] {
+        w->deleteLater();
+        m_window.bringForward();
+        m_window.showPage(QStringLiteral("status"));
+    });
+    w->show();
+    w->raise();
+    w->activateWindow();
+}
+
 void AppShell::retryStart()
 {
     if (!m_settings || m_bridge) return;   // nothing to start from, or the drive is running already
@@ -77,9 +109,12 @@ void AppShell::retryStart()
     if (!driveIsPlaced(config)) {   // no drive on this computer
         m_controller.setStatus(SyncStatus());
         m_startFinished = true;
+        m_needsSetup = true;
+        if (m_showSetupAtLaunch) showSetup();
         Q_EMIT startSettled();
         return;
     }
+    m_needsSetup = false;
     SyncStatus starting;
     starting.setUp = true;
     starting.state = SyncStatus::State::Starting;
@@ -137,6 +172,10 @@ void AppShell::begin(const DriveConfig &config)
 
 void AppShell::quit()
 {
+    if (m_setup) {   // (what was typed is dropped; a finish under way is taken back)
+        m_setup->hide();
+        delete m_setup.data();
+    }
     if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
     m_window.allowClose();
     QCoreApplication::quit();

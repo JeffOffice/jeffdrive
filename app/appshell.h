@@ -5,12 +5,16 @@
 #include "mainwindow.h"
 #include "driveconfig.h"
 #include "runnerbridge.h"
+#include "setupmodel.h"
+#include "setupwindow.h"
 #include "synccontroller.h"
 #include "traymenu.h"
 
 #include <QObject>
 #include <QSystemTrayIcon>
 
+#include <QPointer>
+#include <functional>
 #include <memory>
 
 namespace jd {
@@ -39,6 +43,15 @@ public:
     // The drive has been started (or has been found not to be set up, or could not start) since the last startDrive/retryStart.
     bool startFinished() const { return m_startFinished; }
     RunnerBridge *bridge() { return m_bridge.get(); }
+    // Setup. `makeServices` gives the model what it needs (the keys' store, the settings, and so on); the shell adds the part that
+    // starts the drive. With no drive on this computer, startDrive shows the setup window (and not the main window); Cancel leaves
+    // the program running with no drive, and the tray menu and the Status page offer setup again.
+    void setSetupServices(std::function<SetupModel::Services()> makeServices) { m_makeServices = std::move(makeServices); }
+    bool needsSetup() const { return m_needsSetup; }
+    SetupWindow *setupWindow() const { return m_setup.data(); }
+    void showSetup();
+    // (false: set the window up but leave it hidden at launch, for a program started in the background with a tray to offer it from)
+    void setShowSetupAtLaunch(bool on) { m_showSetupAtLaunch = on; }
     // Ends the program (the window would otherwise refuse to close and hold it).
     void quit();
 
@@ -62,6 +75,9 @@ private:
     std::shared_ptr<StartToken> m_token;
     int m_generation = 0;
     bool m_startFinished = true;
+    std::function<SetupModel::Services()> m_makeServices;
+    QPointer<SetupWindow> m_setup;
+    bool m_needsSetup = false, m_showSetupAtLaunch = true;
 };
 
 } // namespace jd

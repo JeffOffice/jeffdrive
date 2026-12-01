@@ -39,6 +39,11 @@ void TrayMenu::rebuild()
     status->setObjectName(QStringLiteral("status"));
     if (on && (st.state == State::NeedsYou || st.state == State::CannotStart)) connect(status, &QAction::triggered, this, &TrayMenu::showStatusRequested);
     else status->setEnabled(false);
+    if (!on) {   // no drive on this computer yet
+        QAction *setup = m->addAction(QCoreApplication::translate("jd::TrayMenu", "Set Up JeffDrive\u2026"));
+        setup->setObjectName(QStringLiteral("setUp"));
+        connect(setup, &QAction::triggered, this, &TrayMenu::setUpRequested);
+    }
     if (st.canRetry()) {
         QAction *retry = m->addAction(QCoreApplication::translate("jd::TrayMenu", "Try Again"));
         retry->setObjectName(QStringLiteral("retry"));

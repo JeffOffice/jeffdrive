@@ -62,7 +62,7 @@ StatusPage::StatusPage(SyncController *controller, QWidget *parent) : QWidget(pa
     buttons->setSpacing(8);
     m_setup = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Set Up JeffDrive"), this);
     m_setup->setObjectName(QStringLiteral("setUp"));
-    m_setup->setEnabled(false);   // setup comes in a later step
+    connect(m_setup, &QPushButton::clicked, this, &StatusPage::setUpRequested);
     m_folder = new QPushButton(QCoreApplication::translate("jd::StatusPage", "Open Folder"), this);
     m_folder->setObjectName(QStringLiteral("openFolder"));
     connect(m_folder, &QPushButton::clicked, this, &StatusPage::openFolderRequested);

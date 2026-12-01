@@ -81,9 +81,21 @@ private Q_SLOTS:
     {
         SyncController c;
         TrayMenu m(&c);
-        const QStringList expect = {"JeffDrive is not set up yet (off)", "-", "Open JeffDrive Folder (off)", "Open JeffDrive", "Recently Changed (off)", "    Nothing yet (off)", "-",
+        const QStringList expect = {"JeffDrive is not set up yet (off)", "Set Up JeffDrive\u2026", "-", "Open JeffDrive Folder (off)", "Open JeffDrive", "Recently Changed (off)", "    Nothing yet (off)", "-",
                                     "Pause Syncing (off)", "    For 1 Hour", "    Until Tomorrow", "    Until I Resume", "Settings", "-", "Quit JeffDrive"};
         QCOMPARE(describe(m.menu()), expect);
+    }
+    void setUpIsOfferedOnlyWhileThereIsNoDrive()
+    {
+        SyncController c;
+        TrayMenu m(&c);
+        QAction *setup = find(m.menu(), "Set Up JeffDrive\u2026");
+        QVERIFY(setup);
+        QSignalSpy spy(&m, &TrayMenu::setUpRequested);
+        setup->trigger();
+        QCOMPARE(spy.count(), 1);
+        c.setStatus(make(S::UpToDate));
+        QVERIFY(!find(m.menu(), "Set Up JeffDrive\u2026"));
     }
     void problemLineOpensTheStatusPage()
     {

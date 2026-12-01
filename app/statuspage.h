@@ -19,6 +19,7 @@ public:
 Q_SIGNALS:
     void openFolderRequested();
     void retryRequested();
+    void setUpRequested();
 
 private:
     void refresh();
