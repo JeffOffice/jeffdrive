@@ -1228,7 +1228,7 @@ struct Sim {
             // However often it was stopped and tried again, the unpublished bytes were kept once, never twice.
             int copies = 0;
             for (const auto &kv : scan(d.root))
-                if (!kv.second.dir && kv.first != wrote && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey &&
+                if (!kv.second.dir && kv.first != wrote && !beforeDisk.count(kv.first) && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey &&
                     (kv.first.find(" (changed on ") != std::string::npos || kv.first.find(" (kept copy ") != std::string::npos))
                     ++copies;
             if (copies > 1) fail("restore", wrote, "the unpublished bytes were kept " + std::to_string(copies) + " times (point " + point + ", interrupt " + std::to_string(interrupt) + ")");
