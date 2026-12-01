@@ -187,11 +187,14 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
     const uint32_t batchIdx = uint32_t(batches_.size());
     batches_.push_back(b);
     maxLamport_ = std::max(maxLamport_, b->lamport);
+    const size_t before = bytes_;
     bytes_ += sizeof(Batch) + b->deviceName.capacity() + b->changes.capacity() * sizeof(Change);
+    batchBytes_ += bytes_ - before;
     const uint32_t first = uint32_t(vers_.size());
     for (uint32_t i = 0; i < b->changes.size(); ++i) {
         const Change &c = b->changes[i];
         bytes_ += c.path.capacity() + c.recipe.pieces.capacity() * sizeof(RecipePiece);
+        batchBytes_ += c.path.capacity() + c.recipe.pieces.capacity() * sizeof(RecipePiece);
         auto it = pathIndex_.find(c.path);
         if (it == pathIndex_.end()) {
             it = pathIndex_.emplace(c.path, uint32_t(paths_.size())).first;
@@ -442,11 +445,18 @@ State DriveState::assemble() const {
     return s;
 }
 
-State DriveState::stateAsOf(int64_t timeMs) const {
+State DriveState::stateAsOf(int64_t timeMs, AsOfCost *cost) const {
     DriveState t;
     for (const auto &b : batches_)
         if (b->timeMs <= timeMs) t.addShared(b);
-    return t.state();
+    State s = t.state();
+    if (cost) {
+        cost->versions = t.vers_.size();
+        cost->paths = t.paths_.size();
+        cost->bookkeepingBytes = t.bytes_ - t.batchBytes_;
+        cost->resultFiles = s.files.size();
+    }
+    return s;
 }
 
 bool DriveState::pathOf(const VersionId &v, std::string &path) const {

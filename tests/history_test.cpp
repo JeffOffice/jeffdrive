@@ -42,10 +42,36 @@ void put(const fs::path &p, const Bytes &b) {
     fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(24) + std::chrono::seconds(++counter));
 }
 
+// A store that cannot be reached for one pack, while `downKey` is set (a lost connection: the pack is not gone).
+class PackFlakyStore : public jd::ObjectStore {
+public:
+    explicit PackFlakyStore(jd::ObjectStore &inner) : inner_(inner) {}
+    std::string downKey;
+    jd::Status put(const std::string &k, const jd::Bytes &d) override { return inner_.put(k, d); }
+    jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    jd::Result<jd::Bytes> get(const std::string &k) override { return down(k) ? bad<jd::Bytes>() : inner_.get(k); }
+    jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return down(k) ? bad<jd::Bytes>() : inner_.getRange(k, o, l); }
+    jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { return down(k) ? bad<jd::Tail>() : inner_.getTail(k, l); }
+    jd::Result<bool> exists(const std::string &k) override { return down(k) ? bad<bool>() : inner_.exists(k); }
+    jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    jd::Status remove(const std::string &k) override { return inner_.remove(k); }
+
+private:
+    bool down(const std::string &k) const { return !downKey.empty() && k == downKey; }
+    template <class T> static jd::Result<T> bad() {
+        jd::Result<T> r;
+        r.status = jd::Status::error(jd::Status::Unavailable, "no connection");
+        return r;
+    }
+    jd::ObjectStore &inner_;
+};
+
 // One drive with two computers, A and B, and a clock the test moves.
 struct Pair {
     fs::path base;
     MemStore mem;
+    PackFlakyStore flaky{mem};
     int64_t now = kStart;
     struct Comp {
         fs::path root, state;
@@ -71,7 +97,7 @@ struct Pair {
         o.reserveBytes = 1 << 20;
         o.displayName = i ? "Desktop" : "Laptop";
         o.packTarget = 64 * 1024;
-        c[i].dev.reset(new Device(mem, c[i].root, c[i].state, o));
+        c[i].dev.reset(new Device(flaky, c[i].root, c[i].state, o));
         c[i].dev->hooks.clock = [this]() { return now; };
     }
     Device &dev(int i) { return *c[i].dev; }
@@ -576,6 +602,27 @@ TEST(history_restores_a_deleted_file_and_a_deleted_folder) {
     CHECK(h.restoreDeleted("nope.txt").result == RestoreResult::NoSuchVersion);
 }
 
+// Review of Dec 1: a folder restore reads the drive's paths once, not once per 64 files.
+TEST(history_restoring_a_deleted_folder_scans_the_drive_once_however_many_files) {
+    for (int count : {10, 1000}) {
+        Pair p("hist_undelete_scan" + std::to_string(count));
+        for (int i = 0; i < count; ++i) put(p.root(0) / ("proj/d" + std::to_string(i % 7)) / ("f" + std::to_string(i) + ".txt"), bytesOf(1000 + uint64_t(i), 60 + size_t(i % 50)));
+        put(p.root(0) / "keep.txt", bytesOf(5, 10));
+        p.sync(0);
+        p.tick();
+        fs::remove_all(p.root(0) / "proj");
+        p.sync(0);
+        p.both();
+        History h(p.dev(1));
+        const uint64_t scans0 = h.pathScans();
+        FolderRestore f = h.restoreDeletedFolder("proj");
+        CHECK(f.status.ok());
+        CHECK_EQ(f.restored, uint64_t(count));
+        CHECK_EQ(h.pathScans() - scans0, uint64_t(1));   // before the fix: 1 + count / 64 (17 for 1,000)
+        CHECK(!f.cancelled);
+    }
+}
+
 // ---- H4: to a day
 
 TEST(history_restores_the_drive_to_a_moment_and_leaves_newer_files_alone) {
@@ -637,6 +684,73 @@ TEST(history_restores_the_drive_to_a_moment_and_leaves_newer_files_alone) {
     CHECK_EQ(refused.restored, uint64_t(0));
 }
 
+// Review of Dec 1: the as-of view is built once for a restore (the plan and the apply share it), and what it holds is measured.
+TEST(history_the_as_of_view_is_built_once_per_restore_and_its_peak_is_measured) {
+    Pair p("hist_asof_once");
+    for (int i = 0; i < 4; ++i) put(p.root(0) / ("f" + std::to_string(i) + ".bin"), bytesOf(300 + uint64_t(i), 5000));
+    p.sync(0);
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    for (int i = 0; i < 4; ++i) put(p.root(0) / ("f" + std::to_string(i) + ".bin"), bytesOf(310 + uint64_t(i), 5100));
+    p.both();
+    History h(p.dev(1));
+    auto plan = h.diffAsOf(then, "", false, nullptr);
+    CHECK(plan.ok());
+    CHECK_EQ(plan.value.goBackFiles, uint64_t(4));
+    ApplyOptions ao;
+    ao.checkStamp = true;
+    ao.stamp = plan.value.stamp;
+    FolderRestore r = h.applyAsOf(then, "", ao);
+    CHECK_EQ(r.restored, uint64_t(4));
+    CHECK_EQ(h.asOfBuilds(), uint64_t(1));   // before the fix: 2 (the plan, then the apply)
+    // Another moment is another view; an apply alone builds its own.
+    FolderRestore r2 = h.applyAsOf(then + 1, "", ApplyOptions());
+    CHECK_EQ(r2.alreadyThere, uint64_t(4));
+    CHECK_EQ(h.asOfBuilds(), uint64_t(2));
+    // A drive that changed since the plan gets a new view (the old one would be stale).
+    auto plan2 = h.diffAsOf(then, "", false, nullptr);
+    put(p.root(0) / "late.bin", bytesOf(9, 10));
+    p.both();
+    h.applyAsOf(then, "", ApplyOptions());
+    CHECK_EQ(h.asOfBuilds(), uint64_t(4));
+    (void)plan2;
+}
+
+// What building the drive as of a moment holds at its peak, on a drive whose paths each have many versions. The target
+// is a peak that depends on the number of paths; today it grows with every version ever written (the state is rebuilt
+// from all batches before the moment), and the second check says so honestly. A per-path bound needs the resolve rule to
+// work from the newest versions only: see the report of Dec 1.
+TEST(history_the_as_of_view_peak_is_measured_by_versions_and_paths) {
+    const int kPaths = 8;
+    uint64_t peak[2] = {0, 0}, bytes[2] = {0, 0}, built[2] = {0, 0};
+    const int rounds[2] = {10, 40};
+    for (int k = 0; k < 2; ++k) {
+        Pair p("hist_asof_peak" + std::to_string(k));
+        for (int r = 0; r < rounds[k]; ++r) {
+            for (int i = 0; i < kPaths; ++i) put(p.root(0) / ("f" + std::to_string(i) + ".bin"), bytesOf(400 + uint64_t(r * 100 + i), 300));
+            p.sync(0);
+            p.tick(1000);
+        }
+        p.both();
+        History h(p.dev(1));
+        auto d = h.diffAsOf(p.now + kDay, "", false, nullptr);
+        CHECK(d.ok());
+        peak[k] = d.value.peakEntries;
+        bytes[k] = d.value.peakIndexBytes;
+        built[k] = h.asOfBuilds();
+        CHECK_EQ(d.value.sameFiles, uint64_t(kPaths));
+        std::printf("  PEAK as-of view, %d paths x %d versions: %llu entries, %llu bytes\n", kPaths, rounds[k], (unsigned long long)peak[k], (unsigned long long)bytes[k]);
+    }
+    // Entries are counted for real: one per version and one per path.
+    CHECK_EQ(peak[0], uint64_t(kPaths * rounds[0] + kPaths));
+    CHECK_EQ(peak[1], uint64_t(kPaths * rounds[1] + kPaths));
+    // Honest bound today: in proportion to the versions (about 4x the history gives about 4x the memory).
+    CHECK(bytes[1] <= bytes[0] * 5);
+    CHECK(bytes[1] >= bytes[0] * 2);   // NOT per path: this line is to be reversed when the redesign lands
+    CHECK_EQ(built[0], uint64_t(1));
+}
+
 TEST(history_apply_can_be_cancelled_between_files_and_resumed) {
     Pair p("hist_cancel");
     std::map<std::string, Bytes> was;
@@ -680,6 +794,181 @@ TEST(history_apply_can_be_cancelled_between_files_and_resumed) {
     FolderRestore third = h.applyAsOf(then, "", ApplyOptions(), RestoreControl());
     CHECK_EQ(third.restored, uint64_t(0));
     CHECK_EQ(third.alreadyThere, uint64_t(5));
+}
+
+// ---- review of Dec 1: resuming a restore that stopped part-way
+
+namespace {
+
+uint64_t packBytes(MemStore &mem) {
+    uint64_t n = 0;
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) n += kv.second.size();
+    return n;
+}
+
+// Five files, each saved alone (so each has a pack of its own), then all changed; computer B holds the new ones.
+struct ApplyRig {
+    Pair p;
+    std::map<std::string, Bytes> was;
+    std::map<std::string, std::string> packOf;   // the pack that holds the old bytes of each file
+    int64_t then = 0;
+    explicit ApplyRig(const std::string &name) : p(name) {
+        std::set<std::string> known;
+        for (int i = 0; i < 5; ++i) {
+            const std::string n = "f" + std::to_string(i) + ".bin";
+            was[n] = bytesOf(170 + uint64_t(i), 9000);
+            put(p.root(0) / n, was[n]);
+            p.sync(0);
+            for (const std::string &k : p.mem.list("packs/", "", 100).value)
+                if (known.insert(k).second) packOf[n] = k;
+        }
+        p.tick(1000);
+        then = p.now;
+        p.tick(60000);
+        for (const auto &kv : was) put(p.root(0) / kv.first, bytesOf(180, 9500));
+        p.both();
+    }
+};
+
+}  // namespace
+
+TEST(history_a_resumed_apply_downloads_only_what_is_left) {
+    ApplyRig r("hist_resume_bytes");
+    History h(r.p.dev(1));
+    int placed = 0;
+    RestoreControl rc;
+    rc.onFile = [&](const RestoreOutcome &) { ++placed; };
+    rc.cancelled = [&]() { return placed >= 2; };
+    FolderRestore first = h.applyAsOf(r.then, "", ApplyOptions(), rc);
+    CHECK(first.cancelled);
+    CHECK_EQ(first.restored, uint64_t(2));
+    ApplyOptions resume;
+    resume.after = first.resumeAfter;
+    FolderRestore second = h.applyAsOf(r.then, "", resume);
+    CHECK_EQ(second.restored, uint64_t(3));
+    CHECK(second.cost.bytesDownloaded >= 3 * 9000);
+    CHECK(second.cost.bytesDownloaded < 4 * 9000);   // not a fourth file's bytes: the two done are not fetched again
+    // Start again from the top: every file is there, and nothing is downloaded.
+    FolderRestore third = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK_EQ(third.alreadyThere, uint64_t(5));
+    CHECK_EQ(third.cost.bytesDownloaded, uint64_t(0));
+}
+
+TEST(history_an_apply_killed_part_way_and_run_again_finishes_the_rest) {
+    ApplyRig r("hist_resume_kill");
+    std::string resumeAfter;
+    {
+        History h(r.p.dev(1));
+        int n = 0;
+        h.killAt = [&](const std::string &where, const std::string &) { return where == "placed" && ++n == 3; };
+        FolderRestore first = h.applyAsOf(r.then, "", ApplyOptions());
+        CHECK(first.cancelled);
+        CHECK_EQ(first.restored, uint64_t(2));
+        resumeAfter = first.resumeAfter;
+    }
+    r.p.start(1);   // the program starts again on the same folder and state
+    CHECK(r.p.dev(1).open().ok());
+    History h(r.p.dev(1));
+    ApplyOptions resume;
+    resume.after = resumeAfter;
+    FolderRestore second = h.applyAsOf(r.then, "", resume);
+    CHECK(second.status.ok());
+    CHECK_EQ(second.restored, uint64_t(2));
+    CHECK_EQ(second.alreadyThere, uint64_t(1));   // the one killed after it was in place
+    CHECK(second.cost.bytesDownloaded >= 2 * 9000 && second.cost.bytesDownloaded < 3 * 9000);
+    for (const auto &kv : r.was) CHECK(slurp(r.p.root(1) / kv.first) == kv.second);
+    CHECK(leftovers(r.p.root(1)).empty());
+}
+
+TEST(history_a_file_that_failed_the_first_time_is_tried_again) {
+    ApplyRig r("hist_resume_failed");
+    History h(r.p.dev(1));
+    r.p.flaky.downKey = r.packOf["f2.bin"];   // the connection to that one pack is lost
+    FolderRestore first = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK_EQ(first.restored, uint64_t(4));
+    CHECK_EQ(first.otherFailures, uint64_t(1));
+    CHECK_EQ(first.missingPiece, uint64_t(0));   // not "gone": the store could not be asked
+    CHECK(first.failures.size() == 1 && first.failures[0].path == "f2.bin");
+    CHECK(slurp(r.p.root(1) / "f2.bin") != r.was["f2.bin"]);
+    r.p.flaky.downKey.clear();
+    FolderRestore second = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK_EQ(second.restored, uint64_t(1));
+    CHECK_EQ(second.alreadyThere, uint64_t(4));
+    CHECK(slurp(r.p.root(1) / "f2.bin") == r.was["f2.bin"]);
+}
+
+TEST(history_a_pack_that_comes_back_after_a_restore_found_it_gone_is_used_again) {
+    ApplyRig r("hist_resume_packback");
+    History h(r.p.dev(1));
+    HistoryOptions ho;
+    ho.searchPacks = true;
+    h.setOptions(ho);
+    CHECK(allVersions(h, "f2.bin").size() == 2);   // this computer reads the index of the old pack
+    const std::string key = r.packOf["f2.bin"];
+    const Bytes saved = r.p.mem.objects[key];
+    r.p.mem.objects.erase(key);
+    FolderRestore first = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK_EQ(first.restored, uint64_t(4));
+    CHECK_EQ(first.missingPiece, uint64_t(1));
+    r.p.mem.objects[key] = saved;   // restored from a copy of the bucket
+    FolderRestore second = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK_EQ(second.restored, uint64_t(1));   // before the fix: still "not in the bucket", from the bad list
+    CHECK(slurp(r.p.root(1) / "f2.bin") == r.was["f2.bin"]);
+}
+
+TEST(history_a_resume_is_refused_for_another_moment_than_the_plan) {
+    ApplyRig r("hist_resume_stamp");
+    History h(r.p.dev(1));
+    auto plan = h.diffAsOf(r.then, "", false, nullptr);
+    CHECK(plan.ok());
+    ApplyOptions ao;
+    ao.checkStamp = true;
+    ao.stamp = plan.value.stamp;
+    FolderRestore other = h.applyAsOf(r.then + 1, "", ao);   // the same drive, another moment
+    CHECK(!other.status.ok());
+    CHECK_EQ(other.restored, uint64_t(0));
+    for (const auto &kv : r.was) CHECK(slurp(r.p.root(1) / kv.first) != kv.second);
+    FolderRestore same = h.applyAsOf(r.then, "", ao);
+    CHECK(same.status.ok());
+    CHECK_EQ(same.restored, uint64_t(5));
+}
+
+// ---- review of Dec 1: a restored file is not uploaded again
+
+TEST(history_a_restored_file_is_journaled_but_its_bytes_are_not_uploaded_again) {
+    Pair p("hist_no_reupload");
+    const Bytes v1 = bytesOf(500, 30000), v2 = bytesOf(501, 30000);
+    put(p.root(0) / "f.txt", v1);
+    put(p.root(0) / "g.txt", bytesOf(503, 30000));
+    p.sync(0);
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    put(p.root(0) / "f.txt", v2);
+    put(p.root(0) / "g.txt", bytesOf(504, 30000));
+    p.both();
+    History h(p.dev(1));
+    auto v = allVersions(h, "f.txt");
+    CHECK_EQ(v.size(), size_t(2));
+    const uint64_t before = packBytes(p.mem);
+    CHECK(h.restoreVersion("f.txt", v[1].id).result == RestoreResult::Restored);
+    p.tick();
+    auto pub = p.dev(1).publish();
+    CHECK(pub.ok());
+    CHECK_EQ(pub.value.putsJournaled, uint64_t(1));
+    CHECK_EQ(packBytes(p.mem), before);   // no new pack bytes for content history already has
+    CHECK(pub.value.bytesUploaded < 2000);   // only the journal entry
+    // The same after a restore to a moment.
+    p.both();
+    FolderRestore r = h.applyAsOf(then, "", ApplyOptions());
+    CHECK_EQ(r.restored, uint64_t(1));   // g.txt (f.txt is back already)
+    p.tick();
+    auto pub2 = p.dev(1).publish();
+    CHECK(pub2.ok());
+    CHECK_EQ(pub2.value.putsJournaled, uint64_t(1));
+    CHECK_EQ(packBytes(p.mem), before);
+    CHECK(pub2.value.bytesUploaded < 2000);
 }
 
 TEST(history_a_restore_stopped_anywhere_leaves_the_folder_sound_and_can_be_tried_again) {
@@ -973,6 +1262,220 @@ TEST(history_checks_the_room_for_the_temporary_copy_when_the_state_is_on_another
     (void)folder;
 }
 
+// ---- review of Dec 1: what the queries say in the odd cases
+
+TEST(history_a_renamed_file_shows_its_old_name_deleted_and_its_new_name_alive) {
+    Pair p("hist_rename");
+    const Bytes x = bytesOf(600, 7000);
+    put(p.root(0) / "a.txt", x);
+    p.sync(0);
+    p.both();
+    p.tick();
+    fs::rename(p.root(0) / "a.txt", p.root(0) / "b.txt");
+    p.sync(0);
+    p.both();
+    History h(p.dev(1));
+    auto a = allVersions(h, "a.txt");
+    auto b = allVersions(h, "b.txt");
+    CHECK_EQ(a.size(), size_t(2));
+    CHECK_EQ(b.size(), size_t(1));
+    if (a.size() != 2 || b.size() != 1) return;
+    CHECK(a[0].isDelete && !a[0].isCurrent);
+    CHECK(!a[1].isDelete && a[1].size == 7000);
+    CHECK(!b[0].isDelete && b[0].isCurrent && b[0].size == 7000);
+    auto del = h.deleted("", DeletedCursor(), 10);
+    CHECK(del.ok());
+    CHECK_EQ(del.value.total, uint64_t(1));
+    CHECK(del.value.items.size() == 1 && del.value.items[0].path == "a.txt");
+}
+
+TEST(history_a_conflict_copy_has_its_own_versions_and_the_original_keeps_its_own) {
+    Pair p("hist_conflict");
+    put(p.root(0) / "f.txt", bytesOf(610, 6000));
+    p.both();
+    p.tick();
+    put(p.root(0) / "f.txt", bytesOf(611, 6100));   // both change it before either hears of the other
+    put(p.root(1) / "f.txt", bytesOf(612, 6200));
+    p.sync(0);
+    p.tick();
+    p.both();
+    std::string copy;
+    for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it)
+        if (it->path().filename().string().find("(changed on") != std::string::npos) copy = it->path().filename().string();
+    CHECK(!copy.empty());
+    History h(p.dev(1));
+    auto orig = allVersions(h, "f.txt");
+    auto cp = allVersions(h, copy);
+    CHECK(cp.size() == 1 && !cp[0].isDelete && cp[0].isCurrent);
+    size_t current = 0;
+    for (const VersionInfo &x : orig) current += x.isCurrent;
+    CHECK_EQ(current, size_t(1));
+    CHECK(orig.size() >= 2);
+    for (const VersionInfo &x : orig) CHECK(x.id.sequence != 0);
+        // The copy holds the version that lost the path: the original lists that version too, not as the current one.
+    bool listed = false;
+    for (const VersionInfo &x : orig)
+        if (x.id == cp[0].id) listed = !x.isCurrent;
+    CHECK(listed);
+    CHECK(h.deleted("", DeletedCursor(), 10).value.total == 0);
+}
+
+TEST(history_a_deleted_then_recreated_path_lists_both_lines_in_time_order_and_is_not_deleted) {
+    Pair p("hist_recreate");
+    put(p.root(0) / "f.txt", bytesOf(620, 5000));
+    p.sync(0);
+    p.tick(2000);
+    fs::remove(p.root(0) / "f.txt");
+    p.sync(0);
+    p.tick(2000);
+    put(p.root(0) / "f.txt", bytesOf(621, 5500));
+    p.both();
+    History h(p.dev(1));
+    auto v = allVersions(h, "f.txt");
+    CHECK_EQ(v.size(), size_t(3));
+    if (v.size() != 3) return;
+    CHECK(!v[0].isDelete && v[0].isCurrent && v[0].size == 5500);
+    CHECK(v[1].isDelete && !v[1].isCurrent);
+    CHECK(!v[2].isDelete && v[2].size == 5000);
+    CHECK(v[0].timeMs > v[1].timeMs && v[1].timeMs > v[2].timeMs);
+    CHECK_EQ(v[2].replacedAtMs, v[1].timeMs);
+    auto del = h.deleted("", DeletedCursor(), 10);
+    CHECK_EQ(del.value.total, uint64_t(0));
+    CHECK(del.value.items.empty());
+}
+
+TEST(history_equal_timestamps_keep_a_stable_order_and_paging_skips_and_repeats_nothing) {
+    Pair p("hist_equal_time");
+    for (int i = 0; i < 4; ++i) {
+        put(p.root(0) / "f.txt", bytesOf(630 + uint64_t(i), 4000 + size_t(i) * 10));
+        p.sync(0);   // the clock does not move: four versions with one timestamp
+    }
+    for (int i = 0; i < 5; ++i) put(p.root(0) / ("gone/g" + std::to_string(i) + ".txt"), bytesOf(640 + uint64_t(i), 100));
+    p.sync(0);
+    p.tick();
+    fs::remove_all(p.root(0) / "gone");
+    p.sync(0);
+    p.both();
+    History h(p.dev(1));
+    auto all = allVersions(h, "f.txt");
+    CHECK_EQ(all.size(), size_t(4));
+    if (all.size() != 4) return;
+    for (const VersionInfo &x : all) CHECK_EQ(x.timeMs, all[0].timeMs);
+    for (int i = 0; i < 4; ++i) CHECK_EQ(all[size_t(i)].size, uint64_t(4030 - i * 10));   // newest write first
+    auto again = allVersions(h, "f.txt");
+    for (size_t i = 0; i < 4; ++i) CHECK(again[i].id == all[i].id);
+    std::vector<VersionId> paged;
+    for (uint64_t off = 0; off < 4; off += 3) {
+        auto pg = h.versions("f.txt", off, 3);
+        for (const VersionInfo &x : pg.value.items) paged.push_back(x.id);
+    }
+    CHECK_EQ(paged.size(), size_t(4));
+    for (size_t i = 0; i < paged.size() && i < 4; ++i) CHECK(paged[i] == all[i].id);
+    // Five files deleted in one batch: one deletion time, paged two at a time.
+    std::set<std::string> seen;
+    DeletedCursor cur;
+    size_t pages = 0;
+    for (;;) {
+        auto pg = h.deleted("", cur, 2);
+        CHECK(pg.ok());
+        for (const DeletedFile &f : pg.value.items) CHECK(seen.insert(f.path).second);
+        ++pages;
+        if (!pg.value.more || pages > 10) break;
+        cur = pg.value.next;
+    }
+    CHECK_EQ(seen.size(), size_t(5));
+    CHECK_EQ(pages, size_t(3));
+}
+
+TEST(history_as_of_before_the_first_change_is_an_empty_drive_and_in_the_future_is_now) {
+    Pair p("hist_asof_edges");
+    put(p.root(0) / "a.txt", bytesOf(650, 3000));
+    put(p.root(0) / "d/b.txt", bytesOf(651, 3100));
+    p.sync(0);
+    p.tick(5000);
+    fs::remove(p.root(0) / "a.txt");
+    put(p.root(0) / "d/c.txt", bytesOf(652, 200));
+    p.both();
+    History h(p.dev(1));
+    auto before = h.diffAsOf(kStart - 1000, "", true, nullptr);
+    CHECK(before.ok());
+    CHECK_EQ(before.value.batchesAsOf, uint64_t(0));
+    CHECK_EQ(before.value.sameFiles + before.value.goBackFiles + before.value.bringBackFiles, uint64_t(0));
+    CHECK_EQ(before.value.newerFiles, uint64_t(2));   // everything now is newer than the empty drive: left alone
+    FolderRestore none = h.applyAsOf(kStart - 1000, "", ApplyOptions());
+    CHECK(none.status.ok());
+    CHECK_EQ(none.restored + none.alreadyThere + none.otherFailures, uint64_t(0));
+    CHECK(fs::exists(p.root(1) / "d/b.txt") && fs::exists(p.root(1) / "d/c.txt"));
+    auto future = h.diffAsOf(p.now + 1000 * kDay, "", true, nullptr);
+    CHECK(future.ok());
+    CHECK_EQ(future.value.sameFiles, uint64_t(2));
+    CHECK_EQ(future.value.goBackFiles + future.value.bringBackFiles + future.value.newerFiles, uint64_t(0));
+    FolderRestore noop = h.applyAsOf(p.now + 1000 * kDay, "", ApplyOptions());
+    CHECK_EQ(noop.restored, uint64_t(0));
+    CHECK(!fs::exists(p.root(1) / "a.txt"));
+}
+
+TEST(history_says_may_not_be_available_never_that_it_is_when_this_computers_index_does_not_know) {
+    Pair p("hist_stale_index");
+    put(p.root(0) / "f.txt", bytesOf(660, 9000));
+    p.sync(0);
+    const std::string gone = p.mem.list("packs/", "", 100).value.front();   // the pack of the first version
+    p.tick();
+    put(p.root(0) / "f.txt", bytesOf(661, 9000));
+    p.both();
+    // This computer has no pack cache, and the pack of the first version is not in the bucket either: what it can
+    // know of that version is that it cannot find its pieces; it must not say they are there.
+    p.c[1].dev.reset();
+    fs::remove_all(p.c[1].state / "cache" / "packs");
+    p.mem.objects.erase(gone);
+    p.start(1);
+    History h(p.dev(1));
+    auto v = allVersions(h, "f.txt");
+    CHECK_EQ(v.size(), size_t(2));
+    if (v.size() != 2) return;
+    CHECK(v[1].available != Availability::Yes);
+    CHECK(v[1].piecesMissing > 0);
+    CHECK(v[0].available == Availability::Yes);
+    auto del = h.deleted("", DeletedCursor(), 10);
+    CHECK(del.ok());
+    // With the packs checked, a pack this computer's index lists but the bucket lost is "No", not "Yes".
+    p.both();
+    History h0(p.dev(0));
+    auto w = allVersions(h0, "f.txt");
+    CHECK(w.size() == 2 && w[1].available == Availability::No);
+}
+
+// ---- review of Dec 1: a computer whose clock is hours behind
+
+TEST(history_orders_versions_by_the_drive_clock_and_picks_as_of_by_wall_time) {
+    Pair p("hist_skew");
+    const int64_t kBehind = 5 * 3600 * 1000;
+    put(p.root(0) / "f.txt", bytesOf(670, 4000));
+    p.both();
+    p.tick(60000);
+    // Computer B's clock is five hours behind; it reads A's version, then publishes its own after it.
+    p.dev(1).hooks.clock = [&p, kBehind]() { return p.now - kBehind; };
+    put(p.root(1) / "f.txt", bytesOf(671, 4100));
+    p.sync(1);
+    p.sync(0);
+    History h(p.dev(0));
+    auto v = allVersions(h, "f.txt");
+    CHECK_EQ(v.size(), size_t(2));
+    if (v.size() != 2) return;
+    // The newest version is the one written last in the drive's own order, though its timestamp is earlier.
+    CHECK_EQ(v[0].size, uint64_t(4100));
+    CHECK(v[0].isCurrent);
+    CHECK(v[0].timeMs < v[1].timeMs);
+    // "As of" goes by the wall-clock time stored in each batch: a moment between the two stamps holds B's version only.
+    const int64_t between = v[0].timeMs + 1000;
+    auto d = h.diffAsOf(between, "", false, nullptr);
+    CHECK(d.ok());
+    CHECK_EQ(d.value.batchesAsOf, uint64_t(1));
+    CHECK_EQ(d.value.sameFiles, uint64_t(1));   // B's version is the file now
+    auto early = h.diffAsOf(v[0].timeMs - 1000, "", false, nullptr);
+    CHECK_EQ(early.value.batchesAsOf, uint64_t(0));
+}
+
 // ---- what the queries cost on a big drive
 
 SLOW_TEST(history_query_costs_on_a_100000_file_drive) {
@@ -1046,6 +1549,9 @@ SLOW_TEST(history_query_costs_on_a_100000_file_drive) {
         std::printf("  COST the drive as of a moment against now (%llu files as of then, 2,000 deleted since): %llu requests (%llu bytes), view about %llu MB\n",
                     (unsigned long long)(d.value.sameFiles + d.value.bringBackFiles), (unsigned long long)d.value.cost.requests, (unsigned long long)d.value.cost.bytesDownloaded,
                     (unsigned long long)(d.value.peakIndexBytes >> 20));
+        std::printf("  COST that view held %llu entries at its peak (%llu bytes)\n", (unsigned long long)d.value.peakEntries, (unsigned long long)d.value.peakIndexBytes);
+        CHECK(d.value.peakEntries <= 3 * uint64_t(kFiles));   // a version and a path each: grows with the history, see the Dec 1 report
+        CHECK(d.value.peakIndexBytes < (uint64_t(512) << 20));
         (void)afterOpen;
         const uint64_t packs = mem.list("packs/", "", 100000).value.size();
         CHECK(d.value.cost.requests <= 2 * packs);   // two per pack at the very most

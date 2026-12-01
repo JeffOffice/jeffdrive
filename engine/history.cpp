@@ -84,6 +84,17 @@ RestoreResult parentFault(const fs::path &root, const std::string &target, std::
     return RestoreResult::Restored;
 }
 
+// The one place that decides "these bytes are in history, so replacing them loses nothing": they equal the version this
+// computer last synced here, or some version of the path. That is true today because nothing removes old pieces. Once the
+// cleanup of old versions exists (docs/design.md, "Retention"), a version only counts if its pieces are still in the
+// bucket (checkPieces says Yes for it), or the bytes must be kept as a copy like any unpublished ones.
+bool bytesAreSafeInHistory(const Recipe &bytes, const Recipe *synced, const std::vector<VersionRef> &versions) {
+    if (synced && sameContent(bytes, *synced)) return true;
+    for (const VersionRef &v : versions)
+        if (v.kind == Change::Put && sameContent(bytes, v.change().recipe)) return true;
+    return false;
+}
+
 bool sameBytes(const fs::path &a, const fs::path &b) {
     std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
     if (!x || !y) return false;
@@ -105,9 +116,38 @@ struct History::Want {
 
 struct History::Check {
     std::map<std::string, int> packThere;  // 1 there, 0 gone, -1 could not tell
+    // A restore is about to fetch: a piece that is on the bad list is tried again by the fetch (a pack that was gone may
+    // be back; one that verifies comes off the list), so it is not counted as missing here.
+    bool tryBad = false;
+};
+
+struct History::AsOfKept {
+    int64_t timeMs = 0;
+    DriveStamp stamp;
+    State view;
+    DriveState::AsOfCost cost;
 };
 
 History::History(Device &device, HistoryOptions options) : d_(device), options_(options) {}
+
+// The drive as of `timeMs`, built once: the plan (diffAsOf) and the apply that follows it use the same one, for as long as
+// the drive has not changed (the stamp). Not shared with anything that runs later.
+const State &History::asOfView(int64_t timeMs, DriveState::AsOfCost &cost) {
+    const DriveStamp now = stamp();
+    if (!asOf_ || asOf_->timeMs != timeMs || !(asOf_->stamp == now)) {
+        asOf_.reset();
+        ++asOfBuilds_;
+        auto k = std::make_shared<AsOfKept>();
+        k->timeMs = timeMs;
+        k->stamp = now;
+        k->view = d_.drive_->stateAsOf(timeMs, &k->cost);
+        asOf_ = std::move(k);
+    }
+    cost = asOf_->cost;
+    return asOf_->view;
+}
+
+void History::dropAsOfView() { asOf_.reset(); }
 
 Status History::ensureOpen() {
     if (d_.opened_ && d_.drive_) return Status::good();
@@ -152,7 +192,7 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
         uint64_t bad = 0, unknown = 0, gone = 0;
         for (const Fingerprint &fp : distinct) {
             if (!d_.index_.contains(fp)) {
-                if (d_.index_.knows(fp)) ++bad;
+                if (d_.index_.knows(fp)) { if (!c.tryBad) ++bad; }
                 else ++unknown;
                 continue;
             }
@@ -189,9 +229,15 @@ Result<VersionPage> History::versions(const std::string &path, uint64_t offset, 
     Result<VersionPage> r;
     if (r.status = ensureOpen(); !r.status.ok()) return r;
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
-    const std::vector<VersionRef> refs = d_.drive_->versionRefs(path);
+    std::vector<VersionRef> refs = d_.drive_->versionRefs(path);
     const State &now = d_.currentState();
     auto cur = now.files.find(path);
+    if (refs.empty() && cur != now.files.end() && cur->second.conflictCopy) {
+        // A conflict copy is a name of this computer's state, not of any version yet: its one version is the one it
+        // holds, which the original path also lists.
+        for (const VersionRef &v : d_.drive_->versionRefs(cur->second.conflictOf))
+            if (v.version == cur->second.version) refs.push_back(v);
+    }
     const int64_t clock = d_.clockMs();
     r.value.total = refs.size();
     Check check;
@@ -235,6 +281,7 @@ Result<DeletedPage> History::deleted(const std::string &folder, const DeletedCur
     auto before = [](const Cand &a, const Cand &b) { return a.timeMs != b.timeMs ? a.timeMs > b.timeMs : a.path < b.path; };
     std::priority_queue<Cand, std::vector<Cand>, decltype(before)> heap(before);  // top is the worst kept
     uint64_t total = 0;
+    ++pathScans_;
     d_.drive_->forEachPathTail([&](const PathTail &t) {
         if (!t.hasPut || !inFolder(*t.path, folder)) return;
         if (now.files.count(*t.path) || now.folders.count(*t.path)) return;
@@ -286,10 +333,14 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
     DiffTotals &t = r.value;
     t.stamp = stamp();
+    t.stamp.asOfMs = timeMs;
     for (const auto &b : d_.drive_->batches()) t.batchesAsOf += b->timeMs <= timeMs;
-    const State then = d_.drive_->stateAsOf(timeMs);
+    DriveState::AsOfCost ac;
+    const std::shared_ptr<AsOfKept> keep = (asOfView(timeMs, ac), asOf_);   // held, so a sink that drops the view cannot free it
+    const State &then = keep->view;
     const State &now = d_.currentState();
-    t.peakIndexBytes = uint64_t(then.files.size()) * (sizeof(FileEntry) + 160);
+    t.peakEntries = ac.versions + ac.paths;
+    t.peakIndexBytes = ac.bookkeepingBytes + ac.resultFiles * (sizeof(FileEntry) + 160);
     const bool saved = options_.packsExist;
     options_.packsExist = packsExist;
     Check check;
@@ -423,6 +474,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             if (space.known && (room < reserve || need > room - reserve)) { o.result = RestoreResult::NoSpace; o.detail = "not enough room on the disk"; continue; }
             if (!sameDisk && stateSpace.known && need + (uint64_t(64) << 20) > stateRoom) { o.result = RestoreResult::NoSpace; o.detail = "not enough room for the temporary copy"; continue; }
             Check chk;
+            chk.tryBad = true;
             Availability av;
             uint64_t missing = 0;
             const bool savedSearch = options_.searchPacks, savedExists = options_.packsExist;
@@ -578,11 +630,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
             if (e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before)) safe = true;
             if (!safe) {
                 Result<Recipe> cut = cutRecipe(q, d_.crypto());
-                if (cut.ok()) {
-                    if (e != d_.snap_.files.end() && sameContent(cut.value, e->second.recipe)) safe = true;
-                    for (const VersionRef &v : d_.drive_->versionRefs(w.target))
-                        if (!safe && v.kind == Change::Put && sameContent(cut.value, v.change().recipe)) safe = true;
-                }
+                if (cut.ok()) safe = bytesAreSafeInHistory(cut.value, e != d_.snap_.files.end() ? &e->second.recipe : nullptr, d_.drive_->versionRefs(w.target));
             }
         }
         if (!safe) {
@@ -704,21 +752,30 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
     FolderRestore f;
     if (f.status = ensureOpen(); !f.status.ok()) return f;
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
-    const bool savedExists = options_.packsExist;
-    DeletedCursor cursor;
-    for (;;) {
-        // One page of the paths at a time: only that many are held.
-        options_.packsExist = false;
-        Result<DeletedPage> page = deleted(folder, cursor, 64);
-        options_.packsExist = savedExists;
-        if (!page.ok()) { f.status = page.status; break; }
-        if (page.value.items.empty()) break;
+    // One scan of the drive's paths finds every deleted file under the folder (a path and one version reference each, not
+    // the pieces); the files are then restored in groups. Newest deletion first, as deleted() lists them.
+    struct Cand {
+        int64_t timeMs;
+        std::string path;
+        VersionRef lastPut;
+    };
+    std::vector<Cand> found;
+    {
+        const State &now = d_.currentState();
+        ++pathScans_;
+        d_.drive_->forEachPathTail([&](const PathTail &t) {
+            if (!t.hasPut || !inFolder(*t.path, folder)) return;
+            if (now.files.count(*t.path) || now.folders.count(*t.path)) return;
+            found.push_back({t.last.timeMs, *t.path, t.lastPut});
+        });
+    }
+    std::sort(found.begin(), found.end(), [](const Cand &a, const Cand &b) { return a.timeMs != b.timeMs ? a.timeMs > b.timeMs : a.path < b.path; });
+    for (size_t at = 0; at < found.size();) {
         std::vector<Want> wants;
-        for (const DeletedFile &df : page.value.items) {
+        for (size_t end = std::min(found.size(), at + 64); at < end; ++at) {
             Want w;
-            w.target = df.path;
-            for (const VersionRef &v : d_.drive_->versionRefs(df.path))
-                if (v.version == df.lastVersion) w.ref = v;
+            w.target = found[at].path;
+            w.ref = found[at].lastPut;
             wants.push_back(std::move(w));
         }
         std::vector<RestoreOutcome> out;
@@ -729,8 +786,6 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
             f.resumeAfter = o.path;
         }
         if (f.cancelled) break;
-        if (!page.value.more) break;
-        cursor = page.value.next;
     }
     f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
     return f;
@@ -739,8 +794,11 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
 FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control) {
     FolderRestore f;
     if (f.status = ensureOpen(); !f.status.ok()) return f;
-    if (options.checkStamp && !(options.stamp == stamp())) {
-        f.status = Status::error(Status::BadArgument, "the drive has changed since the plan was made");
+    DriveStamp mine = stamp();
+    mine.asOfMs = timeMs;
+    if (options.checkStamp && !(options.stamp == mine)) {
+        f.status = Status::error(Status::BadArgument, options.stamp.asOfMs != mine.asOfMs ? "the plan was made for another moment"
+                                                                                           : "the drive has changed since the plan was made");
         return f;
     }
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
@@ -757,7 +815,10 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         wants.clear();
     };
     // Items are taken in path order, so a cancel leaves a clean line: everything up to resumeAfter is done.
-    const State then = d_.drive_->stateAsOf(timeMs);
+    DriveState::AsOfCost ac;
+    asOfView(timeMs, ac);
+    const std::shared_ptr<AsOfKept> keep = asOf_;
+    const State &then = keep->view;
     const State &now = d_.currentState();
     const std::string from = folder.empty() ? std::string() : folder + "/";
     for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end(); ++a) {
@@ -777,6 +838,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         if (f.cancelled) break;
     }
     if (!f.cancelled) flush();
+    if (asOf_ == keep) asOf_.reset();   // a restore is over: the view goes (a resume builds it again)
     f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
     return f;
 }

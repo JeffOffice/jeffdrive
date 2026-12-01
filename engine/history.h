@@ -15,6 +15,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include "device.h"
@@ -101,7 +102,8 @@ struct DeletedPage {
 struct DriveStamp {
     uint64_t batches = 0;
     uint64_t maxLamport = 0;
-    bool operator==(const DriveStamp &o) const { return batches == o.batches && maxLamport == o.maxLamport; }
+    int64_t asOfMs = 0;   // the moment of a plan (set by diffAsOf), so a resume cannot be tied to another moment
+    bool operator==(const DriveStamp &o) const { return batches == o.batches && maxLamport == o.maxLamport && asOfMs == o.asOfMs; }
 };
 
 struct DiffItem {
@@ -128,7 +130,8 @@ struct DiffTotals {
     uint64_t batchesAsOf = 0;                    // batches written at or before the moment
     DriveStamp stamp;
     bool stopped = false;                        // the sink said stop
-    uint64_t peakIndexBytes = 0;                 // memory the as-of view held (an estimate)
+    uint64_t peakIndexBytes = 0;                 // memory the as-of build held at its peak (an estimate): see peakEntries
+    uint64_t peakEntries = 0;                    // versions and paths the build held at its peak (grows with the whole history)
     QueryCost cost;
 };
 
@@ -212,6 +215,14 @@ public:
     // Brings back and replaces what diffAsOf() lists (never the Newer files), in path order.
     FolderRestore applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control = {});
 
+    // How many times this History went over every path of the drive (deleted(), the folder restore), and how many times
+    // it built the drive's state as of a moment. For tests and the log.
+    uint64_t pathScans() const { return pathScans_; }
+    uint64_t asOfBuilds() const { return asOfBuilds_; }
+    // The as-of view diffAsOf() built is kept for the applyAsOf() that follows it (same moment, same drive stamp), so
+    // a restore builds it once. It is let go when an apply finishes, or here.
+    void dropAsOfView();
+
     // Only for tests: called at each point of a restore with its name ("fetched", "staged", "aside", "kept", "placed")
     // and the path; true stops the restore there, as if the program were killed.
     std::function<bool(const std::string &point, const std::string &path)> killAt;
@@ -229,8 +240,13 @@ private:
     RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp);
     std::string findKeptCopy(const std::filesystem::path &dest, const std::string &target, const std::filesystem::path &like);
     RestoreOutcome restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control);
+    // The drive as of a moment, built once and used by the diff and the apply of that moment.
+    const State &asOfView(int64_t timeMs, DriveState::AsOfCost &cost);
     Device &d_;
     HistoryOptions options_;
+    uint64_t pathScans_ = 0, asOfBuilds_ = 0;
+    struct AsOfKept;
+    std::shared_ptr<AsOfKept> asOf_;
 };
 
 }  // namespace jd

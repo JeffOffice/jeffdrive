@@ -131,6 +131,7 @@ Choices made where this note was silent:
 6. **A restore needs the disk's usual margin:** the file's size plus the larger of 1 GB or 5% of the disk, as a pull does; a file that does not fit is reported and skipped, never half-written. When the state folder is on another disk, it needs room for the temporary copy too.
 7. **Retention.** Settings is to offer 7 days, 30 days, 1 year, or forever (30 days by default). The cleanup that would remove pieces after that is not built, so today every version is still there. The queries take the retention as an option and mark a version that was replaced longer ago than that as "may not be available" (with its "kept until" day), but whether its pieces can be had is always answered from the bucket (a pack that is gone or damaged is reported as such, whatever the retention says).
 8. **Restoring while syncing runs** goes through `SyncRunner::runExclusive`, which runs the task on the runner's own thread between passes (a running pass is asked to stop at its next safe point, as pause does) and also works while the user has paused syncing. Stop and pause reach a running restore the same way they reach a pass.
+9. **Order and moments.** A path's versions are listed in the drive's own order (the order the computers wrote them, which a wrong clock does not change) and each shows the time its computer's clock gave, while "as of" a moment goes by that stored time alone, so a version written by a computer whose clock was hours behind counts as written at the earlier time.
 
 ## The version 1 bar
 

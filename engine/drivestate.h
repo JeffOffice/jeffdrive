@@ -87,8 +87,14 @@ public:
     // The state of the drive now. Cheap to call again: only paths touched
     // since the last call are worked out again.
     State state();
-    // The same computation using only batches written at or before `timeMs`.
-    State stateAsOf(int64_t timeMs) const;
+    // The same computation using only batches written at or before `timeMs`. `cost`, if given, says what the
+    // build held at its peak (the temporary state beside the result).
+    struct AsOfCost {
+        uint64_t versions = 0, paths = 0;   // live entries in the temporary state
+        uint64_t bookkeepingBytes = 0;      // what it held besides the batches it shares with this state
+        uint64_t resultFiles = 0;           // files in the result
+    };
+    State stateAsOf(int64_t timeMs, AsOfCost *cost = nullptr) const;
     // Every version ever written for a path, oldest first by (clock, device,
     // sequence, index). Empty if the path was never mentioned.
     std::vector<HistoryEntry> history(const std::string &path) const;
@@ -147,6 +153,7 @@ private:
     std::vector<PathRec> paths_;
     uint64_t maxLamport_ = 0;
     size_t bytes_ = 0;
+    size_t batchBytes_ = 0;  // the part of bytes_ that is the batches themselves (shared, not copied, by stateAsOf)
 };
 
 }  // namespace jd
