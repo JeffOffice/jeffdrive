@@ -490,6 +490,7 @@ Status Device::retireIdentity(const std::string &damagedKey) {
             from = from * 10 + uint64_t(ch - '0');
         }
     }
+    const State &known = currentState();
     std::set<std::string> retired = retiredIds();
     retired.insert(toHex(old));
     std::string list;
@@ -503,7 +504,23 @@ Status Device::retireIdentity(const std::string &damagedKey) {
         for (const HistoryEntry &h : history)
             if (h.version.device == old && h.version.sequence < from) keep = &h;
         if (!keep || keep->kind != Change::Put) {
-            it = snap_.files.erase(it);
+            // Nothing of the old id's before the lost part: the file was edited from the version this computer
+            // sees for the path now. Journaled again with no base, it would be a second version beside the lost
+            // one (which the others still have, and which this computer finds again once the object is readable),
+            // and the next edit by anyone would make a conflict copy of it. With that base, the same bytes under
+            // the same base are one version. No such version here (or a delete): the file is put as new.
+            auto head = known.files.find(it->first);
+            if (head == known.files.end()) {
+                it = snap_.files.erase(it);
+                continue;
+            }
+            e.version = head->second.version;
+            e.recipe = head->second.recipe();
+            e.mtimeMs = head->second.mtimeMs;
+            e.executable = head->second.executable;
+            e.conflictCopy = false;
+            e.recordedAtMs = 0;
+            ++it;
             continue;
         }
         e.version = keep->version;
@@ -514,7 +531,6 @@ Status Device::retireIdentity(const std::string &damagedKey) {
         e.recordedAtMs = 0;  // never trusted: the file is read again and compared
         ++it;
     }
-    const State &known = currentState();
     for (auto it = snap_.folders.begin(); it != snap_.folders.end();)
         it = known.folders.count(*it) ? std::next(it) : snap_.folders.erase(it);
     snap_.lastSequence = 0;  // sequences are per id

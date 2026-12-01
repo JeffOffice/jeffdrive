@@ -1246,6 +1246,43 @@ TEST(sync_a_damaged_batch_in_its_own_journal_moves_the_device_to_a_new_id) {
     CHECK(!anyConflictCopy(b.root));
 }
 
+// The damage hides A's later batches from A only (B read them before): A puts its file again under the new
+// id, and what it puts must build on the version the file was edited from, or the two same-bytes versions
+// part ways the moment anyone edits the file, and that edit becomes a conflict copy.
+TEST(sync_a_file_put_again_under_a_new_id_builds_on_the_version_it_was_edited_from) {
+    World w("sync_own_damage_base");
+    Device::Options o;
+    o.changesPerBatch = 1;
+    Node a(w.base, "A", w.mem, o), b(w.base, "B", w.mem);
+    writeFile(b.root / "f", randomBytes(1, 400));
+    CHECK(b.dev->publish().ok());
+    CHECK(a.sync().ok());
+    writeFile(a.root / "g", randomBytes(2, 400));
+    CHECK(a.dev->publish().ok());  // A's batch 1
+    writeFile(a.root / "f", randomBytes(3, 400));
+    CHECK(a.dev->publish().ok());  // A's batch 2: the edit of B's file
+    CHECK(b.sync().ok());
+    const DeviceId oldId = a.dev->id();
+    const Bytes whole = w.mem.objects[journalKey(oldId, 1)];
+    w.mem.objects[journalKey(oldId, 1)] = Bytes{1, 2, 3, 4};  // batch 1 is unreadable for a while: A cannot read past it
+    a.restart();
+    CHECK(a.dev->verify().ok());
+    CHECK(a.sync().ok());
+    CHECK(a.dev->id() != oldId);
+    w.mem.objects[journalKey(oldId, 1)] = whole;  // and readable again
+    CHECK(a.sync().ok());
+    CHECK(b.sync().ok());
+    writeFile(b.root / "f", randomBytes(4, 400));  // an ordinary edit, based on the version B holds
+    CHECK(b.sync().ok());
+    CHECK(a.sync().ok());
+    CHECK(b.sync().ok());
+    CHECK(!anyConflictCopy(a.root));
+    CHECK(!anyConflictCopy(b.root));
+    CHECK(readFile(a.root / "f") == randomBytes(4, 400));
+    CHECK(readFile(b.root / "f") == randomBytes(4, 400));
+    CHECK(same(a.image(), b.image(), false, "after the edit"));
+}
+
 // A stop between writing the retired id and the new device file must not bring the old id back.
 TEST(sync_a_retired_id_in_the_state_folder_is_never_used_again) {
     World w("sync_retired_id");
