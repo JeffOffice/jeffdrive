@@ -70,6 +70,16 @@ else()
   target_compile_options(driveengine PRIVATE -Wall -Wextra)
 endif()
 
+# The logic of the export program, apart from its main(), so the tests can run it.
+add_library(drivexportcli STATIC tools/drivexport_cli.cpp)
+target_include_directories(drivexportcli PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(drivexportcli PUBLIC driveengine)
+if(MSVC)
+  target_compile_options(drivexportcli PRIVATE /W4)
+else()
+  target_compile_options(drivexportcli PRIVATE -Wall -Wextra)
+endif()
+
 enable_testing()
 add_executable(drivetests
   tests/main.cpp
@@ -98,6 +108,7 @@ add_executable(drivetests
   tests/checkpoint_test.cpp
   tests/history_test.cpp
   tests/export_test.cpp
+  tests/drivexport_test.cpp
   tests/pollschedule_test.cpp
   tests/watcher_test.cpp
   tests/syncrunner_test.cpp
@@ -108,7 +119,7 @@ add_executable(drivetests
   tests/putstats_test.cpp
   tests/sim/sim.cpp)
 target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-target_link_libraries(drivetests PRIVATE driveengine)
+target_link_libraries(drivetests PRIVATE driveengine drivexportcli)
 target_compile_definitions(drivetests PRIVATE
   JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")
 if(MSVC)
@@ -141,7 +152,7 @@ endif()
 
 # The export program: writes a drive's files to a folder from the bucket alone (engine only, no Qt).
 add_executable(drivexport tools/drivexport.cpp)
-target_link_libraries(drivexport PRIVATE driveengine)
+target_link_libraries(drivexport PRIVATE drivexportcli)
 if(MSVC)
   target_compile_options(drivexport PRIVATE /W4)
 else()
