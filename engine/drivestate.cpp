@@ -230,28 +230,18 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
     return true;
 }
 
-// True if some superseded put at this path has the same content as `v` and is
-// not one of v's own ancestors. An ancestor is no repeat: going back to older
-// content is an edit. Only versions that count as bases are followed, so the
+// True if some superseded put at this path is the same edit as `v`: the same
+// content and the same base (no base on both counts as the same). That is one
+// edit made twice, and the path has moved on from it. A version with the same
+// base cannot be an ancestor of `v`, so no ancestors are looked at, and the
 // answer depends on the set of batches and on nothing else.
 bool DriveState::repeatsSuperseded(const ContentIndex &superseded, uint32_t v) const {
-    const Recipe &r = changeOf(v).recipe;
-    auto bucket = superseded.find(contentHash(r));
+    const Change &cv = changeOf(v);
+    auto bucket = superseded.find(contentHash(cv.recipe));
     if (bucket == superseded.end()) return false;
-    std::unordered_set<uint32_t> same;
     for (uint32_t u : bucket->second)
-        if (u != v && sameRecipe(changeOf(u).recipe, r)) same.insert(u);
-    if (same.empty()) return false;
-    // walk v's chain of bases; each step goes to a version that sorts before
-    uint32_t cur = v;
-    for (;;) {
-        const Change &c = changeOf(cur);
-        auto it = byId_.find(c.base);
-        if (c.base.none() || it == byId_.end() || !(keyOf(it->second) < keyOf(cur))) break;
-        cur = it->second;
-        if (same.erase(cur) != 0 && same.empty()) return false;
-    }
-    return true;
+        if (u != v && changeOf(u).base == cv.base && sameRecipe(changeOf(u).recipe, cv.recipe)) return true;
+    return false;
 }
 
 // Works out one path: its heads, which of them keeps the name, which become
