@@ -59,6 +59,7 @@ AppShell::~AppShell()
         m_token->shell = nullptr;
     }
     if (m_tray) m_tray->hide();
+    delete m_setup.data();   // (a window of its own, with no parent)
 }
 
 void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder, std::shared_ptr<SecretStore> secrets)
