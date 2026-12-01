@@ -1242,7 +1242,15 @@ struct Sim {
             for (auto it = expect.begin(); it != expect.end();)
                 it = (fileFacts(d.root / it->first).kind == FileFacts::File && keyOfBytes(readFile(d.root / it->first)) == it->second) ? std::next(it) : expect.erase(it);
         }
-        if (!lightConverge()) return;  // a file of the drive needs a piece lost for good: the folders may differ for that reason
+        // A rotted piece may still be in the bucket until a check heals it: a computer may then be unable to rebuild a
+        // file, for a reason that has nothing to do with the restore. The history check below does not depend on that.
+        const bool sound = lightConverge() && rotted.empty();
+        if (!sound) {
+            const VersionKeys later = versionKeys();
+            for (const auto &v : before)
+                if (!later.count(v)) fail("restore", v.first, "a version that existed before a restore is missing afterward");
+            return;
+        }  // a file of the drive needs a piece lost for good: the folders may differ for that reason
         for (const auto &e : expect) {
             for (auto &dp : devs) {
                 const FileFacts f = fileFacts(dp->root / e.first);
