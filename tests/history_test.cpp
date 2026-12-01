@@ -1,4 +1,5 @@
 // Version history, deleted files, restore to a day: engine/history.h.
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <map>
@@ -9,6 +10,9 @@
 #include "history.h"
 #include "memstore.h"
 #include "platform.h"
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace jd;
 using jdtest::CountingStore;
@@ -682,6 +686,454 @@ TEST(history_restores_the_drive_to_a_moment_and_leaves_newer_files_alone) {
     FolderRestore refused = h.applyAsOf(then, "", ao, RestoreControl());
     CHECK(!refused.status.ok());
     CHECK_EQ(refused.restored, uint64_t(0));
+}
+
+// ---- H4b: files that did not exist then move to Deleted Files (ApplyOptions::removeNewer)
+
+namespace {
+
+// Computer A has a.bin and d/b.bin at the moment `then`; later it changes both and adds five files (one in a folder of
+// its own, one deeper, one in d). Both computers have everything; History runs on computer B.
+struct NewerRig {
+    Pair p;
+    int64_t then = 0;
+    Bytes a1, b1;
+    std::map<std::string, Bytes> newer;
+    explicit NewerRig(const std::string &name) : p(name) {
+        a1 = bytesOf(700, 5000);
+        b1 = bytesOf(701, 6000);
+        put(p.root(0) / "a.bin", a1);
+        put(p.root(0) / "d/b.bin", b1);
+        p.sync(0);
+        p.tick(1000);
+        then = p.now;
+        p.tick(60000);
+        put(p.root(0) / "a.bin", bytesOf(702, 5100));
+        put(p.root(0) / "d/b.bin", bytesOf(703, 6100));
+        uint64_t i = 0;
+        for (const char *n : {"n1.bin", "d/n4.bin", "newdir/n2.bin", "newdir/sub/n3.bin", "newdir/n5.bin"}) {
+            newer[n] = bytesOf(710 + i, 4000 + size_t(i) * 10);
+            put(p.root(0) / n, newer[n]);
+            ++i;
+        }
+        p.both();
+    }
+    ApplyOptions options(const std::string &after = {}) const {
+        ApplyOptions ao;
+        ao.removeNewer = true;
+        ao.after = after;
+        return ao;
+    }
+    std::vector<std::string> deletedPaths(int i, const std::string &folder = {}) {
+        History h(p.dev(i));
+        std::vector<std::string> out;
+        auto r = h.deleted(folder, DeletedCursor(), 1000);
+        CHECK(r.ok());
+        for (const DeletedFile &f : r.value.items) out.push_back(f.path);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+    std::vector<std::string> allNewer() const {
+        std::vector<std::string> out;
+        for (const auto &kv : newer) out.push_back(kv.first);
+        return out;
+    }
+};
+
+}  // namespace
+
+// Red line: with removeNewer every Newer file that is what this computer last synced leaves the folder (before: 0 moved,
+// all five still there), the next publish makes each a delete, and both computers list it and can restore it.
+TEST(history_remove_newer_moves_the_files_that_did_not_exist_then_and_they_can_be_restored_on_both_computers) {
+    NewerRig r("hist_newer_move");
+    History h(r.p.dev(1));
+    auto plan = h.diffAsOf(r.then, "", false, nullptr);
+    CHECK(plan.ok());
+    CHECK_EQ(plan.value.newerFiles, uint64_t(5));
+    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(0));
+    ApplyOptions ao = r.options();
+    ao.checkStamp = true;
+    ao.stamp = plan.value.stamp;
+    FolderRestore f = h.applyAsOf(r.then, "", ao);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.restored, uint64_t(2));
+    CHECK_EQ(f.movedToDeleted, uint64_t(5));
+    CHECK_EQ(f.newerKept, uint64_t(0));
+    CHECK(!f.cancelled);
+    for (const auto &kv : r.newer) CHECK(!fs::exists(r.p.root(1) / kv.first));
+    CHECK(slurp(r.p.root(1) / "a.bin") == r.a1);
+    CHECK(slurp(r.p.root(1) / "d/b.bin") == r.b1);
+    CHECK(!fs::exists(r.p.root(1) / "newdir"));    // the folders the removals emptied did not exist then
+    CHECK(fs::exists(r.p.root(1) / "d"));          // this one did
+    CHECK(leftovers(r.p.root(1)).empty());
+    r.p.both();
+    for (int i = 0; i < 2; ++i) {
+        for (const auto &kv : r.newer) CHECK(!fs::exists(r.p.root(i) / kv.first));
+        CHECK(r.deletedPaths(i) == r.allNewer());
+        CHECK(!fs::exists(r.p.root(i) / "newdir"));
+    }
+    // Restoring one brings its bytes back on both computers, and its folders with it.
+    History ha(r.p.dev(0));
+    auto o = ha.restoreDeleted("newdir/sub/n3.bin");
+    CHECK(o.result == RestoreResult::Restored);
+    r.p.both();
+    for (int i = 0; i < 2; ++i) {
+        CHECK(slurp(r.p.root(i) / "newdir/sub/n3.bin") == r.newer["newdir/sub/n3.bin"]);
+        CHECK(!fs::exists(r.p.root(i) / "n1.bin"));
+    }
+    // And a restore of the folder brings back the rest.
+    History hb(r.p.dev(1));
+    FolderRestore all = hb.restoreDeletedFolder("newdir");
+    CHECK_EQ(all.restored, uint64_t(2));
+    r.p.both();
+    for (int i = 0; i < 2; ++i)
+        for (const char *n : {"newdir/n2.bin", "newdir/n5.bin"}) CHECK(slurp(r.p.root(i) / n) == r.newer[n]);
+}
+
+// Red line: without removeNewer nothing changes (the old behavior stays the default).
+TEST(history_without_remove_newer_the_newer_files_stay) {
+    NewerRig r("hist_newer_default");
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK_EQ(f.movedToDeleted + f.newerKept, uint64_t(0));
+    for (const auto &kv : r.newer) CHECK(slurp(r.p.root(1) / kv.first) == kv.second);
+}
+
+// Red line: a newer file whose bytes are not in the drive is never removed: changed since the last sync (before the preview,
+// and in the moment between the preview and the apply). A file with the bytes of an older version of it is safe, and goes.
+TEST(history_remove_newer_keeps_a_file_whose_bytes_are_not_safe_and_counts_it) {
+    NewerRig r("hist_newer_unsaved");
+    // n1.bin gets a second version; B holds the first bytes again, never published: they are history's, so they are safe.
+    const Bytes first = r.newer["n1.bin"];
+    put(r.p.root(0) / "n1.bin", bytesOf(799, 4100));
+    r.p.both();
+    put(r.p.root(1) / "n1.bin", first);
+    put(r.p.root(1) / "d/n4.bin", bytesOf(798, 77));          // changed, unpublished: not safe
+    History h(r.p.dev(1));
+    auto plan = h.diffAsOf(r.then, "", false, [&](const DiffItem &it) {
+        if (it.kind == DiffItem::Newer && it.path == "d/n4.bin") CHECK(it.unsaved);
+        if (it.kind == DiffItem::Newer && it.path == "newdir/n2.bin") CHECK(!it.unsaved);
+        return true;
+    });
+    CHECK(plan.ok());
+    CHECK_EQ(plan.value.newerFiles, uint64_t(5));
+    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(2));      // d/n4.bin, and n1.bin (it differs from what was synced: the preview does not read it)
+    // Edited between the preview and the apply.
+    const Bytes late = bytesOf(797, 4400);
+    put(r.p.root(1) / "newdir/n2.bin", late);
+    std::vector<RestoreOutcome> kept;
+    RestoreControl rc;
+    rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::NewerKept) kept.push_back(o); };
+    FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.movedToDeleted, uint64_t(3));                  // n1.bin (history's bytes), newdir/sub/n3.bin, newdir/n5.bin
+    CHECK_EQ(f.newerKept, uint64_t(2));
+    CHECK_EQ(kept.size(), size_t(2));
+    CHECK_EQ(f.failures.size(), size_t(2));
+    CHECK(f.failures[0].result == RestoreResult::NewerKept);
+    CHECK(slurp(r.p.root(1) / "d/n4.bin") == bytesOf(798, 77));
+    CHECK(slurp(r.p.root(1) / "newdir/n2.bin") == late);
+    CHECK(!fs::exists(r.p.root(1) / "n1.bin"));
+    CHECK(fs::exists(r.p.root(1) / "newdir"));                // it still holds a file, so it stays
+    CHECK(!fs::exists(r.p.root(1) / "newdir/sub"));           // this one was emptied
+    // Publishing keeps the kept files and deletes the rest.
+    r.p.both();
+    CHECK(slurp(r.p.root(0) / "d/n4.bin") == bytesOf(798, 77));
+    const std::vector<std::string> want = {"n1.bin", "newdir/n5.bin", "newdir/sub/n3.bin"};
+    CHECK(r.deletedPaths(0) == want);
+    CHECK(r.deletedPaths(1) == want);
+}
+
+// Red line: scope is one folder: nothing outside it is touched, and the scope folder, emptied, goes if it did not exist then.
+TEST(history_remove_newer_with_a_folder_scope_removes_nothing_outside_it) {
+    NewerRig r("hist_newer_scope");
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "newdir", r.options());
+    CHECK_EQ(f.movedToDeleted, uint64_t(3));
+    CHECK(!fs::exists(r.p.root(1) / "newdir"));
+    CHECK(fs::exists(r.p.root(1) / "n1.bin"));
+    CHECK(fs::exists(r.p.root(1) / "d/n4.bin"));
+    CHECK(slurp(r.p.root(1) / "a.bin") != r.a1);              // a.bin is outside too: not restored
+    FolderRestore g = h.applyAsOf(r.then, "d", r.options());
+    CHECK_EQ(g.movedToDeleted, uint64_t(1));
+    CHECK(fs::exists(r.p.root(1) / "d"));
+    CHECK(fs::exists(r.p.root(1) / "n1.bin"));
+}
+
+// Red line: a folder is removed only when the removals emptied it and it did not exist then; one that holds anything else, a
+// file the drive does not hold included, stays with that file; an empty folder of the person's own is not touched.
+TEST(history_remove_newer_removes_emptied_folders_only_when_nothing_else_is_in_them) {
+    NewerRig r("hist_newer_folders");
+    put(r.p.root(1) / "newdir/sub/mine.tmp", bytesOf(1, 10));    // never published
+    fs::create_directories(r.p.root(1) / "elsewhere/empty");
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK_EQ(f.movedToDeleted, uint64_t(5));
+    CHECK(fs::exists(r.p.root(1) / "newdir/sub/mine.tmp"));
+    CHECK(!fs::exists(r.p.root(1) / "newdir/n2.bin"));
+    CHECK(fs::exists(r.p.root(1) / "elsewhere/empty"));
+    CHECK(fs::exists(r.p.root(1) / "d"));
+}
+
+// Red line: a link or a special file at a newer path is not removed (and what it points at is not touched); a folder on the
+// way that became a link is refused at the moment of the removal, never followed.
+TEST(history_remove_newer_leaves_links_and_special_files_and_never_follows_a_parent_link) {
+    NewerRig r("hist_newer_links");
+    std::error_code ec;
+    fs::create_directories(r.p.base / "outside");
+    put(r.p.base / "outside" / "target.bin", bytesOf(3, 300));
+    fs::remove(r.p.root(1) / "n1.bin");
+    fs::create_symlink(r.p.base / "outside" / "target.bin", r.p.root(1) / "n1.bin", ec);
+    if (ec) return;   // no links on this system
+    History h(r.p.dev(1));
+    bool swapped = false;
+    h.killAt = [&](const std::string &where, const std::string &path) {
+        if (where != "removing" || swapped || path.compare(0, 7, "newdir/") != 0) return false;
+        swapped = true;
+        put(r.p.base / "outside" / "n5.bin", bytesOf(4, 400));
+        put(r.p.base / "outside" / "n2.bin", bytesOf(4, 400));
+        put(r.p.base / "outside" / "sub" / "n3.bin", bytesOf(4, 400));
+        fs::remove_all(r.p.root(1) / "newdir", ec);
+        fs::create_directory_symlink(r.p.base / "outside", r.p.root(1) / "newdir", ec);
+        return false;
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK(swapped);
+    CHECK(fs::is_symlink(r.p.root(1) / "n1.bin"));
+    CHECK(fs::exists(r.p.base / "outside" / "target.bin"));
+    CHECK(fs::exists(r.p.base / "outside" / "n2.bin") && fs::exists(r.p.base / "outside" / "n5.bin") && fs::exists(r.p.base / "outside" / "sub" / "n3.bin"));
+    CHECK(fs::is_symlink(r.p.root(1) / "newdir"));
+    CHECK_EQ(f.newerKept, uint64_t(4));       // the link, and the three below the link that was a folder
+    CHECK_EQ(f.movedToDeleted, uint64_t(1));  // d/n4.bin
+    CHECK(!fs::exists(r.p.root(1) / "d/n4.bin"));
+#ifndef _WIN32
+    NewerRig s("hist_newer_fifo");
+    fs::remove(s.p.root(1) / "n1.bin");
+    if (mkfifo((s.p.root(1) / "n1.bin").c_str(), 0600) == 0) {
+        History g(s.p.dev(1));
+        FolderRestore k = g.applyAsOf(s.then, "", s.options());
+        CHECK(fs::is_fifo(s.p.root(1) / "n1.bin"));
+        CHECK_EQ(k.newerKept, uint64_t(1));
+        CHECK_EQ(k.movedToDeleted, uint64_t(4));
+    }
+#endif
+}
+
+// Red line: a conflict copy that is newer is taken out like any other file that was synced, and its bytes stay reachable.
+TEST(history_remove_newer_moves_a_conflict_copy_like_any_other_file) {
+    Pair p("hist_newer_conflict");
+    put(p.root(0) / "c.txt", bytesOf(720, 3000));
+    p.sync(0);
+    p.both();
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    put(p.root(0) / "c.txt", bytesOf(721, 3100));
+    put(p.root(1) / "c.txt", bytesOf(722, 3200));
+    p.tick();
+    p.both();
+    std::vector<std::string> copies;
+    for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it)
+        if (it->path().filename().string() != "c.txt" && it->path().filename().string().compare(0, 4, ".jd-") != 0) copies.push_back(it->path().filename().string());
+    CHECK_EQ(copies.size(), size_t(1));
+    if (copies.size() != 1) return;
+    History h(p.dev(1));
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore f = h.applyAsOf(then, "", ao);
+    CHECK_EQ(f.movedToDeleted, uint64_t(1));
+    CHECK(!fs::exists(p.root(1) / copies[0]));
+    p.both();
+    CHECK(!fs::exists(p.root(0) / copies[0]));
+    // A conflict copy is a view of a version the original path already lists, so no delete of its own is journaled: its bytes
+    // stay in the original's Version History, and the copy does not come back.
+    p.tick();
+    p.both();
+    CHECK(!fs::exists(p.root(0) / copies[0]));
+    CHECK(!fs::exists(p.root(1) / copies[0]));
+    History ha(p.dev(0));
+    const Bytes lost = bytesOf(722, 3200);
+    bool found = false;
+    for (const VersionInfo &v : allVersions(ha, "c.txt")) {
+        if (v.isCurrent || v.isDelete) continue;
+        if (v.size != lost.size()) continue;
+        CHECK(ha.restoreVersion("c.txt", v.id, "saved-copy.txt").result == RestoreResult::Restored);
+        found = slurp(p.root(0) / "saved-copy.txt") == lost;
+    }
+    CHECK(found);
+}
+
+// Red line: a stop during the removals (a kill before or after one file goes, or a cancel between two) never loses a file; the
+// run again finishes; a file put back at a removed path in the meantime is not removed again; the resume works from both
+// parts (a cancel in the first part goes on into the removals).
+TEST(history_remove_newer_survives_a_kill_and_a_cancel_and_resumes_across_both_parts) {
+    for (const char *point : {"removing", "removed"}) {
+        NewerRig r(std::string("hist_newer_kill_") + point);
+        std::string after;
+        bool inRemovals = false;
+        uint64_t first = 0;
+        std::string killedPath;
+        {
+            History h(r.p.dev(1));
+            int n = 0;
+            h.killAt = [&](const std::string &where, const std::string &path) {
+                if (where != point || ++n != 2) return false;
+                killedPath = path;
+                return true;
+            };
+            FolderRestore f = h.applyAsOf(r.then, "", r.options());
+            CHECK(f.cancelled);
+            first = f.movedToDeleted;
+            after = f.resumeAfter;
+            inRemovals = f.resumeInRemovals;
+            CHECK(inRemovals);
+            CHECK_EQ(first, uint64_t(1));
+        }
+        r.p.start(1);
+        CHECK(r.p.dev(1).open().ok());
+        const bool gone = !fs::exists(r.p.root(1) / killedPath);
+        CHECK_EQ(gone, std::string(point) == "removed");
+        Bytes again;
+        if (gone) {   // the person made the file again before the run was repeated
+            again = bytesOf(901, 123);
+            put(r.p.root(1) / killedPath, again);
+        }
+        History h(r.p.dev(1));
+        ApplyOptions resume = r.options(after);
+        resume.afterInRemovals = inRemovals;
+        FolderRestore g = h.applyAsOf(r.then, "", resume);
+        CHECK(g.status.ok());
+        CHECK(!g.cancelled);
+        CHECK_EQ(g.restored + g.alreadyThere, uint64_t(0));   // the first part is not done again
+        if (gone) {
+            CHECK_EQ(g.movedToDeleted, uint64_t(3));          // the remade file has bytes nowhere else: kept
+            CHECK_EQ(g.newerKept, uint64_t(1));
+        } else {
+            CHECK_EQ(first + g.movedToDeleted, uint64_t(5));
+        }
+        // Every file is either on disk (with its bytes) or in the drive's deleted list after a publish, and can be restored.
+        r.p.both();
+        std::set<std::string> deleted;
+        for (const std::string &s : r.deletedPaths(1)) deleted.insert(s);
+        for (const auto &kv : r.newer) {
+            const bool there = fs::exists(r.p.root(1) / kv.first);
+            CHECK(there != (deleted.count(kv.first) > 0));
+            if (!there) {
+                History hh(r.p.dev(1));
+                CHECK(hh.restoreDeleted(kv.first).result == RestoreResult::Restored);
+                CHECK(slurp(r.p.root(1) / kv.first) == kv.second);
+            } else if (kv.first == killedPath && gone) {
+                CHECK(slurp(r.p.root(1) / kv.first) == again);
+            }
+        }
+        CHECK(leftovers(r.p.root(1)).empty());
+    }
+    // A cancel between two removals.
+    {
+        NewerRig r("hist_newer_cancel");
+        History h(r.p.dev(1));
+        int removed = 0;
+        RestoreControl rc;
+        rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::MovedToDeleted) ++removed; };
+        rc.cancelled = [&]() { return removed >= 2; };
+        FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+        CHECK(f.cancelled);
+        CHECK(f.resumeInRemovals);
+        CHECK_EQ(f.movedToDeleted, uint64_t(2));
+        ApplyOptions resume = r.options(f.resumeAfter);
+        resume.afterInRemovals = f.resumeInRemovals;
+        FolderRestore g = h.applyAsOf(r.then, "", resume);
+        CHECK(!g.cancelled);
+        CHECK_EQ(g.movedToDeleted, uint64_t(3));
+        CHECK_EQ(g.restored + g.alreadyThere, uint64_t(0));
+        for (const auto &kv : r.newer) CHECK(!fs::exists(r.p.root(1) / kv.first));
+        CHECK(!fs::exists(r.p.root(1) / "newdir"));
+    }
+    // A cancel in the first part: the resume finishes it and goes on into the removals.
+    {
+        NewerRig r("hist_newer_cancel_first");
+        History h(r.p.dev(1));
+        RestoreControl rc;
+        int files = 0;
+        rc.onFile = [&](const RestoreOutcome &) { ++files; };
+        rc.cancelled = [&]() { return files >= 1; };
+        FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+        CHECK(f.cancelled);
+        CHECK(!f.resumeInRemovals);
+        CHECK_EQ(f.restored, uint64_t(1));
+        CHECK_EQ(f.movedToDeleted, uint64_t(0));
+        FolderRestore g = h.applyAsOf(r.then, "", r.options(f.resumeAfter));
+        CHECK(!g.cancelled);
+        CHECK_EQ(g.restored, uint64_t(1));
+        CHECK_EQ(g.movedToDeleted, uint64_t(5));
+        CHECK(slurp(r.p.root(1) / "a.bin") == r.a1);
+        CHECK(slurp(r.p.root(1) / "d/b.bin") == r.b1);
+    }
+}
+
+// Red line: onStart is called before each file is fetched, placed, or removed (before: no such call), in the order the files
+// are dealt with, and before that file's onFile; the stale-plan refusal is typed; restoreDeletedFolder says its total first.
+TEST(history_reports_the_file_about_to_start_a_typed_stale_plan_and_the_total_of_a_folder_restore) {
+    NewerRig r("hist_newer_progress");
+    History h(r.p.dev(1));
+    std::vector<std::string> log;
+    RestoreControl rc;
+    rc.onStart = [&](const std::string &path, uint64_t bytes) { log.push_back("start " + path + " " + std::to_string(bytes)); };
+    rc.onFile = [&](const RestoreOutcome &o) { log.push_back("done " + o.path); };
+    FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+    CHECK(f.status.ok());
+    CHECK_EQ(log.size(), size_t(14));
+    if (log.size() == 14) {
+        for (size_t i = 0; i < log.size(); i += 2) {
+            CHECK(log[i].compare(0, 6, "start ") == 0);
+            CHECK(log[i + 1].compare(0, 5, "done ") == 0);
+            CHECK(log[i].find(log[i + 1].substr(5) + " ") == size_t(6));
+        }
+        CHECK_EQ(log[0], std::string("start a.bin ") + std::to_string(r.a1.size()));
+        CHECK_EQ(log[2], std::string("start d/b.bin ") + std::to_string(r.b1.size()));
+        CHECK_EQ(log[4], "start d/n4.bin " + std::to_string(r.newer["d/n4.bin"].size()));
+    }
+    // Stale: a typed flag, whatever the words.
+    NewerRig s("hist_newer_stale");
+    History g(s.p.dev(1));
+    auto plan = g.diffAsOf(s.then, "", false, nullptr);
+    put(s.p.root(0) / "late.txt", bytesOf(5, 50));
+    s.p.both();
+    ApplyOptions ao;
+    ao.checkStamp = true;
+    ao.stamp = plan.value.stamp;
+    FolderRestore stale = g.applyAsOf(s.then, "", ao);
+    CHECK(!stale.status.ok());
+    CHECK(stale.driveChanged);
+    CHECK_EQ(stale.restored, uint64_t(0));
+    FolderRestore other = g.applyAsOf(s.then + 1, "", ao);
+    CHECK(!other.status.ok());
+    CHECK(!other.driveChanged);   // another moment is not a changed drive
+    FolderRestore fine = g.applyAsOf(s.then, "", ApplyOptions());
+    CHECK(!fine.driveChanged);
+    // The folder restore reports what it will restore before the first file.
+    Pair p("hist_total");
+    uint64_t bytes = 0;
+    for (int i = 0; i < 7; ++i) {
+        put(p.root(0) / ("proj/f" + std::to_string(i)), bytesOf(40 + uint64_t(i), 100 + size_t(i) * 50));
+        bytes += 100 + uint64_t(i) * 50;
+    }
+    p.sync(0);
+    p.tick();
+    fs::remove_all(p.root(0) / "proj");
+    p.both();
+    History hp(p.dev(1));
+    uint64_t tf = 0, tb = 0;
+    size_t donesAtTotal = 99, dones = 0;
+    RestoreControl rc2;
+    rc2.onTotal = [&](uint64_t files, uint64_t b) { tf = files; tb = b; donesAtTotal = dones; };
+    rc2.onFile = [&](const RestoreOutcome &) { ++dones; };
+    FolderRestore all = hp.restoreDeletedFolder("proj", rc2);
+    CHECK_EQ(tf, uint64_t(7));
+    CHECK_EQ(tb, bytes);
+    CHECK_EQ(donesAtTotal, size_t(0));
+    CHECK_EQ(all.filesTotal, uint64_t(7));
+    CHECK_EQ(all.bytesTotal, bytes);
 }
 
 // Review of Dec 1: the as-of view is built once for a restore (the plan and the apply share it), and what it holds is measured.

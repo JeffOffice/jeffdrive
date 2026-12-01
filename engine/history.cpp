@@ -373,7 +373,14 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
         }
         if (kind == DiffItem::BringBack) { ++t.bringBackFiles; t.bringBackBytes += e.size; }
         else if (kind == DiffItem::GoBack) { ++t.goBackFiles; t.goBackBytes += e.size; }
-        else { ++t.newerFiles; t.newerBytes += e.size; }
+        else {
+            ++t.newerFiles;
+            t.newerBytes += e.size;
+            std::string why;
+            FileFacts seen;
+            it.unsaved = newerFate(e.path, false, why, seen) == NewerFate::Keep;
+            if (it.unsaved) ++t.newerUnsavedFiles;
+        }
         if (sink && !sink(it)) go = false;
     };
     while (go && (live(a, then.files) || live(b, now.files))) {
@@ -507,6 +514,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             jobs[k].tmp = tmps[k];
         }
         d_.progress_.setCurrentFile(wants[ready[0]].target);
+        if (control.onStart) control.onStart(wants[ready[0]].target, wants[ready[0]].ref.change().recipe.size);
         const std::vector<Status> got = fstore.restoreMany(jobs);
         for (size_t k = 0; k < ready.size(); ++k) {
             RestoreOutcome &o = out[ready[k]];
@@ -524,6 +532,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             if (killAt && killAt("fetched", w.target)) { killed = true; o.result = RestoreResult::Killed; continue; }
             if (stop()) { std::error_code e2; fs::remove(tmps[k], e2); o.result = RestoreResult::Cancelled; continue; }
             d_.progress_.setCurrentFile(w.target);
+            if (k > 0 && control.onStart) control.onStart(w.target, w.ref.change().recipe.size);
             o = placeOne(w, tmps[k]);
             if (o.result == RestoreResult::Killed) killed = true;
             else if (control.onFile) { control.onFile(o); reported[ready[k]] = true; }
@@ -531,7 +540,10 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     }
     for (size_t k = 0; k < wants.size(); ++k) {
         const RestoreResult rr = out[k].result;
-        if (!reported[k] && rr != RestoreResult::Cancelled && rr != RestoreResult::Killed && control.onFile) control.onFile(out[k]);
+        if (!reported[k] && rr != RestoreResult::Cancelled && rr != RestoreResult::Killed) {
+            if (control.onStart) control.onStart(out[k].path, out[k].bytes);
+            if (control.onFile) control.onFile(out[k]);
+        }
     }
     fs::remove_all(tmpDir, ec);
     d_.progress_.setCurrentFile(std::string());
@@ -770,6 +782,11 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
         });
     }
     std::sort(found.begin(), found.end(), [](const Cand &a, const Cand &b) { return a.timeMs != b.timeMs ? a.timeMs > b.timeMs : a.path < b.path; });
+    for (const Cand &c : found) {
+        ++f.filesTotal;
+        f.bytesTotal += c.lastPut.change().recipe.size;
+    }
+    if (control.onTotal) control.onTotal(f.filesTotal, f.bytesTotal);
     for (size_t at = 0; at < found.size();) {
         std::vector<Want> wants;
         for (size_t end = std::min(found.size(), at + 64); at < end; ++at) {
@@ -791,6 +808,94 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
     return f;
 }
 
+History::NewerFate History::newerFate(const std::string &path, bool full, std::string &why, FileFacts &seen) {
+    const RestoreResult pf = parentFault(d_.folder_, path, why);
+    if (pf != RestoreResult::Restored) return NewerFate::Keep;
+    const fs::path dest = d_.folder_ / fs::u8path(path);
+    seen = fileFacts(dest);
+    if (seen.kind == FileFacts::Missing) return NewerFate::Gone;
+    if (seen.kind != FileFacts::File) { why = "it is not an ordinary file"; return NewerFate::Keep; }
+    auto e = d_.snap_.files.find(path);
+    // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
+    if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) return NewerFate::Safe;
+    why = "it has changes that are not saved to the drive yet";
+    if (!full) return NewerFate::Keep;
+    Result<Recipe> cut = cutRecipe(dest, d_.crypto());
+    if (cut.ok() && bytesAreSafeInHistory(cut.value, e != d_.snap_.files.end() ? &e->second.recipe : nullptr, d_.drive_->versionRefs(path)))
+        return NewerFate::Safe;
+    return NewerFate::Keep;
+}
+
+// The files in the folder now that did not exist then, in path order: each whose bytes are safe in the drive is taken out of the
+// folder (the next publish records a delete). Then the folders that did not exist then and that this left empty.
+void History::removeNewerFiles(const State &then, const State &now, const std::string &folder, const ApplyOptions &options,
+                               const RestoreControl &control, FolderRestore &f) {
+    f.resumeInRemovals = true;
+    f.resumeAfter.clear();
+    auto stop = [&]() { return d_.pause_.load() || (control.cancelled && control.cancelled()); };
+    const std::string from = folder.empty() ? std::string() : folder + "/";
+    std::set<std::string> parents;
+    for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
+        if (!from.empty() && b->first.compare(0, from.size(), from) != 0) break;
+        if (then.files.count(b->first)) continue;
+        for (size_t slash = b->first.find('/'); slash != std::string::npos; slash = b->first.find('/', slash + 1)) {
+            const std::string dir = b->first.substr(0, slash);
+            if (dir.size() + 1 >= from.size() && (folder.empty() || dir.size() >= folder.size())) parents.insert(dir);
+        }
+        if (options.afterInRemovals && !options.after.empty() && b->first <= options.after) continue;
+        const std::string &path = b->first;
+        if (stop()) { f.cancelled = true; return; }
+        if (control.onStart) control.onStart(path, b->second.size);
+        if (killAt && killAt("removing", path)) { f.cancelled = true; return; }
+        RestoreOutcome o;
+        o.path = path;
+        o.bytes = b->second.size;
+        std::string why;
+        FileFacts seen;
+        NewerFate fate = newerFate(path, true, why, seen);
+        const fs::path dest = d_.folder_ / fs::u8path(path);
+        if (fate == NewerFate::Safe) {
+            // Still the file that was judged? Then it goes.
+            const FileFacts last = fileFacts(dest);
+            std::error_code ec;
+            if (last.kind != FileFacts::File || last.size != seen.size || last.mtimeMs != seen.mtimeMs || last.inode != seen.inode || last.changeNs != seen.changeNs) {
+                fate = NewerFate::Keep;
+                why = "it was changed while it was being looked at";
+            } else if (!fs::remove(dest, ec) || ec) {
+                fate = NewerFate::Keep;
+                why = "it could not be removed";
+            }
+        }
+        if (fate == NewerFate::Gone) { f.resumeAfter = path; continue; }   // already gone (an earlier run took it out)
+        if (fate == NewerFate::Keep) {
+            o.result = RestoreResult::NewerKept;
+            o.detail = why;
+            ++f.newerKept;
+            if (f.failures.size() < 1000) f.failures.push_back(o);
+        } else {
+            if (killAt && killAt("removed", path)) { f.cancelled = true; return; }
+            syncFolder(dest.parent_path());
+            o.result = RestoreResult::MovedToDeleted;
+            ++f.movedToDeleted;
+        }
+        f.resumeAfter = path;
+        if (control.onFile) control.onFile(o);
+    }
+    // Deepest first, so a folder that held only another folder goes after it.
+    std::vector<std::string> dirs;
+    for (const std::string &dir : parents)
+        if (!then.folders.count(dir)) dirs.push_back(dir);
+    std::sort(dirs.begin(), dirs.end(), [](const std::string &a, const std::string &b) { return a.size() != b.size() ? a.size() > b.size() : a < b; });
+    for (const std::string &dir : dirs) {
+        std::string why;
+        if (parentFault(d_.folder_, dir + "/x", why) != RestoreResult::Restored) continue;
+        const fs::path at = d_.folder_ / fs::u8path(dir);
+        if (fileFacts(at).kind != FileFacts::Folder) continue;
+        std::error_code ec;
+        fs::remove(at, ec);   // only an empty folder goes: anything in it, a file the drive does not hold too, keeps it
+    }
+}
+
 FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control) {
     FolderRestore f;
     if (f.status = ensureOpen(); !f.status.ok()) return f;
@@ -799,6 +904,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     if (options.checkStamp && !(options.stamp == mine)) {
         f.status = Status::error(Status::BadArgument, options.stamp.asOfMs != mine.asOfMs ? "the plan was made for another moment"
                                                                                            : "the drive has changed since the plan was made");
+        f.driveChanged = options.stamp.asOfMs == mine.asOfMs;
         return f;
     }
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
@@ -821,7 +927,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     const State &then = keep->view;
     const State &now = d_.currentState();
     const std::string from = folder.empty() ? std::string() : folder + "/";
-    for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end(); ++a) {
+    for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end() && !options.afterInRemovals; ++a) {
         if (!from.empty() && a->first.compare(0, from.size(), from) != 0) break;
         if (!options.after.empty() && a->first <= options.after) continue;
         auto b = now.files.find(a->first);
@@ -838,6 +944,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         if (f.cancelled) break;
     }
     if (!f.cancelled) flush();
+    if (!f.cancelled && options.removeNewer) removeNewerFiles(then, now, folder, options, control, f);
     if (asOf_ == keep) asOf_.reset();   // a restore is over: the view goes (a resume builds it again)
     f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
     return f;

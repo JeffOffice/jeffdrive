@@ -110,7 +110,7 @@ struct DiffItem {
     enum Kind {
         BringBack,    // not in the drive now, was then
         GoBack,       // in the drive now with other content, and was this then
-        Newer         // in the drive now, was not then: left in place
+        Newer         // in the drive now, was not then: left in place, or moved to Deleted Files (ApplyOptions::removeNewer)
     };
     Kind kind = BringBack;
     std::string path;
@@ -119,12 +119,16 @@ struct DiffItem {
     VersionId version;        // the version that would come back
     int64_t versionTimeMs = 0;
     Availability available = Availability::Yes;
+    // Newer only: the file on this computer is not known to be what this computer last synced (it may have changes the
+    // drive does not have), so an apply with removeNewer would leave it in place.
+    bool unsaved = false;
 };
 
 struct DiffTotals {
     uint64_t bringBackFiles = 0, bringBackBytes = 0;
     uint64_t goBackFiles = 0, goBackBytes = 0;
-    uint64_t newerFiles = 0, newerBytes = 0;     // exist now, did not then: never deleted
+    uint64_t newerFiles = 0, newerBytes = 0;     // exist now, did not then
+    uint64_t newerUnsavedFiles = 0;              // of those: on this computer, not known to be saved to the drive (removeNewer keeps them)
     uint64_t sameFiles = 0;                      // already as they were
     uint64_t unavailableFiles = 0, unavailableBytes = 0;  // of the first two: a piece is missing or not found
     uint64_t batchesAsOf = 0;                    // batches written at or before the moment
@@ -146,7 +150,9 @@ enum class RestoreResult {
     InTheWay,         // a file is where a folder must go, or a folder or special file where the file goes
     Failed,           // the disk or the store refused (see detail)
     Cancelled,        // stopped before this file was touched
-    Killed            // a test stopped the run here, as if the program had been killed
+    Killed,           // a test stopped the run here, as if the program had been killed
+    MovedToDeleted,   // applyAsOf with removeNewer: a file that did not exist then was taken out of the folder (its bytes are in the drive)
+    NewerKept         // applyAsOf with removeNewer: a file that did not exist then stays, because its bytes are not safe in the drive
 };
 
 struct RestoreOutcome {
@@ -163,6 +169,8 @@ struct RestoreOutcome {
 struct RestoreControl {
     std::function<bool()> cancelled;                         // true: stop before the next file
     std::function<void(const RestoreOutcome &)> onFile;      // each file as it is finished
+    std::function<void(const std::string &path, uint64_t bytes)> onStart;   // each file as it is begun (fetched, placed, or removed)
+    std::function<void(uint64_t files, uint64_t bytes)> onTotal;           // restoreDeletedFolder: what it will restore, before it starts
 };
 
 struct FolderRestore {
@@ -170,8 +178,13 @@ struct FolderRestore {
     uint64_t restored = 0, alreadyThere = 0, keptLocal = 0;
     uint64_t missingPiece = 0, noSpace = 0, badName = 0, otherFailures = 0;
     uint64_t bytes = 0;
+    uint64_t movedToDeleted = 0;   // removeNewer: files taken out of the folder (the next publish records them as deleted)
+    uint64_t newerKept = 0;        // removeNewer: files that did not exist then and stay (see RestoreResult::NewerKept; listed in failures)
+    uint64_t filesTotal = 0, bytesTotal = 0;   // restoreDeletedFolder: what it set out to restore
     bool cancelled = false;
+    bool driveChanged = false; // refused: checkStamp was set and the drive has changed since the plan was made
     std::string resumeAfter;   // the last path that was dealt with (apply again with this to go on)
+    bool resumeInRemovals = false;   // resumeAfter is in the removals of newer files: pass it back as ApplyOptions::afterInRemovals
     Status status;
     QueryCost cost;
 };
@@ -181,6 +194,13 @@ struct ApplyOptions {
     bool checkStamp = false;           // refuse if the drive has changed since `stamp` was taken
     DriveStamp stamp;
     bool packsExist = false;
+    // After the files that go back and come back are in place, take out of the folder each file that did not exist at the
+    // moment, if its bytes are safe in the drive (it is what this computer last synced, or bytes history already has). The
+    // next publish records a delete, so it shows in Deleted Files on every computer and can be restored. One whose bytes
+    // are not safe (changed since the last sync, never published) stays and is counted in newerKept. Empty folders this
+    // leaves that did not exist then go too.
+    bool removeNewer = false;
+    bool afterInRemovals = false;      // `after` was given back by a stopped apply with resumeInRemovals: skip the first part
 };
 
 class History {
@@ -212,7 +232,8 @@ public:
     RestoreOutcome restoreDeleted(const std::string &path, const std::string &saveAs = {}, const RestoreControl &control = {});
     // Every deleted file under `folder`, each as it was just before it was deleted. Skips none silently.
     FolderRestore restoreDeletedFolder(const std::string &folder, const RestoreControl &control = {});
-    // Brings back and replaces what diffAsOf() lists (never the Newer files), in path order.
+    // Brings back and replaces what diffAsOf() lists, in path order; then, if options.removeNewer, takes out the Newer files whose
+    // bytes are safe in the drive (also in path order, and a stop between two of them can be resumed).
     FolderRestore applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control = {});
 
     // How many times this History went over every path of the drive (deleted(), the folder restore), and how many times
@@ -224,7 +245,8 @@ public:
     void dropAsOfView();
 
     // Only for tests: called at each point of a restore with its name ("fetched", "staged", "aside", "kept", "placed")
-    // and the path; true stops the restore there, as if the program were killed.
+    // and the path; true stops the restore there, as if the program were killed. A removal of a newer file adds "removing"
+    // (about to remove) and "removed".
     std::function<bool(const std::string &point, const std::string &path)> killAt;
 
 private:
@@ -239,6 +261,12 @@ private:
     void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control);
     RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp);
     std::string findKeptCopy(const std::filesystem::path &dest, const std::string &target, const std::filesystem::path &like);
+    // What is at a path that did not exist at the moment, as far as removing it goes: nothing there, safe to take out (its bytes
+    // are in the drive), or to leave. `full` reads the file when its size, time, and identity do not settle it.
+    enum class NewerFate { Gone, Safe, Keep };
+    NewerFate newerFate(const std::string &path, bool full, std::string &why, FileFacts &seen);
+    void removeNewerFiles(const State &then, const State &now, const std::string &folder, const ApplyOptions &options,
+                          const RestoreControl &control, FolderRestore &f);
     RestoreOutcome restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control);
     // The drive as of a moment, built once and used by the diff and the apply of that moment.
     const State &asOfView(int64_t timeMs, DriveState::AsOfCost &cost);

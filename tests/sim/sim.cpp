@@ -388,7 +388,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0;
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0;
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
     // name standing in the roster), each other computer's next undisturbed poll without a search must know it.
@@ -1116,8 +1116,10 @@ struct Sim {
         h.setOptions(ho);
         const uint64_t kind = rnd(4);
         const int interrupt = chance(55) ? int(1 + rnd(3)) : 0;  // 1 killed at a point, 2 connection lost, 3 cancelled after a file
-        static const char *const kPoints[5] = {"fetched", "staged", "aside", "kept", "placed"};
-        const std::string point = kPoints[rnd(5)];
+        // A restore of the drive to a moment takes out, about half the time, the files that did not exist then (engine/history.h).
+        const bool removeNewer = kind == 2 && chance(50);
+        static const char *const kPoints[7] = {"fetched", "staged", "aside", "kept", "placed", "removing", "removed"};
+        const std::string point = kPoints[rnd(removeNewer ? 7 : 5)];
         std::string target0 = pick(paths);
         if (kind == 1) {
             auto page = h.deleted("", DeletedCursor(), 40);
@@ -1136,6 +1138,8 @@ struct Sim {
         std::string plan;
         int64_t moment = 0;
         std::set<std::string> newerBefore;
+        std::map<std::string, std::string> newerSafe;     // removeNewer: path -> key of its bytes, for each newer file whose bytes are in the drive
+        std::map<std::string, std::string> newerUnsafe;   // removeNewer: path -> key of the unpublished bytes the person put there since
         if (kind == 3) {
             saveAs = join(parentOf(target0), "Copy of " + leafOf(target0));
         }
@@ -1162,6 +1166,33 @@ struct Sim {
             moment = kClockBase + int64_t(rnd(uint64_t(step) + 1)) * 1000;
             auto plan2 = h.diffAsOf(moment, "", true, [&](const DiffItem &i) { if (i.kind == DiffItem::Newer) newerBefore.insert(i.path); return true; });
             if (!plan2.ok()) fail("restore", "", "the plan could not be made: " + plan2.status.message);
+            if (removeNewer) {
+                // Now and then the person has changed one newer file since the last sync (its bytes are in no version).
+                std::vector<std::string> cands;
+                for (const std::string &n : newerBefore)
+                    if (fileFacts(d.root / n).kind == FileFacts::File && !isTempName(n) && !isCopyName(n)) cands.push_back(n);
+                for (int i = 0; i < 2 && !cands.empty() && chance(40); ++i) {
+                    const size_t at = size_t(rnd(cands.size()));
+                    const std::string n = cands[at];
+                    cands.erase(cands.begin() + long(at));
+                    const Bytes edit = someContent();
+                    if (writeUser(d, n, edit, false)) newerUnsafe[n] = keyOfBytes(edit);
+                }
+                // The rest: safe when the bytes on this computer are bytes some version of the path already has.
+                for (const std::string &n : newerBefore) {
+                    if (newerUnsafe.count(n) || isTempName(n) || isCopyName(n)) continue;
+                    bool plain = true;
+                    for (size_t at = n.find('/'); at != std::string::npos; at = n.find('/', at + 1))
+                        if (fileFacts(d.root / n.substr(0, at)).kind != FileFacts::Folder) plain = false;
+                    if (!plain || fileFacts(d.root / n).kind != FileFacts::File) continue;
+                    const std::string key = keyOfBytes(readFile(d.root / n));
+                    bool inHistory = false;
+                    for (const VersionRef &v : ds.versionRefs(n))
+                        if (v.kind == Change::Put && keyOfRecipe(v.change().recipe) == key) inHistory = true;
+                    if (inHistory) newerSafe[n] = key;
+                    else newerUnsafe[n] = key;
+                }
+            }
         }
         const int64_t keep = moment;
         auto first = [&]() {
@@ -1173,7 +1204,11 @@ struct Sim {
             if (interrupted && interrupt == 2) d.store->arm(1 + int(rnd(6)), chance(40), 0);
             if (kind == 0 || kind == 3) outcome = h.restoreVersion(target0, ver.version, saveAs, rc);
             else if (kind == 1) outcome = h.restoreDeleted(target0, std::string(), rc);
-            else many = h.applyAsOf(keep, "", ApplyOptions(), rc);
+            else {
+                ApplyOptions ao;
+                ao.removeNewer = removeNewer;
+                many = h.applyAsOf(keep, "", ao, rc);
+            }
             d.store->disarm();
             h.killAt = nullptr;
             killed = outcome.result == RestoreResult::Killed;
@@ -1215,6 +1250,7 @@ struct Sim {
             else if (kind == 1) outcome = again.restoreDeleted(target0, std::string(), rc);
             else {
                 ApplyOptions ao;
+                ao.removeNewer = removeNewer;
                 many = again.applyAsOf(keep, "", ao, rc);
             }
         }
@@ -1263,8 +1299,23 @@ struct Sim {
                 const FileFacts f = fileFacts(d.root / kv.first);
                 if (f.kind == FileFacts::File && !isTempName(kv.first)) expect[kv.first] = keyOfRecipe(kv.second.recipe());
             }
-            for (const std::string &n : newerBefore)
-                if (beforeDisk.count(n) && fileFacts(d.root / n).kind == FileFacts::Missing) fail("restore", n, "a file that is newer than the moment was removed by a restore to a moment");
+            if (!removeNewer)
+                for (const std::string &n : newerBefore)
+                    if (beforeDisk.count(n) && fileFacts(d.root / n).kind == FileFacts::Missing) fail("restore", n, "a file that is newer than the moment was removed by a restore to a moment");
+            if (removeNewer) {
+                // What was safe in the drive has left this folder; what was not is still here with its bytes.
+                nNewerMoved += many.movedToDeleted;
+                nNewerKept += many.newerKept;
+                for (const auto &kv : newerSafe) {
+                    if (fileFacts(d.root / kv.first).kind != FileFacts::Missing)
+                        fail("restore", kv.first, "a newer file whose bytes are in the drive was not taken out by a restore to a moment (moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", interrupt " + std::to_string(interrupt) + ")");
+                }
+                for (const auto &kv : newerUnsafe) {
+                    const FileFacts f = fileFacts(d.root / kv.first);
+                    if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second)
+                        fail("restore", kv.first, "a newer file with bytes that are in no version was removed or changed by a restore to a moment");
+                }
+            }
             // Only what really came back is expected everywhere; a path that a folder or a link blocked is left out.
             for (auto it = expect.begin(); it != expect.end();)
                 it = (fileFacts(d.root / it->first).kind == FileFacts::File && keyOfBytes(readFile(d.root / it->first)) == it->second) ? std::next(it) : expect.erase(it);
@@ -1301,6 +1352,34 @@ struct Sim {
                         hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
                     fail("restore", e.first, dp->name + " does not hold exactly the restored bytes after a full sync (wanted " + e.second.substr(0, 20) + ", has " +
                                                  keyOfBytes(readFile(dp->root / e.first)).substr(0, 20) + ", restored on " + d.name + ", result " + std::to_string(int(outcome.result)) + ", interrupt " + std::to_string(interrupt) + ")" + hist, 1u << dp->idx);
+                }
+            }
+        }
+        if (kind == 2 && removeNewer) {
+            // After a full sync every computer lacks each file that was taken out, lists it as deleted, and has its bytes.
+            for (const auto &kv : newerSafe) {
+                if (!inJournals(kv.first, kv.second)) fail("restore", kv.first, "the bytes of a file taken out by a restore to a moment are in no version");
+                for (auto &dp : devs) {
+                    ++nNewerChecked;
+                    if (fileFacts(dp->root / kv.first).kind != FileFacts::Missing)
+                        fail("restore", kv.first, dp->name + " still has a file that a restore to a moment took out, after a full sync", 1u << dp->idx);
+                }
+            }
+            if (!newerSafe.empty()) {
+                for (auto &dp : devs) {
+                    if (!dp->dev) continue;
+                    History hd(*dp->dev);
+                    std::set<std::string> listed;
+                    DeletedCursor cur;
+                    for (;;) {
+                        auto page = hd.deleted("", cur, 500);
+                        if (!page.ok()) break;
+                        for (const DeletedFile &x : page.value.items) listed.insert(x.path);
+                        if (!page.value.more) break;
+                        cur = page.value.next;
+                    }
+                    for (const auto &kv : newerSafe)
+                        if (!listed.count(kv.first)) fail("restore", kv.first, dp->name + " does not list a file that a restore to a moment took out as deleted", 1u << dp->idx);
                 }
             }
         }
@@ -2389,7 +2468,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer; " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
