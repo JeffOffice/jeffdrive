@@ -403,7 +403,7 @@ AsOf parseAsOf(const std::string &s, int64_t nowMs) {
         r.ms = sec * 1000;
     }
     if (r.ms > nowMs)
-        return asOfFail(dayOnly ? "the end of that day has not happened yet (a date alone means the end of that day); give an earlier day or a time"
+        return asOfFail(dayOnly ? "The end of that day has not come yet. Leave out --as-of to export the drive as it is now."
                                 : "that moment has not happened yet");
     r.ok = true;
     r.note = note;

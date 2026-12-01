@@ -288,6 +288,9 @@ TEST(drivexport_as_of_refuses_the_future) {
     CHECK(f.error.find("not happened") != std::string::npos);
     CHECK(!cli::parseAsOf("2026-11-27T14:31", now).ok);
     CHECK(!cli::parseAsOf("2026-11-27", now).ok);     // the end of today has not come
+    const cli::AsOf today = cli::parseAsOf("2026-11-27", now);
+    CHECK(oneLine(today.error));
+    CHECK(today.error.find("The end of that day has not come yet. Leave out --as-of to export the drive as it is now.") != std::string::npos);
     CHECK(cli::parseAsOf("2026-11-26", now).ok);
 }
 
