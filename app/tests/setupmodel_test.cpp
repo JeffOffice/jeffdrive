@@ -1775,7 +1775,7 @@ private Q_SLOTS:
         QVERIFY(m->testSummary().isEmpty());   // nothing was tested
         STEP(chooseThrough(*m));
         QCOMPARE(m->testSummary(), QString("JeffDrive wrote, read, listed, and deleted small test files. Nothing was left behind."));
-        // a bucket that cannot be used: the first thing to change
+        // a bucket that cannot be used: no summary (problem() and the rows say it)
         SetupRig bad;
         bad.check = [](const jd::BucketRequest &, const std::function<void(int, int)> &, const std::atomic<bool> &) {
             jd::BucketOutcome o;
@@ -1788,7 +1788,7 @@ private Q_SLOTS:
         STEP(enterStorage(*b));
         b->next();
         QTRY_VERIFY_WITH_TIMEOUT(b->testDone(), kWait);
-        QCOMPARE(b->testSummary(), QString("Check the access key and the secret key."));
+        QVERIFY(b->testSummary().isEmpty());
         // a usable bucket with something left in it: the row that says so is the whole story, never "nothing was left behind"
         SetupRig left;
         left.check = [](const jd::BucketRequest &, const std::function<void(int, int)> &, const std::atomic<bool> &) {

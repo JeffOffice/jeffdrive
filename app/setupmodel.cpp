@@ -811,7 +811,7 @@ QList<BucketRow> SetupModel::testRows() const
 QString SetupModel::testSummary() const
 {
     if (!m_testDone || m_testRunning || m_outcome.cancelled) return QString();
-    if (!m_outcome.usable) return m_outcome.whatToDo;
+    if (!m_outcome.usable) return QString();   // (problem() says what stopped it, and the rows say which check)
     if (m_outcome.leftBehind) return QString();   // (the row about what is left says it)
     return say("JeffDrive wrote, read, listed, and deleted small test files. Nothing was left behind.");
 }
