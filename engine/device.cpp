@@ -303,6 +303,10 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
 
 Device::~Device() = default;
 
+uint64_t Device::storeRequestCount() const { return store_->requests; }
+uint64_t Device::storeBytesDownloaded() const { return store_->bytesGot; }
+ObjectStore &Device::countedStore() { return *store_; }
+
 TransferPool *Device::transferPool() {
     if (!pool_) {
         const unsigned cores = options_.cores ? options_.cores : coresHere();

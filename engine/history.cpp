@@ -1,0 +1,679 @@
+#include "history.h"
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <queue>
+#include <set>
+#include "pack.h"
+#include "platform.h"
+
+namespace jd {
+namespace fs = std::filesystem;
+
+namespace {
+
+bool sameContent(const Recipe &a, const Recipe &b) {
+    if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
+    for (size_t i = 0; i < a.pieces.size(); ++i)
+        if (a.pieces[i].fp != b.pieces[i].fp || a.pieces[i].length != b.pieces[i].length) return false;
+    return true;
+}
+
+bool inFolder(const std::string &path, const std::string &folder) {
+    if (folder.empty()) return true;
+    return path.size() > folder.size() && path[folder.size()] == '/' && path.compare(0, folder.size(), folder) == 0;
+}
+
+std::string faultText(PathFault f) {
+    switch (f) {
+    case PathFault::Shape: return "the name is empty, or has an empty part, or a part that is only dots";
+    case PathFault::Text: return "the name has a control character or is not valid text";
+    case PathFault::TooLong: return "the name is too long (255 bytes in a part, 64 parts, 4,096 in all)";
+    case PathFault::SystemName: return "the name has a character, an ending, or a device name that some systems refuse";
+    case PathFault::None: break;
+    }
+    return std::string();
+}
+
+// The names a pull gives its temporary files (device.cpp pullTempName): ".jd-", the first 8 hex digits of the id, "-", a number.
+std::string stageName(const std::string &idPrefix, uint64_t n) { return ".jd-" + idPrefix + "-" + std::to_string(n); }
+// A file moved aside before it is replaced (device.cpp quarantineName): open() puts it back or keeps it after a stop.
+std::string asideName(const std::string &idPrefix, uint64_t n, const std::string &leaf) {
+    return ".jd-" + idPrefix + "-" + std::to_string(n) + ".jdq." + leaf;
+}
+
+// Moves a file with no replace; a system without the call gets a rename when the name is free.
+MoveResult moveNoReplace(const fs::path &from, const fs::path &to) {
+    MoveResult m = renameNoReplace(from, to);
+    if (m == MoveResult::NotSupported) {
+        if (fileFacts(to).kind != FileFacts::Missing) return MoveResult::Exists;
+        std::error_code ec;
+        fs::rename(from, to, ec);
+        return ec ? MoveResult::Failed : MoveResult::Moved;
+    }
+    return m;
+}
+
+bool copyFileDurably(const fs::path &from, const fs::path &to) {
+    std::error_code ec;
+    fs::copy_file(from, to, fs::copy_options::none, ec);
+    if (ec) return false;
+    return syncFile(to);
+}
+
+}  // namespace
+
+struct History::Want {
+    std::string target;
+    VersionRef ref;
+};
+
+struct History::Check {
+    std::map<std::string, int> packThere;  // 1 there, 0 gone, -1 could not tell
+};
+
+History::History(Device &device, HistoryOptions options) : d_(device), options_(options) {}
+
+Status History::ensureOpen() {
+    if (d_.opened_ && d_.drive_) return Status::good();
+    return d_.open();
+}
+
+DriveStamp History::stamp() const {
+    DriveStamp s;
+    if (d_.drive_) {
+        s.batches = d_.drive_->batchCount();
+        s.maxLamport = d_.drive_->maxLamport();
+    }
+    return s;
+}
+
+bool History::keptWindow(int64_t replacedAtMs, int64_t nowMs, int64_t &keptUntil, bool &may) const {
+    keptUntil = 0;
+    may = false;
+    if (replacedAtMs == 0 || options_.retentionMs <= 0) return false;
+    keptUntil = replacedAtMs + options_.retentionMs;
+    may = nowMs > keptUntil;
+    return true;
+}
+
+// Whether the pieces of a put can all be had. Reads the indexes of announced packs it has not read (two requests
+// each); with packsExist asks once per distinct pack that it is still in the bucket.
+void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64_t &missing) {
+    a = Availability::Yes;
+    missing = 0;
+    const Recipe &r = v.change().recipe;
+    if (r.pieces.empty()) return;
+    FileEntry fe;
+    fe.path = v.change().path;
+    fe.batch = v.batch;
+    fe.changeIndex = v.changeIndex;
+    const Status found = d_.findPieces(fe);
+    std::set<Fingerprint> distinct;
+    for (const RecipePiece &p : r.pieces) distinct.insert(p.fp);
+    bool undecided = !found.ok();
+    bool searched = false;
+    for (int round = 0; round < 2; ++round) {
+        uint64_t bad = 0, unknown = 0, gone = 0;
+        for (const Fingerprint &fp : distinct) {
+            if (!d_.index_.contains(fp)) {
+                if (d_.index_.knows(fp)) ++bad;
+                else ++unknown;
+                continue;
+            }
+            if (!options_.packsExist) continue;
+            bool there = false, couldNotTell = false;
+            for (const PieceLocation &loc : d_.index_.locations(fp)) {
+                if (d_.index_.isBad(fp, loc.packKey)) continue;
+                auto it = c.packThere.find(loc.packKey);
+                if (it == c.packThere.end()) {
+                    Result<bool> e = d_.countedStore().exists(loc.packKey);
+                    it = c.packThere.emplace(loc.packKey, e.ok() ? (e.value ? 1 : 0) : -1).first;
+                }
+                if (it->second == 1) { there = true; break; }
+                if (it->second < 0) couldNotTell = true;
+            }
+            if (!there) {
+                if (couldNotTell) undecided = true;
+                else ++gone;
+            }
+        }
+        if (unknown > 0 && options_.searchPacks && !searched) {
+            searched = true;
+            if (d_.index_.addNewPacks(d_.countedStore(), nullptr, d_.crypto()).ok()) continue;
+            undecided = true;
+        }
+        missing = bad + unknown + gone;
+        if (missing == 0) a = undecided ? Availability::Unknown : Availability::Yes;
+        else a = (bad + gone > 0 || (unknown > 0 && searched && !undecided)) ? Availability::No : Availability::Unknown;
+        return;
+    }
+}
+
+Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit) {
+    Result<VersionPage> r;
+    if (r.status = ensureOpen(); !r.status.ok()) return r;
+    const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
+    const std::vector<VersionRef> refs = d_.drive_->versionRefs(path);
+    const State &now = d_.currentState();
+    auto cur = now.files.find(path);
+    const int64_t clock = d_.clockMs();
+    r.value.total = refs.size();
+    Check check;
+    for (uint64_t k = offset; k < refs.size() && r.value.items.size() < limit; ++k) {
+        const size_t i = refs.size() - 1 - size_t(k);  // newest first
+        const VersionRef &v = refs[i];
+        if (v.kind == Change::Folder) continue;
+        VersionInfo vi;
+        vi.id = v.version;
+        vi.isDelete = v.kind == Change::Delete;
+        vi.isCurrent = cur != now.files.end() && cur->second.version == v.version;
+        vi.timeMs = v.timeMs;
+        vi.computer = v.batch->deviceName;
+        if (!vi.isDelete) {
+            const Change &c = v.change();
+            vi.size = c.recipe.size;
+            vi.mtimeMs = c.mtimeMs;
+            vi.executable = c.executable;
+            checkPieces(v, check, vi.available, vi.piecesMissing);
+        }
+        for (size_t j = i + 1; j < refs.size(); ++j)
+            if (refs[j].kind != Change::Folder) { vi.replacedAtMs = refs[j].timeMs; break; }
+        if (!vi.isCurrent && !vi.isDelete) keptWindow(vi.replacedAtMs, clock, vi.keptUntilMs, vi.mayNotBeAvailable);
+        r.value.items.push_back(std::move(vi));
+    }
+    r.value.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
+    return r;
+}
+
+Result<DeletedPage> History::deleted(const std::string &folder, const DeletedCursor &after, size_t limit) {
+    Result<DeletedPage> r;
+    if (r.status = ensureOpen(); !r.status.ok()) return r;
+    const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
+    const State &now = d_.currentState();
+    struct Cand {
+        int64_t timeMs;
+        std::string path;
+        VersionRef lastPut, last;
+    };
+    // Newest deletion first; the same time goes by path. "Worse" ones are dropped from a heap of limit + 1.
+    auto before = [](const Cand &a, const Cand &b) { return a.timeMs != b.timeMs ? a.timeMs > b.timeMs : a.path < b.path; };
+    std::priority_queue<Cand, std::vector<Cand>, decltype(before)> heap(before);  // top is the worst kept
+    uint64_t total = 0;
+    d_.drive_->forEachPathTail([&](const PathTail &t) {
+        if (!t.hasPut || !inFolder(*t.path, folder)) return;
+        if (now.files.count(*t.path) || now.folders.count(*t.path)) return;
+        ++total;
+        Cand c{t.last.timeMs, *t.path, t.lastPut, t.last};
+        if (!after.start && !(c.timeMs < after.timeMs || (c.timeMs == after.timeMs && c.path > after.path))) return;
+        if (heap.size() <= limit) heap.push(std::move(c));
+        else if (before(c, heap.top())) {
+            heap.pop();
+            heap.push(std::move(c));
+        }
+    });
+    std::vector<Cand> kept;
+    while (!heap.empty()) {
+        kept.push_back(heap.top());
+        heap.pop();
+    }
+    std::reverse(kept.begin(), kept.end());  // best first
+    r.value.total = total;
+    r.value.more = kept.size() > limit;
+    if (r.value.more) kept.resize(limit);
+    const int64_t clock = d_.clockMs();
+    Check check;
+    for (const Cand &c : kept) {
+        DeletedFile f;
+        f.path = c.path;
+        f.deletedAtMs = c.timeMs;
+        f.computer = c.last.batch->deviceName;
+        f.lastSize = c.lastPut.change().recipe.size;
+        f.lastMtimeMs = c.lastPut.change().mtimeMs;
+        f.lastVersion = c.lastPut.version;
+        checkPieces(c.lastPut, check, f.available, f.piecesMissing);
+        keptWindow(f.deletedAtMs, clock, f.keptUntilMs, f.mayNotBeAvailable);
+        r.value.items.push_back(std::move(f));
+    }
+    if (!kept.empty()) {
+        r.value.next.start = false;
+        r.value.next.timeMs = kept.back().timeMs;
+        r.value.next.path = kept.back().path;
+    }
+    r.value.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
+    return r;
+}
+
+Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, bool packsExist,
+                                     const std::function<bool(const DiffItem &)> &sink) {
+    Result<DiffTotals> r;
+    if (r.status = ensureOpen(); !r.status.ok()) return r;
+    const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
+    DiffTotals &t = r.value;
+    t.stamp = stamp();
+    for (const auto &b : d_.drive_->batches()) t.batchesAsOf += b->timeMs <= timeMs;
+    const State then = d_.drive_->stateAsOf(timeMs);
+    const State &now = d_.currentState();
+    t.peakIndexBytes = uint64_t(then.files.size()) * (sizeof(FileEntry) + 160);
+    const bool saved = options_.packsExist;
+    options_.packsExist = packsExist;
+    Check check;
+    const std::string from = folder.empty() ? std::string() : folder + "/";
+    auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from);
+    auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from);
+    auto live = [&](std::map<std::string, FileEntry>::const_iterator it, const std::map<std::string, FileEntry> &m) {
+        return it != m.end() && (from.empty() || it->first.compare(0, from.size(), from) == 0);
+    };
+    bool go = true;
+    auto emit = [&](DiffItem::Kind kind, const FileEntry &e, const FileEntry *nowE) {
+        DiffItem it;
+        it.kind = kind;
+        it.path = e.path;
+        it.size = e.size;
+        it.nowSize = nowE ? nowE->size : 0;
+        it.version = e.version;
+        it.versionTimeMs = e.batch ? e.batch->timeMs : 0;
+        if (kind != DiffItem::Newer) {
+            VersionRef v;
+            v.version = e.version;
+            v.batch = e.batch;
+            v.changeIndex = e.changeIndex;
+            uint64_t missing = 0;
+            checkPieces(v, check, it.available, missing);
+            if (it.available != Availability::Yes) {
+                ++t.unavailableFiles;
+                t.unavailableBytes += e.size;
+            }
+        }
+        if (kind == DiffItem::BringBack) { ++t.bringBackFiles; t.bringBackBytes += e.size; }
+        else if (kind == DiffItem::GoBack) { ++t.goBackFiles; t.goBackBytes += e.size; }
+        else { ++t.newerFiles; t.newerBytes += e.size; }
+        if (sink && !sink(it)) go = false;
+    };
+    while (go && (live(a, then.files) || live(b, now.files))) {
+        const bool haveA = live(a, then.files), haveB = live(b, now.files);
+        const int c = !haveA ? 1 : !haveB ? -1 : a->first.compare(b->first);
+        if (c < 0) {
+            emit(DiffItem::BringBack, a->second, nullptr);
+            ++a;
+        } else if (c > 0) {
+            emit(DiffItem::Newer, b->second, nullptr);
+            ++b;
+        } else {
+            if (sameContent(a->second.recipe(), b->second.recipe())) ++t.sameFiles;
+            else emit(DiffItem::GoBack, a->second, &b->second);
+            ++a;
+            ++b;
+        }
+    }
+    t.stopped = !go;
+    options_.packsExist = saved;
+    t.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
+    return r;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bringing back
+
+void History::tally(FolderRestore &f, const RestoreOutcome &o) const {
+    switch (o.result) {
+    case RestoreResult::Restored: ++f.restored; f.bytes += o.bytes; break;
+    case RestoreResult::AlreadyThere: ++f.alreadyThere; break;
+    case RestoreResult::MissingPiece: ++f.missingPiece; break;
+    case RestoreResult::NoSpace: ++f.noSpace; break;
+    case RestoreResult::NameNotAllowed: ++f.badName; break;
+    case RestoreResult::Cancelled: case RestoreResult::Killed: break;
+    default: ++f.otherFailures; break;
+    }
+    if (!o.keptAs.empty()) ++f.keptLocal;
+    if (o.result != RestoreResult::Restored && o.result != RestoreResult::AlreadyThere && f.failures.size() < 1000) f.failures.push_back(o);
+}
+
+void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control) {
+    out.assign(wants.size(), RestoreOutcome());
+    for (size_t i = 0; i < wants.size(); ++i) {
+        out[i].result = RestoreResult::Cancelled;
+        out[i].path = wants[i].target;
+    }
+    const fs::path tmpDir = d_.state_ / "restore";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);  // what a stopped restore left (one restore runs at a time on the device's thread)
+    fs::create_directories(tmpDir, ec);
+    auto stop = [&]() { return d_.pause_.load() || (control.cancelled && control.cancelled()); };
+    FileStore fstore(d_.countedStore(), d_.index_, d_.options_.packTarget, d_.crypto(), d_.transferPool());
+    fstore.setPause(&d_.pause_, &d_.pauseWake_);
+    const FreeSpace space = d_.hooks.freeSpace ? d_.hooks.freeSpace(d_.folder_) : freeSpace(d_.folder_);
+    const FreeSpace stateSpace = d_.hooks.freeSpace ? d_.hooks.freeSpace(d_.state_) : freeSpace(d_.state_);
+    const bool sameDisk = !stateSpace.known || !space.known || (stateSpace.total == space.total);
+    uint64_t room = space.available;
+    const uint64_t reserve = d_.options_.reserveBytes ? d_.options_.reserveBytes : std::max<uint64_t>(uint64_t(1) << 30, space.total / 20);
+    uint64_t stateRoom = stateSpace.available;
+    constexpr uint64_t kChunkBytes = uint64_t(256) << 20;
+    constexpr size_t kChunkFiles = 32;
+    bool killed = false;
+    std::vector<char> reported(wants.size(), 0);
+    for (size_t from = 0; from < wants.size() && !killed;) {
+        if (stop()) break;
+        std::vector<size_t> ready;
+        std::vector<FileStore::RestoreJob> jobs;
+        std::vector<fs::path> tmps;
+        uint64_t bytes = 0;
+        size_t i = from;
+        for (; i < wants.size() && ready.size() < kChunkFiles && bytes < kChunkBytes; ++i) {
+            const Want &w = wants[i];
+            RestoreOutcome &o = out[i];
+            const Change &c = w.ref.change();
+            if (w.ref.kind != Change::Put) { o.result = RestoreResult::NoSuchVersion; o.detail = "that version is a deletion"; continue; }
+            o.bytes = c.recipe.size;
+            o.fault = pathFault(w.target);
+            if (o.fault != PathFault::None) { o.result = RestoreResult::NameNotAllowed; o.detail = faultText(o.fault); continue; }
+            // Every folder above the name must be a folder here (not a link, which could lead out of the drive).
+            const fs::path dest = d_.folder_ / fs::u8path(w.target);
+            bool blocked = false;
+            {
+                fs::path at = d_.folder_;
+                std::string rest = w.target;
+                for (size_t slash = rest.find('/'); slash != std::string::npos; slash = rest.find('/')) {
+                    at /= fs::u8path(rest.substr(0, slash));
+                    rest.erase(0, slash + 1);
+                    const FileFacts f = fileFacts(at);
+                    if (f.kind == FileFacts::Missing) break;
+                    if (f.kind == FileFacts::Link) { o.result = RestoreResult::OutsideFolder; o.detail = "a folder on the way is a link"; blocked = true; break; }
+                    if (f.kind != FileFacts::Folder) { o.result = RestoreResult::InTheWay; o.detail = "a file stands where a folder must go"; blocked = true; break; }
+                }
+            }
+            if (blocked) continue;
+            const FileFacts here = fileFacts(dest);
+            if (here.kind == FileFacts::Folder || here.kind == FileFacts::Link || here.kind == FileFacts::Other || here.kind == FileFacts::Unknown) {
+                o.result = RestoreResult::InTheWay;
+                o.detail = "something other than a file is at that name";
+                continue;
+            }
+            if (here.kind == FileFacts::File && here.size == c.recipe.size) {
+                Result<Recipe> cut = cutRecipe(dest, d_.crypto());
+                if (cut.ok() && sameContent(cut.value, c.recipe)) { o.result = RestoreResult::AlreadyThere; continue; }
+            }
+            const uint64_t need = c.recipe.size;
+            if (space.known && (room < reserve || need > room - reserve)) { o.result = RestoreResult::NoSpace; o.detail = "not enough room on the disk"; continue; }
+            if (!sameDisk && stateSpace.known && need + (uint64_t(64) << 20) > stateRoom) { o.result = RestoreResult::NoSpace; o.detail = "not enough room for the temporary copy"; continue; }
+            Check chk;
+            Availability av;
+            uint64_t missing = 0;
+            const bool savedSearch = options_.searchPacks, savedExists = options_.packsExist;
+            options_.searchPacks = true;
+            options_.packsExist = false;
+            checkPieces(w.ref, chk, av, missing);
+            options_.searchPacks = savedSearch;
+            options_.packsExist = savedExists;
+            if (av != Availability::Yes) {
+                o.result = RestoreResult::MissingPiece;
+                o.detail = std::to_string(missing) + " piece(s) are not in the bucket";
+                continue;
+            }
+            room -= std::min(room, need);
+            if (!sameDisk) stateRoom -= std::min(stateRoom, need);
+            bytes += need;
+            ready.push_back(i);
+            tmps.push_back(tmpDir / ("r" + std::to_string(++d_.tmpCounter_)));
+        }
+        from = i;
+        if (ready.empty()) continue;
+        jobs.resize(ready.size());
+        for (size_t k = 0; k < ready.size(); ++k) {
+            jobs[k].recipe = &wants[ready[k]].ref.change().recipe;
+            jobs[k].tmp = tmps[k];
+        }
+        const std::vector<Status> got = fstore.restoreMany(jobs);
+        for (size_t k = 0; k < ready.size(); ++k) {
+            RestoreOutcome &o = out[ready[k]];
+            const Want &w = wants[ready[k]];
+            if (!got[k].ok()) {
+                std::error_code e2;
+                fs::remove(tmps[k], e2);
+                if (got[k].code == Status::Paused) { o.result = RestoreResult::Cancelled; continue; }
+                const bool piece = got[k].code == Status::NotFound || got[k].code == Status::Corrupt;
+                o.result = piece ? RestoreResult::MissingPiece : got[k].code == Status::LocalIo ? RestoreResult::NoSpace : RestoreResult::Failed;
+                o.detail = got[k].message;
+                continue;
+            }
+            if (killed) { std::error_code e2; fs::remove(tmps[k], e2); o.result = RestoreResult::Killed; continue; }
+            if (killAt && killAt("fetched", w.target)) { killed = true; o.result = RestoreResult::Killed; continue; }
+            if (stop()) { std::error_code e2; fs::remove(tmps[k], e2); o.result = RestoreResult::Cancelled; continue; }
+            o = placeOne(w, tmps[k]);
+            if (o.result == RestoreResult::Killed) killed = true;
+            else if (control.onFile) { control.onFile(o); reported[ready[k]] = true; }
+        }
+    }
+    for (size_t k = 0; k < wants.size(); ++k) {
+        const RestoreResult rr = out[k].result;
+        if (!reported[k] && rr != RestoreResult::Cancelled && rr != RestoreResult::Killed && control.onFile) control.onFile(out[k]);
+    }
+    fs::remove_all(tmpDir, ec);
+    d_.pause_ = false;
+}
+
+// The fetched, checked file `tmp` goes to the name. A file already there is moved aside first and looked at again:
+// if it is the version this computer last synced (or bytes some version in history already has) it is not lost, so
+// it goes after the new one is in place; otherwise it holds changes not published yet, and it is kept beside the name
+// as a copy, named as a conflict copy is. The name is never given away by a plain rename.
+RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
+    RestoreOutcome o;
+    o.path = w.target;
+    o.bytes = w.ref.change().recipe.size;
+    const Change &c = w.ref.change();
+    std::error_code ec;
+    const fs::path dest = d_.folder_ / fs::u8path(w.target);
+    const std::string id8 = toHex(d_.id_).substr(0, 8);
+    fs::create_directories(dest.parent_path(), ec);
+    if (ec) { o.result = RestoreResult::Failed; o.detail = "the folder could not be made: " + ec.message(); fs::remove(tmp, ec); return o; }
+    // Next to its name, under a name the engine owns, so that the last step is a rename inside one folder.
+    const fs::path stage = dest.parent_path() / fs::u8path(stageName(id8, ++d_.tmpCounter_));
+    fs::rename(tmp, stage, ec);
+    if (ec) {
+        if (!copyFileDurably(tmp, stage)) {
+            fs::remove(stage, ec);
+            fs::remove(tmp, ec);
+            o.result = RestoreResult::Failed;
+            o.detail = "the file could not be moved into the folder";
+            return o;
+        }
+        fs::remove(tmp, ec);
+    }
+    setModifiedTime(stage, d_.clockMs());
+    setExecutable(stage, c.executable);
+    if (!syncFile(stage)) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the disk would not save the file"; return o; }
+    if (killAt && killAt("staged", w.target)) { o.result = RestoreResult::Killed; return o; }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const FileFacts before = fileFacts(dest);
+        if (before.kind == FileFacts::Missing) {
+            const MoveResult m = moveNoReplace(stage, dest);
+            if (m == MoveResult::Moved) break;
+            if (m == MoveResult::Exists) continue;  // a file appeared in the instant since the look
+            fs::remove(stage, ec);
+            o.result = RestoreResult::Failed;
+            o.detail = "the file could not be put in place";
+            return o;
+        }
+        if (before.kind != FileFacts::File) { fs::remove(stage, ec); o.result = RestoreResult::InTheWay; o.detail = "something other than a file is at that name"; return o; }
+        const std::string leaf = dest.filename().u8string();
+        if (leaf.size() > 200) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the name is too long to move the old file aside"; return o; }
+        const fs::path q = dest.parent_path() / fs::u8path(asideName(id8, ++d_.tmpCounter_, leaf));
+        const MoveResult mv = moveNoReplace(dest, q);
+        if (mv == MoveResult::Exists) continue;
+        if (mv != MoveResult::Moved) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the file there could not be moved aside"; return o; }
+        if (killAt && killAt("aside", w.target)) { o.result = RestoreResult::Killed; return o; }
+        // Is what was moved aside safe in the bucket? The snapshot's version unchanged since the look, or bytes that
+        // a version of this path already has.
+        const FileFacts now = fileFacts(q);
+        bool safe = false;
+        if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && now.inode == before.inode) {
+            auto e = d_.snap_.files.find(w.target);
+            if (e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before)) safe = true;
+            if (!safe) {
+                Result<Recipe> cut = cutRecipe(q, d_.crypto());
+                if (cut.ok()) {
+                    if (e != d_.snap_.files.end() && sameContent(cut.value, e->second.recipe)) safe = true;
+                    for (const VersionRef &v : d_.drive_->versionRefs(w.target))
+                        if (!safe && v.kind == Change::Put && sameContent(cut.value, v.change().recipe)) safe = true;
+                }
+            }
+        }
+        if (!safe) {
+            // Unpublished bytes: they stay, beside the name, and the next publish records them as a file of their own.
+            std::string kept;
+            bool done = false;
+            for (int n = 1; n < 1000 && !done; ++n) {
+                if (!conflictNameFor(w.target, d_.name_, d_.clockMs(), n, kept)) break;
+                const MoveResult m = moveNoReplace(q, d_.folder_ / fs::u8path(kept));
+                if (m == MoveResult::Moved) done = true;
+                else if (m != MoveResult::Exists) break;
+            }
+            if (!done) {  // no name fits: put the file back and restore nothing
+                moveNoReplace(q, dest);
+                fs::remove(stage, ec);
+                o.result = RestoreResult::Failed;
+                o.detail = "the file there has changes that are not saved yet, and no name was free to keep them under";
+                return o;
+            }
+            o.keptAs = kept;
+        }
+        const MoveResult in = moveNoReplace(stage, dest);
+        if (in != MoveResult::Moved) {
+            // Something took the name in the instant between: it stays, and what was moved aside goes back or stays kept.
+            fs::remove(stage, ec);
+            if (safe) moveNoReplace(q, dest);
+            o.result = RestoreResult::Failed;
+            o.detail = "another program put a file there; nothing was changed";
+            return o;
+        }
+        if (killAt && killAt("placed", w.target)) { o.result = RestoreResult::Killed; return o; }
+        if (safe) fs::remove(q, ec);
+        break;
+    }
+    if (fileFacts(dest).kind != FileFacts::File || fileFacts(dest).size != c.recipe.size) {
+        fs::remove(stage, ec);
+        o.result = RestoreResult::Failed;
+        o.detail = "the file is not in place";
+        return o;
+    }
+    syncFolder(dest.parent_path());
+    o.result = RestoreResult::Restored;
+    return o;
+}
+
+RestoreOutcome History::restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control) {
+    std::vector<Want> wants(1);
+    wants[0].target = target;
+    wants[0].ref = ref;
+    std::vector<RestoreOutcome> out;
+    place(wants, out, control);
+    return out[0];
+}
+
+RestoreOutcome History::restoreVersion(const std::string &path, const VersionId &version, const std::string &saveAs,
+                                       const RestoreControl &control) {
+    RestoreOutcome o;
+    o.path = saveAs.empty() ? path : saveAs;
+    if (Status st = ensureOpen(); !st.ok()) { o.detail = st.message; return o; }
+    for (const VersionRef &v : d_.drive_->versionRefs(path))
+        if (v.version == version && v.kind == Change::Put) return restoreRef(v, o.path, control);
+    o.result = RestoreResult::NoSuchVersion;
+    o.detail = "this path has no such version";
+    return o;
+}
+
+RestoreOutcome History::restoreDeleted(const std::string &path, const std::string &saveAs, const RestoreControl &control) {
+    RestoreOutcome o;
+    o.path = saveAs.empty() ? path : saveAs;
+    if (Status st = ensureOpen(); !st.ok()) { o.detail = st.message; return o; }
+    const std::vector<VersionRef> refs = d_.drive_->versionRefs(path);
+    for (size_t i = refs.size(); i-- > 0;)
+        if (refs[i].kind == Change::Put) return restoreRef(refs[i], o.path, control);
+    o.result = RestoreResult::NoSuchVersion;
+    o.detail = "this path never held a file";
+    return o;
+}
+
+FolderRestore History::restoreDeletedFolder(const std::string &folder, const RestoreControl &control) {
+    FolderRestore f;
+    if (f.status = ensureOpen(); !f.status.ok()) return f;
+    const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
+    const bool savedExists = options_.packsExist;
+    DeletedCursor cursor;
+    for (;;) {
+        // One page of the paths at a time: only that many are held.
+        options_.packsExist = false;
+        Result<DeletedPage> page = deleted(folder, cursor, 64);
+        options_.packsExist = savedExists;
+        if (!page.ok()) { f.status = page.status; break; }
+        if (page.value.items.empty()) break;
+        std::vector<Want> wants;
+        for (const DeletedFile &df : page.value.items) {
+            Want w;
+            w.target = df.path;
+            for (const VersionRef &v : d_.drive_->versionRefs(df.path))
+                if (v.version == df.lastVersion) w.ref = v;
+            wants.push_back(std::move(w));
+        }
+        std::vector<RestoreOutcome> out;
+        place(wants, out, control);
+        for (const RestoreOutcome &o : out) {
+            if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) { f.cancelled = true; continue; }
+            tally(f, o);
+            f.resumeAfter = o.path;
+        }
+        if (f.cancelled) break;
+        if (!page.value.more) break;
+        cursor = page.value.next;
+    }
+    f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
+    return f;
+}
+
+FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control) {
+    FolderRestore f;
+    if (f.status = ensureOpen(); !f.status.ok()) return f;
+    if (options.checkStamp && !(options.stamp == stamp())) {
+        f.status = Status::error(Status::BadArgument, "the drive has changed since the plan was made");
+        return f;
+    }
+    const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
+    std::vector<Want> wants;
+    std::vector<RestoreOutcome> out;
+    auto flush = [&]() {
+        if (wants.empty()) return;
+        place(wants, out, control);
+        for (const RestoreOutcome &o : out) {
+            if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) { f.cancelled = true; continue; }
+            tally(f, o);
+            if (!f.cancelled) f.resumeAfter = o.path;
+        }
+        wants.clear();
+    };
+    // Items are taken in path order, so a cancel leaves a clean line: everything up to resumeAfter is done.
+    const State then = d_.drive_->stateAsOf(timeMs);
+    const State &now = d_.currentState();
+    const std::string from = folder.empty() ? std::string() : folder + "/";
+    for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end(); ++a) {
+        if (!from.empty() && a->first.compare(0, from.size(), from) != 0) break;
+        if (!options.after.empty() && a->first <= options.after) continue;
+        auto b = now.files.find(a->first);
+        if (b != now.files.end() && sameContent(a->second.recipe(), b->second.recipe())) continue;
+        Want w;
+        w.target = a->first;
+        w.ref.version = a->second.version;
+        w.ref.kind = Change::Put;
+        w.ref.batch = a->second.batch;
+        w.ref.changeIndex = a->second.changeIndex;
+        w.ref.timeMs = a->second.batch ? a->second.batch->timeMs : 0;
+        wants.push_back(std::move(w));
+        if (wants.size() >= 64) flush();
+        if (f.cancelled) break;
+    }
+    if (!f.cancelled) flush();
+    f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
+    return f;
+}
+
+}  // namespace jd

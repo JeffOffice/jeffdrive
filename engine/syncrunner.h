@@ -166,6 +166,14 @@ public:
     // heldRecheckMs, or at once after recheck()); false holds everything.
     void setMaySyncNow(std::function<bool()> fn);
 
+    // Runs `task` on the runner's own thread, between passes, with the runner's device: the one thread that
+    // runs every pass and poll, so the task never overlaps one. A pass that is running is asked to stop at its
+    // next safe point (as pause() asks) and syncing goes on again after the task. It runs while the user has
+    // paused syncing, too. Blocks until the task has returned. stop() and pause() called meanwhile reach the
+    // task through Device::requestPause, as they reach a pass. False, and the task not run, if the runner is not
+    // running, is being stopped, or this is the runner's own thread. Used for restores (history.h).
+    bool runExclusive(const std::function<void(Device &)> &task);
+
     RunnerStatus status() const;
     // Forgets the informational problems (ConflictKept).
     void clearNotices();
@@ -183,6 +191,7 @@ private:
         bool deleted = false, dirOnly = false;
     };
     void loop();
+    void runTasks();
     void serviceWatcher(int64_t now);
     void absorb(const WatchChanges &c, int64_t now);
     bool publishDue(int64_t now, int64_t &next);
@@ -249,6 +258,13 @@ private:
     bool bridging_ = false;   // a publish ended and the pull that follows it has not begun: still one pass from outside
     bool everSynced_ = false;
     std::function<bool()> mayNow_;
+    struct Task {
+        std::function<void(Device &)> fn;
+        bool done = false, ran = false, interrupted = false;
+    };
+    std::deque<std::shared_ptr<Task>> tasks_;
+    std::condition_variable taskCv_;
+    bool inTask_ = false;
     int64_t lastHeldAsk_ = 0;
     uint64_t estFiles_ = 0, estBytes_ = 0;  // a publish's estimate
     double etaSecs_ = -1;

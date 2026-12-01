@@ -34,6 +34,7 @@ add_library(driveengine STATIC
   engine/filestore.cpp
   engine/http.cpp
   engine/folderstore.cpp
+  engine/history.cpp
   engine/drivestate.cpp
   engine/journal.cpp
   engine/pack.cpp
@@ -94,6 +95,7 @@ add_executable(drivetests
   tests/idle_test.cpp
   tests/startup_test.cpp
   tests/checkpoint_test.cpp
+  tests/history_test.cpp
   tests/pollschedule_test.cpp
   tests/watcher_test.cpp
   tests/syncrunner_test.cpp

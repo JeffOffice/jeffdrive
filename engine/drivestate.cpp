@@ -145,6 +145,13 @@ bool conflictName(const std::string &path, const Batch &b, int number, std::stri
 
 }  // namespace
 
+bool conflictNameFor(const std::string &path, const std::string &deviceName, int64_t timeMs, int number, std::string &out) {
+    Batch b;
+    b.deviceName = deviceName;
+    b.timeMs = timeMs;
+    return conflictName(path, b, number, out);
+}
+
 bool FileEntry::operator==(const FileEntry &o) const {
     return path == o.path && version == o.version && size == o.size && mtimeMs == o.mtimeMs &&
            executable == o.executable && conflictCopy == o.conflictCopy && conflictOf == o.conflictOf &&
@@ -479,6 +486,56 @@ std::vector<HistoryEntry> DriveState::history(const std::string &path) const {
         out.push_back(std::move(h));
     }
     return out;
+}
+
+std::vector<VersionRef> DriveState::versionRefs(const std::string &path) const {
+    std::vector<VersionRef> out;
+    auto it = pathIndex_.find(path);
+    if (it == pathIndex_.end()) return out;
+    std::vector<uint32_t> vs = paths_[it->second].versions;
+    std::sort(vs.begin(), vs.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
+    for (uint32_t v : vs) {
+        const Batch &b = batchOf(v);
+        VersionRef r;
+        r.version = idOf(v);
+        r.kind = changeOf(v).kind;
+        r.lamport = b.lamport;
+        r.timeMs = b.timeMs;
+        r.batch = batches_[vers_[v].batch];
+        r.changeIndex = vers_[v].index;
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+void DriveState::forEachPathTail(const std::function<void(const PathTail &)> &fn) const {
+    auto ref = [&](uint32_t v) {
+        const Batch &b = batchOf(v);
+        VersionRef r;
+        r.version = idOf(v);
+        r.kind = changeOf(v).kind;
+        r.lamport = b.lamport;
+        r.timeMs = b.timeMs;
+        r.batch = batches_[vers_[v].batch];
+        r.changeIndex = vers_[v].index;
+        return r;
+    };
+    for (const PathRec &p : paths_) {
+        int64_t lastPut = -1, last = -1;
+        for (uint32_t v : p.versions) {
+            const Change::Kind k = changeOf(v).kind;
+            if (k == Change::Folder) continue;
+            if (last < 0 || keyOf(uint32_t(last)) < keyOf(v)) last = v;
+            if (k == Change::Put && (lastPut < 0 || keyOf(uint32_t(lastPut)) < keyOf(v))) lastPut = v;
+        }
+        if (last < 0) continue;
+        PathTail t;
+        t.path = &p.path;
+        t.hasPut = lastPut >= 0;
+        if (t.hasPut) t.lastPut = ref(uint32_t(lastPut));
+        t.last = ref(uint32_t(last));
+        fn(t);
+    }
 }
 
 size_t DriveState::approxBytes() const { return bytes_; }

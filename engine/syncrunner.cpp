@@ -178,6 +178,49 @@ void SyncRunner::stop() {
     running_ = false;
 }
 
+bool SyncRunner::runExclusive(const std::function<void(Device &)> &fn) {
+    auto t = std::make_shared<Task>();
+    t->fn = fn;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (!running_ || stop_ || runnerId_ == std::this_thread::get_id()) return false;
+        tasks_.push_back(t);
+        t->interrupted = inPass_;
+        if ((inPass_ || inDevice_) && !inTask_) device_->requestPause();
+    }
+    clock_->kick(*watcher_);
+    std::unique_lock<std::mutex> lock(m_);
+    taskCv_.wait(lock, [&] { return t->done; });
+    return t->ran;
+}
+
+void SyncRunner::runTasks() {
+    for (;;) {
+        std::shared_ptr<Task> t;
+        bool run = false;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (tasks_.empty()) return;
+            t = tasks_.front();
+            tasks_.pop_front();
+            run = !stop_;
+            if (run) inDevice_ = inTask_ = true;
+        }
+        if (run) t->fn(*device_);
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            if (run) {
+                inDevice_ = inTask_ = false;
+                device_->clearPause();
+            }
+            t->ran = run;
+            t->done = true;
+        }
+        if (run && t->interrupted) fullScan_ = true;  // the pass it cut short is done again
+        taskCv_.notify_all();
+    }
+}
+
 void SyncRunner::pause(int64_t untilMs) {
     {
         std::lock_guard<std::mutex> lock(m_);
@@ -885,6 +928,7 @@ void SyncRunner::loop() {
     bool watching = false;
     fullScan_ = true;
     for (;;) {
+        runTasks();
         {
             std::lock_guard<std::mutex> lock(m_);
             if (stop_) break;
@@ -975,6 +1019,12 @@ void SyncRunner::loop() {
         waitUntil(std::max(deadline, now + 1));
     }
     if (watching) watcher_->stop();
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        for (auto &t : tasks_) t->done = true;  // not run: the runner is ending
+        tasks_.clear();
+    }
+    taskCv_.notify_all();
 }
 
 }  // namespace jd

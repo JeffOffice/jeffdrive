@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #endif
 #include "check.h"
+#include "history.h"
 #include "memstore.h"
 #include "platform.h"
 #include "syncrunner.h"
@@ -1600,5 +1601,81 @@ TEST(runner_asks_may_i_sync_now_at_most_once_a_second_and_not_on_every_turn) {
     CHECK(calls <= 60);                  // never more than one a second
     CHECK(uint64_t(calls) <= wakes + 1);  // and not one per turn of the loop
     CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
+}
+
+// ---- restores run through the runner's own thread (history.h)
+
+TEST(runner_a_restore_runs_between_passes_and_syncing_goes_on) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_restore_a");
+    auto b = makeComputer("Bravo", bucket, "runner_restore_b");
+    const std::string v1 = "first version of the file", v2 = "second version, longer than the first";
+    writeFile(a->folder / "f.txt", v1);
+    CHECK(startAndSettle(*a));
+    writeFile(a->folder / "f.txt", v2);
+    a->manual->push("f.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    RestoreOutcome out;
+    CHECK(a->runner->runExclusive([&](Device &d) {
+        History h(d);
+        auto v = h.versions("f.txt", 0, 10);
+        CHECK(v.ok() && v.value.items.size() == 2);
+        if (v.ok() && v.value.items.size() == 2) out = h.restoreVersion("f.txt", v.value.items[1].id);
+    }));
+    CHECK(out.result == RestoreResult::Restored);
+    // The restored file is an ordinary change: the runner publishes it, and another computer gets it.
+    a->manual->push("f.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(startAndSettle(*b));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
+    CHECK(imageOf(b->folder).count("f.txt") == 1);
+    a->runner->stop();
+    b->runner->stop();
+}
+
+TEST(runner_a_restore_works_while_paused_and_not_after_stop) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_restore_paused");
+    const std::string v1 = "one", v2 = "two two two";
+    writeFile(a->folder / "f.txt", v1);
+    CHECK(startAndSettle(*a));
+    writeFile(a->folder / "f.txt", v2);
+    a->manual->push("f.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    a->runner->pause();
+    CHECK(untilTrue([&] { return a->st().state == RunState::Paused; }));
+    RestoreOutcome out;
+    CHECK(a->runner->runExclusive([&](Device &d) {
+        History h(d);
+        auto v = h.versions("f.txt", 0, 10);
+        if (v.ok() && v.value.items.size() == 2) out = h.restoreVersion("f.txt", v.value.items[1].id);
+    }));
+    CHECK(out.result == RestoreResult::Restored);
+    CHECK(a->st().state == RunState::Paused);   // still paused: nothing was published
+    a->runner->stop();
+    CHECK(!a->runner->runExclusive([](Device &) {}));
+}
+
+TEST(runner_a_restore_waits_for_a_running_pass_to_reach_a_safe_point) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.packTarget = 4096;
+    auto a = makeComputer("Alpha", bucket, "runner_restore_mid");
+    for (int i = 0; i < 30; ++i) writeFile(a->folder / ("f" + std::to_string(i) + ".bin"), body(300 + i, 6000));
+    a->mode->putDelayMs = 20;
+    a->runner->start();
+    CHECK(untilTrue([&] { return a->mode->putsSeen >= 3; }));
+    bool ran = false;
+    CHECK(a->runner->runExclusive([&](Device &) { ran = true; }));
+    CHECK(ran);
+    a->mode->putDelayMs = 0;
+    CHECK(a->clock->awaitIdle());
+    CHECK(untilTrue([&] { return a->st().state == RunState::UpToDate; }));
+    CHECK(a->st().problems.empty());
     a->runner->stop();
 }

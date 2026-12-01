@@ -1,0 +1,235 @@
+// Asking a drive about its past, and bringing something back. Version History (the earlier versions of one
+// file), Deleted Files, and Restore to a Day are drawn on top of this.
+//
+// Nothing here changes what publish() or pull() write or what the bucket holds. A restore puts old bytes into
+// the folder as an ordinary local change; the next publish() records it as a new version, so nothing in history
+// is ever removed or rewritten by a restore.
+//
+// What the queries read: the journals this device has already read (no request), and, only to say whether the
+// pieces of a version are still there, the indexes of packs it has not read yet (two requests each, kept in
+// the local pack cache afterward) and, if asked, one request per distinct pack to see that it still exists.
+// No query downloads any file's contents. See docs/design.md for what is kept and for how long.
+//
+// A History is made around one Device and used on the thread that runs the device's passes (a SyncRunner
+// runs it for you: SyncRunner::runExclusive).
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+#include "device.h"
+
+namespace jd {
+
+// docs/design.md: history is kept 30 days unless the person chose 7 days, 1 year, or forever. Nothing removes old
+// pieces yet (the cleanup of docs/design.md is not built), so today every version is still there; the retention
+// only marks what a later cleanup is allowed to remove.
+constexpr int64_t kDefaultRetentionMs = int64_t(30) * 24 * 3600 * 1000;
+
+enum class Availability {
+    Yes,      // every piece has a place that is not known to be bad (and, if asked, the pack is there)
+    No,       // a piece has no good place: its packs are gone or damaged, or the places are on the bad list
+    Unknown   // a piece is in no pack this computer has read; it may be in one it has not looked at
+};
+
+struct HistoryOptions {
+    // 0 is "forever". Versions replaced longer ago than this are marked as perhaps not available.
+    int64_t retentionMs = kDefaultRetentionMs;
+    // Ask the store whether each pack a version uses is still there (one request per distinct pack in a query).
+    bool packsExist = true;
+    // A piece in no known pack: list packs/ and read the new ones (one list request per 1,000 packs, two per new
+    // pack) before saying Unknown. Restores always do this; the queries do only when asked.
+    bool searchPacks = false;
+};
+
+struct QueryCost {
+    uint64_t requests = 0;          // every request to the store
+    uint64_t bytesDownloaded = 0;   // bytes that came back (pack indexes and objects; never file contents)
+};
+
+struct VersionInfo {
+    VersionId id;
+    bool isDelete = false;     // the file was deleted here
+    bool isCurrent = false;    // the version that holds the path now
+    int64_t timeMs = 0;        // when the computer wrote it (that computer's clock)
+    std::string computer;
+    uint64_t size = 0;
+    int64_t mtimeMs = 0;
+    bool executable = false;
+    Availability available = Availability::Yes;
+    uint64_t piecesMissing = 0;
+    int64_t replacedAtMs = 0;  // when the next version was written (0: none yet)
+    int64_t keptUntilMs = 0;   // replacedAtMs + the retention; 0 when it does not end (current, or forever)
+    bool mayNotBeAvailable = false;  // past keptUntilMs: a cleanup may have removed its pieces
+};
+
+struct VersionPage {
+    std::vector<VersionInfo> items;  // newest first
+    uint64_t total = 0;              // versions the path has (puts and deletes)
+    QueryCost cost;
+};
+
+struct DeletedFile {
+    std::string path;
+    int64_t deletedAtMs = 0;
+    std::string computer;
+    uint64_t lastSize = 0;
+    int64_t lastMtimeMs = 0;
+    VersionId lastVersion;     // what a restore brings back
+    Availability available = Availability::Yes;
+    uint64_t piecesMissing = 0;
+    int64_t keptUntilMs = 0;
+    bool mayNotBeAvailable = false;
+};
+
+// Where the next page of deleted files starts: after this deletion time (newest first) and path.
+struct DeletedCursor {
+    bool start = true;
+    int64_t timeMs = 0;
+    std::string path;
+};
+
+struct DeletedPage {
+    std::vector<DeletedFile> items;  // newest deletion first
+    uint64_t total = 0;              // all deleted files under the folder
+    bool more = false;
+    DeletedCursor next;
+    QueryCost cost;
+};
+
+// What a drive is at this moment, so a plan can be told from a drive that has changed since.
+struct DriveStamp {
+    uint64_t batches = 0;
+    uint64_t maxLamport = 0;
+    bool operator==(const DriveStamp &o) const { return batches == o.batches && maxLamport == o.maxLamport; }
+};
+
+struct DiffItem {
+    enum Kind {
+        BringBack,    // not in the drive now, was then
+        GoBack,       // in the drive now with other content, and was this then
+        Newer         // in the drive now, was not then: left in place
+    };
+    Kind kind = BringBack;
+    std::string path;
+    uint64_t size = 0;        // of the version that would come back (Newer: of the file now)
+    uint64_t nowSize = 0;     // GoBack: of the file now
+    VersionId version;        // the version that would come back
+    int64_t versionTimeMs = 0;
+    Availability available = Availability::Yes;
+};
+
+struct DiffTotals {
+    uint64_t bringBackFiles = 0, bringBackBytes = 0;
+    uint64_t goBackFiles = 0, goBackBytes = 0;
+    uint64_t newerFiles = 0, newerBytes = 0;     // exist now, did not then: never deleted
+    uint64_t sameFiles = 0;                      // already as they were
+    uint64_t unavailableFiles = 0, unavailableBytes = 0;  // of the first two: a piece is missing or not found
+    uint64_t batchesAsOf = 0;                    // batches written at or before the moment
+    DriveStamp stamp;
+    bool stopped = false;                        // the sink said stop
+    uint64_t peakIndexBytes = 0;                 // memory the as-of view held (an estimate)
+    QueryCost cost;
+};
+
+enum class RestoreResult {
+    Restored,
+    AlreadyThere,     // the file at that path already has exactly these bytes
+    NoSuchVersion,    // the drive has no such version, or it is a delete, or a different path's
+    MissingPiece,     // a piece of that version is not in the bucket: nothing was restored
+    NoSpace,
+    NameNotAllowed,   // the name breaks the path rules (see docs/format.md, "Paths")
+    OutsideFolder,    // the place is outside the drive's folder, or reached through a link
+    InTheWay,         // a file is where a folder must go, or a folder or special file where the file goes
+    Failed,           // the disk or the store refused (see detail)
+    Cancelled,        // stopped before this file was touched
+    Killed            // a test stopped the run here, as if the program had been killed
+};
+
+struct RestoreOutcome {
+    RestoreResult result = RestoreResult::Failed;
+    std::string path;      // where the file went (or would have gone)
+    std::string keptAs;    // unpublished bytes that were at the path, kept beside it under this name
+    std::string detail;    // the engine's own words, for the log
+    uint64_t bytes = 0;
+    PathFault fault = PathFault::None;
+    bool operator==(const RestoreOutcome &o) const { return result == o.result && path == o.path && keptAs == o.keptAs; }
+};
+
+// How a restore is stopped and watched. All of it is optional.
+struct RestoreControl {
+    std::function<bool()> cancelled;                         // true: stop before the next file
+    std::function<void(const RestoreOutcome &)> onFile;      // each file as it is finished
+};
+
+struct FolderRestore {
+    std::vector<RestoreOutcome> failures;    // every outcome that is not Restored or AlreadyThere (at most 1,000 kept)
+    uint64_t restored = 0, alreadyThere = 0, keptLocal = 0;
+    uint64_t missingPiece = 0, noSpace = 0, badName = 0, otherFailures = 0;
+    uint64_t bytes = 0;
+    bool cancelled = false;
+    std::string resumeAfter;   // the last path that was dealt with (apply again with this to go on)
+    Status status;
+    QueryCost cost;
+};
+
+struct ApplyOptions {
+    std::string after;                 // go on after this path (a cancelled or stopped apply gave it back)
+    bool checkStamp = false;           // refuse if the drive has changed since `stamp` was taken
+    DriveStamp stamp;
+    bool packsExist = false;
+};
+
+class History {
+public:
+    explicit History(Device &device, HistoryOptions options = {});
+    const HistoryOptions &options() const { return options_; }
+    void setOptions(const HistoryOptions &o) { options_ = o; }
+
+    // ---- questions (read-only; no file contents are downloaded)
+    // The versions of one path, newest first, `limit` at a time from `offset`. Cost: no request for the list;
+    // for the page, two requests per pack it uses that this computer has not read, and one per distinct pack
+    // when packsExist.
+    Result<VersionPage> versions(const std::string &path, uint64_t offset, size_t limit);
+    // Files under `folder` ("" is the whole drive) that were deleted and are not there now, newest deletion
+    // first. Memory is one page, however many files were deleted; each call looks at every path once.
+    Result<DeletedPage> deleted(const std::string &folder, const DeletedCursor &after, size_t limit);
+    // The drive as it was at `timeMs` (wall clock of the batches, as docs/format.md "State as of a time"), set
+    // against the drive now, in path order. `sink` gets each item that would change and each file that is newer
+    // (never the unchanged); return false to stop. Memory: the as-of view of the drive (every file once), the same
+    // order as the view this device already keeps of the present. Never downloads file contents.
+    Result<DiffTotals> diffAsOf(int64_t timeMs, const std::string &folder, bool packsExist,
+                                const std::function<bool(const DiffItem &)> &sink);
+
+    // ---- bringing back (each is safe beside a running sync pass, and while paused: see SyncRunner::runExclusive)
+    // One version of one path, to that path (`saveAs` empty) or to another name or place inside the drive's folder.
+    RestoreOutcome restoreVersion(const std::string &path, const VersionId &version, const std::string &saveAs = {},
+                                  const RestoreControl &control = {});
+    // A file that was deleted: its last version before the deletion, to its own path or `saveAs`.
+    RestoreOutcome restoreDeleted(const std::string &path, const std::string &saveAs = {}, const RestoreControl &control = {});
+    // Every deleted file under `folder`, each as it was just before it was deleted. Skips none silently.
+    FolderRestore restoreDeletedFolder(const std::string &folder, const RestoreControl &control = {});
+    // Brings back and replaces what diffAsOf() lists (never the Newer files), in path order.
+    FolderRestore applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control = {});
+
+    // Only for tests: called at each point of a restore with its name ("fetched", "staged", "aside", "placed")
+    // and the path; true stops the restore there, as if the program were killed.
+    std::function<bool(const std::string &point, const std::string &path)> killAt;
+
+private:
+    struct Want;
+    struct Check;
+    Status ensureOpen();
+    DriveStamp stamp() const;
+    void checkPieces(const VersionRef &v, Check &c, Availability &a, uint64_t &missing);
+    bool keptWindow(int64_t replacedAtMs, int64_t nowMs, int64_t &keptUntil, bool &may) const;
+    void tally(FolderRestore &f, const RestoreOutcome &o) const;
+    // Fetches and places `wants` in order; `out` gets one outcome each (Cancelled for those not reached).
+    void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control);
+    RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp);
+    RestoreOutcome restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control);
+    Device &d_;
+    HistoryOptions options_;
+};
+
+}  // namespace jd

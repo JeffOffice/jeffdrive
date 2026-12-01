@@ -3,6 +3,7 @@
 // the same state, in whatever order it read them, with nothing written to
 // settle a conflict.
 #pragma once
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -55,6 +56,29 @@ struct HistoryEntry {
     bool executable = false;
 };
 
+// One version of a path as the history sees it: where it was written, without copying its recipe.
+struct VersionRef {
+    VersionId version;
+    Change::Kind kind = Change::Put;
+    uint64_t lamport = 0;
+    int64_t timeMs = 0;
+    std::shared_ptr<const Batch> batch;
+    uint32_t changeIndex = 0;
+    const Change &change() const { return batch->changes[changeIndex]; }
+};
+
+// The newest put and the newest put-or-delete of a path, in version order (folder records are not counted).
+struct PathTail {
+    const std::string *path = nullptr;
+    bool hasPut = false;
+    VersionRef lastPut;
+    VersionRef last;
+};
+
+// The name a conflict copy of `path` gets for a batch of `deviceName` written at `timeMs` (docs/format.md,
+// "Conflict copies"); `number` is 1 for no number. False if no name fits the limits on a path.
+bool conflictNameFor(const std::string &path, const std::string &deviceName, int64_t timeMs, int number, std::string &out);
+
 class DriveState {
 public:
     // Adds one batch. Batches may come in any order; a batch already added
@@ -68,6 +92,11 @@ public:
     // Every version ever written for a path, oldest first by (clock, device,
     // sequence, index). Empty if the path was never mentioned.
     std::vector<HistoryEntry> history(const std::string &path) const;
+
+    // The same list without the recipes: every put, delete, and folder version of a path, oldest first.
+    std::vector<VersionRef> versionRefs(const std::string &path) const;
+    // Calls `fn` for every path with at least one put or delete (in no particular order), with its newest ones.
+    void forEachPathTail(const std::function<void(const PathTail &)> &fn) const;
 
     // The path a version was put at or deleted at, if its batch has been added.
     bool pathOf(const VersionId &v, std::string &path) const;

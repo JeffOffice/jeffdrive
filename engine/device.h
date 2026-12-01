@@ -27,6 +27,8 @@
 
 namespace jd {
 
+class History;
+
 // What publish() did, for the caller to show or log.
 struct PublishSummary {
     uint64_t filesScanned = 0;
@@ -322,6 +324,13 @@ public:
     State knownDriveState() { return drive_ ? currentState() : State(); }
     const OpenReport &openReport() const { return openReport_; }
     const DeviceId &id() const { return id_; }
+    // Every request this device has made to the store, and the bytes it has downloaded, since it was made.
+    // The history queries (history.h) read these before and after to say what a query cost.
+    // Forgets a request to stop that no pass or restore has answered (called by the runner after it has run a task).
+    void clearPause() { pause_ = false; }
+    uint64_t storeRequestCount() const;
+    uint64_t storeBytesDownloaded() const;
+    ObjectStore &countedStore();
     const std::string &name() const { return name_; }
     TestHooks hooks;
 
@@ -367,6 +376,7 @@ public:
     uint64_t knownFileCount() { return drive_ ? currentState().files.size() : 0; }
 
 private:
+    friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
         progress_.phase = phase;
