@@ -1,6 +1,7 @@
 #include "history.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <queue>
@@ -18,6 +19,11 @@ bool sameContent(const Recipe &a, const Recipe &b) {
     for (size_t i = 0; i < a.pieces.size(); ++i)
         if (a.pieces[i].fp != b.pieces[i].fp || a.pieces[i].length != b.pieces[i].length) return false;
     return true;
+}
+
+// Same bytes and, where this system keeps the flag, the same executable flag.
+bool sameFile(const FileEntry &a, const FileEntry &b) {
+    return sameContent(a.recipe(), b.recipe()) && (!hasExecutableFlag() || a.executable == b.executable);
 }
 
 bool inFolder(const std::string &path, const std::string &folder) {
@@ -60,6 +66,34 @@ bool copyFileDurably(const fs::path &from, const fs::path &to) {
     fs::copy_file(from, to, fs::copy_options::none, ec);
     if (ec) return false;
     return syncFile(to);
+}
+
+// The folders above `target` under `root`, looked at now: Ok (each is a folder, or the rest is missing and will be
+// made), OutsideFolder (a link), or InTheWay (a file). Never follows a link.
+RestoreResult parentFault(const fs::path &root, const std::string &target, std::string &why) {
+    fs::path at = root;
+    std::string rest = target;
+    for (size_t slash = rest.find('/'); slash != std::string::npos; slash = rest.find('/')) {
+        at /= fs::u8path(rest.substr(0, slash));
+        rest.erase(0, slash + 1);
+        const FileFacts f = fileFacts(at);
+        if (f.kind == FileFacts::Missing) return RestoreResult::Restored;
+        if (f.kind == FileFacts::Link) { why = "a folder on the way is a link"; return RestoreResult::OutsideFolder; }
+        if (f.kind != FileFacts::Folder) { why = "a file stands where a folder must go"; return RestoreResult::InTheWay; }
+    }
+    return RestoreResult::Restored;
+}
+
+bool sameBytes(const fs::path &a, const fs::path &b) {
+    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    if (!x || !y) return false;
+    char bx[65536], by[65536];
+    for (;;) {
+        x.read(bx, sizeof bx);
+        y.read(by, sizeof by);
+        if (x.gcount() != y.gcount() || std::memcmp(bx, by, size_t(x.gcount())) != 0) return false;
+        if (x.gcount() == 0) return true;
+    }
 }
 
 }  // namespace
@@ -301,7 +335,7 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
             emit(DiffItem::Newer, b->second, nullptr);
             ++b;
         } else {
-            if (sameContent(a->second.recipe(), b->second.recipe())) ++t.sameFiles;
+            if (sameFile(a->second, b->second)) ++t.sameFiles;
             else emit(DiffItem::GoBack, a->second, &b->second);
             ++a;
             ++b;
@@ -370,27 +404,18 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             if (o.fault != PathFault::None) { o.result = RestoreResult::NameNotAllowed; o.detail = faultText(o.fault); continue; }
             // Every folder above the name must be a folder here (not a link, which could lead out of the drive).
             const fs::path dest = d_.folder_ / fs::u8path(w.target);
-            bool blocked = false;
             {
-                fs::path at = d_.folder_;
-                std::string rest = w.target;
-                for (size_t slash = rest.find('/'); slash != std::string::npos; slash = rest.find('/')) {
-                    at /= fs::u8path(rest.substr(0, slash));
-                    rest.erase(0, slash + 1);
-                    const FileFacts f = fileFacts(at);
-                    if (f.kind == FileFacts::Missing) break;
-                    if (f.kind == FileFacts::Link) { o.result = RestoreResult::OutsideFolder; o.detail = "a folder on the way is a link"; blocked = true; break; }
-                    if (f.kind != FileFacts::Folder) { o.result = RestoreResult::InTheWay; o.detail = "a file stands where a folder must go"; blocked = true; break; }
-                }
+                std::string why;
+                const RestoreResult pf = parentFault(d_.folder_, w.target, why);
+                if (pf != RestoreResult::Restored) { o.result = pf; o.detail = why; continue; }
             }
-            if (blocked) continue;
             const FileFacts here = fileFacts(dest);
             if (here.kind == FileFacts::Folder || here.kind == FileFacts::Link || here.kind == FileFacts::Other || here.kind == FileFacts::Unknown) {
                 o.result = RestoreResult::InTheWay;
                 o.detail = "something other than a file is at that name";
                 continue;
             }
-            if (here.kind == FileFacts::File && here.size == c.recipe.size) {
+            if (here.kind == FileFacts::File && here.size == c.recipe.size && (!hasExecutableFlag() || here.executable == c.executable)) {
                 Result<Recipe> cut = cutRecipe(dest, d_.crypto());
                 if (cut.ok() && sameContent(cut.value, c.recipe)) { o.result = RestoreResult::AlreadyThere; continue; }
             }
@@ -458,10 +483,11 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     d_.pause_ = false;
 }
 
-// The fetched, checked file `tmp` goes to the name. A file already there is moved aside first and looked at again:
-// if it is the version this computer last synced (or bytes some version in history already has) it is not lost, so
-// it goes after the new one is in place; otherwise it holds changes not published yet, and it is kept beside the name
-// as a copy, named as a conflict copy is. The name is never given away by a plain rename.
+// The fetched, checked file `tmp` goes to the name. A file already there gets a second name first (a hard link, or a
+// durable copy where the system has none) and is looked at again under it: if it is the version this computer last
+// synced (or bytes some version in history already has) it is not lost, so the second name goes after the new file is
+// in place; otherwise it holds changes not published yet, and the second name becomes a kept copy beside the name, named
+// as a conflict copy is. The name itself is never empty: the new file replaces it in one step, after the kept copy exists.
 RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
     RestoreOutcome o;
     o.path = w.target;
@@ -470,8 +496,21 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
     std::error_code ec;
     const fs::path dest = d_.folder_ / fs::u8path(w.target);
     const std::string id8 = toHex(d_.id_).substr(0, 8);
+    // The folders were checked when the restore was planned; they are looked at again now, so that one replaced by a
+    // link or a file since then is refused, not written through.
+    auto parents = [&]() {
+        std::string why;
+        const RestoreResult pf = parentFault(d_.folder_, w.target, why);
+        if (pf == RestoreResult::Restored) return true;
+        o.result = pf;
+        o.detail = why;
+        fs::remove(tmp, ec);
+        return false;
+    };
+    if (!parents()) return o;
     fs::create_directories(dest.parent_path(), ec);
     if (ec) { o.result = RestoreResult::Failed; o.detail = "the folder could not be made: " + ec.message(); fs::remove(tmp, ec); return o; }
+    if (!parents()) return o;
     // Next to its name, under a name the engine owns, so that the last step is a rename inside one folder.
     const fs::path stage = dest.parent_path() / fs::u8path(stageName(id8, ++d_.tmpCounter_));
     fs::rename(tmp, stage, ec);
@@ -489,11 +528,12 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
     setExecutable(stage, c.executable);
     if (!syncFile(stage)) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the disk would not save the file"; return o; }
     if (killAt && killAt("staged", w.target)) { o.result = RestoreResult::Killed; return o; }
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    bool placed = false;
+    for (int attempt = 0; attempt < 3 && !placed; ++attempt) {
         const FileFacts before = fileFacts(dest);
         if (before.kind == FileFacts::Missing) {
             const MoveResult m = moveNoReplace(stage, dest);
-            if (m == MoveResult::Moved) break;
+            if (m == MoveResult::Moved) { placed = true; break; }
             if (m == MoveResult::Exists) continue;  // a file appeared in the instant since the look
             fs::remove(stage, ec);
             o.result = RestoreResult::Failed;
@@ -502,17 +542,35 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
         }
         if (before.kind != FileFacts::File) { fs::remove(stage, ec); o.result = RestoreResult::InTheWay; o.detail = "something other than a file is at that name"; return o; }
         const std::string leaf = dest.filename().u8string();
-        if (leaf.size() > 200) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the name is too long to move the old file aside"; return o; }
+        if (leaf.size() > 200) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the name is too long to give the old file a second name"; return o; }
+        // The second name: the file stays where it is.
         const fs::path q = dest.parent_path() / fs::u8path(asideName(id8, ++d_.tmpCounter_, leaf));
-        const MoveResult mv = moveNoReplace(dest, q);
-        if (mv == MoveResult::Exists) continue;
-        if (mv != MoveResult::Moved) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the file there could not be moved aside"; return o; }
+        if (fileFacts(q).kind != FileFacts::Missing) continue;
+        bool linked = true;
+        {
+            std::error_code lec;
+            fs::create_hard_link(dest, q, lec);
+            if (lec) {
+                linked = false;
+                if (!copyFileDurably(dest, q)) {
+                    fs::remove(q, ec);
+                    fs::remove(stage, ec);
+                    o.result = RestoreResult::Failed;
+                    o.detail = "the file there could not be copied aside";
+                    return o;
+                }
+                setModifiedTime(q, before.mtimeMs);
+            }
+        }
+        // It is still the file that was looked at (not replaced between the look and the second name)?
+        const FileFacts at = fileFacts(dest);
+        if (at.kind != FileFacts::File || at.size != before.size || at.mtimeMs != before.mtimeMs || at.inode != before.inode) { fs::remove(q, ec); continue; }
         if (killAt && killAt("aside", w.target)) { o.result = RestoreResult::Killed; return o; }
-        // Is what was moved aside safe in the bucket? The snapshot's version unchanged since the look, or bytes that
+        // Is what is there safe in the bucket? The snapshot's version unchanged since the look, or bytes that
         // a version of this path already has.
         const FileFacts now = fileFacts(q);
         bool safe = false;
-        if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && now.inode == before.inode) {
+        if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && (!linked || now.inode == before.inode)) {
             auto e = d_.snap_.files.find(w.target);
             if (e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before)) safe = true;
             if (!safe) {
@@ -526,38 +584,58 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
         }
         if (!safe) {
             // Unpublished bytes: they stay, beside the name, and the next publish records them as a file of their own.
-            std::string kept;
-            bool done = false;
-            for (int n = 1; n < 1000 && !done; ++n) {
-                if (!conflictNameFor(w.target, d_.name_, d_.clockMs(), n, kept)) break;
-                const MoveResult m = moveNoReplace(q, d_.folder_ / fs::u8path(kept));
-                if (m == MoveResult::Moved) done = true;
-                else if (m != MoveResult::Exists) break;
-            }
-            if (!done) {  // no name fits: put the file back and restore nothing
-                moveNoReplace(q, dest);
-                fs::remove(stage, ec);
-                o.result = RestoreResult::Failed;
-                o.detail = "the file there has changes that are not saved yet, and no name was free to keep them under";
-                return o;
+            // A stopped attempt may have made the copy already: then that one is the kept copy, and no second is made.
+            std::string kept = findKeptCopy(dest, w.target, q);
+            if (!kept.empty()) {
+                fs::remove(q, ec);
+            } else {
+                bool done = false;
+                for (int n = 1; n < 1000 && !done; ++n) {
+                    if (!conflictNameFor(w.target, d_.name_, d_.clockMs(), n, kept)) break;
+                    const MoveResult m = moveNoReplace(q, d_.folder_ / fs::u8path(kept));
+                    if (m == MoveResult::Moved) done = true;
+                    else if (m != MoveResult::Exists) break;
+                }
+                if (!done) {  // no name fits: the file stays, and nothing is restored
+                    fs::remove(q, ec);
+                    fs::remove(stage, ec);
+                    o.result = RestoreResult::Failed;
+                    o.detail = "the file there has changes that are not saved yet, and no name was free to keep them under";
+                    return o;
+                }
             }
             o.keptAs = kept;
+            if (killAt && killAt("kept", w.target)) { o.result = RestoreResult::Killed; return o; }
         }
-        const MoveResult in = moveNoReplace(stage, dest);
-        if (in != MoveResult::Moved) {
-            // Something took the name in the instant between: it stays, and what was moved aside goes back or stays kept.
+        // Still the same file at the name? Then the new one replaces it in one step.
+        const FileFacts last = fileFacts(dest);
+        if (last.kind != FileFacts::File || last.size != before.size || last.mtimeMs != before.mtimeMs || last.inode != before.inode) {
             fs::remove(stage, ec);
-            if (safe) moveNoReplace(q, dest);
+            if (safe) fs::remove(q, ec);
             o.result = RestoreResult::Failed;
-            o.detail = "another program put a file there; nothing was changed";
+            o.detail = "another program changed the file there; nothing was changed";
             return o;
         }
+        fs::rename(stage, dest, ec);
+        if (ec) {
+            fs::remove(stage, ec);
+            if (safe) fs::remove(q, ec);
+            o.result = RestoreResult::Failed;
+            o.detail = "the file could not be put in place";
+            return o;
+        }
+        placed = true;
         if (killAt && killAt("placed", w.target)) { o.result = RestoreResult::Killed; return o; }
         if (safe) fs::remove(q, ec);
-        break;
     }
-    if (fileFacts(dest).kind != FileFacts::File || fileFacts(dest).size != c.recipe.size) {
+    if (!placed) {  // the name was taken again and again: nothing was changed
         fs::remove(stage, ec);
+        o.result = RestoreResult::Failed;
+        o.detail = "the file is not in place";
+        return o;
+    }
+    const FileFacts in = fileFacts(dest);
+    if (in.kind != FileFacts::File || in.size != c.recipe.size) {
         o.result = RestoreResult::Failed;
         o.detail = "the file is not in place";
         return o;
@@ -565,6 +643,25 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
     syncFolder(dest.parent_path());
     o.result = RestoreResult::Restored;
     return o;
+}
+
+// A file beside `dest` named as a conflict copy of it, with the same bytes as `like`: what an attempt that was
+// stopped after it made the kept copy left. Empty if there is none. Only files of the same size are read.
+std::string History::findKeptCopy(const fs::path &dest, const std::string &target, const fs::path &like) {
+    std::error_code ec;
+    const uint64_t size = fileFacts(like).size;
+    const std::string leaf = dest.filename().u8string();
+    const size_t slash = target.rfind('/');
+    const std::string dir = slash == std::string::npos ? std::string() : target.substr(0, slash + 1);
+    int seen = 0;
+    for (fs::directory_iterator it(dest.parent_path(), ec), end; !ec && it != end && seen < 5000; it.increment(ec), ++seen) {
+        const std::string name = it->path().filename().u8string();
+        if (name == leaf || name.compare(0, 4, ".jd-") == 0 || (name.find(" (changed on ") == std::string::npos && name.find(" (kept copy ") == std::string::npos)) continue;
+        const FileFacts f = fileFacts(it->path());
+        if (f.kind != FileFacts::File || f.size != size || !sameBytes(it->path(), like)) continue;
+        return dir + name;
+    }
+    return std::string();
 }
 
 RestoreOutcome History::restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control) {
@@ -664,7 +761,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         if (!from.empty() && a->first.compare(0, from.size(), from) != 0) break;
         if (!options.after.empty() && a->first <= options.after) continue;
         auto b = now.files.find(a->first);
-        if (b != now.files.end() && sameContent(a->second.recipe(), b->second.recipe())) continue;
+        if (b != now.files.end() && sameFile(a->second, b->second)) continue;
         Want w;
         w.target = a->first;
         w.ref.version = a->second.version;

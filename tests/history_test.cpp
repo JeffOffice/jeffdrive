@@ -94,6 +94,40 @@ std::set<std::string> leftovers(const fs::path &root) {
     return out;
 }
 
+// Regular files under `root` (not the engine's own) other than `except` that hold exactly these bytes.
+size_t copiesOf(const fs::path &root, const Bytes &b, const std::string &except) {
+    size_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+        if (!it->is_regular_file()) continue;
+        const std::string name = fs::relative(it->path(), root).generic_string();
+        if (name == except || it->path().filename().string().compare(0, 4, ".jd-") == 0) continue;
+        if (slurp(it->path()) == b) ++n;
+    }
+    return n;
+}
+
+// Two versions of f.txt synced to both computers; computer B then holds `mine`, not yet published.
+struct KeptRig {
+    Pair p;
+    Bytes v1, v2, mine;
+    VersionId first;
+    explicit KeptRig(const std::string &name, size_t mineSize = 9200) : p(name) {
+        v1 = bytesOf(300, 9000);
+        v2 = bytesOf(301, 9100);
+        mine = bytesOf(302, mineSize);
+        put(p.root(0) / "f.txt", v1);
+        p.sync(0);
+        p.tick();
+        put(p.root(0) / "f.txt", v2);
+        p.both();
+        History h(p.dev(1));
+        auto v = allVersions(h, "f.txt");
+        CHECK_EQ(v.size(), size_t(2));
+        if (v.size() == 2) first = v[1].id;
+        put(p.root(1) / "f.txt", mine);
+    }
+};
+
 }  // namespace
 
 // ---- H1: versions of one path
@@ -689,6 +723,254 @@ TEST(history_a_restore_stopped_anywhere_leaves_the_folder_sound_and_can_be_tried
             CHECK(found);
         }
     }
+}
+
+// ---- restore safety (review of Dec 1): the name is never empty, the checks are made again at apply time
+
+TEST(history_a_kill_while_unpublished_bytes_are_kept_never_empties_the_name) {
+    for (const char *point : {"kept", "placed"}) {
+        KeptRig r(std::string("hist_keptkill_") + point);
+        Pair &p = r.p;
+        {
+            History h(p.dev(1));
+            bool emptyEver = false;
+            h.killAt = [&](const std::string &where, const std::string &) {
+                const FileFacts f = fileFacts(p.root(1) / "f.txt");
+                if (where != "fetched" && (f.kind != FileFacts::File || f.size == 0)) emptyEver = true;
+                return where == point;
+            };
+            auto o = h.restoreVersion("f.txt", r.first);
+            CHECK(o.result == RestoreResult::Killed);
+            CHECK(!emptyEver);
+        }
+        p.start(1);
+        CHECK(p.dev(1).open().ok());
+        auto s = p.dev(1).publish();
+        CHECK(s.ok());
+        CHECK_EQ(s.value.deletesJournaled, uint64_t(0));
+        CHECK_EQ(copiesOf(p.root(1), r.mine, "f.txt"), size_t(1));
+        History h(p.dev(1));
+        auto again = h.restoreVersion("f.txt", r.first);
+        CHECK(again.result == RestoreResult::Restored || again.result == RestoreResult::AlreadyThere);
+        CHECK(slurp(p.root(1) / "f.txt") == r.v1);
+        CHECK_EQ(copiesOf(p.root(1), r.mine, "f.txt"), size_t(1));
+        p.both();
+        CHECK(slurp(p.root(0) / "f.txt") == r.v1);
+        CHECK_EQ(copiesOf(p.root(0), r.mine, "f.txt"), size_t(1));
+        CHECK(leftovers(p.root(0)).empty() && leftovers(p.root(1)).empty());
+    }
+}
+
+TEST(history_a_retry_finds_the_kept_copy_the_killed_attempt_made) {
+    KeptRig r("hist_keptretry");
+    Pair &p = r.p;
+    {
+        History h(p.dev(1));
+        h.killAt = [&](const std::string &where, const std::string &) { return where == "kept"; };
+        CHECK(h.restoreVersion("f.txt", r.first).result == RestoreResult::Killed);
+    }
+    p.start(1);
+    CHECK(p.dev(1).open().ok());
+    History h(p.dev(1));
+    auto again = h.restoreVersion("f.txt", r.first);   // nothing was published in between
+    CHECK(again.result == RestoreResult::Restored);
+    CHECK(slurp(p.root(1) / "f.txt") == r.v1);
+    CHECK_EQ(copiesOf(p.root(1), r.mine, "f.txt"), size_t(1));   // no second copy
+    CHECK(!again.keptAs.empty());
+    if (!again.keptAs.empty()) CHECK(slurp(p.root(1) / again.keptAs) == r.mine);
+}
+
+TEST(history_a_name_that_stays_taken_is_a_failure_not_a_success_by_size) {
+    KeptRig r("hist_taken", 9000);   // the unpublished file has the restored file's size
+    Pair &p = r.p;
+    std::vector<fs::path> made;
+    History h(p.dev(1));
+    h.killAt = [&](const std::string &where, const std::string &) {
+        if (where != "staged") return false;
+        for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it) {
+            const std::string n = it->path().filename().string();
+            if (n.compare(0, 4, ".jd-") != 0 || n.find(".jdq.") != std::string::npos) continue;
+            const uint64_t stage = std::stoull(n.substr(n.rfind('-') + 1));
+            // The next three names the move-aside would use are already taken.
+            for (uint64_t k = 1; k <= 3; ++k) {
+                made.push_back(p.root(1) / (n.substr(0, n.rfind('-') + 1) + std::to_string(stage + k) + ".jdq.f.txt"));
+                put(made.back(), bytesOf(900 + k, 10));
+            }
+        }
+        return false;
+    };
+    auto o = h.restoreVersion("f.txt", r.first);
+    CHECK_EQ(made.size(), size_t(3));
+    CHECK(o.result == RestoreResult::Failed);
+    CHECK(slurp(p.root(1) / "f.txt") == r.mine);
+    size_t extra = 0;
+    for (const auto &e : leftovers(p.root(1))) extra += e.find(".jdq.") == std::string::npos;
+    CHECK_EQ(extra, size_t(0));   // the stage file is gone
+}
+
+TEST(history_a_parent_changed_after_the_plan_is_refused_at_apply) {
+    for (int how = 0; how < 3; ++how) {   // 0: folder replaced by a link, 1: by a file, 2: removed
+        Pair p("hist_swap" + std::to_string(how));
+        put(p.root(0) / "d/f.txt", bytesOf(310, 5000));
+        p.sync(0);
+        p.tick();
+        put(p.root(0) / "d/f.txt", bytesOf(311, 5100));
+        p.both();
+        History h(p.dev(1));
+        auto v = allVersions(h, "d/f.txt");
+        fs::create_directories(p.base / "outside");
+        std::error_code ec;
+        bool swapped = false;
+        h.killAt = [&](const std::string &where, const std::string &) {
+            if (where != "fetched" || swapped) return false;
+            swapped = true;
+            fs::remove_all(p.root(1) / "d", ec);
+            if (how == 0) fs::create_directory_symlink(p.base / "outside", p.root(1) / "d", ec);
+            else if (how == 1) put(p.root(1) / "d", bytesOf(1, 10));
+            return false;
+        };
+        auto o = h.restoreVersion("d/f.txt", v[1].id);
+        CHECK(swapped);
+        if (how == 0 && ec) continue;   // no links on this system
+        CHECK(!fs::exists(p.base / "outside" / "f.txt"));
+        if (how == 0) CHECK(o.result == RestoreResult::OutsideFolder);
+        if (how == 1) CHECK(o.result == RestoreResult::InTheWay);
+        if (how == 2) CHECK(o.result == RestoreResult::Restored);   // a folder that is gone is made again
+        CHECK(leftovers(p.root(1)).empty());
+        CHECK(fs::is_empty(p.base / "outside"));
+    }
+}
+
+TEST(history_places_by_the_state_of_the_parent_and_the_name_at_the_time) {
+    Pair p("hist_names");
+    const Bytes v1 = bytesOf(320, 4000), v2 = bytesOf(321, 4100);
+    put(p.root(0) / "a/f.txt", v1);
+    p.sync(0);
+    p.tick();
+    put(p.root(0) / "a/f.txt", v2);
+    p.both();
+    History h(p.dev(1));
+    auto v = allVersions(h, "a/f.txt");
+    // The parent is missing: it is made.
+    fs::remove_all(p.root(1) / "m");
+    CHECK(h.restoreVersion("a/f.txt", v[1].id, "m/n/f.txt").result == RestoreResult::Restored);
+    CHECK(slurp(p.root(1) / "m/n/f.txt") == v1);
+    // The parent is a file.
+    put(p.root(1) / "pf", bytesOf(5, 10));
+    CHECK(h.restoreVersion("a/f.txt", v[1].id, "pf/f.txt").result == RestoreResult::InTheWay);
+    CHECK(slurp(p.root(1) / "pf") == bytesOf(5, 10));
+    // The target is a folder.
+    fs::create_directories(p.root(1) / "tf/inner");
+    CHECK(h.restoreVersion("a/f.txt", v[1].id, "tf").result == RestoreResult::InTheWay);
+    CHECK(fs::is_directory(p.root(1) / "tf"));
+    // The parent and the target are links.
+    fs::create_directories(p.base / "elsewhere");
+    put(p.base / "elsewhere/keep.txt", bytesOf(6, 20));
+    std::error_code ec;
+    fs::create_directory_symlink(p.base / "elsewhere", p.root(1) / "pl", ec);
+    if (!ec) {
+        CHECK(h.restoreVersion("a/f.txt", v[1].id, "pl/f.txt").result == RestoreResult::OutsideFolder);
+        CHECK(!fs::exists(p.base / "elsewhere/f.txt"));
+    }
+    fs::create_symlink(p.base / "elsewhere/keep.txt", p.root(1) / "tl.txt", ec);
+    if (!ec) {
+        CHECK(h.restoreVersion("a/f.txt", v[1].id, "tl.txt").result == RestoreResult::InTheWay);
+        CHECK(slurp(p.base / "elsewhere/keep.txt") == bytesOf(6, 20));
+    }
+    // A name that differs only in letter case from an existing one: the existing file's bytes are never lost.
+    const Bytes other = bytesOf(7, 3000);
+    put(p.root(1) / "a/F.TXT", other);
+    auto o = h.restoreVersion("a/f.txt", v[1].id);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(copiesOf(p.root(1), other, "") >= size_t(1));
+    CHECK(slurp(p.root(1) / "a/f.txt") == v1);
+}
+
+TEST(history_a_version_that_differs_only_in_the_executable_flag_sets_it) {
+    if (!hasExecutableFlag()) return;
+    Pair p("hist_exec");
+    const Bytes b = bytesOf(330, 3000);
+    put(p.root(0) / "run.sh", b);
+    p.sync(0);
+    p.tick();
+    const int64_t then = p.now;
+    p.tick(60000);
+    setExecutable(p.root(0) / "run.sh", true);
+    p.both();
+    History h(p.dev(1));
+    auto v = allVersions(h, "run.sh");
+    CHECK_EQ(v.size(), size_t(2));
+    if (v.size() != 2) return;
+    CHECK(fileFacts(p.root(1) / "run.sh").executable);
+    // Back to the version without the flag: same bytes, the flag must go.
+    auto o = h.restoreVersion("run.sh", v[1].id);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(!fileFacts(p.root(1) / "run.sh").executable);
+    CHECK(slurp(p.root(1) / "run.sh") == b);
+    // And forward again.
+    CHECK(h.restoreVersion("run.sh", v[0].id).result == RestoreResult::Restored);
+    CHECK(fileFacts(p.root(1) / "run.sh").executable);
+    // The whole drive as of a moment sees the flag too.
+    CHECK(h.restoreVersion("run.sh", v[0].id).result == RestoreResult::AlreadyThere);
+    auto d = h.diffAsOf(then, "", false, nullptr);
+    CHECK(d.ok());
+    CHECK_EQ(d.value.goBackFiles, uint64_t(1));
+    FolderRestore f = h.applyAsOf(then, "", ApplyOptions(), RestoreControl());
+    CHECK_EQ(f.restored, uint64_t(1));
+    CHECK(!fileFacts(p.root(1) / "run.sh").executable);
+}
+
+TEST(history_a_taken_kept_name_is_never_overwritten) {
+    KeptRig r("hist_keptname");
+    Pair &p = r.p;
+    // The first two names the engine would try are taken by other files (same size, other bytes).
+    std::vector<std::string> taken;
+    for (int n = 1; n <= 2; ++n) {
+        std::string name;
+        CHECK(conflictNameFor("f.txt", "Desktop", p.now, n, name));
+        taken.push_back(name);
+        put(p.root(1) / name, bytesOf(400 + uint64_t(n), r.mine.size()));
+    }
+    History h(p.dev(1));
+    auto o = h.restoreVersion("f.txt", r.first);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(!o.keptAs.empty());
+    CHECK(o.keptAs != taken[0] && o.keptAs != taken[1]);
+    CHECK(slurp(p.root(1) / o.keptAs) == r.mine);
+    for (int n = 1; n <= 2; ++n) CHECK(slurp(p.root(1) / taken[size_t(n - 1)]) == bytesOf(400 + uint64_t(n), r.mine.size()));
+    CHECK(slurp(p.root(1) / "f.txt") == r.v1);
+}
+
+TEST(history_checks_the_room_for_the_temporary_copy_when_the_state_is_on_another_disk) {
+    Pair p("hist_space2");
+    put(p.root(0) / "f.bin", bytesOf(340, 50000));
+    p.sync(0);
+    p.tick();
+    put(p.root(0) / "f.bin", bytesOf(341, 50000));
+    p.both();
+    History h(p.dev(1));
+    auto v = allVersions(h, "f.bin");
+    const fs::path folder = p.root(1), state = p.c[1].state;
+    uint64_t stateAvailable = 1u << 20;   // far less than the file plus the 64 MB margin
+    p.dev(1).hooks.freeSpace = [&](const fs::path &at) {
+        FreeSpace s;
+        s.known = true;
+        if (at == state) {
+            s.total = 300u << 20;
+            s.available = stateAvailable;
+        } else {
+            s.total = 100u << 20;
+            s.available = 50u << 20;
+        }
+        return s;
+    };
+    const uint64_t asked = p.dev(1).storeRequestCount();
+    auto r = h.restoreVersion("f.bin", v[1].id);
+    CHECK(r.result == RestoreResult::NoSpace);
+    CHECK_EQ(p.dev(1).storeRequestCount(), asked);
+    stateAvailable = 200u << 20;
+    CHECK(h.restoreVersion("f.bin", v[1].id).result == RestoreResult::Restored);
+    (void)folder;
 }
 
 // ---- what the queries cost on a big drive

@@ -212,7 +212,7 @@ public:
     // Brings back and replaces what diffAsOf() lists (never the Newer files), in path order.
     FolderRestore applyAsOf(int64_t timeMs, const std::string &folder, const ApplyOptions &options, const RestoreControl &control = {});
 
-    // Only for tests: called at each point of a restore with its name ("fetched", "staged", "aside", "placed")
+    // Only for tests: called at each point of a restore with its name ("fetched", "staged", "aside", "kept", "placed")
     // and the path; true stops the restore there, as if the program were killed.
     std::function<bool(const std::string &point, const std::string &path)> killAt;
 
@@ -227,6 +227,7 @@ private:
     // Fetches and places `wants` in order; `out` gets one outcome each (Cancelled for those not reached).
     void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control);
     RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp);
+    std::string findKeptCopy(const std::filesystem::path &dest, const std::string &target, const std::filesystem::path &like);
     RestoreOutcome restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control);
     Device &d_;
     HistoryOptions options_;

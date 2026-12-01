@@ -1263,7 +1263,14 @@ Status Device::open() {
                 if (m == MoveResult::Moved) { ++openReport_.quarantineMovedBack; continue; }
                 if (m != MoveResult::Exists) continue;
             }
-            // The name is taken. If this is exactly what was last synced, the bucket has it. If not, it may
+            // The name is taken. A second name of the very file that is there (a restore gave it one before it replaced
+            // the file, and stopped) holds nothing more.
+            if (df.kind == FileFacts::File && df.inode != 0 && fileFacts(q).inode == df.inode) {
+                fs::remove(q, lec);
+                ++openReport_.quarantineRemoved;
+                continue;
+            }
+            // If this is exactly what was last synced, the bucket has it. If not, it may
             // be the only copy of the user's change, and it stays, under a name that shows.
             auto known = snap_.files.find(fs::relative(dest, folder_).generic_u8string());
             if (known != snap_.files.end() && unchangedOnDisk(q, fileFacts(q), known->second)) {

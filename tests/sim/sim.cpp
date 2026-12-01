@@ -1119,8 +1119,8 @@ struct Sim {
         h.setOptions(ho);
         const uint64_t kind = rnd(4);
         const int interrupt = chance(55) ? int(1 + rnd(3)) : 0;  // 1 killed at a point, 2 connection lost, 3 cancelled after a file
-        static const char *const kPoints[4] = {"fetched", "staged", "aside", "placed"};
-        const std::string point = kPoints[rnd(4)];
+        static const char *const kPoints[5] = {"fetched", "staged", "aside", "kept", "placed"};
+        const std::string point = kPoints[rnd(5)];
         std::string target0 = pick(paths);
         if (kind == 1) {
             auto page = h.deleted("", DeletedCursor(), 40);
@@ -1194,6 +1194,9 @@ struct Sim {
             makeDevice(d);
             d.checkKnown = true;
             d.dev->open();
+            // The name of a file that was there is never empty, at whatever point the program stopped.
+            if (editFirst && fileFacts(d.root / wrote).kind != FileFacts::File)
+                fail("restore", wrote, "the name of an existing file was empty after a stopped restore (point " + point + ", interrupt " + std::to_string(interrupt) + ")");
             std::set<std::string> okKeys;
             for (const auto &kv : beforeDisk) okKeys.insert(keyOfBytes(kv.second));
             if (editFirst) okKeys.insert(keyOfBytes(mine));  // the unpublished bytes: in place, or moved to the name that keeps them
@@ -1221,6 +1224,15 @@ struct Sim {
         ++nRestoreFinished;
         if (kind == 2 && !many.status.ok()) fail("restore", "", "applying the plan failed: " + many.status.message);
         const bool placedOne = kind != 2 && (outcome.result == RestoreResult::Restored || outcome.result == RestoreResult::AlreadyThere);
+        if (editFirst) {
+            // However often it was stopped and tried again, the unpublished bytes were kept once, never twice.
+            int copies = 0;
+            for (const auto &kv : scan(d.root))
+                if (!kv.second.dir && kv.first != wrote && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey &&
+                    (kv.first.find(" (changed on ") != std::string::npos || kv.first.find(" (kept copy ") != std::string::npos))
+                    ++copies;
+            if (copies > 1) fail("restore", wrote, "the unpublished bytes were kept " + std::to_string(copies) + " times (point " + point + ", interrupt " + std::to_string(interrupt) + ")");
+        }
         if (kind != 2 && !placedOne && outcome.result != RestoreResult::MissingPiece && outcome.result != RestoreResult::InTheWay &&
             outcome.result != RestoreResult::NameNotAllowed && outcome.result != RestoreResult::OutsideFolder)
             fail("restore", target0, "a restore that nothing stopped did not finish: result " + std::to_string(int(outcome.result)) + " " + outcome.detail);
