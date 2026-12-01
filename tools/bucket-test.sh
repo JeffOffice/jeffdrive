@@ -20,7 +20,8 @@
 #           JD_REGION (default auto) and JD_PATH_STYLE=0. The conformance run and then --test go under one
 #           fresh prefix, jeffdrive-test-<UTC time>-<16 hex>/, which is removed at the end even when
 #           something failed (--clean also aborts unfinished part uploads). Output has any 32-hex
-#           account id masked. Moves under 300 MB; never --speed against a hosted service without leave.
+#           account id masked. After them the way-out check (drivexport against a small encrypted drive, about
+#           0.4 MB) runs under a second prefix of its own, jeffdrive-test-export-<12 hex>/, also removed. Moves under 300 MB; never --speed against a hosted service without leave.
 # The server listens on 127.0.0.1 only, on an unusual port. The access key and
 # secret are made fresh for each run, passed to the container through the
 # environment, and never written into the repository or printed. Exit code 0:
@@ -59,6 +60,40 @@ if ! cmake -S "$root" -B "$bin" -G Ninja -DCMAKE_BUILD_TYPE=Release $launcher >"
     exit 1
 fi
 
+# The way out: publish a small encrypted drive, export it with the built drivexport (the passphrase on standard input), and compare the
+# exported folder with the source, then once more as of now and once as of before the drive existed. It needs only the JD_S3_* settings
+# of the run (endpoint, region, bucket, keys, scratch folder, path style), and its own prefix, which it removes at the end even when a
+# step failed. It runs in a subshell, so the prefix it sets never leaks into what follows. Prints its summary line; exit 0: it matched.
+export_check() {
+    (
+        src="$work/export-src"; pw="$work/export-pass"
+        mkdir -p "$src/docs/deeper" "$src/empty folder"
+        head -c 300000 /dev/urandom >"$src/random.bin"
+        head -c 70000 /dev/urandom >"$src/docs/deeper/more.bin"
+        printf 'hello\n' >"$src/hello.txt"
+        : >"$src/zero-length.dat"
+        hex 16 >"$pw"; chmod 600 "$pw"
+        export JD_S3_PREFIX="jeffdrive-test-export-$(hex 6)"
+        ok=1
+        $cap timeout -k 10 300 "$bin/drivebucket" --publish-drive "$src" --passphrase-file "$pw" || ok=0
+        if [ $ok = 1 ]; then
+            $cap timeout -k 10 300 "$bin/drivexport" "$work/export-out" <"$pw" >"$work/export.out" || ok=0
+            tail -n 1 "$work/export.out"
+            diff -r -x .jd-export "$src" "$work/export-out" >"$work/export.diff" 2>&1 || ok=0
+            $cap timeout -k 10 300 "$bin/drivexport" --as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$work/export-now" <"$pw" >/dev/null || ok=0
+            diff -r -x .jd-export "$src" "$work/export-now" >>"$work/export.diff" 2>&1 || ok=0
+            $cap timeout -k 10 300 "$bin/drivexport" --as-of 2020-01-01 "$work/export-then" <"$pw" >/dev/null || ok=0
+            [ "$(find "$work/export-then" -type f ! -name .jd-export | wc -l)" = 0 ] || ok=0
+            [ "$(find "$work/export-out" -type f ! -name .jd-export | wc -l)" = 4 ] || ok=0
+        fi
+        "$bin/drivebucket" --clean >/dev/null 2>&1 || ok=0
+        if [ $ok = 1 ]; then echo "bucket-test: drivexport matches the source (byte for byte, and --as-of)"; exit 0; fi
+        head -n 10 "$work/export.diff" 2>/dev/null
+        echo "bucket-test: drivexport DIFFERS from the source"
+        exit 1
+    )
+}
+
 # 1b. a hosted service: the same program, a fresh prefix, no docker
 if [ "$svc" = hosted ]; then
     envfile=$1
@@ -82,6 +117,7 @@ if [ "$svc" = hosted ]; then
                 code=$?
                 echo "bucket-test: drivebucket --test exit $code"
             fi
+            if [ $code -eq 0 ]; then export_check || code=1; fi
             "$bin/drivebucket" --clean; cl=$?
             [ $cl -eq 0 ] || code=1
             echo "bucket-test: hosted exit $code"
@@ -198,32 +234,7 @@ if [ $# -eq 0 ] && [ $code -eq 0 ]; then
     echo "bucket-test: drivebucket --test exit $code"
 fi
 if [ $# -eq 0 ] && [ $code -eq 0 ]; then
-    # the way out: publish a small encrypted drive, export it with the built drivexport (the passphrase on standard input),
-    # and compare the exported folder with the source, then once more as of now and once as of before the drive existed
-    src="$work/export-src"; pw="$work/export-pass"
-    mkdir -p "$src/docs/deeper" "$src/empty folder"
-    head -c 300000 /dev/urandom >"$src/random.bin"
-    head -c 70000 /dev/urandom >"$src/docs/deeper/more.bin"
-    printf 'hello\n' >"$src/hello.txt"
-    : >"$src/zero-length.dat"
-    hex 16 >"$pw"; chmod 600 "$pw"
-    export JD_S3_PREFIX="export-$(hex 6)"
-    ok=1
-    $cap timeout -k 10 300 "$bin/drivebucket" --publish-drive "$src" --passphrase-file "$pw" || ok=0
-    if [ $ok = 1 ]; then
-        $cap timeout -k 10 300 "$bin/drivexport" "$work/export-out" <"$pw" >"$work/export.out" || ok=0
-        tail -n 1 "$work/export.out"
-        diff -r -x .jd-export "$src" "$work/export-out" >"$work/export.diff" 2>&1 || ok=0
-        $cap timeout -k 10 300 "$bin/drivexport" --as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$work/export-now" <"$pw" >/dev/null || ok=0
-        diff -r -x .jd-export "$src" "$work/export-now" >>"$work/export.diff" 2>&1 || ok=0
-        $cap timeout -k 10 300 "$bin/drivexport" --as-of 2020-01-01 "$work/export-then" <"$pw" >/dev/null || ok=0
-        [ "$(find "$work/export-then" -type f ! -name .jd-export | wc -l)" = 0 ] || ok=0
-        [ "$(find "$work/export-out" -type f ! -name .jd-export | wc -l)" = 4 ] || ok=0
-    fi
-    "$bin/drivebucket" --clean >/dev/null 2>&1
-    unset JD_S3_PREFIX
-    if [ $ok = 1 ]; then echo "bucket-test: drivexport matches the source (byte for byte, and --as-of)"
-    else head -n 10 "$work/export.diff" 2>/dev/null; echo "bucket-test: drivexport DIFFERS from the source"; code=1; fi
+    export_check || code=1
 fi
 echo "bucket-test: $svc exit $code in $(( $(date +%s) - start )) s"
 exit $code
