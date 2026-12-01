@@ -564,7 +564,8 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0;
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
+             nR3b = 0, nR3c = 0, nR3d = 0, nR3e = 0;  // how often each case of the Leave Out rules was really exercised (see leaveOutStep)
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
     // name standing in the roster), each other computer's next undisturbed poll without a search must know it.
@@ -607,12 +608,16 @@ struct Sim {
             {pat("d1"), "*.hid"},
             {"*.gz", pat("d2")},
             {"?.dat", pat("d3"), "*.txt"},
-            {"*.tmp", "~$*", "Thumbs.db", "*.bin", pat("d0")},
+            {"*.tmp", "~$*", pat("Thumbs.db"), "*.bin", pat("d0")},
+            {"*.tmp", "~$*", ".~lock.*#", pat("Thumbs.db"), pat("desktop.ini"), pat(".DS_Store"), pat("node_modules")},  // the defaults
+            {pat("node_modules"), "*.tmp"},
         };
         return lists[size_t(rnd(lists.size()))];
     }
+    // Whether the block of rare steps is drawn at all. A computer's Leave Out list changing is not a fault for this: a run with every
+    // old fault switched off (--no-fault for each of them) draws exactly what it drew before the lists existed, and has no list changes.
     bool anyFaultOn() const {
-        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "leave-out"})
+        for (const char *n : {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster"})
             if (faultOn(n)) return true;
         return false;
     }
@@ -727,10 +732,12 @@ struct Sim {
         std::error_code ec;
         fs::remove_all(opt.dir, ec);
         fs::create_directories(opt.dir);
-        poolDirs = {"", nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3/s0")};
-        leaves = {"a.txt", "b.txt", "c", "d.dat", "e.bin", "f.txt", "g", "h.dat", ".hid", "i.tar.gz"};
+        // The pool holds names the default Leave Out list matches (a .tmp file, Thumbs.db, a node_modules folder) and a case pair
+        // (Q.dat and q.dat, which a list leaves out together).
+        poolDirs = {"", nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3/s0"), nm("node_modules")};
+        leaves = {"a.txt", "b.txt", "c", "d.dat", "e.bin", "f.txt", "g", "h.dat", ".hid", "i.tar.gz", "j.tmp", "Thumbs.db", "Q.dat", "q.dat"};
         for (std::string &l : leaves) l = nm(l);
-        folderNames = {nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3"), nm("d3/s0")};
+        folderNames = {nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3"), nm("d3/s0"), nm("node_modules")};
         for (const auto &v : {poolDirs, leaves, folderNames})
             for (const std::string &p : v)
                 for (size_t at = 0; at < p.size();) {
@@ -1246,6 +1253,7 @@ struct Sim {
             if (g.ok() && d.checkKnown && d.dev) checkKnownState(d);
             if (g.ok()) {
                 nWaits += g.value.waiting;
+                nR3d += g.value.foldersKept;
                 if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild " + std::to_string(g.value.failed) + " file(s)", 1u << d.idx);
             } else failure = "pull: " + g.status.message;
             checkLedger(d, "right after a pull");
@@ -1305,15 +1313,73 @@ struct Sim {
         d.listBreakArmed = false;
     }
     // A computer's Leave Out list changes (a name goes on it, or comes off it) while its program runs, and it syncs once. Nothing it
-    // holds, and nothing in the drive, may be deleted or changed because of the new list: the checks that follow say so.
+    // holds, and nothing in the drive, may be deleted or changed because of the new list. So: the computer is settled first (a sync
+    // with nothing to blame), every file the new list matches goes into the ledger (so that any later change, replacement, move, or
+    // removal of it by a sync is caught, also a file that was synced long ago), and the next sync must journal no delete anywhere
+    // and leave the drive holding every file it held before. nR3b..nR3e count the cases that were really there (a step each; nR3d
+    // is counted by the pulls that keep a folder).
     void leaveOutStep(Dev &d) {
         const std::vector<std::string> now = someList();
+        const LeaveOutList before = d.left;
+        const bool checked = d.refused.empty() && !d.listBreakArmed && !d.diskFail && !d.offline && !d.down;
+        std::map<std::string, std::string> driveBefore;   // path -> key of the drive's version
+        size_t deletesBefore = 0;
+        if (checked) {
+            syncClean(d);
+            DriveState ds;
+            readAll(ds);
+            for (const auto &kv : ds.state().files) driveBefore[kv.first] = keyOfRecipe(kv.second.recipe());
+            deletesBefore = journaledDeletes();
+        }
         d.left = LeaveOutList(now);
         d.opts.leaveOut = d.left.patterns();
         if (d.dev) d.dev->setLeaveOut(d.left.patterns());
         ++nLeaveOut;
         logDev(d, d.left.empty() ? std::string("leaves nothing out") : "leaves out " + [&] { std::string t; for (const std::string &x : d.left.patterns()) t += (t.empty() ? "" : " ") + x; return t; }());
+        bool b = false, c = false, e = false;
+        std::set<std::string> onDisk;
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(d.root, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string rel = fs::relative(it->path(), d.root).generic_u8string();
+            if (isTempName(rel) || fileFacts(it->path()).kind != FileFacts::File) continue;
+            onDisk.insert(rel);
+            const bool nowLeft = isLeft(d, rel), wasLeft = !before.empty() && before.matchesPath(rel);
+            if (nowLeft) {
+                const FileFacts f = fileFacts(it->path());
+                ledgerNote(d, rel, readFile(it->path()), f.executable);   // from now on a sync that touches it is caught
+                if (!wasLeft && driveBefore.count(rel)) b = true;
+            } else if (wasLeft) e = true;
+        }
+        for (const auto &kv : driveBefore)
+            if (isLeft(d, kv.first)) {
+                const auto f = fileFacts(d.root / kv.first);
+                if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second) c = true;
+            }
+        nR3b += b;
+        nR3c += c;
+        nR3e += e;
+        if (checked) {
+            syncClean(d);
+            const size_t deletesAfter = journaledDeletes();
+            if (deletesAfter != deletesBefore)
+                fail("leave-out", "", d.name + " journaled " + std::to_string(deletesAfter - deletesBefore) + " delete(s) in the sync after its Leave Out list changed", 1u << d.idx);
+            DriveState ds;
+            readAll(ds);
+            for (const auto &kv : driveBefore)
+                if (!ds.state().files.count(kv.first))
+                    fail("leave-out", kv.first, d.name + "'s Leave Out list changed, and the drive lost this file (disk kind " + std::to_string(int(fileFacts(d.root / kv.first).kind)) + ", left now " + std::to_string(isLeft(d, kv.first)) + ", was left " + std::to_string(!before.empty() && before.matchesPath(kv.first)) + ")", 1u << d.idx);
+        }
         net(d, "sprg"[rnd(4)], Fault::None);
+    }
+    size_t journaledDeletes() {
+        size_t n = 0;
+        JournalReader reader(truth, cr());
+        for (const DeviceId &id : reader.devices().value) {
+            if (junkIds.count(id)) continue;
+            for (const Batch &b : reader.readAfter(id, 0).value)
+                for (const Change &c : b.changes) n += c.kind == Change::Delete;
+        }
+        return n;
     }
     // ---- restores (engine/history.h): one version, a deleted file, a copy under another name, and the drive as of a
     // moment. The drive is made quiet first (as at a check), so the only thing that happens to the path is the
@@ -2497,6 +2563,7 @@ struct Sim {
         if (!g.ok()) fail("settle", "", d.name + " pull failed with nothing to blame: " + g.status.message, 1u << d.idx);
         if (g.value.failed && !rotEver) fail("pull", "", d.name + ": a pull could not rebuild files", 1u << d.idx);
         nWaits += g.value.waiting;
+        nR3d += g.value.foldersKept;
         checkLedger(d, "while settling");
         return p.value.batchesWritten + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
                g.value.foldersMade + g.value.foldersRemoved;
@@ -2957,7 +3024,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (" << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);

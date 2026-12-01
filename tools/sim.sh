@@ -52,6 +52,8 @@ if [ "$1" = "--run-one" ]; then
     [ -n "$code" ] || code=1
     rm -f "$out/$seed.code"
     if [ "$code" -eq 0 ]; then
+        # The Leave Out cases this seed exercised, for the totals line.
+        grep -o 'R3b=[0-9]* R3c=[0-9]* R3d=[0-9]* R3e=[0-9]*' "$out/$seed.log" | tail -n 1 >"$out/$seed.r3"
         rm -rf "$out/$seed" "$out/$seed.log"
         echo "ok" >"$out/$seed.result"
     else
@@ -118,7 +120,7 @@ if [ -n "$replay" ]; then
     [ "$same" -eq 4 ]
     exit $?
 fi
-rm -f "$root"/build/sim/*.result
+rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3
 export JD_SIM_ARGS="$crypt $nofault"
 export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
 seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
@@ -130,10 +132,12 @@ for f in "$root"/build/sim/*.result; do
 done
 done_count=$(ls "$root"/build/sim/*.result 2>/dev/null | wc -l)
 secs=$(( $(date +%s) - start ))
-rm -f "$root"/build/sim/*.result
+r3=$(cat "$root"/build/sim/*.r3 2>/dev/null | sed 's/R3[bcde]=//g' | awk '{b+=$1; c+=$2; d+=$3; e+=$4; n++} END {if (n) printf "Leave Out cases exercised: R3b=%d R3c=%d R3d=%d R3e=%d over %d seeds\n", b, c, d, e, n}')
+rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3
 if [ "$done_count" -lt "$seeds" ]; then
     echo "sim: only $done_count of $seeds seeds reported"
     failed=$((failed + seeds - done_count))
 fi
+[ -z "$r3" ] || echo "$r3"
 echo "$seeds seeds, $failed failed, $((seeds * steps)) steps, $secs seconds"
 [ "$failed" -eq 0 ]
