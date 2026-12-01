@@ -182,8 +182,10 @@ struct In {
 };
 
 // 2: copy flag and known folders. 3: and per file its change time, identity,
-// and when it was recorded. A 2 still loads: its files are not trusted once.
-const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x03, '\n'};
+// and when it was recorded. 4: and per own put the base it was journaled with. A 2 or 3 still loads: a 2 file is not
+// trusted once, and a 3 entry has no base recorded.
+const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x04, '\n'};
+const char kSnapMagic3[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x03, '\n'};  // before the base of an own put was recorded
 const char kSnapMagic2[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x02, '\n'};
 constexpr int64_t kRacyMs = 2000;
 // A file system stamps the change time with a coarse clock (several milliseconds, or more).
@@ -504,26 +506,34 @@ Status Device::retireIdentity(const std::string &damagedKey) {
         for (const HistoryEntry &h : history)
             if (h.version.device == old && h.version.sequence < from) keep = &h;
         if (!keep || keep->kind != Change::Put) {
-            // Nothing of the old id's before the lost part: the file was edited from the version this computer
-            // sees for the path now. Journaled again with no base, it would be a second version beside the lost
-            // one (which the others still have, and which this computer finds again once the object is readable),
-            // and the next edit by anyone would make a conflict copy of it. With that base, the same bytes under
-            // the same base are one version. No such version here (or a delete): the file is put as new.
-            auto head = known.files.find(it->first);
-            if (head == known.files.end()) {
+            // Nothing of the old id's before the lost part. The lost put was edited from `base`: if this computer
+            // knows that version of the path, the entry stands on it, and the file is put again from it (the same
+            // bytes under the same base are one version with the lost put, and an edit of another computer's that
+            // this computer has not applied stays a second edit of that base: a conflict copy, never replaced).
+            // The put had no base, or none is recorded (an older snapshot), or it is not known here: the file is
+            // put as new. The version the path has in this computer's view is never taken for the base.
+            const HistoryEntry *from = nullptr;
+            if (e.baseRecorded && !e.base.none())
+                for (const HistoryEntry &h : history)
+                    if (h.version == e.base && h.kind == Change::Put) from = &h;
+            if (!from) {
                 it = snap_.files.erase(it);
                 continue;
             }
-            e.version = head->second.version;
-            e.recipe = head->second.recipe();
-            e.mtimeMs = head->second.mtimeMs;
-            e.executable = head->second.executable;
+            e.version = from->version;
+            e.recipe = from->recipe;
+            e.mtimeMs = from->mtimeMs;
+            e.executable = from->executable;
+            e.baseRecorded = false;
+            e.base = VersionId();
             e.conflictCopy = false;
             e.recordedAtMs = 0;
             ++it;
             continue;
         }
         e.version = keep->version;
+        e.baseRecorded = false;
+        e.base = VersionId();
         e.recipe = keep->recipe;
         e.mtimeMs = keep->mtimeMs;
         e.executable = keep->executable;
@@ -545,7 +555,8 @@ void Device::loadSnapshot() {
     snap_ = Snapshot();
     Bytes raw;
     if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8) return;
-    const bool v3 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
+    const bool v4 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
+    const bool v3 = v4 || std::memcmp(raw.data(), kSnapMagic3, 8) == 0;
     if (!v3 && std::memcmp(raw.data(), kSnapMagic2, 8) != 0) return;
     In in{raw, 8};
     Snapshot s;
@@ -580,6 +591,20 @@ void Device::loadSnapshot() {
             e.inode = in.u64();
             e.recordedAtMs = int64_t(in.u64());
         }
+        if (v4 && !in.bad) {
+            // 0: not recorded (an older snapshot says nothing); 1: recorded, and the version follows (none if the put had no base)
+            const uint32_t state = in.u32();
+            if (state > 1 || in.left() < 28) { in.bad = true; break; }
+            if (state == 1) {
+                e.baseRecorded = true;
+                std::memcpy(e.base.device.data(), &raw[in.at], 16);
+                in.at += 16;
+                e.base.sequence = in.u64();
+                e.base.index = in.u32();
+            } else {
+                in.at += 28;  // written as zeros
+            }
+        }
         s.files.emplace(std::move(path), std::move(e));
     }
     uint64_t folders = in.bad ? 0 : in.u64();
@@ -591,7 +616,8 @@ void Device::loadSnapshot() {
 }
 
 Status Device::saveSnapshot() const {
-    Bytes o(kSnapMagic, kSnapMagic + 8);
+    const bool old = hooks.oldSnapshotFormat;
+    Bytes o(old ? kSnapMagic3 : kSnapMagic, (old ? kSnapMagic3 : kSnapMagic) + 8);
     put64(o, snap_.lastSequence);
     put64(o, snap_.lamport);
     put64(o, snap_.files.size());
@@ -612,6 +638,13 @@ Status Device::saveSnapshot() const {
         put64(o, uint64_t(e.changeNs));
         put64(o, e.inode);
         put64(o, uint64_t(e.recordedAtMs));
+        if (old) continue;
+        put32(o, e.baseRecorded ? 1u : 0u);
+        const VersionId zero;
+        const VersionId &b = e.baseRecorded ? e.base : zero;
+        o.insert(o.end(), b.device.begin(), b.device.end());
+        put64(o, b.sequence);
+        put32(o, b.index);
     }
     put64(o, snap_.folders.size());
     for (const std::string &f : snap_.folders) putStr(o, f);
@@ -1178,6 +1211,8 @@ void Device::fold(Snapshot &s, const Batch &b) {
             e.version.sequence = b.sequence;
             e.version.index = i;
             e.recipe = c.recipe;
+            e.base = c.base;  // what this put was edited from, as journaled (none if it had none)
+            e.baseRecorded = true;
             s.files[c.path] = std::move(e);
         } else if (c.kind == Change::Delete) {
             s.files.erase(c.path);
@@ -2643,6 +2678,8 @@ Status Device::pullInner(PullSummary &sum) {
             (have->second.executable == fe.executable || !hasExecutableFlag())) {
             have->second.executable = fe.executable;
             have->second.version = fe.version;
+            have->second.baseRecorded = false;
+            have->second.base = VersionId();
             have->second.conflictCopy = fe.conflictCopy;
             ++sum.adopted;
             if (Status st = applied(); !st.ok()) return finish(st, false);

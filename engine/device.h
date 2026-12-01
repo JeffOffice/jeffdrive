@@ -251,6 +251,8 @@ public:
         // publish(): true makes the listing of the folder `rel` ("" is the top) break off
         // before its name number `listed` (counting from 0), as a failing disk does.
         std::function<bool(const std::string &rel, size_t listed)> breakListing;
+        // Writes the snapshot as a program did before it recorded the base of each own put (for the test of loading one).
+        bool oldSnapshotFormat = false;
         // Replaces the time of day that entries of the snapshot are stamped with (ms since 1970).
         std::function<int64_t()> clock;
         // pull(): the count of pieces in the history is over the limit, and the batches are judged by version sizes.
@@ -402,6 +404,11 @@ private:
         uint64_t inode = 0;
         int64_t recordedAtMs = 0;
         VersionId version;
+        // For an entry whose `version` is this computer's own put: the base that put was journaled with (none if it
+        // had none), and whether it is recorded at all (a snapshot from before this was kept says nothing).
+        // An entry taken from another computer's version has neither.
+        VersionId base;
+        bool baseRecorded = false;
         Recipe recipe;
         bool conflictCopy = false;  // a copy of `version`; unchanged, it is never journaled
     };

@@ -1173,6 +1173,7 @@ TEST(device_a_snapshot_from_before_change_times_loads_and_is_checked_once) {
     MemStore mem;
     {
         Device da(mem, a.root, a.state, smallReserve());
+        da.hooks.oldSnapshotFormat = true;  // version 3, before the base of each own put was kept
         writeFile(a.root / "f.txt", randomBytes(1, 3000));
         CHECK(da.publish().ok());
     }

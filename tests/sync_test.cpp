@@ -1283,6 +1283,90 @@ TEST(sync_a_file_put_again_under_a_new_id_builds_on_the_version_it_was_edited_fr
     CHECK(same(a.image(), b.image(), false, "after the edit"));
 }
 
+// The version the path has in A's view is not the version A edited from: B's later edit X2 of the file is in
+// A's view (A read B's batch) but was never applied to A's disk. A's edit, put again under the new id, must
+// build on V1 (what A edited from), so X2 and A's edit are two edits of V1: a conflict copy, nothing lost.
+TEST(sync_a_file_put_again_under_a_new_id_does_not_replace_an_edit_it_never_saw) {
+    World w("sync_own_damage_unseen_edit");
+    Device::Options o;
+    o.changesPerBatch = 1;
+    Node a(w.base, "A", w.mem, o), b(w.base, "B", w.mem);
+    writeFile(b.root / "f", randomBytes(1, 400));
+    CHECK(b.dev->publish().ok());  // V1
+    CHECK(a.sync().ok());
+    writeFile(a.root / "g", randomBytes(2, 400));
+    CHECK(a.dev->publish().ok());  // A's batch 1
+    writeFile(a.root / "f", randomBytes(3, 400));
+    CHECK(a.dev->publish().ok());  // A's batch 2: the edit of V1
+    writeFile(b.root / "f", randomBytes(4, 400));  // B never read A's batches
+    CHECK(b.dev->publish().ok());  // X2, based on V1
+    const DeviceId oldId = a.dev->id();
+    const Bytes whole = w.mem.objects[journalKey(oldId, 1)];
+    w.mem.objects[journalKey(oldId, 1)] = Bytes{1, 2, 3, 4};
+    a.restart();
+    CHECK(a.dev->verify().ok());
+    CHECK(a.sync().ok());
+    CHECK(a.dev->id() != oldId);
+    w.mem.objects[journalKey(oldId, 1)] = whole;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(a.sync().ok());
+        CHECK(b.sync().ok());
+    }
+    for (Node *n : {&a, &b}) {
+        bool mine = false, theirs = false;
+        for (const auto &kv : n->image().files) {
+            mine = mine || kv.second.bytes == randomBytes(3, 400);
+            theirs = theirs || kv.second.bytes == randomBytes(4, 400);
+        }
+        CHECK(mine);
+        CHECK(theirs);
+        CHECK(anyConflictCopy(n->root));
+    }
+    CHECK(same(a.image(), b.image(), false, "after the unseen edit"));
+}
+
+// A snapshot written before the base was recorded still loads; the entry of a lost put is not guessed at
+// (no base is known, so the file is put as new), and an edit of B's that A never applied is still not replaced.
+TEST(sync_an_old_snapshot_without_a_base_loads_and_the_entry_is_put_as_new) {
+    World w("sync_own_damage_old_snapshot");
+    Device::Options o;
+    o.changesPerBatch = 1;
+    Node a(w.base, "A", w.mem, o), b(w.base, "B", w.mem);
+    a.dev->hooks.oldSnapshotFormat = true;
+    writeFile(b.root / "f", randomBytes(1, 400));
+    CHECK(b.dev->publish().ok());  // V1
+    CHECK(a.sync().ok());
+    writeFile(a.root / "g", randomBytes(2, 400));
+    CHECK(a.dev->publish().ok());  // A's batch 1
+    writeFile(a.root / "f", randomBytes(3, 400));
+    CHECK(a.dev->publish().ok());  // A's batch 2: the edit of V1
+    writeFile(b.root / "f", randomBytes(4, 400));  // B never read A's batches
+    CHECK(b.dev->publish().ok());  // X2, based on V1
+    const DeviceId oldId = a.dev->id();
+    const Bytes whole = w.mem.objects[journalKey(oldId, 1)];
+    w.mem.objects[journalKey(oldId, 1)] = Bytes{1, 2, 3, 4};
+    a.restart();
+    CHECK(a.dev->verify().ok());
+    CHECK(a.sync().ok());
+    CHECK(a.dev->id() != oldId);
+    w.mem.objects[journalKey(oldId, 1)] = whole;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(a.sync().ok());
+        CHECK(b.sync().ok());
+    }
+    for (Node *n : {&a, &b}) {
+        bool mine = false, theirs = false;
+        for (const auto &kv : n->image().files) {
+            mine = mine || kv.second.bytes == randomBytes(3, 400);
+            theirs = theirs || kv.second.bytes == randomBytes(4, 400);
+        }
+        CHECK(mine);
+        CHECK(theirs);
+        CHECK(anyConflictCopy(n->root));
+    }
+    CHECK(same(a.image(), b.image(), false, "after the old snapshot"));
+}
+
 // A stop between writing the retired id and the new device file must not bring the old id back.
 TEST(sync_a_retired_id_in_the_state_folder_is_never_used_again) {
     World w("sync_retired_id");
