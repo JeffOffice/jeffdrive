@@ -8,9 +8,14 @@
 #include <map>
 #include <set>
 #include <random>
+#include <mutex>
 #include <thread>
 #ifdef __linux__
 #include <unistd.h>
+#endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
 #endif
 #include "check.h"
 #include "memstore.h"
@@ -1195,6 +1200,34 @@ TEST(read_fault_is_told_from_the_systems_own_codes) {
     CHECK(whyUnreadable(d / "fine.txt") == ReadFault::None);
 #endif
 }
+
+#ifndef _WIN32
+// A named pipe with no writer must not hold the probe: opening it for reading would wait for a writer forever.
+TEST(read_probe_does_not_wait_on_a_named_pipe) {
+    const fs::path d = runnerDir("read_fault_pipe");
+    const fs::path pipe = d / "pipe";
+    CHECK(::mkfifo(pipe.c_str(), 0600) == 0);
+    std::mutex m;
+    std::condition_variable cv;
+    bool returned = false;
+    std::thread probe([&] {
+        whyUnreadable(pipe);
+        std::lock_guard<std::mutex> g(m);
+        returned = true;
+        cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lk(m);
+    const bool inTime = cv.wait_for(lk, std::chrono::seconds(2), [&] { return returned; });
+    lk.unlock();
+    CHECK(inTime);
+    if (!inTime) {
+        // Let the stuck open finish (a writer arrives) so the thread can be joined.
+        const int w = ::open(pipe.c_str(), O_WRONLY | O_NONBLOCK);
+        if (w >= 0) ::close(w);
+    }
+    probe.join();
+}
+#endif
 
 TEST(runner_a_file_another_program_holds_is_told_apart_and_is_tried_again) {
     MemStore bucket;

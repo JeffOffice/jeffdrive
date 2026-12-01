@@ -77,7 +77,7 @@ ReadFault whyUnreadable(const std::filesystem::path &path) {
             if (f != ReadFault::None) return f;
         }
     }
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) return readFaultFromErrno(errno);
     ::close(fd);
     return ReadFault::None;
