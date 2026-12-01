@@ -34,6 +34,8 @@ Q_SIGNALS:
     void openFolderRequested();
     // A file's folder (the path of a file in the drive, as this computer has it).
     void showInFolderRequested(const QString &path);
+    // The person asked for the version history of a file (its path as this computer has it).
+    void versionHistoryRequested(const QString &path);
     void retryRequested();
     void setUpRequested();
     void reenterKeysRequested();

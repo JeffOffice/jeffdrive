@@ -190,7 +190,11 @@ void AppShell::begin(const DriveConfig &config)
 {
     m_controller.setFolder(config.folder);
     m_bridge = RunnerBridge::open(&m_controller, config, m_stateFolder);
-    if (m_bridge) m_bridge->start();
+    if (m_bridge) {
+        m_bridge->start();
+        m_history = std::make_unique<HistoryModel>(&m_bridge->runner());
+        m_window.setHistoryModel(m_history.get());
+    }
 }
 
 void AppShell::quit()
@@ -204,6 +208,8 @@ void AppShell::quit()
         w->hide();
         w->deleteLater();
     }
+    m_window.setHistoryModel(nullptr);
+    m_history.reset();   // (it stops a restore at its next file, and lets go of the runner)
     if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
     m_window.allowClose();
     if (m_quitAction) m_quitAction();

@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "historyscreens.h"
 #include "look.h"
 #include "statuspage.h"
 
@@ -64,9 +65,29 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             auto *page = new StatusPage(m_controller);
             connect(page, &StatusPage::openFolderRequested, this, &MainWindow::openFolderRequested);
             connect(page, &StatusPage::showInFolderRequested, this, &MainWindow::showInFolderRequested);
+            connect(page, &StatusPage::versionHistoryRequested, this, &MainWindow::showVersionHistory);
             connect(page, &StatusPage::retryRequested, this, &MainWindow::retryRequested);
             connect(page, &StatusPage::setUpRequested, this, &MainWindow::setUpRequested);
             connect(page, &StatusPage::reenterKeysRequested, this, &MainWindow::reenterKeysRequested);
+            return page;
+        }
+        if (key == QLatin1String("history")) {
+            auto *page = new VersionHistoryPage;
+            page->setDriveFolder(m_controller->folder());
+            page->setModel(m_history);
+            m_versionPage = page;
+            return page;
+        }
+        if (key == QLatin1String("deleted")) {
+            auto *page = new DeletedFilesPage;
+            page->setModel(m_history);
+            m_deletedPage = page;
+            return page;
+        }
+        if (key == QLatin1String("restore")) {
+            auto *page = new RestoreDayPage;
+            page->setModel(m_history);
+            m_dayPage = page;
             return page;
         }
         for (const PageDef &p : kPages)
@@ -79,6 +100,20 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
 }
 
 void MainWindow::showPage(const QString &key) { m_screen->showPage(key); }
+
+void MainWindow::setHistoryModel(HistoryModel *model)
+{
+    m_history = model;
+    if (m_versionPage) m_versionPage->setModel(model);
+    if (m_deletedPage) m_deletedPage->setModel(model);
+    if (m_dayPage) m_dayPage->setModel(model);
+}
+
+void MainWindow::showVersionHistory(const QString &path)
+{
+    m_screen->showPage(QStringLiteral("history"));   // (the page is made new each time it is shown)
+    if (m_versionPage) m_versionPage->showLocalFile(path);
+}
 
 void MainWindow::bringForward()
 {

@@ -1,5 +1,6 @@
 #include "statuspage.h"
 
+#include "pagekit.h"
 #include "statusmodel.h"
 #include "trayicons.h"
 
@@ -24,43 +25,6 @@
 namespace jd {
 
 namespace {
-// the page sits on the window color, not the scroll area's gray
-void onWindowColor(QWidget *w)
-{
-    QPalette pal = w->palette();
-    pal.setColor(QPalette::Window, jp::uiWindow());
-    w->setPalette(pal);
-    w->setAutoFillBackground(true);
-}
-// A frame with the card's color and line; red when it holds a problem.
-class Card : public QFrame {
-public:
-    explicit Card(QWidget *parent) : QFrame(parent) { setFrameShape(QFrame::NoFrame); }
-    void setDanger(bool on)
-    {
-        m_danger = on;
-        update();
-    }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setBrush(jp::uiCard());
-        p.setPen(m_danger ? jp::uiDanger() : jp::uiLine());
-        p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
-    }
-    void changeEvent(QEvent *e) override
-    {
-        QFrame::changeEvent(e);
-        if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::StyleChange) update();
-    }
-
-private:
-    bool m_danger = false;
-};
-
 // A push button with a menu, drawn the way the family's menu buttons are: the text, then a chevron at the right (the style's own
 // indicator is a tiny arrow in the corner, and is switched off).
 class MenuPushButton : public QPushButton {
@@ -83,43 +47,6 @@ protected:
     }
 };
 
-QLabel *plainLabel(const QString &text, QWidget *parent, const char *name)
-{
-    auto *l = new QLabel(text, parent);
-    l->setObjectName(QLatin1String(name));
-    l->setTextFormat(Qt::PlainText);
-    l->setWordWrap(true);
-    return l;
-}
-void setColor(QWidget *w, const QColor &c)
-{
-    QPalette pal = w->palette();
-    pal.setColor(QPalette::WindowText, c);
-    pal.setColor(QPalette::Text, c);
-    w->setPalette(pal);
-}
-// The small capital heading above a card ("RECENT").
-QLabel *sectionHeading(const QString &text, QWidget *parent, const char *name)
-{
-    QLabel *l = plainLabel(text, parent, name);
-    QFont f = l->font();
-    f.setPixelSize(11);
-    f.setWeight(QFont::Medium);
-    f.setCapitalization(QFont::AllUppercase);
-    f.setLetterSpacing(QFont::PercentageSpacing, 106);
-    l->setFont(f);
-    return l;
-}
-QLabel *titleLabel(const QString &text, QWidget *parent, qreal pixels)
-{
-    auto *l = new QLabel(text, parent);
-    l->setTextFormat(Qt::PlainText);
-    QFont f = l->font();
-    f.setPixelSize(int(pixels));
-    f.setWeight(QFont::DemiBold);
-    l->setFont(f);
-    return l;
-}
 }
 
 StatusPage::StatusPage(SyncController *controller, QWidget *parent) : QWidget(parent), m_controller(controller)
@@ -575,6 +502,16 @@ void StatusPage::syncRecent(bool force)
             h->addWidget(w.when);
             connect(b, &QPushButton::clicked, this, [this, i] {
                 if (i < m_view.recent.size() && !m_view.recent[i].path.isEmpty()) Q_EMIT showInFolderRequested(m_view.recent[i].path);
+            });
+            // (a right click, or the menu key, offers the file's earlier versions)
+            b->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(b, &QPushButton::customContextMenuRequested, this, [this, i, b](const QPoint &at) {
+                if (i >= m_view.recent.size() || m_view.recent[i].path.isEmpty()) return;
+                QMenu menu(b);
+                const QString path = m_view.recent[i].path;
+                connect(menu.addAction(QCoreApplication::translate("jd::StatusPage", "Version History…")), &QAction::triggered, this,
+                        [this, path] { Q_EMIT versionHistoryRequested(path); });
+                menu.exec(b->mapToGlobal(at));
             });
             if (m_recentList->count() > 0) {   // a line between rows
                 auto *line = new QWidget(m_recentCard);
