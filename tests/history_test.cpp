@@ -919,8 +919,10 @@ TEST(history_remove_newer_leaves_links_and_special_files_and_never_follows_a_par
 #endif
 }
 
-// Red line: a conflict copy that is newer is taken out like any other file that was synced, and its bytes stay reachable.
-TEST(history_remove_newer_moves_a_conflict_copy_like_any_other_file) {
+// Red line: a newer file whose path has more than one live version (the file is a conflict copy, or has one, or both) stays and
+// is counted in newerKept: taking it out retires one version only, and another takes the name. The preview counts the same
+// files as unsaved. Before: the copy was moved (movedToDeleted 1), and the path could not be told apart in the preview.
+TEST(history_remove_newer_keeps_a_file_whose_path_has_more_than_one_live_version) {
     Pair p("hist_newer_conflict");
     put(p.root(0) / "c.txt", bytesOf(720, 3000));
     p.sync(0);
@@ -930,37 +932,37 @@ TEST(history_remove_newer_moves_a_conflict_copy_like_any_other_file) {
     p.tick(60000);
     put(p.root(0) / "c.txt", bytesOf(721, 3100));
     put(p.root(1) / "c.txt", bytesOf(722, 3200));
+    put(p.root(0) / "new.txt", bytesOf(723, 1000));  // a path that did not exist then, made on both computers
+    put(p.root(1) / "new.txt", bytesOf(724, 1100));
+    put(p.root(0) / "solo.txt", bytesOf(725, 1200));  // and one made on one only
     p.tick();
     p.both();
     std::vector<std::string> copies;
-    for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it)
-        if (it->path().filename().string() != "c.txt" && it->path().filename().string().compare(0, 4, ".jd-") != 0) copies.push_back(it->path().filename().string());
-    CHECK_EQ(copies.size(), size_t(1));
-    if (copies.size() != 1) return;
+    for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it) {
+        const std::string n = it->path().filename().string();
+        if (n != "c.txt" && n != "new.txt" && n != "solo.txt" && n.compare(0, 4, ".jd-") != 0) copies.push_back(n);
+    }
+    CHECK_EQ(copies.size(), size_t(2));
+    if (copies.size() != 2) return;
     History h(p.dev(1));
+    auto plan = h.diffAsOf(then, "", false, nullptr);
+    CHECK(plan.ok());
+    CHECK_EQ(plan.value.newerFiles, uint64_t(4));          // new.txt, its copy, c.txt's copy, solo.txt
+    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(3));   // all but solo.txt
     ApplyOptions ao;
     ao.removeNewer = true;
     FolderRestore f = h.applyAsOf(then, "", ao);
     CHECK_EQ(f.movedToDeleted, uint64_t(1));
-    CHECK(!fs::exists(p.root(1) / copies[0]));
+    CHECK_EQ(f.newerKept, uint64_t(3));
+    CHECK(!fs::exists(p.root(1) / "solo.txt"));
+    CHECK(fs::exists(p.root(1) / "new.txt"));
+    for (const std::string &c : copies) CHECK(fs::exists(p.root(1) / c));
     p.both();
-    CHECK(!fs::exists(p.root(0) / copies[0]));
-    // A conflict copy is a view of a version the original path already lists, so no delete of its own is journaled: its bytes
-    // stay in the original's Version History, and the copy does not come back.
     p.tick();
     p.both();
-    CHECK(!fs::exists(p.root(0) / copies[0]));
-    CHECK(!fs::exists(p.root(1) / copies[0]));
-    History ha(p.dev(0));
-    const Bytes lost = bytesOf(722, 3200);
-    bool found = false;
-    for (const VersionInfo &v : allVersions(ha, "c.txt")) {
-        if (v.isCurrent || v.isDelete) continue;
-        if (v.size != lost.size()) continue;
-        CHECK(ha.restoreVersion("c.txt", v.id, "saved-copy.txt").result == RestoreResult::Restored);
-        found = slurp(p.root(0) / "saved-copy.txt") == lost;
-    }
-    CHECK(found);
+    for (const std::string &c : copies) CHECK(fs::exists(p.root(0) / c) && fs::exists(p.root(1) / c));
+    CHECK(fs::exists(p.root(0) / "new.txt"));
+    CHECK(!fs::exists(p.root(0) / "solo.txt"));
 }
 
 // Red line: a stop during the removals (a kill before or after one file goes, or a cancel between two) never loses a file; the

@@ -344,6 +344,7 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
     const bool saved = options_.packsExist;
     options_.packsExist = packsExist;
     Check check;
+    const std::set<std::string> contested = contestedPaths(now);
     const std::string from = folder.empty() ? std::string() : folder + "/";
     auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from);
     auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from);
@@ -378,7 +379,7 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
             t.newerBytes += e.size;
             std::string why;
             FileFacts seen;
-            it.unsaved = newerFate(e.path, false, why, seen) == NewerFate::Keep;
+            it.unsaved = newerFate(e.path, false, contested, why, seen) == NewerFate::Keep;
             if (it.unsaved) ++t.newerUnsavedFiles;
         }
         if (sink && !sink(it)) go = false;
@@ -808,13 +809,22 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
     return f;
 }
 
-History::NewerFate History::newerFate(const std::string &path, bool full, std::string &why, FileFacts &seen) {
+std::set<std::string> History::contestedPaths(const State &now) {
+    std::set<std::string> out;
+    for (const auto &kv : now.files)
+        if (kv.second.conflictCopy) { out.insert(kv.first); out.insert(kv.second.conflictOf); }
+    return out;
+}
+
+History::NewerFate History::newerFate(const std::string &path, bool full, const std::set<std::string> &contested, std::string &why, FileFacts &seen) {
     const RestoreResult pf = parentFault(d_.folder_, path, why);
     if (pf != RestoreResult::Restored) return NewerFate::Keep;
     const fs::path dest = d_.folder_ / fs::u8path(path);
     seen = fileFacts(dest);
     if (seen.kind == FileFacts::Missing) return NewerFate::Gone;
     if (seen.kind != FileFacts::File) { why = "it is not an ordinary file"; return NewerFate::Keep; }
+    // Taking out one of several live versions of a path retires only that one: another would take the name back.
+    if (contested.count(path)) { why = "the name has a conflict, with more than one version of it live"; return NewerFate::Keep; }
     auto e = d_.snap_.files.find(path);
     // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
     if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) return NewerFate::Safe;
@@ -836,6 +846,7 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
     f.resumeAfter.clear();
     auto stop = [&]() { return d_.pause_.load() || (control.cancelled && control.cancelled()); };
     const std::string from = folder.empty() ? std::string() : folder + "/";
+    const std::set<std::string> contested = contestedPaths(now);
     std::set<std::string> parents;
     for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
         if (!from.empty() && b->first.compare(0, from.size(), from) != 0) break;
@@ -854,7 +865,7 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
         o.bytes = b->second.size;
         std::string why;
         FileFacts seen;
-        NewerFate fate = newerFate(path, true, why, seen);
+        NewerFate fate = newerFate(path, true, contested, why, seen);
         const fs::path dest = d_.folder_ / fs::u8path(path);
         if (fate == NewerFate::Safe) {
             // Still the file that was judged? Then it goes.

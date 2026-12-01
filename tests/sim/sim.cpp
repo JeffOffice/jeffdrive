@@ -1377,9 +1377,8 @@ struct Sim {
             }
         }
         if (kind == 2 && removeNewer) {
-            // After a full sync every computer lacks each file that was taken out, lists it as deleted, and has its bytes.
-            // A path whose versions were in a conflict may get its older concurrent version back as the file: the delete only removes what
-            // it was based on. That is the ordinary rule, not a restore fault; but it must be a version that existed, and not the one taken out.
+            // After a full sync every computer lacks each file that was taken out, lists it as deleted, and has its bytes. A path with more
+            // than one live version is never taken out (it is kept), so a path that was taken out must not come back as a file at all.
             std::set<std::string> cameBack;
             {
                 DriveState later;
@@ -1391,22 +1390,10 @@ struct Sim {
                         if (st.folders.count(kv.first)) cameBack.insert(kv.first);   // the name is a folder now: it is not listed as a deleted file
                         continue;
                     }
-                    const std::string key = keyOfRecipe(h->second.recipe());
-                    // The delete must have been journaled by this computer; a concurrent version (another computer made the same file, or a loser of
-                    // a conflict) is the one that stays, because a delete only removes the versions it was based on.
-                    auto deletes = [&](const DriveState &st) {
-                        size_t n = 0;
-                        for (const HistoryEntry &he : st.history(kv.first)) n += he.kind == Change::Delete && he.deviceName == d.name;
-                        return n;
-                    };
-                    if (deletes(later) <= deletes(ds)) {
-                        std::string hist;
-                        for (const HistoryEntry &he : later.history(kv.first))
-                            hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
-                        fail("restore", kv.first, "a file taken out by a restore to a moment was never recorded as deleted (moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", stopped " + std::to_string(stopped) + ", on " + d.name + " now: " + std::to_string(int(fileFacts(d.root / kv.first).kind)) + ")" + hist);
-                    }
-                    if (!before.count({kv.first, key})) fail("restore", kv.first, "a file taken out by a restore to a moment came back with bytes that were no version");
-                    cameBack.insert(kv.first);
+                    std::string hist;
+                    for (const HistoryEntry &he : later.history(kv.first))
+                        hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
+                    fail("restore", kv.first, "a file that a restore to a moment moved to Deleted Files is a file of the drive again after a full sync (moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", stopped " + std::to_string(stopped) + ", on " + d.name + " now: " + std::to_string(int(fileFacts(d.root / kv.first).kind)) + ")" + hist);
                 }
             }
             for (const auto &kv : newerSafe) {
