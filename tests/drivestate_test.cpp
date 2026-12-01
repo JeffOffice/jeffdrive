@@ -537,6 +537,62 @@ TEST(state_as_of_a_time) {
 
 // ---- the key property: the same batches always give the same state ----
 
+TEST(state_two_computers_starting_with_the_same_file_then_one_edits_leave_no_copy) {
+    // Both have the file and neither has a base: the same edit made twice.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(2, 1, 2, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 3, kT0, {put("f.txt", 2, vid(1, 1))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 2));
+    });
+    checkEveryOrder({bs[0], bs[1]}, [](const State &s) { CHECK_EQ(s.files.size(), size_t(1)); });
+}
+
+TEST(state_a_head_with_old_content_and_another_base_is_a_conflict_copy) {
+    // B's put equals the first version's content but is based on the second: a
+    // different edit that happens to match old content, so the user sees it.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {put("f.txt", 3, vid(1, 2))}),
+                             batch(2, 1, 4, kT0, {put("f.txt", 1, vid(1, 2))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 3));
+    });
+}
+
+TEST(state_a_concurrent_edit_equal_to_old_content_does_not_come_back_as_the_name) {
+    // seed 15903: 1; 2; delete; 3; C edits 3 to 4; E writes 1 on 3; B edits C's 4 to 2.
+    // E's edit is a visible conflict copy. B, whose user changes the original
+    // path, keeps the copy first in the same batch; the name then holds B's edit.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {del("f.txt", vid(1, 2))}),
+                             batch(1, 4, 4, kT0, {put("f.txt", 3)}),
+                             batch(3, 1, 5, kT0, {put("f.txt", 4, vid(1, 4))}),
+                             batch(4, 1, 6, kT0, {put("f.txt", 1, vid(1, 4))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK(hasContent(file(s, "f.txt"), 4));
+        CHECK_EQ(copies(s), size_t(1));
+    });
+    std::string copyName;
+    {
+        State s = build(bs);
+        for (auto &kv : s.files)
+            if (kv.second.conflictCopy) copyName = kv.first;
+    }
+    bs.push_back(batch(2, 1, 7, kT0, {put(copyName, 1, vid(4, 1)), put("f.txt", 2, vid(3, 1))}));
+    checkEveryOrder(bs, [&](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(0));
+        CHECK(hasContent(file(s, "f.txt"), 2));
+        CHECK(hasContent(file(s, copyName), 1));
+    });
+}
+
 namespace {
 
 struct Simulation {
