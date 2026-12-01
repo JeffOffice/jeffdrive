@@ -76,6 +76,16 @@ struct Pair {
         fs::remove_all(base, ec);
     }
     Device &dev(int i) { return *c[i].dev; }
+    // The program on computer i starts again (same folder, same state folder) with this list.
+    void restart(int i, const std::vector<std::string> &list) {
+        Device::Options o;
+        o.reserveBytes = 1 << 20;
+        o.displayName = i ? "Desktop" : "Laptop";
+        o.packTarget = 64 * 1024;
+        o.leaveOut = list;
+        c[i].dev.reset(new Device(mem, c[i].root, c[i].state, o));
+        c[i].dev->hooks.clock = [this]() { return now; };
+    }
     const fs::path &root(int i) const { return c[i].root; }
     void tick(int64_t ms = 1000) { now += ms; }
     SyncSummary sync(int i) {
@@ -96,6 +106,17 @@ struct Pair {
             for (const Batch &b : got.value)
                 for (const Change &ch : b.changes) n += ch.kind == kind;
         }
+        return n;
+    }
+    // The changes of one kind that computer i itself journaled.
+    size_t journaledBy(int i, Change::Kind kind) {
+        size_t n = 0;
+        JournalReader reader(mem);
+        auto got = reader.readAfter(dev(i).id(), 0);
+        CHECK(got.ok());
+        if (!got.ok()) return 0;
+        for (const Batch &b : got.value)
+            for (const Change &ch : b.changes) n += ch.kind == kind;
         return n;
     }
     size_t journaledFileChanges() { return journaled(Change::Put) + journaled(Change::Delete); }
@@ -160,6 +181,9 @@ TEST(leaveout_matching_ignores_letter_case) {
     CHECK(LeaveOutList::matchOne("\xCE\xB1\xCE\xB2\xCE\xB3", "\xCE\x91\xCE\x92\xCE\x93"));  // αβγ and ΑΒΓ
     CHECK(LeaveOutList::matchOne("\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", "\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2"));  // привет
     CHECK(LeaveOutList::matchOne("\xC5\x82\xC3\xB3" "d\xC5\xBA", "\xC5\x81\xC3\x93" "D\xC5\xB9"));  // Latin Extended-A: łódź
+    // The micro sign (U+00B5) and the Greek mu (U+03BC, and the capital U+039C) are one letter once folded.
+    CHECK(LeaveOutList::matchOne("\xC2\xB5" "m*", "\xCE\xBC" "M.tmp"));
+    CHECK(LeaveOutList::matchOne("\xCE\x9C" "x", "\xC2\xB5" "X"));
     // Letters of another script match only themselves; a different letter never matches.
     CHECK(LeaveOutList::matchOne("\xE6\x97\xA5\xE6\x9C\xAC", "\xE6\x97\xA5\xE6\x9C\xAC"));
     CHECK(!LeaveOutList::matchOne("a", "b"));
@@ -203,8 +227,39 @@ TEST(leaveout_refuses_a_pattern_that_breaks_a_limit_and_says_why) {
     CHECK(!l.matches("n200.x"));
     LeaveOutList bad({"*", "a/b", "ok.tmp"});
     CHECK_EQ(bad.patterns().size(), size_t(1));
+    // What a list does not take is not lost without a word: the list names each one and says why.
+    CHECK_EQ(bad.refused().size(), size_t(2));
+    if (bad.refused().size() == 2) {
+        CHECK(bad.refused()[0].pattern == "*" && bad.refused()[0].fault == LeaveOutFault::OnlyWildcards);
+        CHECK(bad.refused()[1].pattern == "a/b" && bad.refused()[1].fault == LeaveOutFault::HasSlash);
+    }
+    CHECK_EQ(l.refused().size(), size_t(6));   // five over the limit, and the star after them
+    if (l.refused().size() == 6) {
+        CHECK(l.refused()[0].overLimit && l.refused()[0].pattern == "n200.x");
+        CHECK(l.refused()[5].overLimit && l.refused()[5].pattern == "*");   // over the limit, so never checked
+    }
+    CHECK(LeaveOutList(std::vector<std::string>{"a.tmp"}).refused().empty());
     CHECK(LeaveOutList::contains({"Thumbs.db"}, "THUMBS.DB"));
     CHECK(!LeaveOutList::contains({"Thumbs.db"}, "thumbs.dbx"));
+}
+
+TEST(leaveout_a_list_folds_each_pattern_once_and_scans_many_names_fast) {
+    std::vector<std::string> pats;
+    for (int i = 0; i < 200; ++i) pats.push_back("Pat" + std::to_string(i) + "*.Ext" + std::to_string(i));
+    const uint64_t before = LeaveOutList::patternFolds();
+    LeaveOutList l(pats);
+    CHECK_EQ(l.patterns().size(), size_t(200));
+    size_t hits = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20000; ++i) {
+        hits += l.matches("name" + std::to_string(i) + ".txt");
+        hits += l.matchesPath("dir/sub" + std::to_string(i % 50) + "/file" + std::to_string(i) + ".bin");
+    }
+    hits += l.matches("PAT7 x.ext7") + l.matchesPath("a/b/pat199.EXT199/c.txt");
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK_EQ(hits, size_t(2));
+    CHECK_EQ(LeaveOutList::patternFolds() - before, uint64_t(200));   // folded when the list was made, never again
+    CHECK(secs < 20.0);   // a very loose sanity bound; the counter above is the real check
 }
 
 TEST(leaveout_the_defaults_are_the_seven_names) {
@@ -319,7 +374,8 @@ TEST(leaveout_a_drive_file_with_a_left_out_name_is_not_downloaded_and_its_delete
     CHECK(!p.inDrive(0, "x.tmp"));
     CHECK(slurp(p.root(0) / "x.tmp") == bytesOf(23, 2500));
     CHECK(!fs::exists(p.root(0) / "d"));
-    CHECK_EQ(p.journaled(Change::Delete) >= 2, true);   // B's own deletes are in the drive; A wrote none of them
+    CHECK_EQ(p.journaledBy(0, Change::Delete), size_t(0));   // A wrote no delete
+    CHECK(p.journaledBy(1, Change::Delete) >= 2);            // B's own deletes are in the drive
     // A file this computer synced before the name was on its list is not removed by another's delete either.
     Pair q("lo_c2");
     put(q.root(0) / "s.tmp", bytesOf(24, 3000));
@@ -400,6 +456,277 @@ TEST(leaveout_a_pattern_removed_later_with_a_different_drive_version_keeps_both_
         CHECK_EQ(countWith(p.root(i), theirs), size_t(1));
     }
     CHECK_EQ(filesUnder(p.root(0)).size(), size_t(2));
+}
+
+// ---- R3e again: a file that was synced, then left out, then taken off the list is still known as a synced version
+
+const std::vector<std::string> kDat = {"*.dat"};
+
+TEST(leaveout_a_synced_left_out_unchanged_file_is_updated_by_an_ordinary_pull_when_back) {
+    Pair p("lo_park1");
+    const Bytes v1 = bytesOf(100, 3000), v2 = bytesOf(101, 3300);
+    put(p.root(0) / "x.dat", v1);
+    p.both();
+    CHECK(slurp(p.root(1) / "x.dat") == v1);
+    p.dev(0).setLeaveOut(kDat);
+    p.sync(0);
+    p.tick();
+    put(p.root(1) / "x.dat", v2);   // B edits it in the drive; A leaves it out and does not see it
+    p.both();
+    CHECK(slurp(p.root(0) / "x.dat") == v1);
+    p.dev(0).setLeaveOut({});
+    p.both();
+    p.both();
+    CHECK(slurp(p.root(0) / "x.dat") == v2);
+    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"x.dat"}));   // no conflict copy
+    CHECK(filesUnder(p.root(1)) == std::set<std::string>({"x.dat"}));
+    CHECK(slurp(p.root(1) / "x.dat") == v2);
+    CHECK_EQ(p.journaled(Change::Delete), size_t(0));
+    CHECK_EQ(p.journaled(Change::Put), size_t(2));   // A's first, B's edit: A put nothing more
+}
+
+TEST(leaveout_a_synced_left_out_file_edited_meanwhile_is_an_ordinary_edit_when_back) {
+    Pair p("lo_park2");
+    const Bytes v1 = bytesOf(102, 3000), v3 = bytesOf(103, 3200);
+    put(p.root(0) / "x.dat", v1);
+    p.both();
+    p.dev(0).setLeaveOut(kDat);
+    p.sync(0);
+    p.tick();
+    put(p.root(0) / "x.dat", v3);
+    p.both();
+    CHECK_EQ(p.journaled(Change::Put), size_t(1));   // left out: not uploaded
+    p.dev(0).setLeaveOut({});
+    p.both();
+    p.both();
+    CHECK_EQ(p.journaled(Change::Put), size_t(2));
+    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"x.dat"}));   // an edit of the synced version, not a conflict
+    CHECK(filesUnder(p.root(1)) == std::set<std::string>({"x.dat"}));
+    CHECK(slurp(p.root(1) / "x.dat") == v3);
+}
+
+TEST(leaveout_a_synced_left_out_file_deleted_meanwhile_is_not_a_delete_when_back) {
+    Pair p("lo_park3");
+    const Bytes v1 = bytesOf(104, 3000);
+    put(p.root(0) / "x.dat", v1);
+    p.both();
+    p.dev(0).setLeaveOut(kDat);
+    p.sync(0);
+    p.tick();
+    fs::remove(p.root(0) / "x.dat");
+    p.both();
+    p.dev(0).setLeaveOut({});
+    const SyncSummary s = p.sync(0);
+    p.both();
+    // Leaving out never deletes: the drive's file comes back down as an ordinary download.
+    CHECK_EQ(s.published.deletesJournaled, uint64_t(0));
+    CHECK_EQ(p.journaled(Change::Delete), size_t(0));
+    CHECK(slurp(p.root(0) / "x.dat") == v1);
+    CHECK(p.inDrive(1, "x.dat"));
+    CHECK(slurp(p.root(1) / "x.dat") == v1);
+}
+
+TEST(leaveout_a_parked_file_that_became_a_folder_is_dropped_without_a_delete) {
+    Pair p("lo_park4");
+    put(p.root(0) / "x.dat", bytesOf(105, 3000));
+    p.both();
+    p.dev(0).setLeaveOut(kDat);
+    p.sync(0);
+    fs::remove(p.root(0) / "x.dat");
+    put(p.root(0) / "x.dat/inner.txt", bytesOf(106, 1000));
+    p.dev(0).setLeaveOut({});
+    p.both();
+    p.both();
+    CHECK(slurp(p.root(0) / "x.dat/inner.txt") == bytesOf(106, 1000));
+    CHECK(p.inDrive(1, "x.dat/inner.txt") || p.inDrive(1, "x.dat"));   // nothing was lost
+}
+
+TEST(leaveout_a_parked_file_survives_the_program_starting_again) {
+    Pair p("lo_park5");
+    const Bytes v1 = bytesOf(107, 3000), v2 = bytesOf(108, 3300);
+    put(p.root(0) / "x.dat", v1);
+    p.both();
+    p.dev(0).setLeaveOut(kDat);
+    p.sync(0);
+    p.tick();
+    put(p.root(1) / "x.dat", v2);
+    p.both();
+    p.restart(0, kDat);   // parked, saved, and the program starts again with the list still in force
+    p.both();
+    CHECK(slurp(p.root(0) / "x.dat") == v1);
+    p.restart(0, {});     // and again, with the name off the list
+    p.both();
+    p.both();
+    CHECK(slurp(p.root(0) / "x.dat") == v2);
+    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"x.dat"}));
+    CHECK_EQ(p.journaled(Change::Put), size_t(2));
+    CHECK_EQ(p.journaled(Change::Delete), size_t(0));
+}
+
+// ---- a folder that holds only left-out files stands where the drive has a file of that name
+
+TEST(leaveout_a_drive_file_blocked_by_a_folder_of_left_out_files_is_reported) {
+    Pair p("lo_block", kTmp);
+    put(p.root(0) / "x/scratch.tmp", bytesOf(110, 500));
+    put(p.root(1) / "x", bytesOf(111, 800));   // a FILE named x on the drive
+    p.sync(1);
+    PullSummary got;
+    for (int i = 0; i < 2; ++i) {
+        auto r = p.dev(0).sync();
+        CHECK(r.ok());
+        if (r.ok()) got = r.value.pulled;
+    }
+    CHECK(slurp(p.root(0) / "x/scratch.tmp") == bytesOf(110, 500));   // nothing of ours is touched
+    CHECK_EQ(got.waiting, uint64_t(1));
+    CHECK_EQ(got.blockedByLeftOut.size(), size_t(1));
+    if (got.blockedByLeftOut.size() == 1) CHECK(got.blockedByLeftOut[0] == "x");
+    // A folder that holds a file that is not left out is an ordinary conflict of a folder and a file: not reported as this.
+    put(p.root(0) / "y/keep.txt", bytesOf(112, 500));
+    put(p.root(1) / "y", bytesOf(113, 800));
+    p.sync(1);
+    auto r = p.dev(0).sync();
+    CHECK(r.ok());
+    if (r.ok()) {
+        const auto &b = r.value.pulled.blockedByLeftOut;
+        CHECK(std::find(b.begin(), b.end(), "y") == b.end());
+    }
+}
+
+// ---- more of what the lead asked for: restore with removeNewer, a case pair, a folder rename, and kills
+
+TEST(leaveout_restore_to_a_day_with_remove_newer_keeps_a_folder_that_holds_left_out_files) {
+    Pair p("lo_day2");
+    put(p.root(0) / "a.txt", bytesOf(120, 3000));
+    p.sync(0);
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    put(p.root(0) / "newdir/new.txt", bytesOf(121, 3000));
+    put(p.root(0) / "newdir/x.tmp", bytesOf(122, 3000));
+    put(p.root(0) / "emptied/only.txt", bytesOf(123, 3000));
+    p.both();
+    CHECK(fs::exists(p.root(1) / "newdir/x.tmp"));
+    p.dev(1).setLeaveOut(kTmp);
+    History h(p.dev(1));
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore r = h.applyAsOf(then, "", ao);
+    CHECK(r.status.ok());
+    CHECK(!fs::exists(p.root(1) / "newdir/new.txt"));        // newer, not left out: removed
+    CHECK(!fs::exists(p.root(1) / "emptied"));               // nothing left in it: the folder goes
+    CHECK(fs::is_directory(p.root(1) / "newdir"));           // holds a left-out file: stays
+    CHECK(slurp(p.root(1) / "newdir/x.tmp") == bytesOf(122, 3000));
+    CHECK(slurp(p.root(1) / "a.txt") == bytesOf(120, 3000));
+    CHECK_EQ(p.journaledBy(1, Change::Delete), size_t(0));
+}
+
+TEST(leaveout_a_case_pair_is_left_out_by_one_pattern) {
+    Pair p("lo_case", kTmp);
+    put(p.root(0) / "A.TMP", bytesOf(130, 1000));
+    put(p.root(0) / "a.tmp", bytesOf(131, 1100));
+    put(p.root(0) / "keep.txt", bytesOf(132, 1000));
+    // A disk that ignores letter case holds one of the two names only: the test has nothing to say there.
+    const bool both = fs::exists(p.root(0) / "A.TMP") && filesUnder(p.root(0)).size() == 3;
+    const SyncSummary s = p.sync(0);
+    CHECK(!p.inDrive(0, "A.TMP"));
+    CHECK(!p.inDrive(0, "a.tmp"));
+    CHECK(p.inDrive(0, "keep.txt"));
+    CHECK_EQ(s.published.skippedLeftOut, both ? uint64_t(2) : uint64_t(1));
+    p.both();
+    CHECK(!fs::exists(p.root(1) / "A.TMP") && !fs::exists(p.root(1) / "a.tmp"));
+    if (both) {
+        CHECK(slurp(p.root(0) / "A.TMP") == bytesOf(130, 1000));
+        CHECK(slurp(p.root(0) / "a.tmp") == bytesOf(131, 1100));
+    }
+    // The other computer sends both names: neither comes here, whichever way the letters are written.
+    Pair q("lo_case2", kTmp);
+    put(q.root(1) / "Up.TMP", bytesOf(133, 800));
+    put(q.root(1) / "up.tmp", bytesOf(134, 800));
+    q.both();
+    CHECK(filesUnder(q.root(0)).empty());
+}
+
+TEST(leaveout_a_folder_renamed_by_the_user_takes_its_left_out_files_along_untouched) {
+    Pair p("lo_rename");
+    put(p.root(0) / "dir1/a.txt", bytesOf(140, 2000));
+    put(p.root(0) / "dir1/s.tmp", bytesOf(141, 2000));   // synced before the name was left out
+    p.both();
+    CHECK(p.inDrive(1, "dir1/s.tmp"));
+    p.dev(0).setLeaveOut(kTmp);
+    put(p.root(0) / "dir1/l.tmp", bytesOf(142, 2000));    // never synced
+    p.sync(0);
+    p.tick();
+    fs::rename(p.root(0) / "dir1", p.root(0) / "dir2");
+    p.both();
+    p.both();
+    // Left-out files moved with their folder, untouched.
+    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"dir2/a.txt", "dir2/s.tmp", "dir2/l.tmp"}));
+    CHECK(slurp(p.root(0) / "dir2/s.tmp") == bytesOf(141, 2000));
+    CHECK(slurp(p.root(0) / "dir2/l.tmp") == bytesOf(142, 2000));
+    // The synced file follows the ordinary rename rules (the old name deleted, the new one put); the drive keeps the old copy
+    // of the left-out file, and has no copy under the new folder.
+    CHECK(p.inDrive(1, "dir2/a.txt"));
+    CHECK(!p.inDrive(1, "dir1/a.txt"));
+    CHECK(p.inDrive(1, "dir1/s.tmp"));
+    CHECK(!p.inDrive(1, "dir2/s.tmp"));
+    CHECK(!p.inDrive(1, "dir2/l.tmp"));
+    CHECK_EQ(p.journaledBy(0, Change::Delete), size_t(1));   // dir1/a.txt only
+    CHECK(slurp(p.root(1) / "dir1/s.tmp") == bytesOf(141, 2000));
+    CHECK(slurp(p.root(1) / "dir2/a.txt") == bytesOf(140, 2000));
+}
+
+// A kill (the program stops as if the power went) at each point of a publish and of a pull, with a list in force: nothing of
+// the left-out files is lost or deleted, and after the program starts again everything ends as it would have without the kill.
+TEST(leaveout_a_kill_at_any_point_of_a_pass_loses_and_deletes_nothing_while_a_list_is_in_force) {
+    struct Point {
+        const char *name;
+        std::function<void(Device &, bool *hit)> set;
+    };
+    const std::vector<Point> points = {
+        {"stopAfterBatch", [](Device &d, bool *h) { d.hooks.stopAfterBatch = [h](size_t) { *h = true; return true; }; }},
+        {"stopBeforeSnapshot", [](Device &d, bool *h) { d.hooks.stopBeforeSnapshot = [h] { *h = true; return true; }; }},
+        {"stopAfterPacks", [](Device &d, bool *h) { d.hooks.stopAfterPacks = [h] { *h = true; return true; }; }},
+        {"stopBeforeCacheWrite", [](Device &d, bool *h) { d.hooks.stopBeforeCacheWrite = [h] { *h = true; return true; }; }},
+        {"afterDiskChange", [](Device &d, bool *h) { d.hooks.afterDiskChange = [h](const std::string &) { *h = true; return true; }; }},
+        {"afterQuarantine", [](Device &d, bool *h) { d.hooks.afterQuarantine = [h](const std::string &) { *h = true; return true; }; }},
+        {"stopAfterGroupRestored", [](Device &d, bool *h) { d.hooks.stopAfterGroupRestored = [h] { *h = true; return true; }; }},
+        {"stopAfterGroupDurable", [](Device &d, bool *h) { d.hooks.stopAfterGroupDurable = [h] { *h = true; return true; }; }},
+    };
+    int n = 0;
+    for (const Point &pt : points) {
+        Pair p("lo_kill" + std::to_string(++n));
+        const Bytes s1 = bytesOf(150, 2500), l1 = bytesOf(151, 2500);
+        put(p.root(0) / "s.tmp", s1);               // synced, then left out
+        put(p.root(0) / "base.txt", bytesOf(152, 2000));
+        p.both();
+        p.dev(0).setLeaveOut(kTmp);
+        put(p.root(0) / "l.tmp", l1);               // never synced
+        p.sync(0);
+        p.tick();
+        put(p.root(0) / "mine.txt", bytesOf(153, 2000));      // something for A to publish
+        put(p.root(1) / "base.txt", bytesOf(154, 2100));      // and for A to pull: a replaced file, a new one, a left-out one
+        put(p.root(1) / "theirs.txt", bytesOf(155, 2000));
+        put(p.root(1) / "n.tmp", bytesOf(156, 2000));
+        p.sync(1);
+        bool hit = false;
+        pt.set(p.dev(0), &hit);
+        (void)p.dev(0).sync();          // killed somewhere
+        CHECK(hit);
+        if (!hit) std::cout << "  (kill point " << pt.name << " was not reached)\n";
+        p.restart(0, kTmp);
+        p.both();
+        p.both();
+        CHECK(slurp(p.root(0) / "s.tmp") == s1);
+        CHECK(slurp(p.root(0) / "l.tmp") == l1);
+        CHECK(!fs::exists(p.root(0) / "n.tmp"));
+        CHECK(p.inDrive(1, "s.tmp"));
+        CHECK(!p.inDrive(1, "l.tmp"));
+        CHECK_EQ(p.journaled(Change::Delete), size_t(0));
+        CHECK(slurp(p.root(0) / "base.txt") == bytesOf(154, 2100));
+        CHECK(slurp(p.root(0) / "theirs.txt") == bytesOf(155, 2000));
+        CHECK(slurp(p.root(1) / "mine.txt") == bytesOf(153, 2000));
+        CHECK(slurp(p.root(1) / "s.tmp") == s1);
+    }
 }
 
 // ---- a folder whose name matches leaves out everything beneath it

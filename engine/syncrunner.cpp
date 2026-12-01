@@ -729,6 +729,23 @@ void SyncRunner::publishOk(const PublishSummary &s) {
 }
 
 void SyncRunner::pullOk(const PullSummary &s) {
+    // Drive files that wait for a folder of left-out files: the user has to move or remove that folder (or take the name off the list).
+    std::vector<Problem> blocked;
+    for (const std::string &path : s.blockedByLeftOut) {
+        Problem p;
+        p.kind = ProblemKind::Other;
+        p.path = path;
+        p.message = "A folder with this name holds files on the Leave Out list, so the file from your drive cannot be put here.";
+        blocked.push_back(std::move(p));
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        auto &all = st_.problems;
+        all.erase(std::remove_if(all.begin(), all.end(), [&](const Problem &q) { return std::find(leftOutProblems_.begin(), leftOutProblems_.end(), q) != leftOutProblems_.end(); }),
+                  all.end());
+        for (const Problem &q : blocked) all.push_back(q);
+        leftOutProblems_ = std::move(blocked);
+    }
     std::vector<Problem> damaged;
     for (const PullSummary::Failure &f : s.failures) {
         if (damaged.size() >= kProblemListMax) break;

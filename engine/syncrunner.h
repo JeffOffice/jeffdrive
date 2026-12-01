@@ -303,6 +303,7 @@ private:
     int64_t skipRetryAt_ = 0, skipBackoffMs_ = 0;
     uint64_t benignSkips_ = 0;     // leftovers of the engine's own skips that a walk found nothing wrong with
     std::vector<Problem> skipProblems_;
+    std::vector<Problem> leftOutProblems_;  // drive files blocked by a folder of left-out files, as last said (under m_)
     bool heldNow_ = false;
     bool announcedPause_ = false;
 };

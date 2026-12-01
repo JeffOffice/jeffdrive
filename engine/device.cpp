@@ -183,9 +183,11 @@ struct In {
 };
 
 // 2: copy flag and known folders. 3: and per file its change time, identity,
-// and when it was recorded. 4: and per own put the base it was journaled with. A 2 or 3 still loads: a 2 file is not
-// trusted once, and a 3 entry has no base recorded.
-const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x04, '\n'};
+// and when it was recorded. 4: and per own put the base it was journaled with. 5: and the parked entries (files this
+// computer leaves out, kept so that they are still known as synced versions). A 2, 3, or 4 still loads: a 2 file is not
+// trusted once, a 3 entry has no base recorded, and a 4 file parks nothing.
+const char kSnapMagic[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x05, '\n'};
+const char kSnapMagic4[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x04, '\n'};
 const char kSnapMagic3[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x03, '\n'};  // before the base of an own put was recorded
 const char kSnapMagic2[8] = {'J', 'D', 'S', 'N', 'A', 'P', 0x02, '\n'};
 constexpr int64_t kRacyMs = 2000;
@@ -322,10 +324,27 @@ std::shared_ptr<const LeaveOutList> Device::leaveOut() const {
 void Device::forgetLeftOut(const LeaveOutList &list) {
     if (list.stamp() == leaveOutApplied_) return;
     leaveOutApplied_ = list.stamp();
+    if (list.empty() && snap_.parked.empty()) return;
+    // A name that stopped being left out: its entry comes back, to be read and compared once (recordedAtMs 0), so an unchanged
+    // file is still exactly an old synced version. A file that is gone or is no longer a file was deleted or swapped while it was
+    // left out: leaving out never deletes, so the entry is discarded and nothing is journaled for it.
+    for (auto it = snap_.parked.begin(); it != snap_.parked.end();) {
+        if (!list.empty() && list.matchesPath(it->first)) { ++it; continue; }
+        if (fileFacts(folder_ / fs::u8path(it->first)).kind == FileFacts::File) {
+            Entry e = std::move(it->second);
+            e.recordedAtMs = 0;
+            snap_.files.insert_or_assign(it->first, std::move(e));
+        }
+        it = snap_.parked.erase(it);
+        dirty_ = true;
+    }
     if (list.empty()) return;
     for (auto it = snap_.files.begin(); it != snap_.files.end();) {
-        if (list.matchesPath(it->first)) { it = snap_.files.erase(it); dirty_ = true; }
-        else ++it;
+        if (list.matchesPath(it->first)) {
+            snap_.parked.insert_or_assign(it->first, std::move(it->second));
+            it = snap_.files.erase(it);
+            dirty_ = true;
+        } else ++it;
     }
     for (std::set<std::string> *names : {&snap_.folders, &snap_.dirs})
         for (auto it = names->begin(); it != names->end();) {
@@ -570,6 +589,8 @@ Status Device::retireIdentity(const std::string &damagedKey) {
         e.recordedAtMs = 0;  // never trusted: the file is read again and compared
         ++it;
     }
+    for (auto it = snap_.parked.begin(); it != snap_.parked.end();)
+        it = it->second.version.device == old && it->second.version.sequence >= from ? snap_.parked.erase(it) : std::next(it);
     for (auto it = snap_.folders.begin(); it != snap_.folders.end();)
         it = known.folders.count(*it) ? std::next(it) : snap_.folders.erase(it);
     snap_.lastSequence = 0;  // sequences are per id
@@ -585,13 +606,15 @@ void Device::loadSnapshot() {
     snap_ = Snapshot();
     Bytes raw;
     if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8) return;
-    const bool v4 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
+    const bool v5 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
+    const bool v4 = v5 || std::memcmp(raw.data(), kSnapMagic4, 8) == 0;
     const bool v3 = v4 || std::memcmp(raw.data(), kSnapMagic3, 8) == 0;
     if (!v3 && std::memcmp(raw.data(), kSnapMagic2, 8) != 0) return;
     In in{raw, 8};
     Snapshot s;
     s.lastSequence = in.u64();
     s.lamport = in.u64();
+    auto readEntries = [&](std::map<std::string, Entry> &into) {
     uint64_t files = in.u64();
     for (uint64_t i = 0; i < files && !in.bad; ++i) {
         std::string path = in.str();
@@ -635,12 +658,15 @@ void Device::loadSnapshot() {
                 in.at += 28;  // written as zeros
             }
         }
-        s.files.emplace(std::move(path), std::move(e));
+        into.emplace(std::move(path), std::move(e));
     }
+    };
+    readEntries(s.files);
     uint64_t folders = in.bad ? 0 : in.u64();
     for (uint64_t i = 0; i < folders && !in.bad; ++i) s.folders.insert(in.str());
     uint64_t dirs = in.bad ? 0 : in.u64();
     for (uint64_t i = 0; i < dirs && !in.bad; ++i) s.dirs.insert(in.str());
+    if (v5 && !in.bad) readEntries(s.parked);
     if (in.bad || in.left() != 0) return;  // damaged: start from the journal
     snap_ = std::move(s);
 }
@@ -650,8 +676,9 @@ Status Device::saveSnapshot() const {
     Bytes o(old ? kSnapMagic3 : kSnapMagic, (old ? kSnapMagic3 : kSnapMagic) + 8);
     put64(o, snap_.lastSequence);
     put64(o, snap_.lamport);
-    put64(o, snap_.files.size());
-    for (const auto &kv : snap_.files) {
+    auto writeEntries = [&](const std::map<std::string, Entry> &from) {
+    put64(o, from.size());
+    for (const auto &kv : from) {
         const Entry &e = kv.second;
         putStr(o, kv.first);
         put64(o, uint64_t(e.mtimeMs));
@@ -676,10 +703,13 @@ Status Device::saveSnapshot() const {
         put64(o, b.sequence);
         put32(o, b.index);
     }
+    };
+    writeEntries(snap_.files);
     put64(o, snap_.folders.size());
     for (const std::string &f : snap_.folders) putStr(o, f);
     put64(o, snap_.dirs.size());
     for (const std::string &f : snap_.dirs) putStr(o, f);
+    if (!old) writeEntries(snap_.parked);
     return writeAtomic(state_ / "snapshot", o);
 }
 
@@ -2453,6 +2483,7 @@ Status Device::pullInner(PullSummary &sum) {
         if (!emptyFolder(diskPath(f))) {
             if (anyLeftOut && holdsOnlyLeftOut(f, keptFolders)) {  // not waiting for anything: it stays, with what it holds
                 keptFolders.insert(f);
+                ++sum.foldersKept;
                 continue;
             }
             waiting.insert(f);
@@ -2786,6 +2817,9 @@ Status Device::pullInner(PullSummary &sum) {
         FileFacts f = fileFacts(dest);
         if (!safe(f)) {
             waiting.insert(path);
+            // A folder of that name that holds only left-out files can never be emptied by this computer: say so.
+            if (f.kind == FileFacts::Folder && anyLeftOut && sum.blockedByLeftOut.size() < 100 && holdsOnlyLeftOut(path, keptFolders))
+                sum.blockedByLeftOut.push_back(path);
             continue;
         }
         // The same bytes under a new version (a copy that was kept): only the record changes.

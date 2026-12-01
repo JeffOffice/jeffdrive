@@ -1991,9 +1991,38 @@ TEST(runner_a_changed_leave_out_list_takes_effect_at_the_next_sync_without_a_res
     // And back on it: the file stays where it is, and nothing is deleted from the drive.
     a->runner->setLeaveOut({"*.tmp"});
     CHECK(a->clock->awaitIdle());
+    // A pass has to run for the deletion below to be looked at at all: count it, so the check cannot pass by a pass that never came.
+    const uint64_t passesBefore = a->st().publishPasses;
     fs::remove(a->folder / "n.tmp");
     a->manual->push("n.tmp");
     CHECK(a->clock->advance(1000));
+    CHECK(untilTrue([&] { return a->st().publishPasses > passesBefore; }));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().publishPasses > passesBefore);
     CHECK(a->device->knownDriveState().files.count("n.tmp") == 1);
+    a->runner->stop();
+}
+
+TEST(runner_a_drive_file_blocked_by_a_folder_of_left_out_files_is_a_problem_to_fix) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.leaveOut = {"*.tmp"};
+    auto a = makeComputer("Alpha", bucket, "runner_leaveout_block", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_leaveout_block");
+    writeFile(b->folder / "x", body(92, 600));   // a file named x in the drive
+    CHECK(b->device->sync().ok());
+    writeFile(a->folder / "x/scratch.tmp", body(93, 600));   // a folder named x that holds only a left-out file
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    CHECK(untilTrue([&] { return a->has(ProblemKind::Other); }));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    CHECK(readFile(a->folder / "x/scratch.tmp") == body(93, 600));
+    bool said = false;
+    for (const Problem &p : a->st().problems)
+        if (p.kind == ProblemKind::Other && p.path == "x") {
+            said = true;
+            CHECK(p.message == "A folder with this name holds files on the Leave Out list, so the file from your drive cannot be put here.");
+        }
+    CHECK(said);
     a->runner->stop();
 }

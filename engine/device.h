@@ -79,6 +79,9 @@ struct PullSummary {
     uint64_t adopted = 0;  // disk already had the right bytes: only the record changed
     uint64_t waiting = 0;  // paths left alone because of a local change not published yet
     uint64_t leftOut = 0;  // the drive's files, and folders, not brought here because their names are on this computer's Leave Out list
+    // Drive files that cannot be put here because a folder of that name holds only files on the Leave Out list (the first 100).
+    std::vector<std::string> blockedByLeftOut;
+    uint64_t foldersKept = 0;  // folders another computer deleted that stay here because they hold files on the Leave Out list
     uint64_t foldersMade = 0;
     uint64_t foldersRemoved = 0;
     uint64_t failed = 0;  // files that could not be rebuilt from damaged or missing pieces, or written here
@@ -442,6 +445,9 @@ private:
         // remove one that has gone from the drive and is empty. A folder this
         // device never heard of (the user's own new one) is never removed.
         std::set<std::string> dirs;
+        // Entries of files whose names this computer leaves out, set aside by forgetLeftOut(). Nothing consults them
+        // while the name is left out; when it stops being left out the entry returns to `files`.
+        std::map<std::string, Entry> parked;
     };
     class Counted;
 

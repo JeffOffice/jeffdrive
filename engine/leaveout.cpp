@@ -10,8 +10,8 @@ using Text = std::vector<char32_t>;
 constexpr char32_t kStar = U'*', kQuestion = U'?';
 constexpr char32_t kBadByte = 0x110000;  // a byte that is not part of valid UTF-8 stands for itself, above every real character
 
-// Reads one character; false (and one byte used) if the bytes there are not valid UTF-8.
-bool readOne(const std::string &s, size_t &at, char32_t &out) {
+// Reads one character of s[0, len); false (and one byte used) if the bytes there are not valid UTF-8.
+bool readOne(const char *s, size_t len, size_t &at, char32_t &out) {
     const unsigned char c = static_cast<unsigned char>(s[at]);
     size_t n = 0;
     char32_t v = 0, least = 0;
@@ -20,9 +20,7 @@ bool readOne(const std::string &s, size_t &at, char32_t &out) {
     else if (c >= 0xE0 && c <= 0xEF) { n = 2; v = c & 0x0F; least = 0x800; }
     else if (c >= 0xF0 && c <= 0xF4) { n = 3; v = c & 0x07; least = 0x10000; }
     else { out = kBadByte + c; ++at; return false; }
-    if (at + n >= s.size() + 0 && at + n > s.size() - 1 + 0) {
-        if (at + n > s.size() - 1) { out = kBadByte + c; ++at; return false; }
-    }
+    if (at + n >= len) { out = kBadByte + c; ++at; return false; }
     for (size_t i = 1; i <= n; ++i) {
         const unsigned char d = static_cast<unsigned char>(s[at + i]);
         if ((d & 0xC0) != 0x80) { out = kBadByte + c; ++at; return false; }
@@ -37,6 +35,7 @@ bool readOne(const std::string &s, size_t &at, char32_t &out) {
 // The simple case folding of one character, for the letters of ASCII, Latin (with marks), Greek, and Cyrillic.
 char32_t fold(char32_t c) {
     if (c < 0x80) return c >= U'A' && c <= U'Z' ? c + 32 : c;
+    if (c == 0xB5) return 0x3BC;  // the micro sign folds to the Greek small mu
     if (c < 0xC0) return c;
     if (c <= 0xDE) return c == 0xD7 ? c : c + 32;
     if (c < 0x100) return c;
@@ -61,15 +60,20 @@ char32_t fold(char32_t c) {
     return c;
 }
 
-// The folded characters of a name or pattern.
+// The folded characters of s[0, len), put in `out` (which keeps its room, so a loop over many names allocates once).
+void foldInto(const char *s, size_t len, Text &out) {
+    out.clear();
+    for (size_t at = 0; at < len;) {
+        char32_t c = 0;
+        readOne(s, len, at, c);
+        out.push_back(fold(c));
+    }
+}
+
 Text folded(const std::string &s) {
     Text t;
     t.reserve(s.size());
-    for (size_t at = 0; at < s.size();) {
-        char32_t c = 0;
-        readOne(s, at, c);
-        t.push_back(fold(c));
-    }
+    foldInto(s.data(), s.size(), t);
     return t;
 }
 
@@ -95,7 +99,11 @@ bool globMatch(const Text &p, const Text &n) {
     return pi == p.size();
 }
 
+std::atomic<uint64_t> g_patternFolds{0};
+
 }  // namespace
+
+uint64_t LeaveOutList::patternFolds() { return g_patternFolds.load(); }
 
 const char *leaveOutFaultText(LeaveOutFault fault) {
     switch (fault) {
@@ -132,7 +140,7 @@ LeaveOutFault LeaveOutList::check(const std::string &pattern) {
     bool literal = false;
     for (size_t at = 0; at < pattern.size();) {
         char32_t c = 0;
-        if (!readOne(pattern, at, c)) return LeaveOutFault::NotText;
+        if (!readOne(pattern.data(), pattern.size(), at, c)) return LeaveOutFault::NotText;
         if (c >= 0x80 && c <= 0x9F) return LeaveOutFault::HasControl;
         if (c != kStar && c != kQuestion) literal = true;
     }
@@ -152,26 +160,42 @@ LeaveOutList::LeaveOutList(const std::vector<std::string> &patterns) {
     static std::atomic<uint64_t> counter{0};
     stamp_ = ++counter;
     for (const std::string &p : patterns) {
-        if (patterns_.size() >= kLeaveOutMaxPatterns) break;
-        if (check(p) == LeaveOutFault::None) patterns_.push_back(p);
+        if (patterns_.size() >= kLeaveOutMaxPatterns) {
+            refused_.push_back({p, LeaveOutFault::None, true});
+            continue;
+        }
+        const LeaveOutFault fault = check(p);
+        if (fault != LeaveOutFault::None) {
+            refused_.push_back({p, fault, false});
+            continue;
+        }
+        patterns_.push_back(p);
+        ++g_patternFolds;
+        foldedPatterns_.push_back(folded(p));
     }
 }
 
 bool LeaveOutList::matches(const std::string &name) const {
     if (patterns_.empty()) return false;
-    const Text n = folded(name);
-    for (const std::string &p : patterns_)
-        if (globMatch(folded(p), n)) return true;
+    Text n;
+    foldInto(name.data(), name.size(), n);
+    for (const Text &p : foldedPatterns_)
+        if (globMatch(p, n)) return true;
     return false;
 }
 
 bool LeaveOutList::matchesPath(const std::string &path) const {
     if (patterns_.empty()) return false;
+    Text n;  // one buffer for every part of the path
     size_t from = 0;
     while (from <= path.size()) {
         size_t slash = path.find('/', from);
         if (slash == std::string::npos) slash = path.size();
-        if (slash > from && matches(path.substr(from, slash - from))) return true;
+        if (slash > from) {
+            foldInto(path.data() + from, slash - from, n);
+            for (const Text &p : foldedPatterns_)
+                if (globMatch(p, n)) return true;
+        }
         from = slash + 1;
     }
     return false;
