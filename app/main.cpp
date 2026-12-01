@@ -1,4 +1,6 @@
+#include "appsettings.h"
 #include "appshell.h"
+#include "autostart.h"
 #include "look.h"
 #include "secretstore.h"
 #include "singleinstance.h"
@@ -12,6 +14,16 @@
 #include <QSystemTrayIcon>
 #include <QTimer>
 
+namespace {
+// The suite's settings object as a store for AppSettings (the same one the theme was always read from).
+class SuiteStore : public jd::SettingsStore {
+public:
+    QVariant value(const QString &key, const QVariant &fallback) const override { return jp::Settings::get().value(key, fallback); }
+    void setValue(const QString &key, const QVariant &v) override { jp::Settings::get().setValue(key, v); }
+    void sync() override { jp::Settings::get().sync(); }
+};
+} // namespace
+
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
@@ -22,14 +34,19 @@ int main(int argc, char *argv[])
     jd::SingleInstance instance(jd::SingleInstance::defaultKey());
     if (!instance.start()) return 0;   // another JeffDrive is running and was asked to show its window
 
-    jp::applyUiTheme(jp::Settings::get().value(QStringLiteral("ui/theme"), 0).toInt());
+    jp::applyUiTheme(jp::Settings::get().value(QStringLiteral("ui/theme"), 0).toInt());   // (the key is AppSettings's theme)
     jp::followSystemTheme();
 
     // The drive's settings are the program's own (the same file the settings reader below reads); setup writes them, and the keys go to the
     // computer's password store. Made before the shell, so it is destroyed after it: the shell's setup window uses it until the end.
     QSettings driveSettings(QSettings::defaultFormat(), QSettings::UserScope, jp::appInfo().organization, jp::appInfo().name);
-    jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
     std::shared_ptr<jd::SecretStore> secrets = jd::makeSystemSecretStore();
+    // The program's own settings (the theme, the limits, the proxy, and the rest): the Settings page changes them and the shell follows.
+    // Made before the shell, so that they are destroyed after it.
+    jd::AppSettings appSettings(std::make_unique<SuiteStore>(), secrets);
+    std::unique_ptr<jd::Autostart> autostart = jd::makeSystemAutostart();
+    jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
+    shell.setAppSettings(&appSettings, autostart.get());
     shell.setSetupServices([&driveSettings, secrets] {
         jd::SetupModel::Services s;
         s.secrets = secrets;

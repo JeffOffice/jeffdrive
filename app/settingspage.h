@@ -1,0 +1,76 @@
+#pragma once
+// The Settings page of the main window: a bar of tabs, and on each tab what the person can change. A change is made at once (through
+// AppSettings, which saves it and applies it); there is no Save button. Only tabs that have something on them are in the bar: a later
+// tab joins it with addTab().
+
+#include <QList>
+#include <QPointer>
+#include <QString>
+#include <QWidget>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QSpinBox;
+class QTabWidget;
+
+namespace jd {
+
+class AppSettings;
+class Autostart;
+
+class SettingsPage : public QWidget {
+    Q_OBJECT
+public:
+    // Neither is owned; both must outlive the page. `autostart` null: the choice to start at sign-in is not shown.
+    SettingsPage(AppSettings *settings, Autostart *autostart, QWidget *parent = nullptr);
+
+    // Adds a tab after the others and takes its content. `key` is for the code ("general"), `title` is what the bar says.
+    void addTab(const QString &key, const QString &title, QWidget *content);
+    QStringList tabKeys() const;
+    QStringList tabTitles() const;
+    QString currentTab() const;
+    void showTab(const QString &key);
+    // Shows what the settings and the disk say now (the page does this each time it is shown).
+    void refresh();
+
+protected:
+    void showEvent(QShowEvent *e) override;
+    void changeEvent(QEvent *e) override;
+
+private:
+    struct LimitRow {
+        QComboBox *mode = nullptr;
+        QSpinBox *value = nullptr;
+        QComboBox *unit = nullptr;
+    };
+    QWidget *buildGeneral();
+    QWidget *buildSyncing();
+    LimitRow buildLimitRow(QWidget *parent, const char *prefix, const QString &name);
+    QWidget *card(QWidget *parent);
+    QLabel *note(const QString &text, QWidget *parent, const char *name, bool danger = false);
+    void showLimit(const LimitRow &row, quint64 bytes);
+    void applyLimit(bool upload);
+    void showProxy();
+    void applyProxy();
+    void applyPassword();
+    void syncAutostart();
+    void recolor();
+
+    AppSettings *m_settings;
+    Autostart *m_autostart;
+    QTabWidget *m_tabs;
+    QStringList m_keys;
+    QCheckBox *m_autostartBox = nullptr, *m_noticeBox = nullptr, *m_processorBox = nullptr;
+    QComboBox *m_theme = nullptr, *m_proxyMode = nullptr;
+    LimitRow m_up, m_down;
+    QLabel *m_autostartProblem = nullptr, *m_speedProblem = nullptr, *m_proxyProblem = nullptr;
+    QWidget *m_proxyFields = nullptr;
+    QLineEdit *m_host = nullptr, *m_port = nullptr, *m_user = nullptr, *m_password = nullptr;
+    QList<QLabel *> m_muted, m_danger;
+    bool m_applying = false, m_recoloring = false;
+    bool m_passwordEdited = false;
+};
+
+} // namespace jd

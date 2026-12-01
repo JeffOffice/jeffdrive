@@ -2,6 +2,9 @@
 // The running program: the controller, the main window, and the tray icon with
 // its menu, wired together.
 
+#include "appsettings.h"
+#include "autostart.h"
+#include "conflictnotice.h"
 #include "mainwindow.h"
 #include "driveconfig.h"
 #include "exportmodel.h"
@@ -17,6 +20,7 @@
 
 #include <QPointer>
 #include <functional>
+#include <optional>
 #include <memory>
 
 namespace jd {
@@ -52,6 +56,13 @@ public:
     bool needsSetup() const { return m_needsSetup; }
     SetupWindow *setupWindow() const { return m_setup.data(); }
     void showSetup(bool reenterKeys = false);
+    // The program's settings and the sign-in entry (neither owned; they outlive the shell): the Settings page changes them, and the
+    // shell follows them (the notice when a file is kept twice, the limits and proxy a drive starts with). `autostart` may be null.
+    void setAppSettings(AppSettings *settings, Autostart *autostart = nullptr);
+    // The notice "Two versions of a file were kept": copies are added as the drive reports them; one notice goes after the last.
+    ConflictNotice *conflictNotices() { return &m_conflicts; }
+    // The person clicked the notice: the Status page.
+    void noticeClicked();
     // What ends the program (QCoreApplication::quit by default); a test gives its own.
     void setQuitAction(std::function<void()> quit) { m_quitAction = std::move(quit); }
     // (false: set the window up but leave it hidden at launch, for a program started in the background with a tray to offer it from)
@@ -61,16 +72,19 @@ public:
 
 Q_SIGNALS:
     void startSettled();   // startFinished() just became true
+    void noticeShown(const QString &title, const QString &text);   // a notice was given (to the tray, when there is one)
 
 private:
     struct StartToken;
-    void begin(const DriveConfig &config);
-    void settle(int generation, DriveConfig config);
+    void begin(const DriveConfig &config, const StoreTuning &tuning);
+    void settle(int generation, DriveConfig config, StoreTuning tuning);
     void updateTray();
     SyncController m_controller;
     std::unique_ptr<RunnerBridge> m_bridge;
     std::unique_ptr<HistoryModel> m_history;
     std::unique_ptr<ExportModel> m_export;   // (after the history model, which it asks: gone first)   // (after the bridge: gone first, because it uses the runner)
+    ConflictNotice m_conflicts;
+    AppSettings *m_app = nullptr;
     MainWindow m_window;
     TrayMenu m_menu;
     QSystemTrayIcon *m_tray = nullptr;

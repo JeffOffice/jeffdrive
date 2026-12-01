@@ -4,9 +4,11 @@
 // into queued calls on this one, and feeds the controller. Pause, Resume, and
 // Quit go the other way.
 
+#include "conflictnotice.h"
 #include "driveconfig.h"
 #include "statuscoalescer.h"
 #include "statustracker.h"
+#include "storetuning.h"
 #include "syncstatus.h"
 
 #include <QDateTime>
@@ -15,6 +17,8 @@
 #include <QString>
 #include <QTimer>
 #include <memory>
+#include <set>
+#include <string>
 
 #include "device.h"
 #include "drivecrypto.h"
@@ -43,7 +47,9 @@ public:
 
     // Opens the store the config names and makes a bridge over it. Null, with the controller showing "needs you" or
     // "not connected", when the store or the drive's key cannot be opened.
-    static std::unique_ptr<RunnerBridge> open(SyncController *controller, const DriveConfig &config, const QString &stateFolder);
+    // `tuning`: the live limits, the proxy, and the worker count the settings give.
+    static std::unique_ptr<RunnerBridge> open(SyncController *controller, const DriveConfig &config, const QString &stateFolder,
+                                              const StoreTuning &tuning = StoreTuning());
 
     void start();
     // From the runner (already on this thread): thinned out to a few a second, except news. Public so a test can feed it.
@@ -64,6 +70,10 @@ public:
     // The runner's words as the app says them. `runnerNowMs` is the runner's clock now, `now` the app's.
     static SyncStatus toStatus(const RunnerStatus &st, qint64 runnerNowMs, const QDateTime &now);
 
+Q_SIGNALS:
+    // Conflict copies the drive reports that were not reported before (their names, not their paths).
+    void conflictCopiesKept(const QList<jd::ConflictCopy> &copies);
+
 private:
     void apply(const RunnerStatus &st);
     void deliver(const RunnerStatus &st);
@@ -79,6 +89,7 @@ private:
     QTimer m_flush, m_refresh;
     bool m_quit = false;
     bool m_exporting = false;
+    std::set<std::pair<std::string, std::string>> m_seenConflicts;   // the copies already reported (by copy path and other path)
     std::shared_ptr<RunnerClock> m_clock;
     std::unique_ptr<SyncRunner> m_runner;
 };

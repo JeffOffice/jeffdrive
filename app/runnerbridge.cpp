@@ -156,6 +156,20 @@ void RunnerBridge::deliver(const RunnerStatus &st)
 
 void RunnerBridge::apply(const RunnerStatus &st)
 {
+    // A conflict copy the runner lists that was not listed before is new; the runner keeps only the newest few, so the ones it has let go
+    // of are forgotten here too (a list never grows without end).
+    QList<ConflictCopy> fresh;
+    std::set<std::pair<std::string, std::string>> listed;
+    for (const Problem &p : st.problems) {
+        if (p.kind != ProblemKind::ConflictKept) continue;
+        const auto key = std::make_pair(p.path, p.otherPath);
+        listed.insert(key);
+        if (m_seenConflicts.count(key)) continue;
+        const QString copy = QString::fromStdString(p.path).section(QLatin1Char('/'), -1);
+        const QString original = QString::fromStdString(p.otherPath.empty() ? p.path : p.otherPath).section(QLatin1Char('/'), -1);
+        fresh.push_back({copy, original});
+    }
+    m_seenConflicts = std::move(listed);
     QStringList recent;
     for (const RecentChange &c : st.recent) {
         if (recent.size() >= 10) break;
@@ -165,9 +179,11 @@ void RunnerBridge::apply(const RunnerStatus &st)
     SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
     status.exporting = m_exporting && status.restoring;
     if (status != m_controller->status()) m_controller->setStatus(status);
+    if (!fresh.isEmpty()) Q_EMIT conflictCopiesKept(fresh);
 }
 
-std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, const DriveConfig &config, const QString &stateFolder)
+std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, const DriveConfig &config, const QString &stateFolder,
+                                                   const StoreTuning &tuning)
 {
     auto fail = [&](SyncStatus::State state) -> std::unique_ptr<RunnerBridge> {
         SyncStatus s;
@@ -181,7 +197,7 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
     if (config.secretError != SecretError::None || config.secretKey.isEmpty() || config.accessKey.isEmpty()) return fail(SyncStatus::State::NeedsYou);
     if (config.locked()) return fail(SyncStatus::State::NeedsYou);
     QString error;
-    std::unique_ptr<ObjectStore> store = makeStore(config, &error);
+    std::unique_ptr<ObjectStore> store = makeStore(config, &error, tuning);
     if (!store) {
         qWarning("JeffDrive: the storage settings cannot be used: %s", qPrintable(error));
         return fail(SyncStatus::State::NeedsYou);
@@ -199,6 +215,7 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
         setup.device.crypto = OwnedCrypto::make(k.drive.key, k.drive.sequence);
     }
     setup.store = std::move(store);
+    setup.device.transfers = tuning.transfers;
     setup.folder = config.folder;
     setup.stateFolder = stateFolder;
     setup.computerName = config.computerName;

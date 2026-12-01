@@ -10,6 +10,7 @@
 #include <QUrl>
 
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace jd {
@@ -43,8 +44,14 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
 
+    connect(&m_conflicts, &ConflictNotice::noticeReady, this, [this](const QString &title, const QString &text) {
+        if (m_tray) m_tray->showMessage(title, text, QSystemTrayIcon::Information, 10000);
+        Q_EMIT noticeShown(title, text);
+    });
+
     if (trayAvailable) {
         m_tray = new QSystemTrayIcon(this);
+        connect(m_tray, &QSystemTrayIcon::messageClicked, this, &AppShell::noticeClicked);
         m_tray->setContextMenu(m_menu.menu());
         connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
             if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) m_window.bringForward();
@@ -70,6 +77,21 @@ AppShell::~AppShell()
     }
     if (m_tray) m_tray->hide();
     delete m_setup.data();   // (a window of its own, with no parent)
+}
+
+void AppShell::setAppSettings(AppSettings *settings, Autostart *autostart)
+{
+    m_app = settings;
+    m_window.setSettings(settings, autostart);
+    if (!settings) return;
+    m_conflicts.setEnabled(settings->conflictNotice());
+    connect(settings, &AppSettings::conflictNoticeChanged, &m_conflicts, &ConflictNotice::setEnabled);
+}
+
+void AppShell::noticeClicked()
+{
+    m_window.bringForward();
+    m_window.showPage(QStringLiteral("status"));
 }
 
 void AppShell::startDrive(const SettingsReader &settings, const QProcessEnvironment &env, const QString &stateFolder, std::shared_ptr<SecretStore> secrets)
@@ -141,16 +163,21 @@ void AppShell::retryStart()
         m_token = std::make_shared<StartToken>();
         m_token->shell = this;
     }
-    std::thread([config = std::move(config), secrets = m_secrets, token = m_token, generation]() mutable {
+    // What the settings say now is copied here, on this thread; the proxy password and the system's proxy are asked on the other one.
+    std::optional<AppSettings::TuningPlan> plan;
+    if (m_app) plan = m_app->tuningPlan();
+    std::thread([config = std::move(config), secrets = m_secrets, token = m_token, generation, plan]() mutable {
         addStoreSecrets(config, secrets.get());   // may wait for the person; the window is not held
+        StoreTuning tuning;
+        if (plan) tuning = AppSettings::resolveTuning(*plan, config.endpoint, secrets.get());
         std::lock_guard<std::mutex> g(token->m);
         AppShell *shell = token->shell;
         if (!shell) return;
-        QMetaObject::invokeMethod(shell, [shell, generation, config = std::move(config)]() mutable { shell->settle(generation, std::move(config)); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(shell, [shell, generation, config = std::move(config), tuning = std::move(tuning)]() mutable { shell->settle(generation, std::move(config), std::move(tuning)); }, Qt::QueuedConnection);
     }).detach();
 }
 
-void AppShell::settle(int generation, DriveConfig config)
+void AppShell::settle(int generation, DriveConfig config, StoreTuning tuning)
 {
     if (generation != m_generation) return;   // an older start's answer
     m_startFinished = true;
@@ -182,15 +209,16 @@ void AppShell::settle(int generation, DriveConfig config)
         Q_EMIT startSettled();
         return;
     }
-    begin(*done);
+    begin(*done, tuning);
     Q_EMIT startSettled();
 }
 
-void AppShell::begin(const DriveConfig &config)
+void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
 {
     m_controller.setFolder(config.folder);
-    m_bridge = RunnerBridge::open(&m_controller, config, m_stateFolder);
+    m_bridge = RunnerBridge::open(&m_controller, config, m_stateFolder, tuning);
     if (m_bridge) {
+        connect(m_bridge.get(), &RunnerBridge::conflictCopiesKept, &m_conflicts, &ConflictNotice::add);
         m_bridge->start();
         m_history = std::make_unique<HistoryModel>(&m_bridge->runner());
         m_window.setHistoryModel(m_history.get());

@@ -4,6 +4,9 @@ set(CMAKE_AUTORCC ON)
 
 add_library(jdapp STATIC
   appshell.cpp
+  appsettings.cpp
+  autostart.cpp
+  conflictnotice.cpp
   clipboardguard.cpp
   bucketcheck.cpp
   driveconfig.cpp
@@ -20,6 +23,7 @@ add_library(jdapp STATIC
   setupscreens.cpp
   setupmodel.cpp
   setupwindow.cpp
+  settingspage.cpp
   secretstore_system.cpp
   storagepresets.cpp
   mainwindow.cpp
@@ -65,6 +69,11 @@ add_executable(jeffdriveapptests
   tests/historymodel_test.cpp
   tests/historyscreens_test.cpp
   tests/exportpage_test.cpp
+  tests/appsettings_test.cpp
+  tests/autostart_test.cpp
+  tests/conflictnotice_test.cpp
+  tests/settingspage_test.cpp
+  tests/settingsshots_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp
   tests/runnerbridge_test.cpp

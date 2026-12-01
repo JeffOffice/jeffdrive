@@ -16,11 +16,14 @@ namespace jp { class FileScreen; }
 
 namespace jd {
 
+class AppSettings;
+class Autostart;
 class DeletedFilesPage;
 class ExportModel;
 class ExportPage;
 class HistoryModel;
 class RestoreDayPage;
+class SettingsPage;
 class VersionHistoryPage;
 
 class MainWindow : public QWidget {
@@ -37,6 +40,9 @@ public:
     void setHistoryModel(HistoryModel *model);
     // What the Export page asks (null: no drive is running here; it says so).
     void setExportModel(ExportModel *model);
+    // What the Settings page changes (null: no program settings here; the page is then a plain title). `autostart` null: the choice to
+    // start at sign-in is not offered. Neither is owned.
+    void setSettings(AppSettings *settings, Autostart *autostart);
     // Opens Version History on a file (its path as this computer has it; one outside the drive's folder is refused with a sentence).
     void showVersionHistory(const QString &path);
     // From now on closing really closes: the program is quitting.
@@ -64,6 +70,8 @@ private:
     QPointer<HistoryModel> m_history;
     QPointer<ExportModel> m_export;
     QPointer<ExportPage> m_exportPage;
+    AppSettings *m_settings = nullptr;
+    Autostart *m_autostart = nullptr;
     QPointer<VersionHistoryPage> m_versionPage;
     QPointer<DeletedFilesPage> m_deletedPage;
     QPointer<RestoreDayPage> m_dayPage;
