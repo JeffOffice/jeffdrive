@@ -1746,13 +1746,18 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             continue;
         }
         size_t children = 0, listed = 0;
-        for (; it != end; it.increment(ec)) {
+        // Read in name order: the order of a listing is the file system's own, and a listing that breaks off must
+        // leave the same names unseen wherever the folder is kept.
+        std::vector<fs::path> entries;
+        for (; it != end; it.increment(ec)) entries.push_back(it->path());
+        std::sort(entries.begin(), entries.end());
+        for (const fs::path &entry : entries) {
             if (pause_.load()) { pausedScan = true; break; }  // between files: nothing is half done
             if (hooks.breakListing && hooks.breakListing(rel, listed++)) {
                 ec = std::make_error_code(std::errc::io_error);
                 break;
             }
-            const std::string name = it->path().filename().u8string();
+            const std::string name = entry.filename().u8string();
             const std::string childRel = rel.empty() ? name : rel + "/" + name;
             if (ignoredName(name)) { ++sum.skipped; continue; }
             if (const PathFault fault = pathFault(childRel); fault != PathFault::None) {
@@ -1762,7 +1767,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 if (fault == PathFault::SystemName) ++sum.skippedSystemName;
                 continue;
             }
-            const FileFacts facts = fileFacts(it->path());
+            const FileFacts facts = fileFacts(entry);
             if (facts.kind == FileFacts::Folder) {
                 ++children;
                 dirs.insert(childRel);
@@ -1806,10 +1811,10 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 // of seconds of the record; otherwise it is read again, for comparison only.
                 if (trusted(known->second, facts)) continue;
                 ++sum.filesRechecked;
-                Result<Recipe> cut = cutRecipe(it->path(), crypto());
-                if (!cut.ok()) { ++sum.skipped; countWhy(sum, it->path()); continue; }  // not readable now; try again next round
+                Result<Recipe> cut = cutRecipe(entry, crypto());
+                if (!cut.ok()) { ++sum.skipped; countWhy(sum, entry); continue; }  // not readable now; try again next round
                 if (sameRecipe(cut.value, known->second.recipe)) {
-                    const FileFacts after = fileFacts(it->path());
+                    const FileFacts after = fileFacts(entry);
                     if (after.kind != FileFacts::File || after.size != facts.size || after.mtimeMs != facts.mtimeMs ||
                         after.changeNs != facts.changeNs || after.inode != facts.inode) {
                         ++sum.skipped;  // it moved while we read; the next round takes it
@@ -1822,18 +1827,18 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 }
                 // It differs: stored below like any change.
             }
-            if (whyUnreadable(it->path()) != ReadFault::None) {
+            if (whyUnreadable(entry) != ReadFault::None) {
                 ++sum.skipped;  // not readable now; try again next round
-                countWhy(sum, it->path());
+                countWhy(sum, entry);
                 continue;
             }
             progress_.setCurrentFile(childRel);
-            Result<Recipe> stored = fstore.storeFile(it->path());
+            Result<Recipe> stored = fstore.storeFile(entry);
             if (!stored.ok()) {
                 progress_.setCurrentFile(std::string());
-                if (whyUnreadable(it->path()) != ReadFault::None) {
+                if (whyUnreadable(entry) != ReadFault::None) {
                     ++sum.skipped;  // it went away or was locked while we read
-                    countWhy(sum, it->path());
+                    countWhy(sum, entry);
                     continue;
                 }
                 return stored.status;  // the store failed
@@ -1845,7 +1850,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             progress_.setCurrentFile(std::string());
             // Never journal a recipe for bytes that were not read from one
             // consistent file: if it moved while we read, the next round takes it.
-            const FileFacts again = fileFacts(it->path());
+            const FileFacts again = fileFacts(entry);
             if (again.kind != FileFacts::File || again.size != facts.size || again.mtimeMs != facts.mtimeMs ||
                 again.changeNs != facts.changeNs || again.inode != facts.inode || stored.value.size != facts.size) {
                 ++sum.skipped;

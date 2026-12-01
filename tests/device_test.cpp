@@ -1257,3 +1257,18 @@ TEST(device_a_top_folder_listing_that_breaks_off_journals_no_deletes) {
     CHECK_EQ(p.value.deletesJournaled + p.value.putsJournaled, uint64_t(0));
     CHECK_EQ(stateOf(mem).files.size(), size_t(6));
 }
+
+// Names are read in name order, so a listing that breaks off leaves the same names unseen on every file system.
+TEST(device_a_listing_that_breaks_off_leaves_the_names_last_in_name_order_unseen) {
+    Rig a("dev_listing_order");
+    MemStore mem;
+    Device da(mem, a.root, a.state, smallReserve());
+    for (int i = 11; i >= 0; --i) writeFile(a.root / ("f" + std::string(i < 10 ? "0" : "") + std::to_string(i)), randomBytes(uint64_t(i), 300));
+    da.hooks.breakListing = [](const std::string &rel, size_t listed) { return rel.empty() && listed == 3; };
+    auto p = da.publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.putsJournaled, uint64_t(3));
+    const State s = stateOf(mem);
+    CHECK_EQ(s.files.size(), size_t(3));
+    for (const char *n : {"f00", "f01", "f02"}) CHECK(s.files.count(n) == 1);
+}
