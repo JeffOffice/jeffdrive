@@ -79,7 +79,7 @@ private Q_SLOTS:
         MainWindow w(&c, true);
         w.show();
         const QList<QPair<QString, QString>> expect = {
-            {"uptodate", "Everything is up to date"}, {"syncing", QString::fromUtf8("Syncing 214 files · about 6 minutes left")},
+            {"uptodate", "Everything is up to date"}, {"syncing", QString::fromUtf8("Syncing · about 6 minutes left")},
             {"paused", "Paused"}, {"needsyou", "1 problem needs you"}, {"notconnected", "Not connected"}};
         for (const auto &e : expect) {
             QVERIFY(c.applyDemoState(e.first));

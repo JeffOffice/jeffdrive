@@ -20,6 +20,7 @@ int main(int argc, char *argv[])
     qputenv("QT_QPA_PLATFORM", qEnvironmentVariableIsSet("QT_QPA_PLATFORM") ? qgetenv("QT_QPA_PLATFORM") : QByteArray("offscreen"));
     qputenv("JP_TESTING", "1");   // the settings of a test run are kept apart from the person's
     QApplication app(argc, argv);
+    QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));   // (the sentences and times the tests expect, whatever this machine speaks)
     jp::keepSettingsApart();
     jd::setUpLook();
     QApplication::setQuitOnLastWindowClosed(false);

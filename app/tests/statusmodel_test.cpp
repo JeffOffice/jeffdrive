@@ -5,6 +5,9 @@
 #include "runnerbridge.h"
 #include "statustracker.h"
 
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QTest>
 
 using jd::ActionButton;
@@ -85,8 +88,13 @@ private Q_SLOTS:
         s.fileCount = 1;
         s.lastChecked = now;
         QCOMPARE(plain(view(s).detail), QString::fromUtf8("Checked just now · 1 file"));
-        QVERIFY(view(s).ticks);
-        QVERIFY(!view(s).fastTicks);
+        QCOMPARE(view(s).nextChangeMs, qint64(60000));   // (the minute turns over in a minute)
+        s.lastChecked = now.addSecs(-61);
+        QCOMPARE(view(s).nextChangeMs, qint64(59000));
+        s.lastChecked = now.addSecs(-3 * 3600);   // (a time of day: it changes at midnight, when the date is added)
+        QCOMPARE(view(s).nextChangeMs, now.msecsTo(QDateTime(now.date().addDays(1), QTime(0, 0))));
+        s.lastChecked = QDateTime();
+        QCOMPARE(view(s).nextChangeMs, qint64(-1));
         QVERIFY(!view(s).showProgress);
     }
     void syncingShowsWhatItIsDoing()
@@ -95,22 +103,24 @@ private Q_SLOTS:
         s.uploading = true;
         s.filesTotal = 214;
         s.filesLeft = 191;
+        s.filesDone = 23;
         s.bytesTotal = 3565158;
         s.bytesLeft = 3565158 - 1258291;
+        s.bytesDone = 1258291;
         s.lastFile = "Budget 2026.xlsx";
         StatusView v = view(s);
-        QCOMPARE(v.headline, QString("Syncing 191 files"));
+        QCOMPARE(v.headline, QString("Syncing"));   // (the line under it counts: one number scheme)
         QCOMPARE(v.mark, TrayMark::Arrows);
         QVERIFY(v.showProgress);
         QCOMPARE(v.activity, QString("Uploading 23 of 214 files"));
-        QCOMPARE(v.amount, QString("1.2 MB of 3.4 MB"));
+        QCOMPARE(v.amount, QString::fromUtf8("1.2 MB of 3.4 MB · 35%"));   // (what the bar shows)
         QCOMPARE(v.permille, 352);
-        QCOMPARE(v.current, QString("Uploaded Budget 2026.xlsx"));
+        QCOMPARE(v.current, QString::fromUtf8("Uploaded \u201cBudget 2026.xlsx\u201d"));
         s.uploading = false;
         s.lastFile = "Trip photos/IMG_0412.jpg";
         v = view(s);
         QCOMPARE(v.activity, QString("Downloading 23 of 214 files"));
-        QCOMPARE(v.current, QString("Downloaded Trip photos/IMG_0412.jpg"));
+        QCOMPARE(v.current, QString::fromUtf8("Downloaded \u201cTrip photos/IMG_0412.jpg\u201d"));
         QVERIFY(!view(make(S::UpToDate)).showProgress);
     }
     void syncingWithAnUnknownSizeJustMoves()
@@ -129,15 +139,17 @@ private Q_SLOTS:
         s.filesTotal = 1;
         s.filesLeft = 1;
         QCOMPARE(view(s).activity, QString("Downloading 0 of 1 file"));
-        // by files when the bytes are not known
+        // by files when the bytes are not known (the label then says the same thing as the bar)
         s.filesTotal = 40;
         s.filesLeft = 30;
+        s.filesDone = 10;
         QCOMPARE(view(s).permille, 250);
-        // a left that is more than the total (the guess was low) cannot go below 0 or above 1000
-        s.filesLeft = 50;
-        QCOMPARE(view(s).permille, 0);
-        s.filesLeft = 0;
+        // a done that is more than the total (the guess was low) cannot go above 1000, and the label never says more than the total
+        s.filesDone = 50;
         QCOMPARE(view(s).permille, 1000);
+        QCOMPARE(view(s).activity, QString("Downloading 40 of 40 files"));
+        s.filesDone = 0;
+        QCOMPARE(view(s).permille, 0);
     }
     void aTimeLeftIsShownOnlyWhenItIsSteady()
     {
@@ -145,12 +157,12 @@ private Q_SLOTS:
         s.filesTotal = s.filesLeft = 214;
         s.secondsLeft = 360;
         s.leftIsEstimate = false;
-        QCOMPARE(view(s).headline, QString::fromUtf8("Syncing 214 files · about 6 minutes left"));
+        QCOMPARE(view(s).headline, QString::fromUtf8("Syncing · about 6 minutes left"));
         s.leftIsEstimate = true;   // (a guess from what the watcher saw)
-        QCOMPARE(view(s).headline, QString("Syncing 214 files"));
+        QCOMPARE(view(s).headline, QString("Syncing"));
         s.leftIsEstimate = false;
         s.secondsLeft = -1;        // (under 3 seconds of data)
-        QCOMPARE(view(s).headline, QString("Syncing 214 files"));
+        QCOMPARE(view(s).headline, QString("Syncing"));
     }
     void pausedSaysByWhomAndUntilWhen()
     {
@@ -178,13 +190,16 @@ private Q_SLOTS:
         QCOMPARE(plain(view(s).extra), QString("Not connected since 2:10 PM."));
         s.retryAt = now.addSecs(12);
         QCOMPARE(plain(view(s).extra), QString("Not connected since 2:10 PM. Trying again in 12 seconds."));
-        QVERIFY(view(s).fastTicks);
+        QCOMPARE(view(s).nextChangeMs, qint64(1000));   // (the second turns over in a second)
+        s.retryAt = now.addMSecs(11500);
+        QCOMPARE(view(s).nextChangeMs, qint64(500));
         s.retryAt = now.addMSecs(1200);   // (rounded up: never "in 0 seconds" while it waits)
         QCOMPARE(plain(view(s).extra), QString("Not connected since 2:10 PM. Trying again in 2 seconds."));
         s.retryAt = now.addMSecs(1000);
         QCOMPARE(plain(view(s).extra), QString("Not connected since 2:10 PM. Trying again in 1 second."));
         s.retryAt = now.addSecs(-1);
         QCOMPARE(plain(view(s).extra), QString("Not connected since 2:10 PM. Trying again now."));
+        QCOMPARE(view(s).nextChangeMs, qint64(-1));
         s.notConnectedSince = now.addDays(-1);
         s.retryAt = QDateTime();
         QCOMPARE(plain(view(s).extra), QString("Not connected since 11/29/26 at 2:20 PM."));
@@ -238,6 +253,128 @@ private Q_SLOTS:
         QCOMPARE(view(s).headline, QString("14 problems need you"));
     }
 
+    void theLastFileLineSaysWhatHappenedInTheRightWords()
+    {
+        SyncStatus s = make(S::Syncing);
+        s.uploading = true;
+        s.filesTotal = 4;
+        s.filesLeft = 3;
+        s.filesDone = 1;
+        s.lastFile = "gone.txt";
+        s.lastFileKind = RecentEntry::Deleted;
+        QCOMPARE(view(s).current, QString::fromUtf8("Removed \u201cgone.txt\u201d"));
+        s.lastFileKind = RecentEntry::Added;
+        QCOMPARE(view(s).current, QString::fromUtf8("Uploaded \u201cgone.txt\u201d"));
+        s.lastFileKind = RecentEntry::Changed;
+        QCOMPARE(view(s).current, QString::fromUtf8("Uploaded \u201cgone.txt\u201d"));
+        s.uploading = false;
+        QCOMPARE(view(s).current, QString::fromUtf8("Downloaded \u201cgone.txt\u201d"));
+        s.lastFileKind = RecentEntry::Deleted;
+        QCOMPARE(view(s).current, QString::fromUtf8("Removed \u201cgone.txt\u201d"));
+    }
+    void theBarAndTheAmountSayTheSameThing()
+    {
+        SyncStatus s = make(S::Syncing);
+        s.uploading = true;
+        s.filesTotal = 2;
+        s.filesLeft = 1;
+        s.filesDone = 1;
+        s.bytesTotal = 1000;
+        s.bytesLeft = 990;
+        s.bytesDone = 10;
+        const StatusView v = view(s);
+        QCOMPARE(v.permille, 10);   // (one of two files, but 1% of the bytes: the bar goes by the bytes, and says so)
+        QVERIFY(v.amount.endsWith("1%"));
+        QCOMPARE(v.activity, QString("Uploading 1 of 2 files"));
+    }
+    void upToDateIsNotSaidWhileAFileIsWaiting()
+    {
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::FileInUse, "Mail.db")};
+        StatusView v = view(s);
+        QCOMPARE(v.headline, QString("Up to date, except 1 file"));
+        QVERIFY(v.mark != TrayMark::Check);
+        QVERIFY(v.mark != TrayMark::Exclamation);
+        s.issues = {issue(IssueKind::FileInUse, "Mail.db", 12)};
+        QCOMPARE(view(s).headline, QString("Up to date, except 12 files"));
+        s.issues = {issue(IssueKind::FileInUse, "a.db"), issue(IssueKind::FileInUse, "b.db"), issue(IssueKind::CouldNotRead, "c.db", 3)};
+        QCOMPARE(view(s).headline, QString("Up to date, except 5 files"));
+        // a kept conflict, and not watching every folder, do not hold it back
+        s.issues = {issue(IssueKind::ConflictKept, "B (x).xlsx", 0, "B.xlsx"), issue(IssueKind::TooManyFiles)};
+        v = view(s);
+        QCOMPARE(v.headline, QString("Everything is up to date"));
+        QCOMPARE(v.mark, TrayMark::Check);
+        // what needs the person keeps the red headline
+        s = make(S::NeedsYou);
+        s.issues = {issue(IssueKind::AccessDenied), issue(IssueKind::FileInUse, "Mail.db")};
+        QCOMPARE(view(s).headline, QString("1 problem needs you"));
+        QCOMPARE(view(s).mark, TrayMark::Exclamation);
+    }
+    void aPauseByTheProgramHasItsOwnSentence()
+    {
+        SyncStatus s = make(S::Paused);
+        s.heldByApp = true;
+        StatusView v = view(s);
+        QCOMPARE(v.detail, QString("Paused by JeffDrive. It will go on by itself."));
+        QVERIFY(!v.pauseVisible);   // (there is nothing for the person to resume)
+        s.heldReason = "this computer is on battery power";
+        QCOMPARE(view(s).detail, QString("Paused by JeffDrive because this computer is on battery power. It will go on by itself."));
+        s.heldByApp = false;
+        QCOMPARE(view(s).detail, QString("Paused by you. It stays paused until you resume."));
+        QVERIFY(view(s).pauseVisible);
+    }
+    void manyKeptConflictsAreOneCard()
+    {
+        std::vector<Issue> list;
+        for (int i = 0; i < 3; ++i) list.push_back(issue(IssueKind::ConflictKept, QString("F%1 (changed on Laptop).txt").arg(i), 0, QString("F%1.txt").arg(i)));
+        QCOMPARE(StatusModel::problemRows(list, folder, en).size(), size_t(3));   // (up to three have a card each)
+        for (int i = 3; i < 14; ++i) list.push_back(issue(IssueKind::ConflictKept, QString("F%1 (changed on Laptop).txt").arg(i), 0, QString("F%1.txt").arg(i)));
+        const auto rows = StatusModel::problemRows(list, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("Both versions of 14 files were kept."));
+        QCOMPARE(rows[0].count, qint64(14));
+        QCOMPARE(labels(rows[0]), QStringList({"Show Them"}));
+        QCOMPARE(rows[0].actions[0].action, RowAction::OpenFolder);
+        QVERIFY(rows[0].target.isEmpty());   // (the drive's folder)
+        QVERIFY(!rows[0].needsYou);
+    }
+    void aRowSaysWhichFolderItShows()
+    {
+        // one file: its folder; many files, or none: the drive's folder
+        auto rows = StatusModel::problemRows({issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 1)}, folder, en);
+        QCOMPARE(rows[0].target, folder + "/Trip photos/IMG_0412.jpg");
+        rows = StatusModel::problemRows({issue(IssueKind::CouldNotRead, "a.txt", 12)}, folder, en);
+        QVERIFY(rows[0].target.isEmpty());
+        rows = StatusModel::problemRows({issue(IssueKind::FileInUse, "a.db"), issue(IssueKind::FileInUse, "b.db")}, folder, en);
+        QVERIFY(rows[0].target.isEmpty());
+        rows = StatusModel::problemRows({issue(IssueKind::ConflictKept, "Sub/B (x).xlsx", 0, "Sub/B.xlsx")}, folder, en);
+        QCOMPARE(rows[0].target, folder + "/Sub/B (x).xlsx");
+        QVERIFY(StatusModel::problemRows({issue(IssueKind::AccessDenied)}, folder, en)[0].target.isEmpty());
+    }
+    void aFolderThatIsGoneShowsTheNearestOneThatIsNot()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString drive = dir.filePath("drive");
+        QVERIFY(QDir().mkpath(drive + "/Trip/2026"));
+        QFile f(drive + "/Trip/2026/a.jpg");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Trip/2026/a.jpg"), drive + "/Trip/2026");   // (the file's own folder)
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Trip/2026/gone.jpg"), drive + "/Trip/2026");
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Trip/Nope/Deeper/gone.jpg"), drive + "/Trip");
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Nope/gone.jpg"), drive);
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/top.txt"), drive);
+        // never outside the drive's folder
+        QCOMPARE(StatusModel::folderToShow(drive, dir.path() + "/other/x.txt"), drive);
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/../elsewhere/x.txt"), drive);
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Trip/../../x.txt"), drive);
+        QVERIFY(QDir().mkpath(dir.filePath("outside")));
+        QVERIFY(QFile::link(dir.filePath("outside"), drive + "/Link"));   // (a link that leaves the folder)
+        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Link/x.txt"), drive);
+        QCOMPARE(StatusModel::folderToShow(QString(), drive + "/a.txt"), QString());
+    }
+
     // ---- the problems
     void everyKindHasASentenceAdviceAndAction()
     {
@@ -272,8 +409,8 @@ private Q_SLOTS:
              "This computer has no more folder watches to give, so JeffDrive looks for changes every 30 seconds instead of at once. Your files are still syncing.", {}, false},
             {issue(IssueKind::FileInUse, "Mail.db"), "A file is in use and keeps changing.", "Mail.db",
              "JeffDrive will send it when it has been still for a few seconds.", {openFolder}, false},
-            {issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx"), "Both versions of \"Budget 2026.xlsx\" were kept.",
-             "Budget 2026 (changed on Laptop).xlsx", "The copy \"Budget 2026 (changed on Laptop).xlsx\" is saved beside it.", {"Show Both"}, false},
+            {issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx"), u8"Both versions of \u201cBudget 2026.xlsx\u201d were kept.",
+             QString(), u8"The copy \u201cBudget 2026 (changed on Laptop).xlsx\u201d is saved beside it.", {"Show Both"}, false},
         };
         for (const Case &c : cases) {
             const auto rows = StatusModel::problemRows({c.in}, folder, en);
@@ -421,6 +558,8 @@ private Q_SLOTS:
         st.bytesLeft = 70;
         a = t.update(st, 3000, now);
         QVERIFY(!a.uploading);
+        QCOMPARE(a.filesTotal, qint64(7));   // a new pass (the other way): its own total, not the largest of both
+        QCOMPARE(a.bytesTotal, qint64(70));
         st.state = jd::RunState::UpToDate;   // the pass is over: the next one starts again
         st.filesLeft = st.bytesLeft = 0;
         a = t.update(st, 4000, now);
@@ -453,14 +592,200 @@ private Q_SLOTS:
         jd::StatusTracker t;
         jd::RunnerStatus st;
         st.state = jd::RunState::UpToDate;
+        QVERIFY(!t.update(st, 0, now).lastChecked.isValid());   // nothing has been looked at yet
         st.pollPasses = 1;
-        QCOMPARE(t.update(st, 0, now).lastChecked, now);
-        QCOMPARE(t.update(st, 0, now.addSecs(100)).lastChecked, now);   // nothing was looked at since
+        QCOMPARE(t.update(st, 0, now.addSecs(1)).lastChecked, now.addSecs(1));
+        QCOMPARE(t.update(st, 0, now.addSecs(100)).lastChecked, now.addSecs(1));   // nothing was looked at since
         st.pollPasses = 2;
         QCOMPARE(t.update(st, 0, now.addSecs(200)).lastChecked, now.addSecs(200));
-        st.publishPasses = 1;
+        st.pullPasses = 1;
         QCOMPARE(t.update(st, 0, now.addSecs(300)).lastChecked, now.addSecs(300));
+        st.publishPasses = 1;   // (sending is not looking)
+        QCOMPARE(t.update(st, 0, now.addSecs(400)).lastChecked, now.addSecs(300));
     }
+    void aCheckThatFailedOrWasPausedIsNotACheck()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::UpToDate;
+        st.pollPasses = 1;
+        QCOMPARE(t.update(st, 0, now).lastChecked, now);
+        // a poll that failed: the pass counter goes up and the drive is not connected
+        st.pollPasses = 2;
+        st.state = jd::RunState::NotConnected;
+        st.problems = {problem(jd::ProblemKind::BucketUnreachable)};
+        QCOMPARE(t.update(st, 0, now.addSecs(10)).lastChecked, now);
+        // a pass the pause cut short
+        st.problems.clear();
+        st.pollPasses = 3;
+        st.state = jd::RunState::Paused;
+        st.pausedByUser = true;
+        QCOMPARE(t.update(st, 0, now.addSecs(20)).lastChecked, now);
+        // one the bucket refused
+        st.pausedByUser = false;
+        st.pullPasses = 1;
+        st.state = jd::RunState::NeedsAttention;
+        st.problems = {problem(jd::ProblemKind::AccessDenied)};
+        QCOMPARE(t.update(st, 0, now.addSecs(30)).lastChecked, now);
+        // and the next good one counts
+        st.problems.clear();
+        st.state = jd::RunState::UpToDate;
+        st.pollPasses = 4;
+        QCOMPARE(t.update(st, 0, now.addSecs(40)).lastChecked, now.addSecs(40));
+    }
+    void theRunnersStartingStateIsStartingNotSyncing()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;   // (a runner's first state)
+        QCOMPARE(st.state, jd::RunState::Starting);
+        const SyncStatus a = t.update(st, 0, now);
+        QCOMPARE(a.state, S::Starting);
+        QCOMPARE(view(a).headline, QString("Starting JeffDrive"));
+        QVERIFY(!view(a).showProgress);
+        QCOMPARE(jd::RunnerBridge::toStatus(st, 0, now).state, S::Starting);
+    }
+    void notConnectedSinceSurvivesAPauseAndOnlyARealReconnectResetsIt()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::NotConnected;
+        QCOMPARE(t.update(st, 0, now).notConnectedSince, now);
+        st.state = jd::RunState::Paused;   // the person pauses, and resumes, while still offline
+        st.pausedByUser = true;
+        t.update(st, 0, now.addSecs(60));
+        st.state = jd::RunState::NotConnected;
+        st.pausedByUser = false;
+        QCOMPARE(t.update(st, 0, now.addSecs(120)).notConnectedSince, now);
+        st.state = jd::RunState::UpToDate;   // really back
+        t.update(st, 0, now.addSecs(130));
+        st.state = jd::RunState::NotConnected;
+        QCOMPARE(t.update(st, 0, now.addSecs(200)).notConnectedSince, now.addSecs(200));
+    }
+    void upToDateIsNotSaidBetweenAnUploadAndItsDownload()
+    {
+        // What the runner really sends for a publish that is followed by a pull: the pass ends (UpToDate, one more publish pass), and
+        // only then does the pull start.
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::UpToDate;
+        t.update(st, 0, now);
+        st.state = jd::RunState::Syncing;
+        st.leftIsEstimate = true;
+        st.filesLeft = 5;
+        st.bytesLeft = 500;
+        QCOMPARE(t.update(st, 1000, now).state, S::Syncing);
+        st.filesLeft = st.bytesLeft = 0;
+        st.leftIsEstimate = false;
+        st.state = jd::RunState::UpToDate;
+        st.publishPasses = 1;
+        SyncStatus a = t.update(st, 1500, now);
+        QCOMPARE(a.state, S::Syncing);
+        QVERIFY(a.uploading);
+        QCOMPARE(a.filesDone, qint64(5));
+        QCOMPARE(a.filesTotal, qint64(5));
+        QCOMPARE(view(a).headline, QString("Syncing"));
+        // the pull starts: its own pass
+        st.state = jd::RunState::Syncing;
+        st.filesLeft = 3;
+        st.bytesLeft = 30;
+        a = t.update(st, 1600, now);
+        QVERIFY(!a.uploading);
+        QCOMPARE(a.filesTotal, qint64(3));
+        QCOMPARE(a.filesDone, qint64(0));
+        // the pull is done: now it is up to date
+        st.state = jd::RunState::UpToDate;
+        st.filesLeft = st.bytesLeft = 0;
+        st.pullPasses = 1;
+        QCOMPARE(t.update(st, 1800, now).state, S::UpToDate);
+        QCOMPARE(t.update(st, 9000, now).state, S::UpToDate);
+    }
+    void aPullThatNeverComesDoesNotHoldTheStateForLong()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::Syncing;
+        st.leftIsEstimate = true;
+        st.filesLeft = 5;
+        t.update(st, 1000, now);
+        st.state = jd::RunState::UpToDate;
+        st.filesLeft = 0;
+        st.publishPasses = 1;
+        QCOMPARE(t.update(st, 1500, now).state, S::Syncing);
+        QVERIFY(t.holding(1500));
+        QCOMPARE(t.update(st, 3400, now).state, S::Syncing);   // (1.9 s after the pass ended)
+        QCOMPARE(t.update(st, 3600, now).state, S::UpToDate);   // (2.1 s: no pull is coming)
+        QVERIFY(!t.holding(3600));
+        QCOMPARE(t.update(st, 3700, now).state, S::UpToDate);
+        // a person's pause, or no connection, is not held back
+        st.publishPasses = 2;
+        st.state = jd::RunState::Paused;
+        st.pausedByUser = true;
+        QCOMPARE(t.update(st, 4000, now).state, S::Paused);
+    }
+    void theLastFileLineKnowsWhatHappenedToTheFile()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::UpToDate;
+        t.update(st, 1000, now);
+        st.state = jd::RunState::Syncing;
+        st.filesLeft = 4;
+        t.update(st, 1100, now);   // (the pass has begun)
+        jd::RecentChange c;
+        c.path = "gone.txt";
+        c.kind = jd::RecentChange::Deleted;
+        c.atMs = 1200;
+        st.recent = {c};
+        const SyncStatus a = t.update(st, 1300, now);
+        QCOMPARE(a.lastFile, QString("gone.txt"));
+        QCOMPARE(a.lastFileKind, RecentEntry::Deleted);
+    }
+    void thePassNeverGoesBackAndItsTotalOnlyGrows()
+    {
+        jd::StatusTracker t;
+        jd::RunnerStatus st;
+        st.state = jd::RunState::Syncing;
+        st.filesLeft = 214;
+        st.bytesLeft = 2140;
+        SyncStatus a = t.update(st, 1000, now);
+        QCOMPARE(a.filesDone, qint64(0));
+        st.filesLeft = 100;
+        st.bytesLeft = 1000;
+        a = t.update(st, 2000, now);
+        QCOMPARE(a.filesDone, qint64(114));
+        QCOMPARE(a.bytesDone, qint64(1140));
+        // the plan grew by 50 files: what is done stays done, and the total grows
+        st.filesLeft = 150;
+        st.bytesLeft = 1500;
+        a = t.update(st, 3000, now);
+        QCOMPARE(a.filesDone, qint64(114));
+        QCOMPARE(a.filesTotal, qint64(264));
+        QCOMPARE(a.bytesDone, qint64(1140));
+        QCOMPARE(a.bytesTotal, qint64(2640));
+        st.filesLeft = 50;
+        st.bytesLeft = 500;
+        a = t.update(st, 4000, now);
+        QCOMPARE(a.filesDone, qint64(214));
+        QCOMPARE(a.filesTotal, qint64(264));
+    }
+    void theEnginesWordsForAFullOrMissingBucketAreOneFunction()
+    {
+        using K = IssueKind;
+        const auto kind = [](const char *m, bool file = false) { return jd::StatusTracker::kindOfOther(m, file); };
+        QCOMPARE(kind("NoSuchBucket"), K::BucketGone);
+        QCOMPARE(kind("the specified bucket NoSuchBucket was not found"), K::BucketGone);
+        QCOMPARE(kind("the bucket does not exist"), K::BucketGone);
+        QCOMPARE(kind("The Bucket Does Not Exist"), K::BucketGone);
+        QCOMPARE(kind("QuotaExceeded"), K::StorageFull);
+        QCOMPARE(kind("storage quota reached"), K::StorageFull);
+        QCOMPARE(kind("the storage is full"), K::StorageFull);
+        QCOMPARE(kind("Storage Is Full"), K::StorageFull);
+        QCOMPARE(kind("3 files could not be read; trying again", true), K::CouldNotRead);
+        QCOMPARE(kind("something odd"), K::Other);
+        QCOMPARE(kind("something odd", true), K::CouldNotRead);
+        QCOMPARE(kind("NoSuchBucket", true), K::BucketGone);   // (the words win over a path)
+    }
+
     void theTrackerNamesTheFileFinishedLast()
     {
         jd::StatusTracker t;
@@ -482,6 +807,7 @@ private Q_SLOTS:
         st.recent.insert(st.recent.begin(), c);
         SyncStatus a = t.update(st, 1300, now);
         QCOMPARE(a.lastFile, QString("Budget 2026.xlsx"));
+        QCOMPARE(a.lastFileKind, RecentEntry::Changed);
         QCOMPARE(a.recent.size(), size_t(2));
         QCOMPARE(a.recent[0].path, QString("Budget 2026.xlsx"));
         QVERIFY(a.recent[0].here);
@@ -543,7 +869,7 @@ private Q_SLOTS:
         s.issues = {issue(IssueKind::FileInUse, "a")};
         QVERIFY(view(s) == view(s));
         SyncStatus t = s;
-        t.filesLeft = 9;
+        t.filesDone = 1;   // (the headline no longer counts what is left: what is done is on the line under it)
         QVERIFY(view(s) != view(t));
         // what is not visible does not make a different view (the runner's counts below one file, a second of "checked")
         SyncStatus u = s;
@@ -573,6 +899,20 @@ private Q_SLOTS:
         if (auto v = c.take(clock)) { ++delivered; last = *v; }
         QCOMPARE(last, 99);
         QVERIFY(!c.waiting());
+    }
+    void anUrgentOneDropsTheOneThatWasWaiting()
+    {
+        jd::Coalescer<int> c(200);
+        QVERIFY(c.offer(1, 0));
+        QVERIFY(!c.offer(2, 10));
+        QVERIFY(c.waiting());
+        QCOMPARE(*c.offer(3, 20, true), 3);   // (the state changed: it goes at once, and the older one is not sent after it)
+        QVERIFY(!c.waiting());
+        QVERIFY(!c.take(1000).has_value());
+        QVERIFY(!c.offer(4, 30));
+        c.clear();
+        QVERIFY(!c.waiting());
+        QVERIFY(!c.take(1000).has_value());
     }
     void theCoalescerSendsTheFirstAtOnceAndKeepsOnlyTheNewest()
     {

@@ -28,6 +28,7 @@ struct ProblemRow {
     QString file;            // the path as the drive knows it (relative), or the folder's own path for a missing folder
     QString advice;
     qint64 count = 1;        // how many files or names the sentence stands for
+    QString target;          // OpenFolder: the file whose folder to show (absolute); empty: the drive's folder
     bool needsYou = true;    // false: a note (a file in use, a kept conflict, scanning instead of watching)
     std::vector<ActionButton> actions;   // the first is the main one
     bool operator==(const ProblemRow &o) const;
@@ -60,8 +61,7 @@ struct StatusView {
     QString files;           // "12,480 files" (empty: not known)
     std::vector<ProblemRow> problems;
     std::vector<RecentRow> recent;
-    bool ticks = false;      // the text depends on the time (a countdown, "5 minutes ago"): the page asks again
-    bool fastTicks = false;  // ... every second
+    qint64 nextChangeMs = -1;   // the text depends on the time (a countdown, "5 minutes ago"): when it next changes (-1: it does not)
     bool operator==(const StatusView &o) const;
     bool operator!=(const StatusView &o) const { return !(*this == o); }
 };
@@ -78,23 +78,31 @@ public:
     // its row's count), none twice, the ones that need the person first. `folder` fills in a missing folder's place.
     static std::vector<ProblemRow> problemRows(const std::vector<Issue> &issues, const QString &folder, const QLocale &locale = QLocale());
     static bool needsThePerson(IssueKind kind);
+    // What a Try Again button says while its retry is running.
+    static QString busyLabel();
+
+    // The folder to show for `path` (a file or folder of the drive, absolute): its own folder, or the nearest one that still exists
+    // inside the drive's folder, or the drive's folder. Never one outside the drive's folder (empty when there is no drive folder).
+    static QString folderToShow(const QString &driveFolder, const QString &path);
 
     // "3:42 PM" today, "Yesterday", otherwise the short date.
     static QString whenText(const QDateTime &at, const QDateTime &now, const QLocale &locale = QLocale());
 };
 
-// How big the pass now running is. The runner says what is left, not the total: this keeps the largest "left" seen since the
-// pass began, which is the total (a pass whose plan grows while it runs only grows the total).
+// How big the pass now running is, and how far. The runner says what is left, not the total or what is done: this works both
+// out. Done never goes back; a plan that grows while it runs only grows the total. A pass the other way is a new pass.
 class PassTotals {
 public:
-    // Call with each status; `inPass` false ends the pass. Returns the total files and bytes of the pass now running.
-    void update(bool inPass, qint64 filesLeft, qint64 bytesLeft);
+    // Call with each status; `inPass` false ends the pass.
+    void update(bool inPass, bool uploading, qint64 filesLeft, qint64 bytesLeft);
     qint64 files() const { return m_files; }
     qint64 bytes() const { return m_bytes; }
+    qint64 filesDone() const { return m_filesDone; }
+    qint64 bytesDone() const { return m_bytesDone; }
 
 private:
-    bool m_in = false;
-    qint64 m_files = 0, m_bytes = 0;
+    bool m_in = false, m_uploading = false;
+    qint64 m_files = 0, m_bytes = 0, m_filesDone = 0, m_bytesDone = 0;
 };
 
 } // namespace jd

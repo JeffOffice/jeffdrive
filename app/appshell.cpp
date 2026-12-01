@@ -1,5 +1,6 @@
 #include "appshell.h"
 
+#include "statusmodel.h"
 #include "trayicons.h"
 
 #include <QCoreApplication>
@@ -24,7 +25,11 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_menu, &TrayMenu::openWindowRequested, &m_window, &MainWindow::bringForward);
     connect(&m_menu, &TrayMenu::showStatusRequested, this, [this] { m_window.bringForward(); m_window.showPage(QStringLiteral("status")); });
     connect(&m_menu, &TrayMenu::showSettingsRequested, this, [this] { m_window.bringForward(); m_window.showPage(QStringLiteral("settings")); });
-    auto showInFolder = [](const QString &path) { QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath())); };
+    auto showInFolder = [this](const QString &path) {
+        // the file's folder, or the nearest one that is still there, never one outside the drive's folder
+        const QString dir = StatusModel::folderToShow(m_controller.folder(), path);
+        if (!dir.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    };
     connect(&m_menu, &TrayMenu::showInFolderRequested, this, showInFolder);
     connect(&m_window, &MainWindow::showInFolderRequested, this, showInFolder);
     connect(&m_menu, &TrayMenu::retryRequested, this, &AppShell::retryStart);

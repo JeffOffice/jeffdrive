@@ -46,6 +46,10 @@ public:
     static std::unique_ptr<RunnerBridge> open(SyncController *controller, const DriveConfig &config, const QString &stateFolder);
 
     void start();
+    // From the runner (already on this thread): thinned out to a few a second, except news. Public so a test can feed it.
+    void offer(const RunnerStatus &st);
+    // Is a status waiting its turn (thinned out, not yet delivered)?
+    bool statusWaiting() const { return m_coalescer.waiting(); }
     // Asks the drive to try again now (after a failure; a person's pause stays).
     void tryAgain();
     // Does this status say something new, as against what was last delivered (a state, problems, a pause, a retry time, the
@@ -60,8 +64,6 @@ public:
 
 private:
     void apply(const RunnerStatus &st);
-    // From the runner (already on this thread): thinned out to a few a second, except news.
-    void offer(const RunnerStatus &st);
     void deliver(const RunnerStatus &st);
     void flush();
     SyncController *m_controller;
@@ -72,7 +74,8 @@ private:
     RunnerStatus m_delivered;
     bool m_haveDelivered = false;
     QElapsedTimer m_elapsed;
-    QTimer m_flush, m_refresh;
+    QTimer m_flush, m_refresh, m_hold;
+    bool m_quit = false;
     std::shared_ptr<RunnerClock> m_clock;
     std::unique_ptr<SyncRunner> m_runner;
 };

@@ -39,39 +39,39 @@ bool SyncStatus::operator==(const SyncStatus &o) const
 {
     return state == o.state && setUp == o.setUp && fileCount == o.fileCount && filesLeft == o.filesLeft && bytesLeft == o.bytesLeft &&
            leftIsEstimate == o.leftIsEstimate && secondsLeft == o.secondsLeft && problemCount == o.problemCount && pausedUntil == o.pausedUntil &&
-           reason == o.reason && uploading == o.uploading && filesTotal == o.filesTotal && bytesTotal == o.bytesTotal && lastFile == o.lastFile &&
+           reason == o.reason && uploading == o.uploading && filesTotal == o.filesTotal && bytesTotal == o.bytesTotal && filesDone == o.filesDone && bytesDone == o.bytesDone &&
+           lastFile == o.lastFile && lastFileKind == o.lastFileKind && heldByApp == o.heldByApp && heldReason == o.heldReason &&
            lastChecked == o.lastChecked && notConnectedSince == o.notConnectedSince && retryAt == o.retryAt && issues == o.issues && recent == o.recent &&
            keysMissing == o.keysMissing;
 }
 
 QString SyncStatus::sentence(const QLocale &locale) const
 {
-    using S = QCoreApplication;
-    if (!setUp) return S::translate("jd::SyncStatus", "JeffDrive is not set up yet");
+        if (!setUp) return QCoreApplication::translate("jd::SyncStatus", "JeffDrive is not set up yet");
     const QString dot = QStringLiteral(" · ");
     switch (state) {
     case State::UpToDate:
-        return S::translate("jd::SyncStatus", "Up to date") + dot + fileCountText(fileCount, locale);
+        return QCoreApplication::translate("jd::SyncStatus", "Up to date") + dot + fileCountText(fileCount, locale);
     case State::Syncing: {
-        QString s = S::translate("jd::SyncStatus", "Syncing");
+        QString s = QCoreApplication::translate("jd::SyncStatus", "Syncing");
         if (filesLeft > 0) s += QLatin1Char(' ') + fileCountText(filesLeft, locale);
-        if (secondsLeft >= 0) s += dot + S::translate("jd::SyncStatus", "%1 left").arg(timeLeftText(secondsLeft, locale));
+        if (secondsLeft >= 0) s += dot + QCoreApplication::translate("jd::SyncStatus", "%1 left").arg(timeLeftText(secondsLeft, locale));
         return s;
     }
     case State::Paused:
-        return S::translate("jd::SyncStatus", "Paused");
+        return QCoreApplication::translate("jd::SyncStatus", "Paused");
     case State::NeedsYou: {
         const int n = problemCount < 1 ? 1 : problemCount;
         const QString num = locale.toString(n);
-        return n == 1 ? S::translate("jd::SyncStatus", "%1 problem needs you").arg(num)
-                      : S::translate("jd::SyncStatus", "%1 problems need you").arg(num);
+        return n == 1 ? QCoreApplication::translate("jd::SyncStatus", "%1 problem needs you").arg(num)
+                      : QCoreApplication::translate("jd::SyncStatus", "%1 problems need you").arg(num);
     }
     case State::NotConnected:
-        return S::translate("jd::SyncStatus", "Not connected");
+        return QCoreApplication::translate("jd::SyncStatus", "Not connected");
     case State::Starting:
-        return S::translate("jd::SyncStatus", "Starting JeffDrive");
+        return QCoreApplication::translate("jd::SyncStatus", "Starting JeffDrive");
     case State::CannotStart:
-        return S::translate("jd::SyncStatus", "JeffDrive could not start");
+        return QCoreApplication::translate("jd::SyncStatus", "JeffDrive could not start");
     }
     return {};
 }

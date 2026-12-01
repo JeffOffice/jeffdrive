@@ -85,6 +85,34 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(r.recentHas("late.txt") && r.state() == S::UpToDate, kWait);
         QVERIFY(r.flags->puts > puts);
     }
+    void aPauseClickDropsAStatusThatWasWaiting()
+    {
+        Rig r(0, false);
+        jd::RunnerStatus a;
+        a.state = jd::RunState::Syncing;
+        a.leftIsEstimate = false;
+        a.filesLeft = 5;
+        r.bridge->offer(a);   // (the first one goes at once)
+        a.filesLeft = 4;
+        r.bridge->offer(a);   // (the next one waits its turn)
+        QVERIFY(r.bridge->statusWaiting());
+        r.controller.pause(Choice::UntilResumed);
+        QCOMPARE(r.state(), S::Paused);
+        QVERIFY(!r.bridge->statusWaiting());   // (or it would overwrite "paused" a moment later)
+    }
+    void aStatusOfferedAfterQuitIsIgnored()
+    {
+        Rig r(0, false);
+        r.bridge->quit();
+        const SyncStatus before = r.controller.status();
+        jd::RunnerStatus a;
+        a.state = jd::RunState::Syncing;
+        a.filesLeft = 5;
+        r.bridge->offer(a);
+        r.bridge->offer(a);
+        QVERIFY(!r.bridge->statusWaiting());
+        QCOMPARE(r.controller.status(), before);
+    }
     void aMissingFolderNeedsYou()
     {
         Rig r;
@@ -141,7 +169,7 @@ private Q_SLOTS:
     {
         using jd::RunState;
         const QDateTime now(QDate(2026, 11, 30), QTime(14, 20));
-        const std::pair<RunState, S> map[] = {{RunState::Starting, S::Syncing}, {RunState::UpToDate, S::UpToDate}, {RunState::Syncing, S::Syncing},
+        const std::pair<RunState, S> map[] = {{RunState::Starting, S::Starting}, {RunState::UpToDate, S::UpToDate}, {RunState::Syncing, S::Syncing},
                                               {RunState::Paused, S::Paused}, {RunState::NotConnected, S::NotConnected}, {RunState::NeedsAttention, S::NeedsYou}};
         for (const auto &m : map) {
             jd::RunnerStatus st;

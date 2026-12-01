@@ -50,9 +50,14 @@ struct SyncStatus {
     QString reason;              // CannotStart: the plain sentence about why
     // What the Status page shows beyond the tray's line (filled by StatusTracker; all of it may be empty).
     bool uploading = false;      // syncing: sending (true) or fetching (false)
-    qint64 filesTotal = 0;       // files in this pass, 0 when not known
-    qint64 bytesTotal = 0;       // bytes in this pass, 0 when not known
+    qint64 filesTotal = 0;       // files in this pass so far (it only grows), 0 when not known
+    qint64 bytesTotal = 0;       // bytes in this pass so far (it only grows), 0 when not known
+    qint64 filesDone = 0;        // files finished in this pass (it never goes back)
+    qint64 bytesDone = 0;        // bytes finished in this pass (it never goes back)
     QString lastFile;            // syncing: the file finished last (relative path)
+    RecentEntry::Kind lastFileKind = RecentEntry::Changed;   // ... and what happened to it
+    bool heldByApp = false;      // paused: by the program (not by the person); `heldReason` says why when it is known
+    QString heldReason;
     QDateTime lastChecked;       // up to date: when the drive was last looked at
     QDateTime notConnectedSince;
     QDateTime retryAt;           // not connected: when the next try is made

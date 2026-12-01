@@ -34,7 +34,7 @@ SyncStatus RunnerBridge::toStatus(const RunnerStatus &st, qint64 runnerNowMs, co
     SyncStatus s;
     s.setUp = true;
     switch (st.state) {
-    case RunState::Starting:
+    case RunState::Starting: s.state = State::Starting; break;
     case RunState::Syncing: s.state = State::Syncing; break;
     case RunState::UpToDate: s.state = State::UpToDate; break;
     case RunState::Paused: s.state = State::Paused; break;
@@ -47,6 +47,7 @@ SyncStatus RunnerBridge::toStatus(const RunnerStatus &st, qint64 runnerNowMs, co
     s.leftIsEstimate = st.leftIsEstimate;
     s.secondsLeft = st.secondsLeft < 0 ? -1 : qint64(std::llround(st.secondsLeft));
     s.problemCount = int(std::count_if(st.problems.begin(), st.problems.end(), [](const Problem &p) { return needsThePerson(p.kind); }));
+    s.heldByApp = s.state == State::Paused && st.heldByApp && !st.pausedByUser;
     if (s.state == State::Paused && st.pausedByUser && st.pausedUntilMs > 0 && now.isValid())
         s.pausedUntil = now.addMSecs(st.pausedUntilMs - runnerNowMs);
     return s;
@@ -71,6 +72,8 @@ RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *par
 
     m_elapsed.start();
     m_flush.setSingleShot(true);
+    m_hold.setSingleShot(true);
+    connect(&m_hold, &QTimer::timeout, this, [this] { offer(m_runner->status()); });
     connect(&m_flush, &QTimer::timeout, this, &RunnerBridge::flush);
     // What shows the time ("checked 5 minutes ago") and what the runner does without saying so (a quiet poll) is looked at
     // every few seconds; the page and the controller change nothing when it says the same.
@@ -84,7 +87,10 @@ RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *par
         qint64 ms = 0;
         if (until.isValid()) ms = m_clock->nowMs() + std::max<qint64>(1, m_controller->now().msecsTo(until));
         m_runner->pause(ms);
-        deliver(m_runner->status());   // (pausing again while paused changes the end time but sends no status)
+        // (pausing again while paused changes the end time but sends no status.) It goes out at once and anything that waited for its
+        // turn is dropped: an older "syncing" must not arrive after "paused".
+        m_coalescer.clear();
+        deliver(m_runner->status());
     });
     connect(controller, &SyncController::resumeRequested, this, [this] { m_runner->resume(); });
 }
@@ -96,6 +102,7 @@ RunnerBridge::~RunnerBridge()
 
 void RunnerBridge::start()
 {
+    m_quit = false;
     m_refresh.start();
     m_runner->start();
 }
@@ -115,6 +122,8 @@ bool RunnerBridge::isUrgent(const RunnerStatus &a, const RunnerStatus &b)
 
 void RunnerBridge::quit()
 {
+    m_quit = true;
+    m_hold.stop();
     m_refresh.stop();
     m_flush.stop();
     m_runner->stop();
@@ -122,6 +131,7 @@ void RunnerBridge::quit()
 
 void RunnerBridge::offer(const RunnerStatus &st)
 {
+    if (m_quit) return;
     const qint64 t = m_elapsed.elapsed();
     const bool urgent = !m_haveDelivered || isUrgent(m_delivered, st);
     if (std::optional<RunnerStatus> now = m_coalescer.offer(st, t, urgent)) {
@@ -154,6 +164,9 @@ void RunnerBridge::apply(const RunnerStatus &st)
     }
     if (recent != m_controller->recentFiles()) m_controller->setRecentFiles(recent);
     const SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
+    // A status held back for a moment (a publish ended and its pull has not begun) is looked at again when the moment is over, even
+    // if the runner says nothing more.
+    if (!m_quit && m_tracker.holding(m_clock->nowMs())) m_hold.start(2100);
     if (status != m_controller->status()) m_controller->setStatus(status);
 }
 

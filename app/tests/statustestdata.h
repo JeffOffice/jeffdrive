@@ -63,8 +63,10 @@ inline SyncStatus syncingUp()
     s.uploading = true;
     s.filesTotal = 214;
     s.filesLeft = 191;
+    s.filesDone = 23;
     s.bytesTotal = 3565158;
     s.bytesLeft = 3565158 - 1258291;
+    s.bytesDone = 1258291;
     s.lastFile = "Budget 2026.xlsx";
     return s;
 }

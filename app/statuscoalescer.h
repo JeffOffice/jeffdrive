@@ -35,6 +35,8 @@ public:
         m_pending.reset();
         return out;
     }
+    // Forgets the message waiting (something newer went another way).
+    void clear() { m_pending.reset(); }
     bool waiting() const { return m_pending.has_value(); }
     // Milliseconds until the waiting message may go (0 when it may now or none waits).
     int64_t msUntilDue(int64_t nowMs) const

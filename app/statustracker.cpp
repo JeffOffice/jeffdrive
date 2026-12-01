@@ -10,6 +10,17 @@ namespace {
 QString text(const std::string &s) { return QString::fromStdString(s); }
 }
 
+// The engine has no typed kinds for a full bucket or a bucket that is gone yet: they arrive as ProblemKind::Other with the storage
+// service's own words, and these are the only words this program matches. When the engine sends typed kinds this function goes.
+IssueKind StatusTracker::kindOfOther(const std::string &message, bool namesAFile)
+{
+    const QByteArray msg = QByteArray::fromStdString(message).toLower();
+    if (msg.contains("nosuchbucket") || msg.contains("bucket does not exist")) return IssueKind::BucketGone;
+    if (msg.contains("quota") || msg.contains("storage is full")) return IssueKind::StorageFull;
+    // Anything that names a file, or counts files, is one the engine could not read.
+    return namesAFile ? IssueKind::CouldNotRead : IssueKind::Other;
+}
+
 std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
 {
     std::vector<Issue> out;
@@ -30,15 +41,8 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
             i.otherPath = text(p.otherPath);
             break;
         case ProblemKind::Other: {
-            // The engine has no kinds for a full bucket or a bucket that is gone: they arrive as its own words. Anything that
-            // names a file, or counts files, is one the engine could not read.
-            const QByteArray msg = QByteArray::fromStdString(p.message).toLower();
-            if (msg.contains("nosuchbucket") || msg.contains("bucket does not exist")) i.kind = IssueKind::BucketGone;
-            else if (msg.contains("quota") || msg.contains("storage is full")) i.kind = IssueKind::StorageFull;
-            else if (!p.path.empty() || p.count > 0) {
-                i.kind = IssueKind::CouldNotRead;
-                i.path = text(p.path);
-            } else i.kind = IssueKind::Other;
+            i.kind = kindOfOther(p.message, !p.path.empty() || p.count > 0);
+            if (i.kind == IssueKind::CouldNotRead) i.path = text(p.path);
             break;
         }
         }
@@ -52,27 +56,81 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
     return out;
 }
 
+namespace {
+// How long a finished publish pass waits for the pull that follows it before the page may say "up to date".
+constexpr qint64 kHoldMs = 2000;
+
+// Did the pass that just ended go wrong (so that nothing was checked)?
+bool wentWrong(const RunnerStatus &st)
+{
+    if (st.state != RunState::UpToDate && st.state != RunState::Syncing) return true;
+    for (const Problem &p : st.problems) {
+        switch (p.kind) {
+        case ProblemKind::BucketUnreachable:
+        case ProblemKind::AccessDenied:
+        case ProblemKind::DamagedPiece:
+        case ProblemKind::DiskFull:
+        case ProblemKind::FolderMissing: return true;
+        case ProblemKind::Other:
+            if (p.path.empty() && p.count == 0) return true;
+            break;
+        default: break;
+        }
+    }
+    return false;
+}
+}
+
+bool StatusTracker::holding(qint64 runnerNowMs) const
+{
+    return m_holding && runnerNowMs - m_holdSince < kHoldMs;
+}
+
 SyncStatus StatusTracker::update(const RunnerStatus &st, qint64 runnerNowMs, const QDateTime &now)
 {
+    using State = SyncStatus::State;
     SyncStatus s = RunnerBridge::toStatus(st, runnerNowMs, now);
-    const bool syncing = s.state == SyncStatus::State::Syncing && st.state == RunState::Syncing;
-    s.uploading = syncing && st.leftIsEstimate;
 
-    m_totals.update(syncing, qint64(st.filesLeft), qint64(st.bytesLeft));
+    // The runner finishes a publish pass (and says so: up to date) and only then starts the pull that follows it. Between the two
+    // the page keeps saying "syncing", for no more than a moment, so that "everything is up to date" is not flashed.
+    const bool between = (st.state == RunState::UpToDate || st.state == RunState::Starting) && !st.pausedByUser && !st.heldByApp;
+    if (between && st.publishPasses > m_lastPublish && st.pullPasses == m_lastPull) {
+        m_holding = true;
+        m_holdSince = runnerNowMs;
+        m_holdPulls = st.pullPasses;
+    }
+    if (!between || st.pullPasses != m_holdPulls || runnerNowMs - m_holdSince >= kHoldMs) m_holding = false;
+    m_lastPublish = st.publishPasses;
+    m_lastPull = st.pullPasses;
+    if (m_holding) {
+        s.state = State::Syncing;
+        s.filesLeft = s.bytesLeft = 0;
+        s.secondsLeft = -1;
+    }
+
+    const bool syncing = s.state == State::Syncing;
+    s.uploading = m_holding || (syncing && st.leftIsEstimate);
+    m_totals.update(syncing, s.uploading, s.filesLeft, s.bytesLeft);
     s.filesTotal = syncing ? m_totals.files() : 0;
     s.bytesTotal = syncing ? m_totals.bytes() : 0;
+    s.filesDone = syncing ? m_totals.filesDone() : 0;
+    s.bytesDone = syncing ? m_totals.bytesDone() : 0;
 
+    // Not connected since when: kept through a pause (the person may pause and resume while still offline); only a real
+    // reconnect (anything but not connected or paused) starts it over.
     if (st.state == RunState::NotConnected) {
-        if (!m_wasNotConnected) m_notConnectedSince = now;
-        s.notConnectedSince = m_notConnectedSince;
+        if (!m_offlineSince.isValid()) m_offlineSince = now;
+        s.notConnectedSince = m_offlineSince;
         if (st.retryAtMs > 0 && now.isValid()) s.retryAt = now.addMSecs(st.retryAtMs - runnerNowMs);
+    } else if (st.state != RunState::Paused) {
+        m_offlineSince = QDateTime();
     }
-    m_wasNotConnected = st.state == RunState::NotConnected;
 
-    const uint64_t passes = st.publishPasses + st.pullPasses + st.pollPasses;
-    if (passes != m_lastPasses) {
-        m_lastPasses = passes;
-        m_lastChecked = now;
+    // Checked: a poll or a pull that ended well (a failed or paused one, or a publish, looked at nothing).
+    const uint64_t looks = st.pollPasses + st.pullPasses;
+    if (looks != m_lastLooks) {
+        m_lastLooks = looks;
+        if (!wentWrong(st)) m_lastChecked = now;
     }
     s.lastChecked = m_lastChecked;
 
@@ -83,7 +141,11 @@ SyncStatus StatusTracker::update(const RunnerStatus &st, qint64 runnerNowMs, con
         m_frontAtMsAtStart = frontAt;
     }
     m_wasSyncing = syncing;
-    if (syncing && (front != m_frontAtStart || frontAt != m_frontAtMsAtStart)) s.lastFile = text(front);
+    if (syncing && (front != m_frontAtStart || frontAt != m_frontAtMsAtStart)) {
+        s.lastFile = text(front);
+        const RecentChange::Kind k = st.recent.front().kind;
+        s.lastFileKind = k == RecentChange::Added ? RecentEntry::Added : k == RecentChange::Changed ? RecentEntry::Changed : RecentEntry::Deleted;
+    }
 
     for (const RecentChange &c : st.recent) {
         RecentEntry e;
