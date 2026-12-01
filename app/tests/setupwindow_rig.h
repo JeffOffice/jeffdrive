@@ -111,6 +111,9 @@ struct WinRig {
     std::function<void(const char *)> trace;   // called on the thread that does each slow piece of work
     std::function<std::unique_ptr<jd::ObjectStore>(std::unique_ptr<jd::ObjectStore>)> wrapStore;   // what a test does to every store the model opens
 
+    // (the model's password-store probe is a detached thread: it may report after the rig is gone, and then finds this flag false)
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+    ~WinRig() { alive->store(false); }
     WinRig()
     {
         QDir().mkpath(bucketDir());
@@ -153,8 +156,8 @@ struct WinRig {
             std::unique_ptr<jd::ObjectStore> plain = std::make_unique<PrefixStore>(root, c.prefix.toStdString(), rv);
             return wrapStore ? wrapStore(std::move(plain)) : std::move(plain);
         };
-        s.trace = [this](const char *what) {
-            if (trace) trace(what);
+        s.trace = [this, alive = alive](const char *what) {
+            if (alive->load() && trace) trace(what);
         };
         s.check = [this](const jd::BucketRequest &r, const std::function<void(int, int)> &progress, const std::atomic<bool> &cancelled) { return check(r, progress, cancelled); };
         s.startDrive = [this] { ++started; };

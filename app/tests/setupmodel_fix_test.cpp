@@ -65,6 +65,11 @@ void toRecoveryKey(jd::SetupModel &m, WinRig &)
     m.next();
     QVERIFY(waitFor([&] { return m.step() == Step::RecoveryKey; }));
 }
+// The model asks the password store on a thread of its own, which reports through the rig: the rig must outlive it.
+void probeDone(jd::SetupModel &m)
+{
+    QVERIFY(waitFor([&] { return m.passwordStore() != jd::PasswordStore::Checking; }));
+}
 jd::SetupModel::Services reenterServices(WinRig &r)
 {
     jd::SetupModel::Services s = r.services();
@@ -133,6 +138,7 @@ private Q_SLOTS:
     {
         WinRig r;
         jd::SetupModel m(r.services());
+        STEP(probeDone(m));
         QVERIFY(m.storageCheck().problems.size() > 1);
         QVERIFY(m.storageProblemLines().isEmpty());   // nothing typed: Continue is off and nothing is said
         jd::StorageInput in;
@@ -213,6 +219,8 @@ private Q_SLOTS:
         jd::SetupModel withTray(s);
         s.trayAvailable = false;
         jd::SetupModel noTray(s);
+        STEP(probeDone(withTray));
+        STEP(probeDone(noTray));
         QVERIFY(withTray.closingSentence().contains("tray"));
         QVERIFY(!noTray.closingSentence().isEmpty());
         QVERIFY2(!noTray.closingSentence().contains("tray"), qPrintable(noTray.closingSentence()));
@@ -387,6 +395,7 @@ private Q_SLOTS:
     {
         WinRig r;   // no settings: reenterKeys has nothing to re-enter
         jd::SetupModel m(reenterServices(r));
+        STEP(probeDone(m));
         QVERIFY(!m.reenteringKeys());
         QCOMPARE(m.step(), Step::Start);
     }
