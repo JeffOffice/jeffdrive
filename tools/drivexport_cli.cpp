@@ -49,7 +49,7 @@ void wipeBuffer() { wipeBytes(gBuf, kBuf); }
 
 void lockBuffer() {
 #ifndef _WIN32
-    if (!gLocked) gLocked = mlock(gBuf, kBuf) == 0 || true;   // best effort: a refusal (a low limit) is not an error
+    if (!gLocked) gLocked = mlock(gBuf, kBuf) == 0;   // best effort: a refusal (a low limit) is not an error
 #endif
 }
 
@@ -421,12 +421,8 @@ bool readKeyFile(const std::string &path, std::string &secret, std::string &warn
     std::lock_guard<std::mutex> lock(gBufMutex);
     const size_t n = std::fread(gBuf, 1, kBuf, f);
     std::fclose(f);
-    int fd = -1;
-    (void)fd;
     if (n == 0) { error = "the key file is empty"; return false; }
     if (n > kMaxSecretBytes) { wipeBuffer(); error = "the key file is larger than 4096 bytes"; return false; }
-    struct stat_dummy {} st;
-    (void)st;
     const char *p = gBuf;
     size_t len = n;
 #else
