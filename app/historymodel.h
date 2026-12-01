@@ -139,6 +139,9 @@ public:
         std::function<bool(const std::string &, const std::string &)> killAt;   // tests only: History::killAt (a test slows each file here)
         std::function<void()> onTask;          // tests only: called on the runner's thread as each job starts (it may block or throw)
     };
+    // Tests and the export model: asked before a restore starts; a sentence says other work (an export) is running and the restore
+    // must wait. (A restore is the work this model refuses to run beside an export.)
+    std::function<QString()> otherWork;
     static constexpr int kUnavailableListed = 50;
     static constexpr int kKeptListed = 10;
 

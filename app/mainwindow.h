@@ -17,6 +17,8 @@ namespace jp { class FileScreen; }
 namespace jd {
 
 class DeletedFilesPage;
+class ExportModel;
+class ExportPage;
 class HistoryModel;
 class RestoreDayPage;
 class VersionHistoryPage;
@@ -33,6 +35,8 @@ public:
     void showPage(const QString &key);
     // What the three history pages ask (null: no drive is running here; they say so). Pages already open follow it.
     void setHistoryModel(HistoryModel *model);
+    // What the Export page asks (null: no drive is running here; it says so).
+    void setExportModel(ExportModel *model);
     // Opens Version History on a file (its path as this computer has it; one outside the drive's folder is refused with a sentence).
     void showVersionHistory(const QString &path);
     // From now on closing really closes: the program is quitting.
@@ -58,6 +62,8 @@ private:
     bool m_quitting = false;
     jp::FileScreen *m_screen;
     QPointer<HistoryModel> m_history;
+    QPointer<ExportModel> m_export;
+    QPointer<ExportPage> m_exportPage;
     QPointer<VersionHistoryPage> m_versionPage;
     QPointer<DeletedFilesPage> m_deletedPage;
     QPointer<RestoreDayPage> m_dayPage;

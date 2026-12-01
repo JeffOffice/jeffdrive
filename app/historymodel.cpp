@@ -571,6 +571,10 @@ void HistoryModel::moreDeleted()
 Started HistoryModel::refuseIfBusy(bool forPreview) const
 {
     if (m_restoring) return {false, tr("Another restore is still running. Wait for it to finish, or stop it first.")};
+    if (!forPreview && otherWork) {
+        const QString other = otherWork();
+        if (!other.isEmpty()) return {false, other};
+    }
     if (m_previewing) {
         if (forPreview) return {false, tr("A preview is still being prepared. Wait for it to finish, or cancel it first.")};
         return {false, tr("A preview is still being prepared. Wait for it to finish, or cancel it first.")};

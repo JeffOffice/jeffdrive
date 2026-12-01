@@ -49,6 +49,7 @@ struct SyncStatus {
     QDateTime pausedUntil;       // invalid: until the person resumes
     QString reason;              // CannotStart: the plain sentence about why
     // What the Status page shows beyond the tray's line (filled by StatusTracker; all of it may be empty).
+    bool exporting = false;      // restoring: the task is an export (it says "Exporting…")
     bool restoring = false;      // syncing: the pass is a restore from history (it says "Restoring…", with no upload or download counts)
     bool uploading = false;      // syncing: sending (true) or fetching (false)
     qint64 filesTotal = 0;       // files in this pass so far (it only grows), 0 when not known

@@ -194,6 +194,10 @@ void AppShell::begin(const DriveConfig &config)
         m_bridge->start();
         m_history = std::make_unique<HistoryModel>(&m_bridge->runner());
         m_window.setHistoryModel(m_history.get());
+        m_export = std::make_unique<ExportModel>(&m_bridge->runner());
+        m_export->setHistory(m_history.get());
+        m_export->setBridge(m_bridge.get());
+        m_window.setExportModel(m_export.get());
     }
 }
 
@@ -208,6 +212,8 @@ void AppShell::quit()
         w->hide();
         w->deleteLater();
     }
+    m_window.setExportModel(nullptr);
+    m_export.reset();   // (it stops an export at the end of its round, and lets go of the runner)
     m_window.setHistoryModel(nullptr);
     m_history.reset();   // (it stops a restore at its next file, and lets go of the runner)
     if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it

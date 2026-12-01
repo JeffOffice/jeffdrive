@@ -4,6 +4,7 @@
 
 #include "mainwindow.h"
 #include "driveconfig.h"
+#include "exportmodel.h"
 #include "historymodel.h"
 #include "runnerbridge.h"
 #include "setupmodel.h"
@@ -68,7 +69,8 @@ private:
     void updateTray();
     SyncController m_controller;
     std::unique_ptr<RunnerBridge> m_bridge;
-    std::unique_ptr<HistoryModel> m_history;   // (after the bridge: gone first, because it uses the runner)
+    std::unique_ptr<HistoryModel> m_history;
+    std::unique_ptr<ExportModel> m_export;   // (after the history model, which it asks: gone first)   // (after the bridge: gone first, because it uses the runner)
     MainWindow m_window;
     TrayMenu m_menu;
     QSystemTrayIcon *m_tray = nullptr;

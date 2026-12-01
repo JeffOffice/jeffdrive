@@ -1,6 +1,7 @@
 #include "pagekit.h"
 
 #include "app/icons.h"
+#include "app/plaintext.h"
 
 #include <QEvent>
 #include <QLabel>
@@ -38,6 +39,26 @@ void Card::changeEvent(QEvent *e)
 {
     QFrame::changeEvent(e);
     if (e->type() == QEvent::ApplicationPaletteChange || e->type() == QEvent::StyleChange) update();
+}
+
+ElidedLabel::ElidedLabel(QWidget *parent) : QLabel(parent)
+{
+    setTextFormat(Qt::PlainText);
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+}
+void ElidedLabel::setFullText(const QString &t)
+{
+    setText(t);
+    setToolTip(jp::plainToolTip(t));
+    updateGeometry();
+}
+QSize ElidedLabel::minimumSizeHint() const { return QSize(40, QLabel::sizeHint().height()); }
+void ElidedLabel::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.setPen(palette().color(QPalette::WindowText));
+    const QRect r = contentsRect();
+    p.drawText(r, int(alignment()) | Qt::AlignVCenter, fontMetrics().elidedText(text(), Qt::ElideMiddle, r.width()));
 }
 
 QLabel *plainLabel(const QString &text, QWidget *parent, const char *name)

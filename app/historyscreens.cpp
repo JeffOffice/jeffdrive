@@ -45,33 +45,6 @@ QPushButton *makeButton(QWidget *parent, const char *name, const QString &text, 
     return b;
 }
 
-// A label that keeps its whole text (what a reader or a test asks for) and draws it cut short in the middle when the room is small.
-// A file's name is shown this way, never wrapped, never read as markup.
-class ElidedLabel : public QLabel {
-public:
-    explicit ElidedLabel(QWidget *parent) : QLabel(parent)
-    {
-        setTextFormat(Qt::PlainText);
-        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    }
-    void setFullText(const QString &t)
-    {
-        setText(t);
-        setToolTip(jp::plainToolTip(t));
-        updateGeometry();
-    }
-    QSize minimumSizeHint() const override { return QSize(40, QLabel::sizeHint().height()); }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        QPainter p(this);
-        p.setPen(palette().color(QPalette::WindowText));
-        const QRect r = contentsRect();
-        p.drawText(r, int(alignment()) | Qt::AlignVCenter, fontMetrics().elidedText(text(), Qt::ElideMiddle, r.width()));
-    }
-};
-
 // The role a row's data answers "is this cell quiet (gray)?" on: the delegate grays it unless the row is selected (gray on the
 // selection's blue cannot be read).
 constexpr int kQuietRole = Qt::UserRole + 1;

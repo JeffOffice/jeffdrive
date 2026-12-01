@@ -52,6 +52,8 @@ public:
     bool statusWaiting() const { return m_coalescer.waiting(); }
     // Asks the drive to try again now (after a failure; a person's pause stays).
     void tryAgain();
+    // While the runner's task is an export, the status says "Exporting…" where it would say "Restoring…".
+    void setExporting(bool on) { m_exporting = on; }
     // Does this status say something new, as against what was last delivered (a state, problems, a pause, a retry time, the
     // kind of pass)? Progress inside one state is not urgent and is thinned out; this is.
     static bool isUrgent(const RunnerStatus &previous, const RunnerStatus &next);
@@ -76,6 +78,7 @@ private:
     QElapsedTimer m_elapsed;
     QTimer m_flush, m_refresh;
     bool m_quit = false;
+    bool m_exporting = false;
     std::shared_ptr<RunnerClock> m_clock;
     std::unique_ptr<SyncRunner> m_runner;
 };

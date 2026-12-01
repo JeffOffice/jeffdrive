@@ -162,7 +162,8 @@ void RunnerBridge::apply(const RunnerStatus &st)
         recent << m_folder + QLatin1Char('/') + QString::fromStdString(c.path);
     }
     if (recent != m_controller->recentFiles()) m_controller->setRecentFiles(recent);
-    const SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
+    SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
+    status.exporting = m_exporting && status.restoring;
     if (status != m_controller->status()) m_controller->setStatus(status);
 }
 

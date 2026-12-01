@@ -1,5 +1,7 @@
 #include "mainwindow.h"
 
+#include "exportmodel.h"
+#include "exportpage.h"
 #include "historyscreens.h"
 #include "look.h"
 #include "statuspage.h"
@@ -101,6 +103,13 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             m_dayPage = page;
             return page;
         }
+        if (key == QLatin1String("export")) {
+            auto *page = new ExportPage;
+            page->setDriveFolder(m_controller->folder());
+            page->setModel(m_export);
+            m_exportPage = page;
+            return page;
+        }
         for (const PageDef &p : kPages)
             if (key == QLatin1String(p.key)) return titlePage(QCoreApplication::translate("jd::MainWindow", p.title));
         for (const PageDef &p : kComputerPages)
@@ -118,6 +127,12 @@ void MainWindow::setHistoryModel(HistoryModel *model)
     if (m_versionPage) m_versionPage->setModel(model);
     if (m_deletedPage) m_deletedPage->setModel(model);
     if (m_dayPage) m_dayPage->setModel(model);
+}
+
+void MainWindow::setExportModel(ExportModel *model)
+{
+    m_export = model;
+    if (m_exportPage) m_exportPage->setModel(model);
 }
 
 void MainWindow::showVersionHistory(const QString &path)

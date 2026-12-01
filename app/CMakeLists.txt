@@ -8,6 +8,8 @@ add_library(jdapp STATIC
   bucketcheck.cpp
   driveconfig.cpp
   drivestore.cpp
+  exportmodel.cpp
+  exportpage.cpp
   historymodel.cpp
   historyscreens.cpp
   look.cpp
@@ -62,6 +64,7 @@ add_executable(jeffdriveapptests
   tests/statusreal_test.cpp
   tests/historymodel_test.cpp
   tests/historyscreens_test.cpp
+  tests/exportpage_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp
   tests/runnerbridge_test.cpp
@@ -80,7 +83,8 @@ add_executable(jeffdriveapptests
   tests/setupwindow_fix_test.cpp
   tests/shots_test.cpp
   tests/statusshots_test.cpp
-  tests/historyshots_test.cpp)
+  tests/historyshots_test.cpp
+  tests/exportshots_test.cpp)
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
 target_compile_definitions(jeffdriveapptests PRIVATE JD_VERSION="${PROJECT_VERSION}")

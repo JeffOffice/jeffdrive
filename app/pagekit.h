@@ -3,8 +3,8 @@
 // and the plain-text labels. Text from the drive is never markup, so every label here is plain text.
 
 #include <QFrame>
+#include <QLabel>
 
-class QLabel;
 class QColor;
 
 namespace jd {
@@ -23,6 +23,17 @@ protected:
 
 private:
     bool m_danger = false;
+};
+// A label that keeps its whole text (what a reader or a test asks for) and draws it cut short in the middle when the room is small.
+// A file's name or a path is shown this way, never wrapped, never read as markup.
+class ElidedLabel : public QLabel {
+public:
+    explicit ElidedLabel(QWidget *parent);
+    void setFullText(const QString &t);
+    QSize minimumSizeHint() const override;
+
+protected:
+    void paintEvent(QPaintEvent *) override;
 };
 QLabel *plainLabel(const QString &text, QWidget *parent, const char *name);
 void setColor(QWidget *w, const QColor &c);
