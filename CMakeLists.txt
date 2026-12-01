@@ -36,6 +36,7 @@ add_library(driveengine STATIC
   engine/folderstore.cpp
   engine/history.cpp
   engine/drivestate.cpp
+  engine/export.cpp
   engine/journal.cpp
   engine/pack.cpp
   engine/pieceindex.cpp
@@ -96,6 +97,7 @@ add_executable(drivetests
   tests/startup_test.cpp
   tests/checkpoint_test.cpp
   tests/history_test.cpp
+  tests/export_test.cpp
   tests/pollschedule_test.cpp
   tests/watcher_test.cpp
   tests/syncrunner_test.cpp
@@ -135,6 +137,15 @@ if(MSVC)
   target_compile_options(drivebucket PRIVATE /W4)
 else()
   target_compile_options(drivebucket PRIVATE -Wall -Wextra)
+endif()
+
+# The export program: writes a drive's files to a folder from the bucket alone (engine only, no Qt).
+add_executable(drivexport tools/drivexport.cpp)
+target_link_libraries(drivexport PRIVATE driveengine)
+if(MSVC)
+  target_compile_options(drivexport PRIVATE /W4)
+else()
+  target_compile_options(drivexport PRIVATE -Wall -Wextra)
 endif()
 
 # The desktop app (Qt 6). It is built when Qt 6 is found; the engine above

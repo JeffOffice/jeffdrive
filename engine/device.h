@@ -28,6 +28,7 @@
 namespace jd {
 
 class History;
+class ExportRun;
 
 // What publish() did, for the caller to show or log.
 struct PublishSummary {
@@ -385,6 +386,7 @@ public:
     uint64_t knownFileCount() { return drive_ ? currentState().files.size() : 0; }
 
 private:
+    friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
