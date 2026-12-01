@@ -737,6 +737,36 @@ int runTest(int argc, char **argv) {
 
 }  // namespace
 
+// drivebucket --publish-drive FOLDER --passphrase-file FILE (JD_S3_PREFIX required): makes an encrypted drive in the bucket's area
+// and publishes FOLDER into it as one computer would, for tools/bucket-test.sh to export with drivexport.
+int runPublishDrive(const Config &c, const std::string &folder, const std::string &passFile) {
+    std::string pass;
+    {
+        std::ifstream in(passFile, std::ios::binary);
+        std::getline(in, pass);
+    }
+    if (pass.empty() || c.runPrefix.empty() || !fs::is_directory(folder)) {
+        std::printf("publish-drive: needs JD_S3_PREFIX, a folder, and a passphrase file with a line in it\n");
+        return 2;
+    }
+    auto s = openStore(c, c.runPrefix + "/");
+    KeyResult k = createEncryptedDrive(*s, pass);
+    if (!k.ok()) { std::printf("publish-drive: cannot make the drive: %s\n", k.message.c_str()); return 1; }
+    Device::Options o;
+    o.displayName = "Publisher";
+    o.reserveBytes = 1 << 20;
+    o.packTarget = 64 * 1024;
+    o.crypto = OwnedCrypto::make(k.drive.key, k.drive.sequence);
+    const fs::path state = fs::path(c.tmp) / "publish-state";
+    std::error_code ec;
+    fs::remove_all(state, ec);
+    Device d(*s, folder, state, o);
+    auto r = d.sync();
+    if (!r.ok()) { std::printf("publish-drive: sync failed: %s\n", r.status.message.c_str()); return 1; }
+    std::printf("publish-drive: published\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a run that is stopped still shows how far it got
     if (argc >= 2 && std::string(argv[1]) == "--test") return runTest(argc, argv);
@@ -747,12 +777,15 @@ int main(int argc, char **argv) {
     bool speed = false, limit = false, clean = false, count = false, mistakes = false, lag = false;
     int workers = 0, mb = 2048, rawMb = 64, seconds = 20, delayMs = 0, fetchConns = 0, packMb = 16, putMbps = 0, publishAhead = 0;
     unsigned long long rate = 2097152;
+    std::string publishFolder, passphraseFile;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](long long dflt) { return i + 1 < argc ? std::atoll(argv[++i]) : dflt; };
         if (a == "--speed") speed = true;
         else if (a == "--limit-check") limit = true;
         else if (a == "--clean") clean = true;
+        else if (a == "--publish-drive") { if (i + 1 < argc) publishFolder = argv[++i]; }
+        else if (a == "--passphrase-file") { if (i + 1 < argc) passphraseFile = argv[++i]; }
         else if (a == "--count") count = true;
         else if (a == "--mistakes") mistakes = true;
         else if (a == "--list-lag") lag = true;
@@ -783,6 +816,11 @@ int main(int argc, char **argv) {
     if (c.endpoint.empty() || c.bucket.empty() || c.access.empty() || c.secret.empty()) {
         std::printf("drivebucket: set JD_S3_ENDPOINT, JD_S3_BUCKET, JD_S3_ACCESS_KEY, and JD_S3_SECRET_KEY\n");
         return 2;
+    }
+    if (!publishFolder.empty()) {
+        c.runPrefix = env("JD_S3_PREFIX");
+        fs::create_directories(c.tmp);
+        return runPublishDrive(c, publishFolder, passphraseFile);
     }
     if (mistakes) return runMistakes(c);
     if (lag) { c.runPrefix = env("JD_S3_PREFIX", "lag-probe"); return runListLag(c); }

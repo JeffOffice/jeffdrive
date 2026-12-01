@@ -53,7 +53,7 @@ bin="$root/build/bucket-bin"
 launcher=""
 if command -v ccache >/dev/null 2>&1; then launcher="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; fi
 if ! cmake -S "$root" -B "$bin" -G Ninja -DCMAKE_BUILD_TYPE=Release $launcher >"$work/build.log" 2>&1 ||
-   ! $cap ninja -C "$bin" -j8 drivebucket >>"$work/build.log" 2>&1; then
+   ! $cap ninja -C "$bin" -j8 drivebucket drivexport >>"$work/build.log" 2>&1; then
     tail -n 20 "$work/build.log"
     echo "bucket-test: BUILD FAILED"
     exit 1
@@ -196,6 +196,34 @@ if [ $# -eq 0 ] && [ $code -eq 0 ]; then
     JD_ACCESS_KEY_ID=$access JD_SECRET_ACCESS_KEY=$secret $cap timeout -k 10 120 "$bin/drivebucket" --test "$JD_S3_ENDPOINT" "$region" "$bucket"
     code=$?
     echo "bucket-test: drivebucket --test exit $code"
+fi
+if [ $# -eq 0 ] && [ $code -eq 0 ]; then
+    # the way out: publish a small encrypted drive, export it with the built drivexport (the passphrase on standard input),
+    # and compare the exported folder with the source, then once more as of now and once as of before the drive existed
+    src="$work/export-src"; pw="$work/export-pass"
+    mkdir -p "$src/docs/deeper" "$src/empty folder"
+    head -c 300000 /dev/urandom >"$src/random.bin"
+    head -c 70000 /dev/urandom >"$src/docs/deeper/more.bin"
+    printf 'hello\n' >"$src/hello.txt"
+    : >"$src/zero-length.dat"
+    hex 16 >"$pw"; chmod 600 "$pw"
+    export JD_S3_PREFIX="export-$(hex 6)"
+    ok=1
+    $cap timeout -k 10 300 "$bin/drivebucket" --publish-drive "$src" --passphrase-file "$pw" || ok=0
+    if [ $ok = 1 ]; then
+        $cap timeout -k 10 300 "$bin/drivexport" "$work/export-out" <"$pw" >"$work/export.out" || ok=0
+        tail -n 1 "$work/export.out"
+        diff -r -x .jd-export "$src" "$work/export-out" >"$work/export.diff" 2>&1 || ok=0
+        $cap timeout -k 10 300 "$bin/drivexport" --as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$work/export-now" <"$pw" >/dev/null || ok=0
+        diff -r -x .jd-export "$src" "$work/export-now" >>"$work/export.diff" 2>&1 || ok=0
+        $cap timeout -k 10 300 "$bin/drivexport" --as-of 2020-01-01 "$work/export-then" <"$pw" >/dev/null || ok=0
+        [ "$(find "$work/export-then" -type f ! -name .jd-export | wc -l)" = 0 ] || ok=0
+        [ "$(find "$work/export-out" -type f ! -name .jd-export | wc -l)" = 5 ] || ok=0
+    fi
+    "$bin/drivebucket" --clean >/dev/null 2>&1
+    unset JD_S3_PREFIX
+    if [ $ok = 1 ]; then echo "bucket-test: drivexport matches the source (byte for byte, and --as-of)"
+    else head -n 10 "$work/export.diff" 2>/dev/null; echo "bucket-test: drivexport DIFFERS from the source"; code=1; fi
 fi
 echo "bucket-test: $svc exit $code in $(( $(date +%s) - start )) s"
 exit $code
