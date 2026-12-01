@@ -273,6 +273,52 @@ private Q_SLOTS:
         QCOMPARE(m.result().folder, folder);
         QCOMPARE(int(r.started), 1);
     }
+    void aPlainDriveNeedsNoPassphraseWhenItsKeysAreEnteredAgain()
+    {
+        QTemporaryDir shared;
+        {   // another computer makes a drive without encryption
+            WinRig other;
+            other.sharedBucket = shared.path();
+            jd::SetupModel m(other.services());
+            m.setIntent(jd::SetupIntent::NewDrive);
+            QVERIFY(waitFor([&] { return m.canContinue(); }));
+            m.next();
+            jd::StorageInput in;
+            in.accountId = kId32;
+            in.bucket = "jeff-drive";
+            in.accessKey = kAccess32;
+            in.secretKey = kSecret64;
+            m.setInput(in);
+            m.next();
+            QVERIFY(waitFor([&] { return m.testDone() && m.canContinue(); }));
+            m.next();
+            m.setEncryptionOn(false);
+            m.next();
+            QCOMPARE(m.step(), Step::Folder);
+            m.setFolder(other.homeDir() + "/Other");
+            m.next();
+            QVERIFY(waitFor([&] { return m.step() == Step::Done; }));
+        }
+        WinRig r;
+        r.sharedBucket = shared.path();
+        const QString folder = r.dir.filePath("home/alex/JeffDrive");
+        QVERIFY(QDir().mkpath(folder));
+        seedSettings(*r.settings, folder, false);
+        const auto bucketBefore = filesUnder(shared.path());
+        jd::SetupModel m(reenterServices(r));
+        typeKeys(m);
+        QVERIFY(waitFor([&] { return m.canContinue(); }));
+        m.next();
+        QVERIFY(waitFor([&] { return m.testDone() && m.canContinue(); }));
+        QVERIFY(m.joiningExisting());
+        QVERIFY(m.continueFinishes());
+        m.next();   // nothing more is asked: the keys are kept
+        QVERIFY(waitFor([&] { return m.step() == Step::Done; }));
+        QCOMPARE(r.secrets->value("drive/accessKey"), kAccess32);
+        QVERIFY(!r.secrets->names().contains("drive/driveKey"));
+        QCOMPARE(filesUnder(shared.path()), bucketBefore);
+        QVERIFY(QDir(folder).isEmpty());
+    }
     void aBucketWithNoDriveIsRefusedAndNothingIsCreated()
     {
         WinRig r;
