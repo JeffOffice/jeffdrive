@@ -1322,13 +1322,13 @@ struct Sim {
         const std::vector<std::string> now = someList();
         const LeaveOutList before = d.left;
         const bool checked = d.refused.empty() && !d.listBreakArmed && !d.diskFail && !d.offline && !d.down;
-        std::map<std::string, std::string> driveBefore;   // path -> key of the drive's version
+        std::map<std::string, std::pair<VersionId, std::string>> driveBefore;   // path -> the drive's version and the key of its bytes
         size_t deletesBefore = 0;
         if (checked) {
             syncClean(d);
             DriveState ds;
             readAll(ds);
-            for (const auto &kv : ds.state().files) driveBefore[kv.first] = keyOfRecipe(kv.second.recipe());
+            for (const auto &kv : ds.state().files) driveBefore[kv.first] = {kv.second.version, keyOfRecipe(kv.second.recipe())};
             deletesBefore = journaledDeletes();
         }
         d.left = LeaveOutList(now);
@@ -1353,7 +1353,7 @@ struct Sim {
         for (const auto &kv : driveBefore)
             if (isLeft(d, kv.first)) {
                 const auto f = fileFacts(d.root / kv.first);
-                if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second) c = true;
+                if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second.second) c = true;
             }
         nR3b += b;
         nR3c += c;
@@ -1365,9 +1365,16 @@ struct Sim {
                 fail("leave-out", "", d.name + " journaled " + std::to_string(deletesAfter - deletesBefore) + " delete(s) in the sync after its Leave Out list changed", 1u << d.idx);
             DriveState ds;
             readAll(ds);
-            for (const auto &kv : driveBefore)
-                if (!ds.state().files.count(kv.first))
-                    fail("leave-out", kv.first, d.name + "'s Leave Out list changed, and the drive lost this file (disk kind " + std::to_string(int(fileFacts(d.root / kv.first).kind)) + ", left now " + std::to_string(isLeft(d, kv.first)) + ", was left " + std::to_string(!before.empty() && before.matchesPath(kv.first)) + ")", 1u << d.idx);
+            // Every file the drive held is still there: at its path with the same version, or, if entries under its name shadow it,
+            // as a copy of that same version at a conflict name (docs/format.md, "A file under a file's name").
+            const auto &after = ds.state().files;
+            for (const auto &kv : driveBefore) {
+                const auto at = after.find(kv.first);
+                bool kept = at != after.end() && at->second.version == kv.second.first;
+                for (auto it = after.begin(); !kept && it != after.end(); ++it)
+                    kept = it->second.conflictOf == kv.first && it->second.version == kv.second.first && keyOfRecipe(it->second.recipe()) == kv.second.second;
+                if (!kept) fail("leave-out", kv.first, d.name + "'s Leave Out list changed, and the drive lost this version of the file", 1u << d.idx);
+            }
         }
         net(d, "sprg"[rnd(4)], Fault::None);
     }
