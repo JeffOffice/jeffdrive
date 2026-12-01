@@ -518,6 +518,42 @@ TEST(export_says_so_when_a_journal_object_is_missing_in_the_middle) {
     CHECK(!exportFromBucket(u.r.store, "", u.r.dest(), {}).incomplete);
 }
 
+TEST(export_tells_when_the_key_is_no_longer_needed_and_where_its_scratch_is) {
+    std::string recovery;
+    Story s("exp_opened", "pass word", &recovery);
+    const fs::path scratchBase = s.r.base / "scratch";
+    ExportOptions o;
+    o.scratch = scratchBase;
+    int opened = 0, totals = 0, madeCalls = 0;
+    fs::path made;
+    bool madeExistedWhenTold = false;
+    ExportControl c;
+    c.opened = [&]() { ++opened; CHECK_EQ(totals, 0); };
+    c.scratchMade = [&](const fs::path &p) { ++madeCalls; made = p; madeExistedWhenTold = fs::is_directory(p); };
+    c.onTotal = [&](uint64_t, uint64_t) { ++totals; };
+    ExportResult x = exportFromBucket(s.r.store, "pass word", s.r.dest(), o, c);
+    CHECK(x.ok());
+    CHECK_EQ(opened, 1);
+    CHECK_EQ(madeCalls, 1);
+    CHECK(madeExistedWhenTold);
+    CHECK(!made.empty() && made.parent_path() == scratchBase);
+    CHECK(!fs::exists(made));
+    // A wrong passphrase: the key is just as finished with.
+    opened = 0;
+    totals = 0;
+    ExportResult w = exportFromBucket(s.r.store, "nope", s.r.dest("w"), o, c);
+    CHECK(!w.status.ok());
+    CHECK_EQ(opened, 1);
+    CHECK_EQ(totals, 0);
+}
+
+TEST(export_asks_for_the_key_in_plain_words_when_none_was_given) {
+    Story s("exp_nokey", "pass word");
+    ExportResult x = exportFromBucket(s.r.store, "", s.r.dest(), {});
+    CHECK(!x.status.ok());
+    CHECK_EQ(x.refused, std::string("This drive is encrypted. Type its passphrase or recovery key."));
+}
+
 TEST(export_own_names_can_never_be_drive_paths) {
     CHECK(std::string(kExportMarker).compare(0, 4, ".jd-") == 0);
     CHECK(std::string(kExportTempFolder).compare(0, 4, ".jd-") == 0);

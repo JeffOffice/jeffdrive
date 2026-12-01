@@ -629,6 +629,7 @@ ExportResult exportFromBucket(ObjectStore &store, const std::string &secret, con
         KeyResult byKey = openWithRecoveryKey(ro, secret);
         if (byKey.ok()) k = std::move(byKey);
     }
+    if (control.opened) control.opened();   // the secret is done with, whether or not it opened the drive
     if (!k.ok()) {
         r.writesRefused = ro.refused;
         if (cancel.flag.load()) {
@@ -642,7 +643,7 @@ ExportResult exportFromBucket(ObjectStore &store, const std::string &secret, con
         case KeyError::BadRecoveryText:
             why = "that passphrase or recovery key does not open this drive";
             break;
-        case KeyError::IsEncrypted: why = "this drive is encrypted; its passphrase or recovery key is needed"; break;
+        case KeyError::IsEncrypted: why = "This drive is encrypted. Type its passphrase or recovery key."; break;
         case KeyError::NotEncrypted: why = "this drive is not encrypted; do not give a passphrase"; break;
         case KeyError::NoKeyObject: why = "no JeffDrive drive was found in this bucket"; break;
         default: why = "the drive's key could not be read: " + k.message; break;
@@ -676,6 +677,7 @@ ExportResult exportFromBucket(ObjectStore &store, const std::string &secret, con
         if (baseMade) fs::remove(base, ec);
         return r;
     }
+    if (control.scratchMade) control.scratchMade(scratch);
     fs::create_directories(scratch / "folder", ec);
     tightenPrivate(scratch);
     ExportOptions o = options;

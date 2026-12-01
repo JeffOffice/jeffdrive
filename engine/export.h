@@ -86,6 +86,12 @@ struct ExportControl {
     // true: stop. Asked between rounds, between the pieces of a large file (from a worker thread, one call at a time), and, in
     // exportFromBucket, at each request while the drive is opened. It never reads or changes a Device's own pause flag.
     std::function<bool()> cancelled;
+    // exportFromBucket: the drive has been opened (or could not be), so the passphrase or recovery key is no longer needed
+    // and may be wiped; it is not used again. Called once, before anything is written.
+    std::function<void()> opened;
+    // exportFromBucket: the scratch folder was made here (and is removed at the end), so a program that is stopped for good
+    // can remove it.
+    std::function<void(const std::filesystem::path &)> scratchMade;
     // totals are known before the first write
     std::function<void(uint64_t files, uint64_t bytes)> onTotal;
     // each file as it is begun (written, left, or failed)
