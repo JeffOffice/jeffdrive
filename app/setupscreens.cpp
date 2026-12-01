@@ -742,7 +742,7 @@ public:
                                       : tr1("This drive is encrypted. Enter the passphrase that was chosen when it was made."));
         } else if (encrypted) {
             m_title->setText(tr1("Choose a passphrase"));
-            m_intro->setText(tr1("Your files are scrambled on this computer before they are uploaded. The storage company cannot read your files, their names, or your folder names."));
+            m_intro->setText(tr1("Your files are encrypted on this computer before they are uploaded. The storage company cannot read your files, their names, or your folder names."));
         } else {
             m_title->setText(tr1("Set up without encryption"));
             m_intro->setText(QString());

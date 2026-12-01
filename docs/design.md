@@ -11,7 +11,7 @@ This note is the design: what version 1 does, how it stores files, the order it 
 - **For one person with several computers.** Version 1 does not share folders between people. The bucket layout leaves room for that later without moving anything already stored.
 - **Windows, macOS, and Linux.** The same three as the JeffOffice apps. Phones and a web page come later.
 - **Files are stored in pieces.** Every file is cut into pieces, and each piece is stored under a name made from its contents (its "fingerprint"). Changing one page of a 500 MB file uploads only the pieces that changed, and two copies of the same file cost the space of one. The price is that the bucket cannot be read with other tools, so JeffDrive always includes an export tool (below), and this layout is published.
-- **Encryption is on unless you turn it off.** Setup asks for a passphrase and scrambles every piece on your computer before it is uploaded. The storage company cannot read file contents, file names, or folder names. You may choose "no encryption" at setup instead.
+- **Encryption is on unless you turn it off.** Setup asks for a passphrase and encrypts every piece on your computer before it is uploaded. The storage company cannot read file contents, file names, or folder names. You may choose "no encryption" at setup instead.
 - **Online-only files on Windows and macOS.** A file can show in the folder without taking disk space and download when you open it. Linux has no system feature for this, so on Linux you pick which folders to keep on the computer and browse the rest in a JeffDrive window.
 - **History is kept 30 days, and you can change that.** Old versions of changed files and copies of deleted files can be brought back. Settings offers 7 days, 30 days, 1 year, or forever, and shows how much bucket space history uses.
 - **Share links make a separate copy.** Sending someone a link uploads a whole, readable copy of that one file to a "shared" area of the bucket and gives you a link that stops working after a time you choose (7 days at most on most services). The person needs nothing installed. That copy is not encrypted, and JeffDrive says so before you share.
@@ -78,7 +78,7 @@ A computer learns what the others did by reading their journals. Putting the jou
 
 ### Encryption
 
-- Setup makes one random **drive key**. Every piece and every journal entry is scrambled with it, using a standard method that also detects any tampering. The scrambling code comes from a widely reviewed open-source library (libsodium); JeffDrive writes none of its own.
+- Setup makes one random **drive key**. Every piece and every journal entry is encrypted with it, using a standard method that also detects any tampering. The encryption code comes from a widely reviewed open-source library (libsodium); JeffDrive writes none of its own.
 - The drive key itself is stored in the bucket, locked twice: once by your passphrase and once by the recovery key. That is why changing the passphrase is instant: only the small locked copy of the drive key is replaced, by a new object with a new name.
 - Turning a passphrase into a lock uses a deliberately slow method (Argon2id), so that guessing passphrases by machine takes years even for short ones.
 - With encryption on, a piece's name is made from its contents **and** the drive key. Otherwise the storage company could check whether you hold a known file by computing its fingerprint.

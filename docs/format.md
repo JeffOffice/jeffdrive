@@ -155,7 +155,7 @@ At a start the computer folds its cache, then asks for each known computer's nex
 
 ## Encryption
 
-This section is enough to read an encrypted drive. All numbers are little-endian. All scrambling is done by libsodium; nothing here is a cipher of our own. A **drive key** is 32 random bytes made once, when the drive is set up. A **drive id** is 16 random bytes that name the drive. A **key number** is a counter that starts at 1; version 1 only ever has number 1, but a reader always picks the key by the number written in the object it is reading. A **lock** is a copy of the drive key scrambled under something a person knows: a passphrase or a recovery key.
+This section is enough to read an encrypted drive. All numbers are little-endian. All encryption is done by libsodium; nothing here is a cipher of our own. A **drive key** is 32 random bytes made once, when the drive is set up. A **drive id** is 16 random bytes that name the drive. A **key number** is a counter that starts at 1; version 1 only ever has number 1, but a reader always picks the key by the number written in the object it is reading. A **lock** is a copy of the drive key encrypted under something a person knows: a passphrase or a recovery key.
 
 ### Subkeys
 
@@ -170,7 +170,7 @@ The drive key is never used directly. Four subkeys come from it with `crypto_kdf
 
 ### Sealed objects
 
-`seal` scrambles one byte string with `crypto_aead_xchacha20poly1305_ietf`, which also detects any change. A fresh random 24-byte nonce is made for every call and is stored in the result.
+`seal` encrypts one byte string with `crypto_aead_xchacha20poly1305_ietf`, which also detects any change. A fresh random 24-byte nonce is made for every call and is stored in the result.
 
 | Bytes | Content |
 |---|---|
@@ -441,7 +441,7 @@ At a start the computer folds its cache, then asks for each known computer's nex
 
 ## Encryption
 
-This section is enough to read an encrypted drive. All numbers are little-endian. All scrambling is done by libsodium; nothing here is a cipher of our own. A **drive key** is 32 random bytes made once, when the drive is set up. A **drive id** is 16 random bytes that name the drive. A **key number** is a counter that starts at 1; version 1 only ever has number 1, but a reader always picks the key by the number written in the object it is reading. A **lock** is a copy of the drive key scrambled under something a person knows: a passphrase or a recovery key.
+This section is enough to read an encrypted drive. All numbers are little-endian. All encryption is done by libsodium; nothing here is a cipher of our own. A **drive key** is 32 random bytes made once, when the drive is set up. A **drive id** is 16 random bytes that name the drive. A **key number** is a counter that starts at 1; version 1 only ever has number 1, but a reader always picks the key by the number written in the object it is reading. A **lock** is a copy of the drive key encrypted under something a person knows: a passphrase or a recovery key.
 
 ### Subkeys
 
@@ -456,7 +456,7 @@ The drive key is never used directly. Four subkeys come from it with `crypto_kdf
 
 ### Sealed objects
 
-`seal` scrambles one byte string with `crypto_aead_xchacha20poly1305_ietf`, which also detects any change. A fresh random 24-byte nonce is made for every call and is stored in the result.
+`seal` encrypts one byte string with `crypto_aead_xchacha20poly1305_ietf`, which also detects any change. A fresh random 24-byte nonce is made for every call and is stored in the result.
 
 | Bytes | Content |
 |---|---|
