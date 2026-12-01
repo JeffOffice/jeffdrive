@@ -12,7 +12,9 @@
 #include <QHBoxLayout>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QFocusEvent>
 #include <QLabel>
+#include <QTimer>
 
 namespace jd {
 
@@ -60,6 +62,15 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
     if (!hasTray)
         m_screen->addCommand(QStringLiteral("quit"), QStringLiteral("power"), QCoreApplication::translate("jd::MainWindow", "Quit JeffDrive"), [this] { Q_EMIT quitRequested(); });
 
+    // The focus ring follows the page shown, whether a click, the code, or the window's start chose it.
+    for (QAbstractButton *b : m_screen->findChildren<QAbstractButton *>()) {
+        if (!b->isCheckable()) continue;
+        m_nav << b;
+        b->installEventFilter(this);
+        connect(b, &QAbstractButton::toggled, this, [this](bool on) {
+            if (on) syncSidebarFocus();
+        });
+    }
     m_screen->setPageBuilder([this](const QString &key) -> QWidget * {
         if (key == QLatin1String("status")) {
             auto *page = new StatusPage(m_controller);
@@ -120,6 +131,23 @@ void MainWindow::bringForward()
     showNormal();
     raise();
     activateWindow();
+}
+
+void MainWindow::syncSidebarFocus()
+{
+    QAbstractButton *on = nullptr;
+    for (QAbstractButton *b : m_nav)
+        if (b->isChecked()) on = b;
+    auto *f = qobject_cast<QAbstractButton *>(focusWidget());
+    if (on && f && f != on && m_nav.contains(f)) on->setFocus(Qt::OtherFocusReason);
+}
+
+// The window's first focus goes to the first sidebar item whatever page is shown; a Tab or a click is the person's own and stays.
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::FocusIn && static_cast<QFocusEvent *>(event)->reason() == Qt::ActiveWindowFocusReason && m_nav.contains(qobject_cast<QAbstractButton *>(watched)))
+        QTimer::singleShot(0, this, [this] { syncSidebarFocus(); });
+    return QWidget::eventFilter(watched, event);
 }
 
 void MainWindow::changeEvent(QEvent *event)

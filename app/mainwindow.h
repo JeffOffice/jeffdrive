@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QWidget>
 
+class QAbstractButton;
 class QLabel;
 
 namespace jp { class FileScreen; }
@@ -48,6 +49,8 @@ Q_SIGNALS:
 protected:
     void closeEvent(QCloseEvent *event) override;
     void changeEvent(QEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void syncSidebarFocus();
 
 private:
     SyncController *m_controller;
@@ -59,6 +62,7 @@ private:
     QPointer<DeletedFilesPage> m_deletedPage;
     QPointer<RestoreDayPage> m_dayPage;
     QLabel *m_badge = nullptr;
+    QList<QAbstractButton *> m_nav;   // the sidebar items that show a page
 };
 
 } // namespace jd

@@ -22,6 +22,7 @@
 #include <QPainter>
 #include <QStyledItemDelegate>
 #include <QProgressBar>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QStackedWidget>
@@ -347,12 +348,18 @@ void RestoreStatus::begin()
 void RestoreStatus::onProgress(const RestoreProgress &p)
 {
     if (!m_running) return;
-    m_headline->setText(p.text.isEmpty() ? say("Restoring…") : p.text);
+    // The count is the files finished; the line below names the one being worked on now.
+    QString count = p.text.isEmpty() ? say("Restoring…") : p.text;
+    if (p.filesTotal > 0) {
+        const QString done = QLocale().toString(p.filesDone), total = QLocale().toString(p.filesTotal);
+        count = p.filesTotal == 1 ? say("%1 of %2 file restored").arg(done, total) : say("%1 of %2 files restored").arg(done, total);
+    }
+    m_headline->setText(count);
     if (p.filesTotal > 0) {
         m_bar->setRange(0, int(qMin<quint64>(p.filesTotal, 1000000)));
         m_bar->setValue(int(qMin<quint64>(p.filesDone, 1000000)));
     }
-    static_cast<ElidedLabel *>(m_current)->setFullText(p.current.isEmpty() ? QString() : say("Last restored: %1").arg(p.current));
+    static_cast<ElidedLabel *>(m_current)->setFullText(p.current.isEmpty() ? QString() : say("Restoring: %1").arg(p.current));
     m_current->setVisible(!p.current.isEmpty());
 }
 
@@ -705,12 +712,50 @@ DeletedFilesPage::DeletedFilesPage(QWidget *parent) : HistoryPage(say("Deleted F
         const int r = selectedRow();
         if (model() && r >= 0) started(model()->restoreDeleted(r));
     });
-    connect(m_restoreFolder, &QPushButton::clicked, this, [this] {
-        if (model()) started(model()->restoreDeletedFolder(m_folder->text().trimmed()));
-    });
+    connect(m_restoreFolder, &QPushButton::clicked, this, [this] { askRestoreAll(); });
     connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { updateEnabled(); });
     connect(m_table->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { loadMoreIfAtEnd(); });
     updateEnabled();
+}
+
+// Restoring everything in a folder (or the drive) is asked first, and says only what is known: the count when the list was read for
+// this folder, and the size when every row is here.
+void DeletedFilesPage::askRestoreAll()
+{
+    HistoryModel *m = model();
+    if (!m || m_confirm) return;
+    const QString folder = m_folder->text().trimmed();
+    const bool known = folder == m_listed && !m->deletedLoading() && m->deletedTotal() > 0;
+    const QString where = folder.isEmpty() ? say("your whole drive") : say("the folder \u201c%1\u201d").arg(folder);
+    QString text;
+    if (!known) {
+        text = say("All deleted files in %1 will be restored.").arg(where);
+    } else {
+        const QLocale loc;
+        const QString files = HistoryModel::filesText(quint64(m->deletedTotal()), loc);
+        if (m->deletedHaveMore()) {
+            text = say("%1 from %2 will be restored.").arg(files, where);
+        } else {
+            qint64 bytes = 0;
+            for (const DeletedRow &d : m->deleted()) bytes += d.size;
+            text = say("%1 (%2) from %3 will be restored.").arg(files, loc.formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat), where);
+        }
+    }
+    m_confirm = new QMessageBox(QMessageBox::Question, say("Restore All Deleted Files?"), text, QMessageBox::Yes | QMessageBox::Cancel, this);
+    m_confirm->setObjectName(QStringLiteral("confirmRestoreAll"));
+    m_confirm->setTextFormat(Qt::PlainText);
+    m_confirm->setInformativeText(say("They return to the folders they were deleted from."));
+    m_confirm->button(QMessageBox::Yes)->setText(say("Restore"));
+    m_confirm->button(QMessageBox::Cancel)->setText(say("Cancel"));
+    m_confirm->setDefaultButton(QMessageBox::Cancel);
+    m_confirm->setEscapeButton(QMessageBox::Cancel);
+    m_confirm->setWindowModality(Qt::WindowModal);
+    m_confirm->setAttribute(Qt::WA_DeleteOnClose);
+    connect(m_confirm, &QMessageBox::finished, this, [this, folder](int result) {
+        m_confirm = nullptr;
+        if (result == QMessageBox::Yes && model()) started(model()->restoreDeletedFolder(folder));
+    });
+    m_confirm->open();
 }
 
 void DeletedFilesPage::attached()
@@ -726,20 +771,23 @@ void DeletedFilesPage::attached()
         loadMoreIfAtEnd();
     });
     m_rows->changed(0);
-    model()->openDeleted(m_folder->text().trimmed());
+    m_listed = m_folder->text().trimmed();
+    model()->openDeleted(m_listed);
 }
 
 void DeletedFilesPage::showFolder(const QString &folder)
 {
     m_folder->setText(folder);
     showProblem(QString());
+    m_listed = folder.trimmed();
     if (model()) model()->openDeleted(folder);
     updateEnabled();
 }
 
 void DeletedFilesPage::reload()
 {
-    if (model()) model()->openDeleted(m_folder->text().trimmed());
+    m_listed = m_folder->text().trimmed();
+    if (model()) model()->openDeleted(m_listed);
 }
 
 int DeletedFilesPage::selectedRow() const

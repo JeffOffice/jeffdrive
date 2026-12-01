@@ -14,6 +14,7 @@ class QDateEdit;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
+class QMessageBox;
 class QProgressBar;
 class QPushButton;
 class QStackedWidget;
@@ -136,7 +137,10 @@ protected:
 private:
     int selectedRow() const;
     void loadMoreIfAtEnd();
+    void askRestoreAll();
     QLineEdit *m_folder;
+    QString m_listed;   // the folder the list was last read for
+    QPointer<QMessageBox> m_confirm;
     QLabel *m_hint;
     QPushButton *m_more, *m_restore, *m_restoreFolder;
     QTableView *m_table;

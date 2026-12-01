@@ -7,12 +7,17 @@
 #include "app/theme.h"
 
 #include <QDir>
+#include <QImage>
 #include <QLabel>
+#include <QMessageBox>
+#include <QPainter>
 #include <QTableView>
 #include <QPushButton>
 #include <QTest>
 #include <QSignalSpy>
 #include <QThread>
+
+#include <atomic>
 
 using namespace jdtest;
 using namespace histrig;
@@ -68,12 +73,24 @@ private Q_SLOTS:
     void screens()
     {
         const QString root = m_tmp.filePath("drive");
-        Comp desk(root, "Desktop", m_tmp.filePath("bucket")), laptop(root, "Laptop", m_tmp.filePath("bucket"));
+        // (the drive's own clock, set back for the four versions so that the list shows four different times; it never goes backward)
+        std::atomic<qint64> ago{0};
+        Comp desk(root, "Desktop", m_tmp.filePath("bucket"), false), laptop(root, "Laptop", m_tmp.filePath("bucket"), false);
+        for (Comp *c : {&desk, &laptop}) {
+            c->runner()->device().hooks.clock = [&ago] { return QDateTime::currentMSecsSinceEpoch() - ago.load(); };
+            c->bridge->start();
+        }
+        constexpr qint64 kHour = 3600 * 1000, kDay = 24 * kHour;
         // a file with four versions, written from both computers; and files that were deleted from several folders
+        ago = 9 * kDay + 3 * kHour;
         put(desk, laptop, "Finance/Budget 2027.xlsx", randomBytes(371 * 1024, 1));
+        ago = 4 * kDay + 5 * kHour;
         put(laptop, desk, "Finance/Budget 2027.xlsx", randomBytes(388 * 1024, 2));
+        ago = 1 * kDay + 2 * kHour;
         put(desk, laptop, "Finance/Budget 2027.xlsx", randomBytes(409 * 1024, 3));
+        ago = 40 * 60 * 1000;
         put(laptop, desk, "Finance/Budget 2027.xlsx", randomBytes(412 * 1024, 4));
+        ago = 0;
         const char *gone_[] = {"Finance/Old budget.xlsx", "Finance/Invoice 0412.pdf", "Letters/Zoning appeal.docx", "Trip photos/IMG_0412.jpg", "Notes.txt"};
         int seed = 10;
         for (const char *f : gone_) put(desk, laptop, f, randomBytes(20000 + seed * 3000, unsigned(++seed)));
@@ -194,6 +211,34 @@ private Q_SLOTS:
             m_n = finishedNumber;
             QVERIFY(grab(w, "restore-finished", theme));
         }
+
+        // The question Restore All Deleted Files asks (a window of its own, drawn over the page here).
+        eachTheme("restore-all-confirm", [&](const QString &name, int theme) -> void {
+            jd::SyncController c;
+            c.setFolder(desk.folder);
+            jd::MainWindow w(&c, true);
+            w.setHistoryModel(&m);
+            w.showPage("deleted");
+            auto *page = w.findChild<jd::DeletedFilesPage *>();
+            auto *t = page->findChild<QTableView *>("deletedList");
+            w.resize(960, 680);
+            w.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&w));
+            QTRY_COMPARE_WITH_TIMEOUT(t->model()->rowCount(), 7, kWait);
+            QTRY_VERIFY(page->findChild<QPushButton *>("restoreFolder")->isEnabled());
+            QTest::mouseClick(page->findChild<QPushButton *>("restoreFolder"), Qt::LeftButton);
+            auto *box = page->findChild<QMessageBox *>("confirmRestoreAll");
+            QVERIFY(box && box->isVisible());
+            QCoreApplication::processEvents();
+            QImage shot = w.grab().toImage();
+            const QImage boxShot = box->grab().toImage();
+            QPainter p(&shot);
+            p.fillRect(shot.rect(), QColor(0, 0, 0, 90));
+            p.drawImage((shot.width() - boxShot.width()) / 2, (shot.height() - boxShot.height()) / 2, boxShot);
+            p.end();
+            QVERIFY(shot.save(QStringLiteral("%1/%2-%3-%4.png").arg(m_dir).arg(m_n, 2, 10, QLatin1Char('0')).arg(name, theme == 1 ? "light" : "dark")));
+            box->button(QMessageBox::Cancel)->click();
+        });
     }
 };
 

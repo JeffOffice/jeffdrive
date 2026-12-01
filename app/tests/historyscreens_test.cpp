@@ -4,8 +4,11 @@
 #include "historyscreens.h"
 #include "mainwindow.h"
 
+#include "app/filescreen.h"
+
 #include <QAbstractItemModel>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QThread>
@@ -23,8 +26,7 @@ using jd::VersionHistoryPage;
 
 namespace {
 
-// A plan as the model words it, for a folder that has `moves` newer files (the engine's move is not on yet, so a real preview never
-// has the emphasized line: a test builds one the way the model's own wording function does).
+// A plan as the model words it, for a folder that has `moves` newer files (a test builds one the way the model's own wording function does).
 DayPreview plan(quint64 goBack, quint64 bringBack, quint64 newer, bool newerMoves)
 {
     DayPreview p;
@@ -321,6 +323,179 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(!m.previewing(), kWait);
         QTRY_VERIFY(canPress(page, "previewDay"));
         a.getDelay->store(0);
+    }
+
+    void theProgressCardNamesTheFileBeingRestoredAndItsCountAgrees()
+    {
+        HistoryModel m(nullptr, opts());
+        RestoreDayPage page;
+        page.setModel(&m);
+        page.show();
+        const QString file = "Trip photos/IMG_0401.jpg";
+        jd::RestoreProgress p;
+        p.filesDone = 0;
+        p.filesTotal = 6;
+        p.current = file;
+        p.text = "Restoring 0 of 6 files";
+        page.restoreStatus()->begin();
+        Q_EMIT m.restoreProgress(p);
+        QCOMPARE(page.restoreStatus()->findChild<QLabel *>("restoreCurrent")->text(), "Restoring: " + file);
+        QCOMPARE(page.restoreStatus()->findChild<QLabel *>("restoreHeadline")->text(), QString("0 of 6 files restored"));
+        for (QLabel *l : page.findChildren<QLabel *>()) QVERIFY2(!l->text().contains("Last restored"), qPrintable(l->text()));
+        p.filesDone = 1;
+        p.filesTotal = 1;
+        Q_EMIT m.restoreProgress(p);
+        QCOMPARE(page.restoreStatus()->findChild<QLabel *>("restoreHeadline")->text(), QString("1 of 1 file restored"));
+        p.filesTotal = 0;   // not known: the model's own words
+        p.text = "1 file restored so far";
+        Q_EMIT m.restoreProgress(p);
+        QCOMPARE(page.restoreStatus()->findChild<QLabel *>("restoreHeadline")->text(), p.text);
+    }
+
+    void restoreAllDeletedFilesAsksFirstAndCancelIsTheDefault()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        const char *names[] = {"Old/one.txt", "Old/two.txt", "three.txt"};
+        for (const char *n : names) put(a, b, n, randomBytes(2048, 5));
+        for (const char *n : names) gone(a, b, n);
+        HistoryModel m(a.runner(), opts(10));
+        DeletedFilesPage page;
+        page.setModel(&m);
+        page.show();
+        QTableView *t = page.findChild<QTableView *>("deletedList");
+        QTRY_COMPARE_WITH_TIMEOUT(rows(t), 3, kWait);
+        QTRY_VERIFY(canPress(page, "restoreFolder"));
+        QTest::mouseClick(buttonNamed(page, "restoreFolder"), Qt::LeftButton);
+        auto *box = page.findChild<QMessageBox *>("confirmRestoreAll");
+        QVERIFY(box && box->isVisible());
+        QVERIFY(!m.restoring());
+        QCOMPARE(box->defaultButton(), box->button(QMessageBox::Cancel));
+        QCOMPARE(box->button(QMessageBox::Yes)->text(), QString("Restore"));
+        QVERIFY2(box->text().contains("3 files"), qPrintable(box->text()));
+        QVERIFY2(box->text().contains("your whole drive"), qPrintable(box->text()));
+        QVERIFY(box->informativeText().contains("They return to the folders they were deleted from."));
+        box->button(QMessageBox::Cancel)->click();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(!m.restoring());
+        QVERIFY(!QFile::exists(a.file("three.txt")));
+        QTest::mouseClick(buttonNamed(page, "restoreFolder"), Qt::LeftButton);
+        box = page.findChild<QMessageBox *>("confirmRestoreAll");
+        QVERIFY(box && box->isVisible());
+        box->button(QMessageBox::Yes)->click();
+        QTRY_VERIFY_WITH_TIMEOUT(page.restoreStatus()->finished(), kWait);
+        QTRY_VERIFY_WITH_TIMEOUT(a.has("Old/one.txt", randomBytes(2048, 5)) && a.has("three.txt", randomBytes(2048, 5)), kWait);
+    }
+
+    void theQuestionSaysOnlyWhatIsKnownAndASingleRestoreAsksNothing()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        for (int i = 1; i <= 5; ++i) put(a, b, QString("d/f%1.txt").arg(i), randomBytes(1000, unsigned(i)));
+        for (int i = 1; i <= 5; ++i) gone(a, b, QString("d/f%1.txt").arg(i));
+        HistoryModel m(a.runner(), opts(2));   // two rows to a page: the list is not all here
+        DeletedFilesPage page;
+        page.setModel(&m);
+        page.show();
+        page.showFolder("d");
+        QTableView *t = page.findChild<QTableView *>("deletedList");
+        QTRY_COMPARE_WITH_TIMEOUT(rows(t), 2, kWait);
+        QTRY_VERIFY(canPress(page, "restoreFolder"));
+        QTest::mouseClick(buttonNamed(page, "restoreFolder"), Qt::LeftButton);
+        auto *box = page.findChild<QMessageBox *>("confirmRestoreAll");
+        QVERIFY(box && box->isVisible());
+        QVERIFY2(box->text().contains("5 files") && box->text().contains("d"), qPrintable(box->text()));
+        QVERIFY2(!box->text().contains(" KB") && !box->text().contains(" bytes"), qPrintable(box->text()));   // the size of the rest is not known
+        box->button(QMessageBox::Cancel)->click();
+        t->selectRow(0);
+        QTRY_VERIFY(canPress(page, "restoreDeleted"));
+        QTest::mouseClick(buttonNamed(page, "restoreDeleted"), Qt::LeftButton);
+        QVERIFY(m.restoring() || page.restoreStatus()->isVisibleTo(&page));   // it started at once
+        for (QMessageBox *q : page.findChildren<QMessageBox *>()) QVERIFY(!q->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(page.restoreStatus()->finished(), kWait);
+    }
+
+    void aPageShownLeavesNoFocusRingOnAnotherSidebarItem()
+    {
+        jd::SyncController c;
+        c.setFolder("/home/alex/JeffDrive");
+        jd::MainWindow w(&c, true);
+        w.resize(900, 620);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowActive(&w));
+        auto wrongRing = [&w]() -> QString {
+            QAbstractButton *checked = nullptr;
+            for (QAbstractButton *b : w.screen()->findChildren<QAbstractButton *>())
+                if (b->isCheckable() && b->isChecked()) checked = b;
+            for (QAbstractButton *b : w.screen()->findChildren<QAbstractButton *>())
+                if (b->isCheckable() && b->hasFocus() && b != checked) return b->text();
+            return checked ? QString() : QStringLiteral("nothing is selected");
+        };
+        QCOMPARE(wrongRing(), QString());
+        w.showPage("deleted");
+        QCOMPARE(wrongRing(), QString());
+        w.showPage("restore");
+        QCOMPARE(wrongRing(), QString());
+        w.showVersionHistory("/home/alex/JeffDrive/a.txt");
+        QCOMPARE(wrongRing(), QString());
+        // and a click on an item, as a person does
+        for (QAbstractButton *b : w.screen()->findChildren<QAbstractButton *>())
+            if (b->isCheckable() && !b->isChecked()) {
+                QTest::mouseClick(b, Qt::LeftButton);
+                break;
+            }
+        QCOMPARE(wrongRing(), QString());
+        // a window made for another page shows it with the ring on its item from the first paint
+        jd::MainWindow w2(&c, true);
+        w2.showPage("deleted");
+        w2.show();
+        QVERIFY(QTest::qWaitForWindowActive(&w2));
+        auto w2ring = [&w2]() -> QString {
+            for (QAbstractButton *b : w2.screen()->findChildren<QAbstractButton *>())
+                if (b->isCheckable() && b->hasFocus() && !b->isChecked()) return b->text();
+            return QString();
+        };
+        QTRY_COMPARE(w2ring(), QString());
+    }
+
+    void aRealPreviewMovesANewerFileAndTheBoldLineIsTheMoveLine()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        put(a, b, "old.txt", randomBytes(100, 1));
+        QThread::msleep(400);
+        const QDateTime then = QDateTime::currentDateTimeUtc();
+        QThread::msleep(400);
+        put(b, a, "newer.txt", randomBytes(300, 2));
+        HistoryModel m(a.runner(), opts(10));
+        QSignalSpy ready(&m, &HistoryModel::previewReady);
+        QVERIFY(m.previewDay(then).ok);
+        QTRY_VERIFY_WITH_TIMEOUT(ready.count() == 1, kWait);
+        const DayPreview real = qvariant_cast<DayPreview>(ready.takeFirst().at(0));
+        QVERIFY(real.canApply);
+        QCOMPARE(real.newerFiles, quint64(1));
+        RestoreDayPage page;
+        page.setModel(&m);
+        page.show();
+        page.showPreview(real);
+        const QList<QLabel *> lines = labelsNamed(page, "explanationLine");
+        QCOMPARE(lines.size(), int(real.explanation.size()));
+        QList<QLabel *> bold;
+        for (QLabel *l : lines)
+            if (l->font().bold()) bold << l;
+        QCOMPARE(bold.size(), 1);
+        QString moveText;
+        for (const PreviewLine &l : real.explanation)
+            if (l.kind == PreviewLine::MovesToDeleted) moveText = l.text;
+        QCOMPARE(bold.first()->text(), moveText);
+        QCOMPARE(moveText, QString("1 file that did not exist then will move to Deleted Files. You can restore it from there."));
+        QTest::mouseClick(buttonNamed(page, "restoreDay"), Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(page.step(), RestoreDayPage::Step::Finished, kWait);
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(a.file("newer.txt")), kWait);
+        QVERIFY(a.has("old.txt", randomBytes(100, 1)));
+        DeletedFilesPage deleted;
+        deleted.setModel(&m);
+        deleted.show();
+        QTableView *t = deleted.findChild<QTableView *>("deletedList");
+        QTRY_COMPARE_WITH_TIMEOUT(rows(t), 1, kWait);
+        QCOMPARE(t->model()->index(0, 0).data(Qt::DisplayRole).toString(), QString("newer.txt"));
     }
 
     void versionHistoryOpensOnAFileInsideTheDriveFolderOnly()
