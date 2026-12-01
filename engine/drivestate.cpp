@@ -488,6 +488,14 @@ std::vector<HistoryEntry> DriveState::history(const std::string &path) const {
     return out;
 }
 
+size_t DriveState::liveHeads(const std::string &path) const {
+    auto it = pathIndex_.find(path);
+    size_t n = 0;
+    if (it != pathIndex_.end())
+        for (uint32_t v : paths_[it->second].versions) n += changeOf(v).kind == Change::Put && !vers_[v].superseded;
+    return n;
+}
+
 std::vector<VersionRef> DriveState::versionRefs(const std::string &path) const {
     std::vector<VersionRef> out;
     auto it = pathIndex_.find(path);

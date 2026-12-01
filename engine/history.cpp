@@ -824,7 +824,7 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     if (seen.kind == FileFacts::Missing) return NewerFate::Gone;
     if (seen.kind != FileFacts::File) { why = "it is not an ordinary file"; return NewerFate::Keep; }
     // Taking out one of several live versions of a path retires only that one: another would take the name back.
-    if (contested.count(path)) { why = "the name has a conflict, with more than one version of it live"; return NewerFate::Keep; }
+    if (contested.count(path) || d_.drive_->liveHeads(path) > 1) { why = "the name has a conflict, with more than one version of it live"; return NewerFate::Keep; }
     auto e = d_.snap_.files.find(path);
     // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
     if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) return NewerFate::Safe;

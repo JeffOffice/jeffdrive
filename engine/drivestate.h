@@ -104,6 +104,10 @@ public:
     // Calls `fn` for every path with at least one put or delete (in no particular order), with its newest ones.
     void forEachPathTail(const std::function<void(const PathTail &)> &fn) const;
 
+    // How many puts of a path are not replaced by a later one (heads), counting those a conflict hides: same bytes as another head,
+    // or the bytes of one the path moved on from. More than one means a delete of the visible one brings another back.
+    size_t liveHeads(const std::string &path) const;
+
     // The path a version was put at or deleted at, if its batch has been added.
     bool pathOf(const VersionId &v, std::string &path) const;
     size_t batchCount() const { return batches_.size(); }

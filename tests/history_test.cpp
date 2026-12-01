@@ -935,25 +935,28 @@ TEST(history_remove_newer_keeps_a_file_whose_path_has_more_than_one_live_version
     put(p.root(0) / "new.txt", bytesOf(723, 1000));  // a path that did not exist then, made on both computers
     put(p.root(1) / "new.txt", bytesOf(724, 1100));
     put(p.root(0) / "solo.txt", bytesOf(725, 1200));  // and one made on one only
+    put(p.root(0) / "twin.txt", bytesOf(726, 1300));  // and one made with the same bytes on both: two versions, one name, no copy
+    put(p.root(1) / "twin.txt", bytesOf(726, 1300));
     p.tick();
     p.both();
     std::vector<std::string> copies;
     for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it) {
         const std::string n = it->path().filename().string();
-        if (n != "c.txt" && n != "new.txt" && n != "solo.txt" && n.compare(0, 4, ".jd-") != 0) copies.push_back(n);
+        if (n != "c.txt" && n != "new.txt" && n != "solo.txt" && n != "twin.txt" && n.compare(0, 4, ".jd-") != 0) copies.push_back(n);
     }
     CHECK_EQ(copies.size(), size_t(2));
     if (copies.size() != 2) return;
     History h(p.dev(1));
     auto plan = h.diffAsOf(then, "", false, nullptr);
     CHECK(plan.ok());
-    CHECK_EQ(plan.value.newerFiles, uint64_t(4));          // new.txt, its copy, c.txt's copy, solo.txt
-    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(3));   // all but solo.txt
+    CHECK_EQ(plan.value.newerFiles, uint64_t(5));          // new.txt, its copy, c.txt's copy, twin.txt, solo.txt
+    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(4));   // all but solo.txt
     ApplyOptions ao;
     ao.removeNewer = true;
     FolderRestore f = h.applyAsOf(then, "", ao);
     CHECK_EQ(f.movedToDeleted, uint64_t(1));
-    CHECK_EQ(f.newerKept, uint64_t(3));
+    CHECK_EQ(f.newerKept, uint64_t(4));
+    CHECK(fs::exists(p.root(1) / "twin.txt"));
     CHECK(!fs::exists(p.root(1) / "solo.txt"));
     CHECK(fs::exists(p.root(1) / "new.txt"));
     for (const std::string &c : copies) CHECK(fs::exists(p.root(1) / c));
