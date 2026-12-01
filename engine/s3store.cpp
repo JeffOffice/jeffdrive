@@ -14,6 +14,14 @@
 
 namespace jd {
 
+Status::Why classifyFailure(int httpStatus, const std::string &s3Code) {
+    if (httpStatus == 507) return Status::Why::StorageFull;
+    if (s3Code == "QuotaExceeded" || s3Code == "StorageQuotaExceeded" || s3Code == "StorageLimitExceeded" || s3Code == "storagecapexceeded")
+        return Status::Why::StorageFull;
+    if (httpStatus == 404 && s3Code == "NoSuchBucket") return Status::Why::BucketGone;
+    return Status::Why::None;
+}
+
 void SecretText::wipe() {
     if (!s_.empty()) sodium_memzero(&s_[0], s_.size());
     s_.clear();
@@ -308,7 +316,8 @@ bool looksLikeWebPage(const HttpResponse &r) {
     return ct.find("html") != std::string::npos;
 }
 
-bool retryableStatus(int s) { return s >= 500 || s == 408 || s == 429; }
+// (507, Insufficient Storage, is the service saying the account is full: trying again changes nothing.)
+bool retryableStatus(int s) { return (s >= 500 && s != 507) || s == 408 || s == 429; }
 
 bool uploadIdOk(const std::string &s) {
     if (s.empty() || s.size() > 1024) return false;
@@ -651,9 +660,15 @@ struct S3Store::Impl {
         if (st >= 300 && st < 400) return fail(Status::IoError, "the service redirected the request, which is not followed (check the endpoint and region)");
         std::string code = errorCode(r);
         std::string tail = " (HTTP " + std::to_string(st) + (code.empty() ? "" : ", " + code) + ")";
+        const Status::Why why = classifyFailure(st, code);
+        auto with = [why](Status s) {
+            s.why = why;
+            return s;
+        };
+        if (why == Status::Why::StorageFull) return with(fail(Status::IoError, "the storage is full" + tail));
         if (st == 401 || st == 403) return fail(Status::AccessRefused, "the service refused access" + tail);
         if (st == 404) {
-            if (code == "NoSuchBucket") return fail(Status::IoError, "the bucket does not exist" + tail);
+            if (why == Status::Why::BucketGone) return with(fail(Status::IoError, "the bucket does not exist" + tail));
             return fail(Status::NotFound, "no such object");
         }
         return fail(Status::IoError, "the service answered with an error" + tail);

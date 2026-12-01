@@ -10,6 +10,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -40,6 +41,8 @@ struct PublishSummary {
     uint64_t skippedTooLong = 0;      // of those: too many parts, a part over 255 bytes, or a path over 4,096
     uint64_t skippedSystemName = 0;   // of those: a character, an ending, or a device name some system refuses
     uint64_t skippedChangedWhileReading = 0;
+    uint64_t skippedLocked = 0;        // of the skipped: could not be opened because another program holds them
+    uint64_t skippedNoPermission = 0;  // of the skipped: this user may not read them
     uint64_t adopted = 0;        // already the drive's version (a stopped pull did it): nothing journaled
     uint64_t keepsJournaled = 0;  // conflict copies kept, so the losing version cannot take a path back
     uint64_t bytesUploaded = 0;
@@ -328,9 +331,22 @@ public:
     //   publish(): the files stored so far (filesDone, bytesDone); the totals stay 0 because the scan
     //   finds and stores files in one walk, so the number to come is not known.
     //   pull(): the plan is known before the first fetch, so the totals are set then.
+    //   Both: the path of the file being sent or fetched now (empty between files; in a pull, the first file of the plan
+    //   not yet in place).
     struct Progress {
         std::atomic<int> phase{0};  // 0 no pass, 1 publish, 2 pull
         std::atomic<uint64_t> filesTotal{0}, filesDone{0}, bytesTotal{0}, bytesDone{0};
+        std::string currentFile() const {
+            std::lock_guard<std::mutex> lock(m_);
+            return file_;
+        }
+        void setCurrentFile(const std::string &p) {
+            std::lock_guard<std::mutex> lock(m_);
+            file_ = p;
+        }
+    private:
+        mutable std::mutex m_;
+        std::string file_;
     };
     enum class Note { Added, Changed, Deleted };
     struct Observer {
@@ -354,6 +370,7 @@ private:
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
         progress_.phase = phase;
+        progress_.setCurrentFile(std::string());
     }
     Progress progress_;
     struct Entry {

@@ -41,6 +41,27 @@ void setFactsFault(std::function<bool(const std::filesystem::path &)> fault) {
     g_fault = std::move(fault);
 }
 
+static std::function<ReadFault(const std::filesystem::path &)> g_readFault;
+void setReadFault(std::function<ReadFault(const std::filesystem::path &)> fault) {
+    std::lock_guard<std::mutex> g(g_faultLock);
+    g_readFault = std::move(fault);
+}
+
+// (Not compiled on the machine this was written on: it mirrors the POSIX one, with the system's own error code.)
+ReadFault whyUnreadable(const std::filesystem::path &path) {
+    {
+        std::lock_guard<std::mutex> g(g_faultLock);
+        if (g_readFault) {
+            const ReadFault f = g_readFault(path);
+            if (f != ReadFault::None) return f;
+        }
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return readFaultFromWinError(GetLastError());
+    CloseHandle(h);
+    return ReadFault::None;
+}
+
 FileFacts fileFacts(const std::filesystem::path &path) {
     FileFacts f;
     {

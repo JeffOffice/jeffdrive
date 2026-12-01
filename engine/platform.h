@@ -47,6 +47,28 @@ struct FileFacts {
     uint64_t inode = 0;
 };
 FileFacts fileFacts(const std::filesystem::path &path);
+// Why a file cannot be opened for reading. Locked: another program holds it (a sharing or lock violation; busy;
+// a mandatory lock). NoPermission: this user may not read it. Other: anything else (gone, a bad disk, ...).
+enum class ReadFault { None, Locked, NoPermission, Other };
+// The two mappings are pure, so they are the same on every system and tested on one: the system's own code in,
+// the reason out. (Windows: 32 is a sharing violation, 33 a lock violation, 5 access denied.)
+inline ReadFault readFaultFromErrno(int e) {
+    switch (e) {
+    case 0: return ReadFault::None;
+    case 16 /*EBUSY*/: case 26 /*ETXTBSY*/: case 11 /*EAGAIN, EWOULDBLOCK*/: return ReadFault::Locked;
+    case 13 /*EACCES*/: case 1 /*EPERM*/: return ReadFault::NoPermission;
+    default: return ReadFault::Other;
+    }
+}
+inline ReadFault readFaultFromWinError(unsigned long e) {
+    if (e == 32 || e == 33) return ReadFault::Locked;
+    if (e == 5) return ReadFault::NoPermission;
+    return e == 0 ? ReadFault::None : ReadFault::Other;
+}
+// Opens the file for reading and closes it again: None if that works, otherwise why not. A test switch
+// (setReadFault) can answer for chosen paths first (a function returning None: no answer, ask the system).
+ReadFault whyUnreadable(const std::filesystem::path &path);
+void setReadFault(std::function<ReadFault(const std::filesystem::path &)> fault);
 // True if the system keeps an executable flag on files. Where it does not
 // (Windows), fileFacts reports false for every file.
 bool hasExecutableFlag();

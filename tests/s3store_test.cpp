@@ -418,6 +418,47 @@ TEST(s3_errors_map_to_distinct_statuses) {
     CHECK_EQ(tls.seen.size(), size_t(1));
 }
 
+// The bucket and the account, told from the HTTP status and the S3 code in one place; the words stay as detail.
+TEST(s3_failures_are_classified_as_bucket_gone_or_storage_full) {
+    using W = Status::Why;
+    struct Case { int status; std::string code; W why; };
+    const std::vector<Case> cases = {
+        {404, "NoSuchBucket", W::BucketGone},
+        {404, "NoSuchKey", W::None},
+        {403, "NoSuchBucket", W::None},   // only a 404 says the bucket is not there
+        {403, "AccessDenied", W::None},
+        {507, "", W::StorageFull},
+        {507, "InsufficientStorage", W::StorageFull},
+        {403, "QuotaExceeded", W::StorageFull},
+        {400, "StorageQuotaExceeded", W::StorageFull},
+        {403, "StorageLimitExceeded", W::StorageFull},
+        {403, "storagecapexceeded", W::StorageFull},
+        {500, "InternalError", W::None},
+        {400, "InvalidRequest", W::None},
+        {0, "", W::None},
+    };
+    for (const Case &c : cases) CHECK(classifyFailure(c.status, c.code) == c.why);
+    // Through the store: the status carries it, the code stays what it was, and nothing is retried.
+    struct Wire { int status; std::string body; W why; Status::Code code; };
+    Slept sl;
+    const std::vector<Wire> wires = {
+        {404, errorXml("NoSuchBucket"), W::BucketGone, Status::IoError},
+        {507, "", W::StorageFull, Status::IoError},
+        {403, errorXml("QuotaExceeded"), W::StorageFull, Status::IoError},
+        {403, errorXml("AccessDenied"), W::None, Status::AccessRefused},
+    };
+    for (const Wire &w : wires) {
+        FakeHttp http;
+        http.fallback = [&w](const HttpRequest &) { return reply(w.status, w.body); };
+        auto s = open(settings(), http.ref(), fastOptions(sl));
+        auto g = s->get("k");
+        CHECK(g.status.why == w.why);
+        CHECK_EQ(int(g.status.code), int(w.code));
+        CHECK_EQ(http.seen.size(), size_t(1));
+        CHECK(!leaks(g.status));
+    }
+}
+
 TEST(s3_hostile_oversize_and_truncated_bodies) {
     Slept sl;
     // a get over the size limit

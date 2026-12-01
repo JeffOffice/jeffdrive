@@ -63,6 +63,26 @@ void setFactsFault(std::function<bool(const std::filesystem::path &)> fault) {
     g_fault = std::move(fault);
 }
 
+static std::function<ReadFault(const std::filesystem::path &)> g_readFault;
+void setReadFault(std::function<ReadFault(const std::filesystem::path &)> fault) {
+    std::lock_guard<std::mutex> g(g_faultLock);
+    g_readFault = std::move(fault);
+}
+
+ReadFault whyUnreadable(const std::filesystem::path &path) {
+    {
+        std::lock_guard<std::mutex> g(g_faultLock);
+        if (g_readFault) {
+            const ReadFault f = g_readFault(path);
+            if (f != ReadFault::None) return f;
+        }
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return readFaultFromErrno(errno);
+    ::close(fd);
+    return ReadFault::None;
+}
+
 FileFacts fileFacts(const std::filesystem::path &path) {
     FileFacts f;
     {

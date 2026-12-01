@@ -62,6 +62,13 @@ namespace {
 
 Status io(const std::string &what) { return Status::error(Status::IoError, what); }
 
+// A file the publish could not open: say why in the summary, from the system's own answer.
+void countWhy(PublishSummary &sum, const fs::path &file) {
+    const ReadFault why = whyUnreadable(file);
+    if (why == ReadFault::Locked) ++sum.skippedLocked;
+    else if (why == ReadFault::NoPermission) ++sum.skippedNoPermission;
+}
+
 // Left out for now (each is a later slice): ignore patterns. This one hook
 // skips only the names JeffDrive keeps for itself.
 bool ignoredName(const std::string &name) { return name.compare(0, 4, ".jd-") == 0; }
@@ -1494,6 +1501,7 @@ Result<PublishSummary> Device::publish(const std::set<std::string> &leaveOut) {
     r.value.bytesUploaded = store_->bytesPut - put0;
     pause_ = false;
     progress_.phase = 0;
+    progress_.setCurrentFile(std::string());
     if (st.ok() && r.value.batchesWritten > 0) schedule_.localChange(clockMs());
     r.status = st;
     return r;
@@ -1690,6 +1698,7 @@ Result<PullSummary> Device::pull() {
     r.value.bytesDownloaded = store_->bytesGot - got0;
     pause_ = false;
     progress_.phase = 0;
+    progress_.setCurrentFile(std::string());
     r.status = st;
     return r;
 }
@@ -1786,7 +1795,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 if (trusted(known->second, facts)) continue;
                 ++sum.filesRechecked;
                 Result<Recipe> cut = cutRecipe(it->path(), crypto());
-                if (!cut.ok()) { ++sum.skipped; continue; }  // not readable now; try again next round
+                if (!cut.ok()) { ++sum.skipped; countWhy(sum, it->path()); continue; }  // not readable now; try again next round
                 if (sameRecipe(cut.value, known->second.recipe)) {
                     const FileFacts after = fileFacts(it->path());
                     if (after.kind != FileFacts::File || after.size != facts.size || after.mtimeMs != facts.mtimeMs ||
@@ -1801,20 +1810,27 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 }
                 // It differs: stored below like any change.
             }
-            {
-                std::ifstream probe(it->path(), std::ios::binary);
-                if (!probe) { ++sum.skipped; continue; }  // not readable now; try again next round
+            if (whyUnreadable(it->path()) != ReadFault::None) {
+                ++sum.skipped;  // not readable now; try again next round
+                countWhy(sum, it->path());
+                continue;
             }
+            progress_.setCurrentFile(childRel);
             Result<Recipe> stored = fstore.storeFile(it->path());
             if (!stored.ok()) {
-                std::ifstream probe(it->path(), std::ios::binary);
-                if (!probe) { ++sum.skipped; continue; }  // it went away or was locked while we read
-                return stored.status;                      // the store failed
+                progress_.setCurrentFile(std::string());
+                if (whyUnreadable(it->path()) != ReadFault::None) {
+                    ++sum.skipped;  // it went away or was locked while we read
+                    countWhy(sum, it->path());
+                    continue;
+                }
+                return stored.status;  // the store failed
             }
             ++sum.filesStored;
             ++progress_.filesDone;
             progress_.bytesDone += facts.size;
             if (hooks.afterStore) hooks.afterStore(childRel);
+            progress_.setCurrentFile(std::string());
             // Never journal a recipe for bytes that were not read from one
             // consistent file: if it moved while we read, the next round takes it.
             const FileFacts again = fileFacts(it->path());
@@ -2321,6 +2337,8 @@ Status Device::pullInner(PullSummary &sum) {
     std::vector<std::pair<std::string, size_t>> hintAt;
     std::set<std::string> hintSeen;
     std::vector<Pending> work;  // the files that fit on the disk
+    std::set<std::string> inPlace;  // paths of `work` already in place: the first one that is not is the file in flight
+    size_t firstNotInPlace = 0;
     Status groupStatus;
     bool groupKilled = false;
     double callbackSeconds = 0;
@@ -2455,6 +2473,9 @@ Status Device::pullInner(PullSummary &sum) {
             ++sum.fetched;
             ++progress_.filesDone;
             progress_.bytesDone += fe.recipe().size;
+            inPlace.insert(path);
+            while (firstNotInPlace < work.size() && inPlace.count(work[firstNotInPlace].path)) ++firstNotInPlace;
+            progress_.setCurrentFile(firstNotInPlace < work.size() ? work[firstNotInPlace].path : std::string());
             if (observer.applied)
                 observer.applied(path, w.old ? Note::Changed : Note::Added, fe.batch ? fe.batch->deviceName : std::string(), fe.conflictCopy ? fe.conflictOf : std::string(), now.size, now.mtimeMs);
             ++renamed;
@@ -2624,6 +2645,7 @@ Status Device::pullInner(PullSummary &sum) {
         ++progress_.filesTotal;
         progress_.bytesTotal += w.fe->recipe().size;
     }
+    if (!work.empty()) progress_.setCurrentFile(work[0].path);
     std::vector<FileStore::Hint> hints;
     for (const auto &h : hintAt) hints.push_back({h.first, rankOf[h.second]});
     auto dropAll = [&]() {

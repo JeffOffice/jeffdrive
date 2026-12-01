@@ -82,6 +82,12 @@ struct UnfinishedUpload {
     std::string uploadId;
 };
 
+// What a reply that is not a success says about the bucket or the account, from the HTTP status and the S3 error code (the
+// text of Error/Code, letters and digits only; "" when there is none). One place decides: BucketGone for NoSuchBucket on a 404;
+// StorageFull for 507 or one of the quota codes the services answer with (QuotaExceeded, StorageQuotaExceeded,
+// StorageLimitExceeded, and Backblaze's storage_cap_exceeded), whatever the status; None for everything else.
+Status::Why classifyFailure(int httpStatus, const std::string &s3Code);
+
 // What went wrong with a bucket that could not be listed, told apart for the "Test This Bucket" sentences.
 // How a service answers "If-None-Match: *" on a write.
 enum class ConditionalPut { Honored, Ignored, Refused };

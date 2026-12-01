@@ -40,7 +40,21 @@ int64_t realMs() {
 
 bool kindIsAttention(ProblemKind k) {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other;
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other ||
+           k == ProblemKind::FileNoPermission || k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
+}
+
+ProblemKind kindOfFault(ReadFault f) {
+    return f == ReadFault::Locked ? ProblemKind::FileLocked : f == ReadFault::NoPermission ? ProblemKind::FileNoPermission : ProblemKind::Other;
+}
+
+ReadFault faultOfError(const std::error_code &ec) {
+#ifdef _WIN32
+    const ReadFault f = readFaultFromWinError(static_cast<unsigned long>(ec.value()));
+#else
+    const ReadFault f = readFaultFromErrno(ec.value());
+#endif
+    return f == ReadFault::None ? ReadFault::Other : f;
 }
 
 std::string parentOf(const std::string &p) {
@@ -200,6 +214,7 @@ void SyncRunner::recheck() {
     {
         std::lock_guard<std::mutex> lock(m_);
         lastHeldAsk_ = 0;
+        recheckNow_ = true;
     }
     clock_->kick(*watcher_);
 }
@@ -239,11 +254,13 @@ RunnerStatus SyncRunner::status() const {
             s.leftIsEstimate = true;
         }
         s.secondsLeft = etaSecs_;
+        s.currentFile = p.currentFile();
     } else {
         s.filesLeft = s.bytesLeft = 0;
         s.leftIsEstimate = false;
         s.secondsLeft = -1;
     }
+    s.uploading = (inPass_ || bridging_) && passIsPublish_;
     s.scanningWatcher = scanFlag_;
     s.ranOutOfWatches = ranOutFlag_;
     return s;
@@ -259,7 +276,7 @@ RunState SyncRunner::computeState() const {
     }
     if (offline) return RunState::NotConnected;
     if (attention) return RunState::NeedsAttention;
-    if (inPass_) return RunState::Syncing;
+    if (inPass_ || bridging_) return RunState::Syncing;
     if (!everSynced_) return RunState::Starting;
     return RunState::UpToDate;
 }
@@ -357,6 +374,7 @@ void SyncRunner::absorb(const WatchChanges &c, int64_t now) {
 bool SyncRunner::beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess) {
     {
         std::lock_guard<std::mutex> lock(m_);
+        bridging_ = false;
         if (stop_ || paused_) return false;
         inPass_ = true;
         inDevice_ = true;
@@ -388,9 +406,12 @@ bool SyncRunner::quitting() {
     return stop_ || paused_;
 }
 
-void SyncRunner::endPass() {
+// `pullFollows`: the runner knows a pull comes next in this cycle, so from outside the pass goes on (Syncing) until that
+// pull has ended; beginPass() ends the bridge.
+void SyncRunner::endPass(bool pullFollows) {
     {
         std::lock_guard<std::mutex> lock(m_);
+        bridging_ = pullFollows;
         inPass_ = false;
         inDevice_ = false;
         etaSecs_ = -1;
@@ -409,7 +430,11 @@ void SyncRunner::clearConnection() {
     std::lock_guard<std::mutex> lock(m_);
     auto &p = st_.problems;
     p.erase(std::remove_if(p.begin(), p.end(),
-                           [](const Problem &q) { return q.kind == ProblemKind::AccessDenied || q.kind == ProblemKind::BucketUnreachable || q.kind == ProblemKind::Other; }),
+                           [this](const Problem &q) {
+                               return q.kind == ProblemKind::AccessDenied || q.kind == ProblemKind::BucketUnreachable || q.kind == ProblemKind::Other ||
+                                      q.kind == ProblemKind::BucketGone || q.kind == ProblemKind::StorageFull ||
+                                      std::find(skipProblems_.begin(), skipProblems_.end(), q) != skipProblems_.end();
+                           }),
             p.end());
     // Files that could not be read are about the folder, not the connection: they stay until a publish says otherwise.
     for (const Problem &q : skipProblems_) p.push_back(q);
@@ -438,6 +463,8 @@ void SyncRunner::failed(const Status &st, int64_t now) {
     }
     default: p.kind = ProblemKind::Other; break;  // IoError, NotFound, InvalidKey, BadArgument, DriveMismatch, Exists
     }
+    if (st.why == Status::Why::BucketGone) p.kind = ProblemKind::BucketGone;
+    else if (st.why == Status::Why::StorageFull) p.kind = ProblemKind::StorageFull;
     p.message = st.message;
     clearConnection();
     backoffMs_ = backoffMs_ == 0 ? opt_.backoffStartMs : std::min(backoffMs_ * 2, opt_.backoffMaxMs);
@@ -506,7 +533,7 @@ SyncRunner::Unreadable SyncRunner::findUnreadable() {
         const fs::path dir = rel.empty() ? opt_.folder : opt_.folder / fs::u8path(rel);
         fs::directory_iterator it(dir, ec), end;
         if (ec) {
-            if (!rel.empty()) out.paths.push_back(rel);
+            if (!rel.empty()) out.paths.push_back({rel, faultOfError(ec)});
             ec.clear();
             if (out.paths.size() >= kSkipPathsMax) return out;
             continue;
@@ -527,10 +554,10 @@ SyncRunner::Unreadable SyncRunner::findUnreadable() {
             if (f.kind == FileFacts::Folder) {
                 pending.push_back(child);
             } else if (f.kind == FileFacts::File) {
-                std::ifstream probe(it->path(), std::ios::binary);
-                if (!probe) out.paths.push_back(child);
+                const ReadFault why = whyUnreadable(it->path());
+                if (why != ReadFault::None) out.paths.push_back({child, why});
             } else if (f.kind == FileFacts::Unknown) {
-                out.paths.push_back(child);
+                out.paths.push_back({child, whyUnreadable(it->path())});
             } else if (f.kind != FileFacts::Missing) {
                 ++out.expected;  // a link or a special file: not synced, by design
             }
@@ -577,10 +604,10 @@ void SyncRunner::skippedFiles(const PublishSummary &s) {
                 p.count = unexplained;
                 now.push_back(p);
             }
-            for (const std::string &path : u.paths) {
+            for (const auto &found : u.paths) {
                 Problem p;
-                p.kind = ProblemKind::Other;
-                p.path = path;
+                p.kind = kindOfFault(found.second);
+                p.path = found.first;
                 p.message = text;
                 p.count = std::max<uint64_t>(unexplained, u.paths.size());
                 now.push_back(p);
@@ -659,7 +686,9 @@ void SyncRunner::doPublish(int64_t now) {
     if (!beginPass(true, files, bytes)) return;  // stop or pause was asked for: what is waiting stays waiting
     // A file that keeps changing is not stored by this pass, even though another file's rest brought it about.
     Result<PublishSummary> r = device_->publish(ignoredBusy_);
-    endPass();
+    // A batch written means a pull follows (below): from outside the two are one pass, so no "up to date" in between.
+    const bool pullFollows = r.ok() && !r.value.paused && r.value.batchesWritten > 0;
+    endPass(pullFollows);
     bump(&RunnerStatus::publishPasses);
     if (!r.ok()) return failed(r.status, now);
     if (r.value.paused) {
@@ -674,7 +703,7 @@ void SyncRunner::doPublish(int64_t now) {
         else it = dirty_.erase(it);
     }
     updateInUse();
-    finishPass();
+    finishPass(!pullFollows);
     // Writing a batch reads what the other computers wrote (the drive's rules settle a conflict there), and
     // the folder does not show it yet: a pull applies it, which also looks for computers not seen before.
     if (r.value.batchesWritten > 0) doPull(now);
@@ -732,13 +761,13 @@ void SyncRunner::softRetry(int64_t now) {
     st_.retryAtMs = retryAt_;
 }
 
-void SyncRunner::finishPass() {
+void SyncRunner::finishPass(bool announce) {
     const uint64_t known = device_->knownFileCount();
     {
         std::lock_guard<std::mutex> lock(m_);
         st_.filesKnown = known;
     }
-    emit();
+    if (announce) emit();
 }
 
 void SyncRunner::updateInUse() {
@@ -758,7 +787,7 @@ void SyncRunner::updateInUse() {
 void SyncRunner::fullSync(int64_t now) {
     if (!beginPass(true, 0, 0)) return;  // fullScan_ stays set
     Result<PublishSummary> a = device_->publish(ignoredBusy_);
-    endPass();
+    endPass(a.ok() && !a.value.paused);  // the pull of this full sync follows
     bump(&RunnerStatus::publishPasses);
     if (!a.ok()) return failed(a.status, now);
     if (a.value.paused) return;
@@ -873,7 +902,7 @@ void SyncRunner::loop() {
             // never read as "everything was deleted". Nothing is synced until it is back; then everything is looked at.
             if (watcher_->rootLost() != rootLost_) setRootLost(!rootLost_);
         }
-        bool paused, retryNow;
+        bool paused, retryNow, recheck;
         int64_t pausedUntil;
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -887,6 +916,8 @@ void SyncRunner::loop() {
             pausedUntil = pausedUntil_;
             retryNow = retryNow_;
             retryNow_ = false;
+            recheck = recheckNow_;
+            recheckNow_ = false;
         }
         if (retryNow) retryAt_ = 0;
         int64_t deadline = INT64_MAX;
@@ -903,6 +934,9 @@ void SyncRunner::loop() {
             announcedPause_ = true;
         } else if (rootLost_) {
             deadline = INT64_MAX;  // the watcher looks for the folder again by itself and wakes the loop
+            // A request to try again (Try Again, a network hint, a resume) was served by the look at the folder at the top of this
+            // round; if it is still missing, say so again at once, so the person sees that it was looked at.
+            if (retryNow || recheck) emit();
         } else if (!watching || retryAt_ > now) {
             deadline = retryAt_;
         } else {

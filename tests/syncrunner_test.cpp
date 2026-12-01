@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <fstream>
 #include <map>
+#include <set>
 #include <random>
 #include <thread>
 #ifdef __linux__
@@ -159,6 +160,12 @@ public:
         }
         waker_.wake();
     }
+    // The folder is back and nothing wakes the runner (only a request to try again will look).
+    void setLostQuietly(bool lost) {
+        std::lock_guard<std::mutex> lock(m_);
+        lost_ = lost;
+        if (!lost) changes_.rescanAll();
+    }
     void push(const std::string &path, bool folder = false) {
         {
             std::lock_guard<std::mutex> lock(m_);
@@ -177,7 +184,7 @@ private:
 // The bucket seen from one computer: it can be turned off, refused, or made slow.
 class ModeStore : public ObjectStore {
 public:
-    enum Mode { Online, Offline, Denied };
+    enum Mode { Online, Offline, Denied, BucketGone, StorageFull };
     explicit ModeStore(ObjectStore &inner) : inner_(inner) {}
     std::atomic<int> mode{Online};
     std::atomic<int> putDelayMs{0};
@@ -185,20 +192,30 @@ public:
     // Armed, the next read of any kind runs this once (it may block the runner's thread).
     std::function<void()> readHook;
     std::atomic<bool> readHookArmed{false};
+    // Called for every request that reaches the store (before it is answered), on the runner's thread.
+    std::function<void()> traffic;
     Status put(const std::string &k, const Bytes &d) override {
+        if (traffic) traffic();
         ++putsSeen;
         if (putDelayMs) std::this_thread::sleep_for(std::chrono::milliseconds(putDelayMs.load()));
         if (Status s = gate(); !s.ok()) return s;
         return inner_.put(k, d);
     }
     Status putIfAbsent(const std::string &k, const Bytes &d) override {
+        if (traffic) traffic();
         ++putsSeen;
         if (putDelayMs) std::this_thread::sleep_for(std::chrono::milliseconds(putDelayMs.load()));
         if (Status s = gate(); !s.ok()) return s;
         return inner_.putIfAbsent(k, d);
     }
-    Result<Bytes> get(const std::string &k) override { return pass(inner_.get(k)); }
-    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return pass(inner_.getRange(k, o, l)); }
+    Result<Bytes> get(const std::string &k) override {
+        if (traffic) traffic();
+        return pass(inner_.get(k));
+    }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        if (traffic) traffic();
+        return pass(inner_.getRange(k, o, l));
+    }
     Result<Tail> getTail(const std::string &k, uint64_t l) override { return pass(inner_.getTail(k, l)); }
     Result<bool> exists(const std::string &k) override { return pass(inner_.exists(k)); }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
@@ -214,6 +231,16 @@ private:
     Status gate() {
         if (mode == Offline) return Status::error(Status::Unavailable, "no network");
         if (mode == Denied) return Status::error(Status::AccessRefused, "the keys were refused");
+        if (mode == BucketGone) {
+            Status s = Status::error(Status::IoError, "the bucket does not exist (HTTP 404, NoSuchBucket)");
+            s.why = Status::Why::BucketGone;
+            return s;
+        }
+        if (mode == StorageFull) {
+            Status s = Status::error(Status::AccessRefused, "the storage is full (HTTP 403, QuotaExceeded)");
+            s.why = Status::Why::StorageFull;
+            return s;
+        }
         return Status::good();
     }
     template <class T> T pass(T r) {
@@ -1048,17 +1075,22 @@ TEST(runner_stop_while_polling_starts_no_pull_and_returns) {
 
 TEST(runner_pause_between_publish_and_pull_starts_no_pull) {
     MemStore bucket;
-    auto a = makeComputer("Alpha", bucket, "runner_pause_between");
+    std::atomic<bool> done{false};
+    std::function<void()> pauseOnce;
+    MakeOptions mo;
+    mo.badNameStep = [&] { if (pauseOnce) pauseOnce(); };
+    auto a = makeComputer("Alpha", bucket, "runner_pause_between", mo);
     CHECK(startAndSettle(*a));
     const uint64_t pulls0 = a->st().pullPasses;
     const uint64_t pubs0 = a->st().publishPasses;
-    std::atomic<bool> done{false};
-    // The status delivered when the publish ends is the moment between it and the pull.
-    a->log.extra = [&](const RunnerStatus &s) {
-        if (s.publishPasses > pubs0 && !done.exchange(true)) a->runner->pause();
+    // The walk for refused names runs after the publish has ended and before its pull begins: the moment between.
+    pauseOnce = [&] {
+        if (!done.exchange(true)) a->runner->pause();
     };
     writeFile(a->folder / "n.txt", body(8, 3000));
+    writeFile(a->folder / "bad:name.txt", body(9, 100));
     a->manual->push("n.txt");
+    a->manual->push("bad:name.txt");
     CHECK(a->clock->advance(1000));
     CHECK(done);
     CHECK_EQ(a->st().publishPasses, pubs0 + 1);
@@ -1068,7 +1100,7 @@ TEST(runner_pause_between_publish_and_pull_starts_no_pull) {
     a->runner->resume();
     CHECK(a->clock->awaitIdle());
     CHECK(a->st().pullPasses > pulls0);
-    CHECK(a->st().state == RunState::UpToDate);
+    CHECK(a->st().state != RunState::Paused);
     a->runner->stop();
 }
 
@@ -1112,7 +1144,7 @@ TEST(runner_a_file_that_cannot_be_read_is_a_problem_and_is_tried_again) {
     // Not "up to date": the file is named, and counted.
     CHECK(a->st().state == RunState::NeedsAttention);
     bool named = false;
-    for (const Problem &p : a->st().problems) named = named || (p.kind == ProblemKind::Other && p.path == "locked.txt" && p.count == 1);
+    for (const Problem &p : a->st().problems) named = named || (p.kind == ProblemKind::FileNoPermission && p.path == "locked.txt" && p.count == 1);
     CHECK(named);
     CHECK_EQ(a->st().filesKnown, uint64_t(1));
     // Tried again on the back-off timer (5 s, then 10 s), with no event from the folder.
@@ -1136,6 +1168,147 @@ TEST(runner_a_file_that_cannot_be_read_is_a_problem_and_is_tried_again) {
     a->runner->stop();
 }
 #endif
+
+// The reasons a file cannot be opened, from the system's own codes (the same on every system).
+TEST(read_fault_is_told_from_the_systems_own_codes) {
+    CHECK(readFaultFromErrno(0) == ReadFault::None);
+    CHECK(readFaultFromErrno(16) == ReadFault::Locked);  // EBUSY
+    CHECK(readFaultFromErrno(26) == ReadFault::Locked);  // ETXTBSY
+    CHECK(readFaultFromErrno(11) == ReadFault::Locked);  // EAGAIN, EWOULDBLOCK
+    CHECK(readFaultFromErrno(13) == ReadFault::NoPermission);  // EACCES
+    CHECK(readFaultFromErrno(1) == ReadFault::NoPermission);   // EPERM
+    CHECK(readFaultFromErrno(2) == ReadFault::Other);          // ENOENT
+    CHECK(readFaultFromErrno(5) == ReadFault::Other);          // EIO
+    CHECK(readFaultFromWinError(32) == ReadFault::Locked);   // ERROR_SHARING_VIOLATION
+    CHECK(readFaultFromWinError(33) == ReadFault::Locked);   // ERROR_LOCK_VIOLATION
+    CHECK(readFaultFromWinError(5) == ReadFault::NoPermission);  // ERROR_ACCESS_DENIED
+    CHECK(readFaultFromWinError(2) == ReadFault::Other);
+    CHECK(readFaultFromWinError(0) == ReadFault::None);
+#ifndef _WIN32
+    const fs::path d = runnerDir("read_fault_real");
+    writeFile(d / "fine.txt", "x");
+    CHECK(whyUnreadable(d / "fine.txt") == ReadFault::None);
+    CHECK(whyUnreadable(d / "gone.txt") == ReadFault::Other);
+    setReadFault([&](const fs::path &p) { return p.filename() == "fine.txt" ? ReadFault::Locked : ReadFault::None; });
+    CHECK(whyUnreadable(d / "fine.txt") == ReadFault::Locked);
+    setReadFault(nullptr);
+    CHECK(whyUnreadable(d / "fine.txt") == ReadFault::None);
+#endif
+}
+
+TEST(runner_a_file_another_program_holds_is_told_apart_and_is_tried_again) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_locked");
+    writeFile(a->folder / "fine.txt", body(10, 1000));
+    writeFile(a->folder / "Budget 2026.xlsx", body(11, 1500));
+    setReadFault([](const fs::path &p) { return p.filename() == "Budget 2026.xlsx" ? ReadFault::Locked : ReadFault::None; });
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    bool named = false;
+    for (const Problem &p : a->st().problems) named = named || (p.kind == ProblemKind::FileLocked && p.path == "Budget 2026.xlsx" && p.count == 1);
+    CHECK(named);
+    CHECK_EQ(a->countOf(ProblemKind::Other), size_t(0));
+    CHECK_EQ(a->countOf(ProblemKind::FileLocked), size_t(1));  // once, however often the connection's problems are cleared
+    // It waits: nothing is wrong that the person must fix.
+    CHECK(a->st().state == RunState::UpToDate);
+    CHECK_EQ(a->st().filesKnown, uint64_t(1));
+    // The program lets go: the next try (5 s) sends it, and the problem goes.
+    setReadFault(nullptr);
+    CHECK(a->clock->advance(5000));
+    CHECK(a->st().problems.empty());
+    CHECK_EQ(a->st().filesKnown, uint64_t(2));
+    a->runner->stop();
+}
+
+TEST(runner_a_file_this_user_may_not_read_is_told_apart) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_noperm");
+    writeFile(a->folder / "fine.txt", body(10, 1000));
+    writeFile(a->folder / "secret.txt", body(11, 1500));
+    setReadFault([](const fs::path &p) { return p.filename() == "secret.txt" ? ReadFault::NoPermission : ReadFault::None; });
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    setReadFault(nullptr);
+    bool named = false;
+    for (const Problem &p : a->st().problems) named = named || (p.kind == ProblemKind::FileNoPermission && p.path == "secret.txt");
+    CHECK(named);
+    CHECK(a->st().state == RunState::NeedsAttention);
+    a->runner->stop();
+}
+
+TEST(runner_a_gone_bucket_and_a_full_account_are_typed) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_typed_store");
+    writeFile(a->folder / "x.txt", body(30, 1000));
+    a->mode->mode = ModeStore::BucketGone;
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::BucketGone));
+    CHECK(!a->has(ProblemKind::Other));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    a->mode->mode = ModeStore::StorageFull;
+    a->runner->networkBack();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::StorageFull));
+    CHECK(!a->has(ProblemKind::BucketGone));  // the old answer is replaced, not kept beside it
+    CHECK(!a->has(ProblemKind::AccessDenied));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    a->mode->mode = ModeStore::Online;
+    a->runner->networkBack();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().problems.empty());
+    CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
+}
+
+// The file being sent or fetched is in the status while a pass runs, and gone between files and passes.
+TEST(runner_status_names_the_file_in_flight) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.packTarget = 16 * 1024;  // a pack goes out while a file is still being read
+    auto a = makeComputer("Alpha", bucket, "runner_flight_a", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_flight_b", mo);
+    const std::set<std::string> names = {"one.txt", "two.txt", "three.txt"};
+    for (const std::string &n : names) writeFile(a->folder / n, body(int(n.size()), 200000));
+    std::mutex seenM;
+    std::set<std::string> seen;
+    bool badName = false;
+    // The file being stored is named while it is stored (the hook runs when the file is stored and not yet checked again).
+    a->device->hooks.afterStore = [&](const std::string &path) {
+        const std::string f = a->runner->status().currentFile;
+        std::lock_guard<std::mutex> lock(seenM);
+        if (f == path) seen.insert(f);
+        else badName = true;
+    };
+    CHECK(startAndSettle(*a));
+    a->device->hooks.afterStore = nullptr;
+    CHECK(a->st().currentFile.empty());  // between passes
+    {
+        std::lock_guard<std::mutex> lock(seenM);
+        CHECK(!badName);
+        CHECK_EQ(seen.size(), size_t(3));
+    }
+    {
+        std::lock_guard<std::mutex> lock(seenM);
+        seen.clear();
+    }
+    b->mode->traffic = [&] {
+        const std::string f = b->runner->status().currentFile;
+        std::lock_guard<std::mutex> lock(seenM);
+        if (!f.empty()) seen.insert(f);
+        if (!f.empty() && !names.count(f)) badName = true;
+    };
+    CHECK(startAndSettle(*b));  // joins and pulls all three
+    b->mode->traffic = nullptr;
+    CHECK(b->st().currentFile.empty());
+    {
+        std::lock_guard<std::mutex> lock(seenM);
+        CHECK(!badName);
+        CHECK(!seen.empty());
+    }
+    a->runner->stop();
+    b->runner->stop();
+}
 
 TEST(runner_a_churning_file_is_left_out_when_another_file_is_published) {
     MemStore bucket;
@@ -1215,6 +1388,109 @@ TEST(runner_a_missing_folder_publishes_nothing_and_is_resumed_when_it_returns) {
     CHECK(fs::exists(b->folder / "keep.txt"));
     a->runner->stop();
     b->runner->stop();
+}
+
+// A publish that writes a batch is followed by a pull in the same cycle: from outside it is one pass, never "up to date" in between.
+TEST(runner_a_publish_and_the_pull_after_it_are_one_pass_from_outside) {
+    MemStore bucket;
+    std::atomic<int> gapLooks{0};
+    std::atomic<int> gapUpToDate{0};
+    std::atomic<bool> counting{false};
+    std::atomic<SyncRunner *> runner{nullptr};
+    MakeOptions mo;
+    // The walk for refused names runs in the gap (the publish has ended, its pull has not begun): look at the status there.
+    mo.badNameStep = [&] {
+        SyncRunner *r = runner;
+        if (!counting || !r) return;
+        ++gapLooks;
+        const RunState st = r->status().state;
+        if (st == RunState::UpToDate || st == RunState::Starting) ++gapUpToDate;
+    };
+    auto a = makeComputer("Alpha", bucket, "runner_one_pass", mo);
+    runner = a->runner.get();
+    writeFile(a->folder / "first.txt", body(1, 2000));
+    CHECK(startAndSettle(*a));
+    const uint64_t pubs0 = a->st().publishPasses, pulls0 = a->st().pullPasses;
+    const size_t logged = a->log.count();
+    counting = true;
+    writeFile(a->folder / "n.txt", body(8, 3000));
+    writeFile(a->folder / "bad:name.txt", body(9, 100));
+    a->manual->push("n.txt");
+    a->manual->push("bad:name.txt");
+    CHECK(a->clock->advance(1000));
+    counting = false;
+    CHECK(gapLooks > 0);
+    CHECK_EQ(gapUpToDate.load(), 0);
+    // Both passes are counted.
+    CHECK_EQ(a->st().publishPasses, pubs0 + 1);
+    CHECK_EQ(a->st().pullPasses, pulls0 + 1);
+    // And no status the runner delivered between the two said up to date (or starting).
+    {
+        std::lock_guard<std::mutex> lock(a->log.m);
+        for (size_t i = logged; i < a->log.all.size(); ++i) {
+            const RunnerStatus &r = a->log.all[i];
+            if (r.publishPasses == pubs0 + 1 && r.pullPasses == pulls0) CHECK(r.state != RunState::UpToDate);
+        }
+    }
+    a->runner->stop();
+}
+
+// A publish that wrote no batch has no pull after it: it says up to date at once, and counts only itself.
+TEST(runner_a_publish_with_no_pull_after_it_is_up_to_date_at_once) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_no_pull");
+    writeFile(a->folder / "same.txt", body(1, 2000));
+    CHECK(startAndSettle(*a));
+    const uint64_t pubs0 = a->st().publishPasses, pulls0 = a->st().pullPasses;
+    // The file is touched (same bytes): the publish looks at it and finds nothing to write.
+    fs::last_write_time(a->folder / "same.txt", fs::last_write_time(a->folder / "same.txt") + std::chrono::seconds(5));
+    a->manual->push("same.txt");
+    CHECK(a->clock->advance(1000));
+    CHECK_EQ(a->st().publishPasses, pubs0 + 1);
+    CHECK_EQ(a->st().pullPasses, pulls0);
+    CHECK(a->st().state == RunState::UpToDate);
+    {
+        std::lock_guard<std::mutex> lock(a->log.m);
+        CHECK(a->log.all.back().state == RunState::UpToDate);
+        CHECK_EQ(a->log.all.back().publishPasses, pubs0 + 1);
+    }
+    a->runner->stop();
+}
+
+// Try Again while the drive's folder is missing: the folder is looked at at once, and a folder still missing is reported again at once.
+TEST(runner_try_again_with_the_folder_missing_looks_at_once_and_says_so) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_try_again_root");
+    writeFile(a->folder / "keep.txt", body(1, 2000));
+    CHECK(startAndSettle(*a));
+    a->manual->setLost(true);
+    a->runner->recheck();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderMissing));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    for (int round = 0; round < 2; ++round) {
+        const int64_t at = a->clock->nowMs();
+        const size_t before = a->log.count();
+        a->runner->networkBack();
+        a->runner->recheck();
+        CHECK(a->clock->awaitIdle());
+        CHECK(a->log.count() > before);
+        CHECK_EQ(a->clock->nowMs(), at);
+        CHECK(a->has(ProblemKind::FolderMissing));
+        std::lock_guard<std::mutex> lock(a->log.m);
+        bool said = false;
+        for (size_t i = before; i < a->log.all.size(); ++i)
+            for (const Problem &p : a->log.all[i].problems) said = said || p.kind == ProblemKind::FolderMissing;
+        CHECK(said);
+    }
+    // The folder is back, with nobody telling the runner: the same request finds it at once.
+    a->manual->setLostQuietly(false);
+    a->runner->networkBack();
+    a->runner->recheck();
+    CHECK(a->clock->awaitIdle());
+    CHECK(!a->has(ProblemKind::FolderMissing));
+    CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
 }
 
 TEST(runner_stop_from_two_threads_at_once_is_safe) {

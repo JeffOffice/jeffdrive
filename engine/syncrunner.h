@@ -36,6 +36,10 @@ enum class ProblemKind {
     DiskFull,             // this computer's disk has no room for what must be written
     NameNotAllowedHere,   // a file or folder name this drive's rules (or this system) refuse: it is not synced
     FileInUse,            // changing constantly for 30 s: waits until it has been still (not a failure)
+    FileLocked,           // another program holds the file (a sharing or lock violation): tried again, not a failure
+    FileNoPermission,     // this user may not read the file
+    BucketGone,           // the service says the bucket does not exist
+    StorageFull,          // the service says the account's storage is full (quota)
     FolderMissing,        // the drive's folder itself is gone (deleted, moved, unmounted): nothing is synced until it is back
     DamagedPiece,         // a piece or journal in the bucket failed its check
     ConflictKept,         // both versions of a file were kept (information): path and otherPath
@@ -70,6 +74,11 @@ struct RunnerStatus {
     // stores files in one walk, so its numbers are an estimate from what the watcher reported (leftIsEstimate).
     uint64_t filesLeft = 0, bytesLeft = 0;
     bool leftIsEstimate = false;
+    // The file being sent or fetched now (relative path; empty between files and when no pass runs).
+    std::string currentFile;
+    // The pass now running sends (a publish), or has just ended and its pull follows at once (see bridging_); false: it fetches,
+    // or nothing runs.
+    bool uploading = false;
     // Seconds left in this pass, smoothed; -1 until 3 s of data have been seen.
     double secondsLeft = -1;
     std::vector<RecentChange> recent;  // newest first, at most 10
@@ -192,7 +201,7 @@ private:
     void findBadNames();
     struct Unreadable {
         uint64_t expected = 0;            // entries the engine leaves out on purpose (its own names, links, special files)
-        std::vector<std::string> paths;   // up to kSkipPathsMax that cannot be read now
+        std::vector<std::pair<std::string, ReadFault>> paths;   // up to kSkipPathsMax that cannot be read now, and why
         bool complete = false;            // the walk reached the end (false: it was stopped, or had enough paths)
         bool quit = false;                // it was stopped by stop() or pause()
     };
@@ -203,13 +212,13 @@ private:
     void setProblems(ProblemKind kind, std::vector<Problem> now);
     void clearConnection();
     void updateInUse();
-    void finishPass();
+    void finishPass(bool announce = true);
     void note(const std::string &path, RecentChange::Kind kind, bool here, const std::string &by, int64_t now);
     void emit();   // deliver the status to the callback (never with m_ held)
     void sampleProgress(bool force);
     RunState computeState() const;  // m_ held
     bool beginPass(bool publish, uint64_t filesGuess, uint64_t bytesGuess);  // false: stop or pause asked for
-    void endPass();
+    void endPass(bool pullFollows = false);
     void waitUntil(int64_t deadline);
     bool heldByApp();
     void bump(uint64_t RunnerStatus::*counter);
@@ -236,6 +245,8 @@ private:
     std::thread::id runnerId_;
     bool passIsPublish_ = false;
     bool retryNow_ = false;
+    bool recheckNow_ = false;
+    bool bridging_ = false;   // a publish ended and the pull that follows it has not begun: still one pass from outside
     bool everSynced_ = false;
     std::function<bool()> mayNow_;
     int64_t lastHeldAsk_ = 0;
