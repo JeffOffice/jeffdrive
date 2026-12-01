@@ -128,6 +128,12 @@ struct VerifySummary {
     // (0: none to check), and whether it differs (a mismatch, or one that does not open).
     uint64_t checkpointsChecked = 0;
     uint64_t checkpointMismatches = 0;
+    // Which of the four cases a mismatch was (they add up to checkpointMismatches), and the facts of the last one.
+    uint64_t checkpointGone = 0;        // the newest listed checkpoint was not found
+    uint64_t checkpointUndecodable = 0; // it does not decode
+    uint64_t checkpointAhead = 0;       // it holds a batch this computer's folded state lacks
+    uint64_t checkpointDiffers = 0;     // a batch's bytes differ from the journal's
+    std::string checkpointDetail;
 };
 
 // What open() found of a pull that was stopped while a file was moved aside.

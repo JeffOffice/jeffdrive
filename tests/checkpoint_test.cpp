@@ -761,6 +761,8 @@ TEST(verify_checks_the_newest_checkpoint_against_its_own_state_and_reports_a_mis
             auto v2 = r.pc(0).dev->verify();
             CHECK(v2.ok());
             CHECK_EQ(v2.value.checkpointMismatches, uint64_t(1));
+            CHECK_EQ(v2.value.checkpointDiffers, uint64_t(1));
+            CHECK(v2.value.checkpointDetail.find(newest) != std::string::npos);
         }
         r.mem.objects = saved;
         // one that does not open
@@ -768,7 +770,29 @@ TEST(verify_checks_the_newest_checkpoint_against_its_own_state_and_reports_a_mis
         auto v3 = r.pc(0).dev->verify();
         CHECK(v3.ok());
         CHECK_EQ(v3.value.checkpointMismatches, uint64_t(1));
+        CHECK_EQ(v3.value.checkpointUndecodable, uint64_t(1));
+        CHECK(v3.value.checkpointDetail.find(newest) != std::string::npos);
     }
+}
+
+TEST(verify_says_which_case_a_checkpoint_mismatch_is) {
+    // A good checkpoint over a journal batch that is damaged in the bucket (a flipped bit): the computer cannot read the
+    // batch, so the checkpoint is "ahead of the journals" here, and is counted as that case and no other.
+    Rig r("ckpt_verify_ahead", true);
+    buildScenario(r);
+    const std::string newest = r.checkpoints().back();
+    auto content = contentOf(r, newest);
+    auto src = sourcesOf(content);
+    const Batch &first = *src[0].batches[0];
+    const std::string key = journalKey(first.device, first.sequence);
+    CHECK(r.mem.objects.count(key) == 1);
+    r.mem.objects[key][r.mem.objects[key].size() / 2] ^= 1;
+    auto v = r.pc(0).dev->verify();
+    CHECK(v.ok());
+    CHECK_EQ(v.value.checkpointMismatches, uint64_t(1));
+    CHECK_EQ(v.value.checkpointAhead, uint64_t(1));
+    CHECK_EQ(v.value.checkpointGone + v.value.checkpointUndecodable + v.value.checkpointDiffers, uint64_t(0));
+    CHECK(v.value.checkpointDetail.find("lack") != std::string::npos);
 }
 
 SLOW_TEST(a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_nineteen_hundred) {

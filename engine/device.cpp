@@ -1574,22 +1574,30 @@ Status Device::verifyCheckpoint(VerifySummary &sum) {
     if (names.empty()) return Status::good();
     const std::string &key = names.back();
     ++sum.checkpointsChecked;
+    auto mismatch = [&](uint64_t &counter, const std::string &what) {
+        ++counter;
+        ++sum.checkpointMismatches;
+        sum.checkpointDetail = what + " (checkpoint " + key + ", on " + name_ + ", " + std::to_string(names.size()) + " listed)";
+    };
     auto got = store_->getRange(key, 0, checkpointByteLimit() + 1);
-    if (got.status.code == Status::NotFound) { ++sum.checkpointMismatches; return Status::good(); }
+    if (got.status.code == Status::NotFound) { mismatch(sum.checkpointGone, "the newest listed checkpoint is not found"); return Status::good(); }
     if (!got.ok()) return got.status;
     auto cp = decodeCheckpoint(got.value, key, crypto(), nullptr, options_.checkpointMaxBytes, options_.checkpointMaxChanges);
-    bool same = cp.ok();
-    if (same) {
-        std::map<std::pair<DeviceId, uint64_t>, const Batch *> mine;
-        for (const auto &b : drive_->batches()) mine[{b->device, b->sequence}] = b.get();
-        for (const Batch &b : cp.value.batches) {
-            auto it = mine.find({b.device, b.sequence});
-            if (it == mine.end()) { same = false; break; }  // the checkpoint is ahead of what the journals hold
-            auto x = encodeBatch(b), y = encodeBatch(*it->second);
-            if (!x.ok() || !y.ok() || x.value != y.value) { same = false; break; }
+    if (!cp.ok()) { mismatch(sum.checkpointUndecodable, "the checkpoint does not decode: " + cp.status.message); return Status::good(); }
+    std::map<std::pair<DeviceId, uint64_t>, const Batch *> mine;
+    for (const auto &b : drive_->batches()) mine[{b->device, b->sequence}] = b.get();
+    for (const Batch &b : cp.value.batches) {
+        auto it = mine.find({b.device, b.sequence});
+        if (it == mine.end()) {  // the checkpoint is ahead of what the journals hold
+            mismatch(sum.checkpointAhead, "the checkpoint holds batch " + std::to_string(b.sequence) + " of " + b.deviceName + " that the journals here lack");
+            return Status::good();
+        }
+        auto x = encodeBatch(b), y = encodeBatch(*it->second);
+        if (!x.ok() || !y.ok() || x.value != y.value) {
+            mismatch(sum.checkpointDiffers, "batch " + std::to_string(b.sequence) + " of " + b.deviceName + " differs from the journal's");
+            return Status::good();
         }
     }
-    if (!same) ++sum.checkpointMismatches;
     return Status::good();
 }
 
