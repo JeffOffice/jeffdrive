@@ -488,6 +488,36 @@ TEST(export_says_so_when_a_journal_object_cannot_be_read) {
     CHECK(y.ok());
 }
 
+TEST(export_says_so_when_a_journal_object_is_missing_in_the_middle) {
+    Story s("exp_gap");
+    CHECK(createUnencryptedDrive(s.r.mem).ok());
+    std::vector<std::string> keys;
+    const std::string prefix = journalPrefix(s.r.dev(0).id());
+    for (const auto &kv : s.r.mem.objects)
+        if (kv.first.compare(0, prefix.size(), prefix) == 0) keys.push_back(kv.first);
+    CHECK(keys.size() >= 3);
+    // The objects after the hole are still listed, and each is a good one: only the reader's stop at the hole hides them.
+    s.r.mem.objects.erase(keys[keys.size() - 3]);
+    ExportResult x = exportFromBucket(s.r.store, "", s.r.dest(), {});
+    CHECK(x.incomplete);
+    CHECK(!x.status.ok());
+    CHECK(!x.ok());
+    CHECK(x.refused.empty());
+    CHECK(x.incompleteReason.find("2 record objects") != std::string::npos);
+    CHECK(x.written > 0);
+    // The same drive with nothing missing is complete.
+    Story t("exp_nogap");
+    CHECK(createUnencryptedDrive(t.r.mem).ok());
+    ExportResult y = exportFromBucket(t.r.store, "", t.r.dest(), {});
+    CHECK(!y.incomplete);
+    CHECK(y.ok());
+    // A missing LAST object is not a gap (nothing after it is listed): it is a batch that has not arrived.
+    Story u("exp_lastgone");
+    CHECK(createUnencryptedDrive(u.r.mem).ok());
+    u.r.mem.objects.erase(journalKeyLast(u.r.mem, u.r.dev(0).id()));
+    CHECK(!exportFromBucket(u.r.store, "", u.r.dest(), {}).incomplete);
+}
+
 TEST(export_own_names_can_never_be_drive_paths) {
     CHECK(std::string(kExportMarker).compare(0, 4, ".jd-") == 0);
     CHECK(std::string(kExportTempFolder).compare(0, 4, ".jd-") == 0);

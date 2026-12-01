@@ -149,6 +149,7 @@ public:
 
 private:
     ExportResult go();
+    void countSkipped();
     ExportResult refuse(Status::Code code, const std::string &why) {
         r_.status = Status::error(code, why);
         r_.refused = why;
@@ -175,6 +176,8 @@ private:
     fs::path root_;       // the destination, made absolute
     std::string driveId_;
     uint64_t damaged_ = 0;                 // record objects of the drive that could not be read
+    uint64_t skipped_ = 0;                 // record objects the bucket lists that the device did not apply (a damaged one, and all after a hole)
+    std::string unchecked_;                // why the listing of the record objects could not be read, if it could not
     std::unique_ptr<SafeFolder> sf_;
     std::unordered_set<uint64_t> claimed_;  // inodes of the destination's files that a drive path has taken in this run
 };
@@ -221,13 +224,58 @@ uint64_t bytesThere(const fs::path &dir) {
     return total;
 }
 
+// What the bucket lists of each other computer's journal beyond what the device applied. The device reads a journal one object
+// at a time by name and stops at the first one it cannot use, so an object that is missing in the middle, or one it could not
+// read, hides every later object of that computer; the listing shows them. Reads only. This computer's own journal is not
+// checked (a running device writes it itself, so what it has applied is not what the bucket held when it was opened).
+void ExportRun::countSkipped() {
+    JournalReader reader(d_.countedStore(), d_.crypto());
+    auto devices = reader.devices();
+    if (!devices.ok()) {
+        if (!cancel_.flag.load()) unchecked_ = devices.status.message;
+        return;
+    }
+    constexpr size_t kPage = 1000;
+    constexpr uint64_t kMostCounted = 1000000;
+    for (const DeviceId &dev : devices.value) {
+        if (dev == d_.id_) continue;
+        auto known = d_.readSeq_.find(dev);
+        const uint64_t applied = known == d_.readSeq_.end() ? 0 : known->second;
+        std::string after = applied == 0 ? std::string() : journalKey(dev, applied);
+        for (;;) {
+            auto page = d_.countedStore().list(journalPrefix(dev), after, kPage);
+            if (!page.ok()) {
+                if (!cancel_.flag.load()) unchecked_ = page.status.message;
+                return;
+            }
+            for (const std::string &k : page.value) {
+                DeviceId who;
+                uint64_t seq = 0;
+                if (parseJournalKey(k, who, seq) && who == dev && seq > applied) ++skipped_;
+            }
+            if (page.value.size() < kPage || skipped_ >= kMostCounted) break;
+            after = page.value.back();
+        }
+    }
+}
+
 ExportResult ExportRun::run() {
     ExportResult r = go();
-    if (damaged_ > 0 && r.status.ok()) {
+    if (r.status.ok() && !r.killed && (damaged_ > 0 || skipped_ > 0 || !unchecked_.empty())) {
         r.incomplete = true;
-        r.incompleteReason = std::to_string(damaged_) + (damaged_ == 1 ? " record object" : " record objects") +
-                             " of the drive could not be read, so files recorded after " + (damaged_ == 1 ? "it are" : "them are") +
-                             " missing from this export";
+        if (!unchecked_.empty() && damaged_ == 0 && skipped_ == 0) {
+            r.incompleteReason = "the list of the drive's record objects could not be read (" + unchecked_ +
+                                 "), so it is not known whether this export has every file";
+        } else {
+            const uint64_t n = std::max(damaged_, skipped_);
+            const std::string what = std::to_string(n) + (n == 1 ? " record object" : " record objects");
+            if (damaged_ > 0)
+                r.incompleteReason = what + " of the drive could not be read, so files recorded after " + (n == 1 ? "it are" : "them are") +
+                                     " missing from this export";
+            else
+                r.incompleteReason = what + " of the drive " + (n == 1 ? "was" : "were") + " not used because an earlier one is missing, so " +
+                                     (n == 1 ? "the files it records are" : "the files they record are") + " missing from this export";
+        }
         r.status = Status::error(Status::Corrupt, r.incompleteReason);
     }
     return r;
@@ -245,6 +293,7 @@ ExportResult ExportRun::go() {
     }
     if (!private_.empty()) tightenPrivate(private_);
     damaged_ = d_.damagedKeys().size();
+    countSkipped();
     // What the folder name may be, and what the marker will say.
     if (!o_.folder.empty()) {
         const PathFault pf = pathFault(o_.folder);
