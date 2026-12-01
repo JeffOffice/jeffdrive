@@ -334,6 +334,7 @@ public:
     // The history queries (history.h) read these before and after to say what a query cost.
     // Forgets a request to stop that no pass or restore has answered (called by the runner after it has run a task).
     void clearPause() { pause_ = false; }
+    void clearCurrentFile() { progress_.setCurrentFile(std::string()); }
     uint64_t storeRequestCount() const;
     uint64_t storeBytesDownloaded() const;
     ObjectStore &countedStore();

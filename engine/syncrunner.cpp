@@ -178,12 +178,14 @@ void SyncRunner::stop() {
     running_ = false;
 }
 
-bool SyncRunner::runExclusive(const std::function<void(Device &)> &fn) {
+bool SyncRunner::runExclusive(const std::function<void(Device &)> &fn) { return runTask(fn) == TaskResult::Done; }
+
+TaskResult SyncRunner::runTask(const std::function<void(Device &)> &fn, std::string *failure) {
     auto t = std::make_shared<Task>();
     t->fn = fn;
     {
         std::lock_guard<std::mutex> lock(m_);
-        if (!running_ || stop_ || runnerId_ == std::this_thread::get_id()) return false;
+        if (!running_ || stop_ || runnerId_ == std::this_thread::get_id()) return TaskResult::NotRun;
         tasks_.push_back(t);
         t->interrupted = inPass_;
         if ((inPass_ || inDevice_) && !inTask_) device_->requestPause();
@@ -191,7 +193,8 @@ bool SyncRunner::runExclusive(const std::function<void(Device &)> &fn) {
     clock_->kick(*watcher_);
     std::unique_lock<std::mutex> lock(m_);
     taskCv_.wait(lock, [&] { return t->done; });
-    return t->ran;
+    if (failure && t->failed) *failure = t->why;
+    return t->failed ? TaskResult::Failed : t->ran ? TaskResult::Done : TaskResult::NotRun;
 }
 
 void SyncRunner::runTasks() {
@@ -204,20 +207,42 @@ void SyncRunner::runTasks() {
             t = tasks_.front();
             tasks_.pop_front();
             run = !stop_;
-            if (run) inDevice_ = inTask_ = true;
+            if (run) {
+                inDevice_ = inTask_ = true;
+                // A request to stop that nothing answered (made as a pass was ending, say) must not cancel this task. One made
+                // from here on is under the same lock as the marks above, so it is kept: stop() and pause() see inDevice_.
+                device_->clearPause();
+            }
         }
-        if (run) t->fn(*device_);
+        if (run) emit();
+        bool failed = false;
+        std::string why;
+        if (run) {
+            try {
+                t->fn(*device_);
+            } catch (const std::exception &e) {
+                failed = true;
+                why = e.what();
+            } catch (...) {
+                failed = true;
+                why = "the task ended with an exception";
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(m_);
             if (run) {
                 inDevice_ = inTask_ = false;
                 device_->clearPause();
+                device_->clearCurrentFile();
             }
-            t->ran = run;
+            t->ran = run && !failed;
+            t->failed = failed;
+            t->why = why;
             t->done = true;
         }
         if (run && t->interrupted) fullScan_ = true;  // the pass it cut short is done again
         taskCv_.notify_all();
+        if (run) emit();
     }
 }
 
@@ -302,6 +327,7 @@ RunnerStatus SyncRunner::status() const {
         s.filesLeft = s.bytesLeft = 0;
         s.leftIsEstimate = false;
         s.secondsLeft = -1;
+        if (inTask_) s.currentFile = device_->progress().currentFile();
     }
     s.uploading = (inPass_ || bridging_) && passIsPublish_;
     s.scanningWatcher = scanFlag_;
@@ -312,6 +338,7 @@ RunnerStatus SyncRunner::status() const {
 // m_ is held.
 RunState SyncRunner::computeState() const {
     if (paused_ || st_.heldByApp) return RunState::Paused;
+    if (inTask_) return RunState::Restoring;
     bool attention = false, offline = false;
     for (const Problem &p : st_.problems) {
         if (p.kind == ProblemKind::BucketUnreachable) offline = true;

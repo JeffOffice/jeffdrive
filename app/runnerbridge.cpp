@@ -36,7 +36,7 @@ SyncStatus RunnerBridge::toStatus(const RunnerStatus &st, qint64 runnerNowMs, co
     s.setUp = true;
     switch (st.state) {
     case RunState::Starting: s.state = State::Starting; break;
-    case RunState::Syncing: s.state = State::Syncing; break;
+    case RunState::Syncing: case RunState::Restoring: s.state = State::Syncing; break;
     case RunState::UpToDate: s.state = State::UpToDate; break;
     case RunState::Paused: s.state = State::Paused; break;
     case RunState::NotConnected: s.state = State::NotConnected; break;

@@ -2,6 +2,7 @@
 // clock that moves only when the test says so (an hour passes in a moment, and nothing sleeps for a settle time
 // or a poll period), and a watcher the test feeds by hand or a real one on a real folder. Waits are on conditions
 // with a generous deadline, never a fixed sleep; the tests that need the system's own file watcher run on Linux only.
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
@@ -1677,5 +1678,185 @@ TEST(runner_a_restore_waits_for_a_running_pass_to_reach_a_safe_point) {
     CHECK(a->clock->awaitIdle());
     CHECK(untilTrue([&] { return a->st().state == RunState::UpToDate; }));
     CHECK(a->st().problems.empty());
+    a->runner->stop();
+}
+
+TEST(runner_a_pause_left_over_from_earlier_work_does_not_cancel_a_restore) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_restore_stale");
+    writeFile(a->folder / "f.txt", "one");
+    CHECK(startAndSettle(*a));
+    writeFile(a->folder / "f.txt", "two two two");
+    a->manual->push("f.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    // A request to stop that nothing answered (a pause or stop that came as a pass was ending).
+    a->device->requestPause();
+    RestoreOutcome out;
+    CHECK(a->runner->runExclusive([&](Device &d) {
+        History h(d);
+        auto v = h.versions("f.txt", 0, 10);
+        if (v.ok() && v.value.items.size() == 2) out = h.restoreVersion("f.txt", v.value.items[1].id);
+    }));
+    CHECK(out.result == RestoreResult::Restored);
+    CHECK_EQ(readFile(a->folder / "f.txt"), std::string("one"));
+    a->runner->stop();
+}
+
+TEST(runner_a_throwing_task_does_not_end_the_runner) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_task_throws");
+    writeFile(a->folder / "f.txt", body(1, 3000));
+    CHECK(startAndSettle(*a));
+    CHECK(!a->runner->runExclusive([](Device &) { throw std::runtime_error("boom"); }));
+    CHECK(!a->runner->runExclusive([](Device &) { throw 7; }));
+    // The runner is alive: another task runs, and syncing goes on.
+    bool ran = false;
+    CHECK(a->runner->runExclusive([&](Device &) { ran = true; }));
+    CHECK(ran);
+    const int puts = bucketPuts(*a);
+    writeFile(a->folder / "g.txt", body(2, 3000));
+    a->manual->push("g.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(bucketPuts(*a) > puts);
+    a->runner->stop();
+}
+
+TEST(runner_says_why_a_task_did_not_run) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_task_result");
+    writeFile(a->folder / "f.txt", body(1, 3000));
+    CHECK(startAndSettle(*a));
+    std::string why;
+    CHECK(a->runner->runTask([](Device &) {}) == TaskResult::Done);
+    CHECK(a->runner->runTask([](Device &) { throw std::runtime_error("boom"); }, &why) == TaskResult::Failed);
+    CHECK(why.find("boom") != std::string::npos);
+    CHECK(a->runner->runTask([](Device &) { throw 7; }, &why) == TaskResult::Failed);
+    CHECK(!why.empty());
+    CHECK(a->runner->runTask([](Device &) {}) == TaskResult::Done);   // still alive
+    a->runner->stop();
+    CHECK(a->runner->runTask([](Device &) {}) == TaskResult::NotRun);
+}
+
+TEST(runner_a_task_queued_behind_another_runs_after_it_and_stop_releases_the_queue) {
+    for (int stopping = 0; stopping < 2; ++stopping) {
+        MemStore bucket;
+        auto a = makeComputer("Alpha", bucket, "runner_task_queue" + std::to_string(stopping));
+        writeFile(a->folder / "f.txt", body(1, 3000));
+        CHECK(startAndSettle(*a));
+        std::atomic<bool> inFirst{false}, release{false};
+        std::vector<int> order;
+        std::mutex om;
+        TaskResult r1 = TaskResult::NotRun, r2 = TaskResult::NotRun;
+        std::thread t1([&] {
+            r1 = a->runner->runTask([&](Device &) {
+                inFirst = true;
+                for (int i = 0; i < 20000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::lock_guard<std::mutex> lock(om);
+                order.push_back(1);
+            });
+        });
+        CHECK(untilTrue([&] { return inFirst.load(); }));
+        std::thread t2([&] {
+            r2 = a->runner->runTask([&](Device &) {
+                std::lock_guard<std::mutex> lock(om);
+                order.push_back(2);
+            });
+        });
+        std::thread stopper;
+        if (stopping) stopper = std::thread([&] { a->runner->stop(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));   // the second is queued, and stop() has been called
+        release = true;
+        t1.join();
+        t2.join();
+        if (stopper.joinable()) stopper.join();
+        CHECK(r1 == TaskResult::Done);
+        if (stopping) {
+            CHECK(r2 == TaskResult::NotRun);
+            CHECK(order == std::vector<int>({1}));
+        } else {
+            CHECK(r2 == TaskResult::Done);
+            CHECK(order == std::vector<int>({1, 2}));
+        }
+        a->runner->stop();
+    }
+}
+
+TEST(runner_pause_and_stop_reach_a_restore_that_is_running) {
+    for (int how = 0; how < 2; ++how) {   // 0: pause(), 1: stop()
+        MemStore bucket;
+        auto a = makeComputer("Alpha", bucket, "runner_restore_cancel" + std::to_string(how));
+        for (int i = 0; i < 5; ++i) writeFile(a->folder / ("f" + std::to_string(i) + ".txt"), body(600 + i, 3000));
+        CHECK(startAndSettle(*a));
+        for (int i = 0; i < 5; ++i) {
+            fs::remove(a->folder / ("f" + std::to_string(i) + ".txt"));
+            a->manual->push("f" + std::to_string(i) + ".txt");
+        }
+        CHECK(a->clock->advance(3000));
+        CHECK(a->clock->awaitIdle());
+        std::atomic<bool> inFirst{false}, release{false};
+        FolderRestore fr;
+        TaskResult tr = TaskResult::NotRun;
+        std::thread t([&] {
+            tr = a->runner->runTask([&](Device &d) {
+                History h(d);
+                RestoreControl rc;
+                rc.onFile = [&](const RestoreOutcome &) {
+                    inFirst = true;
+                    for (int i = 0; i < 20000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                };
+                fr = h.restoreDeletedFolder("", rc);
+            });
+        });
+        CHECK(untilTrue([&] { return inFirst.load(); }));
+        std::thread stopper;
+        if (how == 0) a->runner->pause();
+        else stopper = std::thread([&] { a->runner->stop(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));   // stop() has been called
+        release = true;
+        t.join();
+        if (stopper.joinable()) stopper.join();
+        CHECK(tr == TaskResult::Done);
+        CHECK(fr.cancelled);
+        CHECK_EQ(fr.restored, uint64_t(1));   // it stopped at the next file
+        size_t there = 0;
+        for (int i = 0; i < 5; ++i) there += fs::exists(a->folder / ("f" + std::to_string(i) + ".txt"));
+        CHECK_EQ(there, size_t(1));
+        a->runner->stop();
+    }
+}
+
+TEST(runner_status_says_restoring_and_names_the_file) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_restore_status");
+    writeFile(a->folder / "f.txt", "one");
+    CHECK(startAndSettle(*a));
+    writeFile(a->folder / "f.txt", "two two two");
+    a->manual->push("f.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().state == RunState::UpToDate);
+    RunState during = RunState::UpToDate;
+    std::string file;
+    RestoreOutcome out;
+    CHECK(a->runner->runTask([&](Device &d) {
+        History h(d);
+        h.killAt = [&](const std::string &where, const std::string &) {
+            if (where == "staged") {
+                const RunnerStatus s = a->runner->status();
+                during = s.state;
+                file = s.currentFile;
+            }
+            return false;
+        };
+        auto v = h.versions("f.txt", 0, 10);
+        if (v.ok() && v.value.items.size() == 2) out = h.restoreVersion("f.txt", v.value.items[1].id);
+    }) == TaskResult::Done);
+    CHECK(out.result == RestoreResult::Restored);
+    CHECK(during == RunState::Restoring);
+    CHECK_EQ(file, std::string("f.txt"));
+    CHECK(a->st().currentFile.empty());
+    CHECK(a->st().state != RunState::Restoring);
     a->runner->stop();
 }

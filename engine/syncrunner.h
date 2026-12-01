@@ -28,7 +28,12 @@
 
 namespace jd {
 
-enum class RunState { Starting, UpToDate, Syncing, Paused, NotConnected, NeedsAttention };
+// Restoring: a restore (or any other task from runExclusive) is running on the runner's thread; currentFile names its file.
+enum class RunState { Starting, UpToDate, Syncing, Paused, NotConnected, NeedsAttention, Restoring };
+
+// How a task given to runTask() ended: Done (it returned), NotRun (the runner is not running or was stopped first), or
+// Failed (it threw; the runner is unharmed and goes on syncing).
+enum class TaskResult { Done, NotRun, Failed };
 
 enum class ProblemKind {
     AccessDenied,         // the bucket refused the keys
@@ -173,6 +178,9 @@ public:
     // task through Device::requestPause, as they reach a pass. False, and the task not run, if the runner is not
     // running, is being stopped, or this is the runner's own thread. Used for restores (history.h).
     bool runExclusive(const std::function<void(Device &)> &task);
+    // The same, saying how it ended. A task that throws is caught: Failed, and `failure` (if given) gets the exception's
+    // words. Tasks run one after another in the order they were given; stop() releases the ones not yet started as NotRun.
+    TaskResult runTask(const std::function<void(Device &)> &task, std::string *failure = nullptr);
 
     RunnerStatus status() const;
     // Forgets the informational problems (ConflictKept).
@@ -260,7 +268,8 @@ private:
     std::function<bool()> mayNow_;
     struct Task {
         std::function<void(Device &)> fn;
-        bool done = false, ran = false, interrupted = false;
+        bool done = false, ran = false, interrupted = false, failed = false;
+        std::string why;
     };
     std::deque<std::shared_ptr<Task>> tasks_;
     std::condition_variable taskCv_;

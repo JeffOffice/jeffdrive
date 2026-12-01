@@ -454,6 +454,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             jobs[k].recipe = &wants[ready[k]].ref.change().recipe;
             jobs[k].tmp = tmps[k];
         }
+        d_.progress_.setCurrentFile(wants[ready[0]].target);
         const std::vector<Status> got = fstore.restoreMany(jobs);
         for (size_t k = 0; k < ready.size(); ++k) {
             RestoreOutcome &o = out[ready[k]];
@@ -470,6 +471,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             if (killed) { std::error_code e2; fs::remove(tmps[k], e2); o.result = RestoreResult::Killed; continue; }
             if (killAt && killAt("fetched", w.target)) { killed = true; o.result = RestoreResult::Killed; continue; }
             if (stop()) { std::error_code e2; fs::remove(tmps[k], e2); o.result = RestoreResult::Cancelled; continue; }
+            d_.progress_.setCurrentFile(w.target);
             o = placeOne(w, tmps[k]);
             if (o.result == RestoreResult::Killed) killed = true;
             else if (control.onFile) { control.onFile(o); reported[ready[k]] = true; }
@@ -480,6 +482,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
         if (!reported[k] && rr != RestoreResult::Cancelled && rr != RestoreResult::Killed && control.onFile) control.onFile(out[k]);
     }
     fs::remove_all(tmpDir, ec);
+    d_.progress_.setCurrentFile(std::string());
     d_.pause_ = false;
 }
 
