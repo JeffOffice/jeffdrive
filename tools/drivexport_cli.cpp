@@ -14,6 +14,12 @@
 #include "http.h"
 #ifdef _WIN32
 #include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #undef MessageBox
 #else
@@ -416,7 +422,8 @@ bool readKeyFile(const std::string &path, std::string &secret, std::string &warn
     secret.clear();
     warning.clear();
 #ifdef _WIN32
-    FILE *f = std::fopen(path.c_str(), "rb");
+    // (a wide path, so that a name with letters beyond the ANSI code page opens)
+    FILE *f = _wfopen(std::filesystem::u8path(path).c_str(), L"rb");
     if (!f) { error = "the key file could not be opened"; return false; }
     std::lock_guard<std::mutex> lock(gBufMutex);
     const size_t n = std::fread(gBuf, 1, kBuf, f);

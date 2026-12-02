@@ -9,6 +9,9 @@
 #include <QByteArray>
 
 #if defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <wincred.h>
 #elif defined(Q_OS_MACOS)
