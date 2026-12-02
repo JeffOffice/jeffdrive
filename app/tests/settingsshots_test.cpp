@@ -11,6 +11,10 @@
 #include <functional>
 #include <QLineEdit>
 #include <QLabel>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPointer>
+#include <QPushButton>
 #include "app/icons.h"
 #include <QSettings>
 #include <QTemporaryDir>
@@ -26,6 +30,7 @@ class SettingsShotTests : public QObject {
     QString m_dir;
     int m_n = 0;
     QTemporaryDir m_tmp;
+    QPointer<QWidget> m_overlay;
 
     bool grab(jd::MainWindow &w, const QString &name, int theme)
     {
@@ -33,7 +38,14 @@ class SettingsShotTests : public QObject {
         w.show();
         if (!QTest::qWaitForWindowExposed(&w)) return false;
         QCoreApplication::processEvents();
-        return w.grab().save(QStringLiteral("%1/%2-%3-%4.png").arg(m_dir).arg(m_n, 2, 10, QLatin1Char('0')).arg(name, theme == 1 ? "light" : "dark"));
+        QPixmap shot = w.grab();
+        if (m_overlay) {   // (a question is a window of its own: it is drawn over the page, dimmed, where it would be)
+            QPainter p(&shot);
+            p.fillRect(shot.rect(), QColor(0, 0, 0, 90));
+            const QPixmap box = m_overlay->grab();
+            p.drawPixmap((shot.width() - box.width()) / 2, (shot.height() - box.height()) / 2, box);
+        }
+        return shot.save(QStringLiteral("%1/%2-%3-%4.png").arg(m_dir).arg(m_n, 2, 10, QLatin1Char('0')).arg(name, theme == 1 ? "light" : "dark"));
     }
     // One picture in each theme of the page on `tab`, after `arrange` has put the settings and fields as the picture shows them.
     template <class F> void eachTheme(const QString &name, const char *tab, F &&arrange)
@@ -47,6 +59,16 @@ class SettingsShotTests : public QObject {
             jd::SyncController controller;
             jd::MainWindow w(&controller, true);
             w.setSettings(&settings, autostart.get());
+            w.setDriveSource([] {
+                jd::DriveConfig c;
+                c.folder = QStringLiteral("/home/jeff/Home");
+                c.endpoint = QStringLiteral("https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com");
+                c.bucket = QStringLiteral("jeff-files");
+                c.prefix = QStringLiteral("jeffdrive/");
+                c.computerName = QStringLiteral("Desk");
+                c.encrypted = true;
+                return std::optional<jd::DriveConfig>(c);
+            });
             w.showPage("settings");
             auto *page = w.findChild<jd::SettingsPage *>();
             QVERIFY(page);
@@ -113,6 +135,29 @@ private Q_SLOTS:
             p.port = 3128;
             s.setProxy(p);
         });
+    }
+    // (numbers 06 and 07 are fixed: the folder holds the other pages' pictures under the earlier numbers)
+    void drivesTab()
+    {
+        m_n = 5;
+        arrange2 = [](jd::SettingsPage &) {};
+        eachTheme("drives", "drives", [](AppSettings &, jd::Autostart &) {});
+    }
+    void disconnectQuestion()
+    {
+        m_n = 6;
+        arrange2 = [this](jd::SettingsPage &p) {
+            auto *button = p.findChild<QPushButton *>("disconnectButton");
+            QVERIFY(button);
+            button->click();
+            QMessageBox *box = nullptr;
+            QTRY_VERIFY_WITH_TIMEOUT((box = p.findChild<QMessageBox *>("disconnectQuestion")) != nullptr, 10000);
+            box->show();
+            QVERIFY(QTest::qWaitForWindowExposed(box));
+            m_overlay = box;
+        };
+        eachTheme("disconnect-confirm", "drives", [](AppSettings &, jd::Autostart &) {});
+        m_overlay = nullptr;
     }
 };
 

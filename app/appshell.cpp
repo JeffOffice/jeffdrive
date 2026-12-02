@@ -1,5 +1,7 @@
 #include "appshell.h"
 
+#include "drivedisconnect.h"
+#include "drivestab.h"
 #include "statusmodel.h"
 #include "trayicons.h"
 
@@ -41,6 +43,13 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
         if (m_bridge) m_bridge->tryAgain();   // a running drive tries its trouble again; one that never started starts
         else retryStart();
     });
+    m_window.setDriveSource([this]() -> std::optional<DriveConfig> {
+        if (!m_settings) return std::nullopt;
+        DriveConfig c = loadDriveSettings(m_settings, m_env);
+        if (!driveIsPlaced(c)) return std::nullopt;
+        return c;
+    });
+    connect(&m_window, &MainWindow::disconnectRequested, this, &AppShell::disconnectDrive);
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
 
@@ -248,6 +257,92 @@ void AppShell::quit()
     m_window.allowClose();
     if (m_quitAction) m_quitAction();
     else QCoreApplication::quit();
+}
+
+namespace {
+
+// "a", "a and b", "a, b, and c"
+QString listed(const QStringList &items)
+{
+    if (items.size() <= 1) return items.value(0);
+    if (items.size() == 2) return QCoreApplication::translate("jd::AppShell", "%1 and %2").arg(items.at(0), items.at(1));
+    return QCoreApplication::translate("jd::AppShell", "%1, and %2").arg(items.mid(0, items.size() - 1).join(QStringLiteral(", ")), items.last());
+}
+
+} // namespace
+
+// What the drive stops doing before anything is taken away: what asks the runner for things goes first, then the runner, which is asked to
+// pause the pass in progress and waited for.
+void AppShell::stopDrive()
+{
+    m_window.setExportModel(nullptr);
+    m_export.reset();
+    m_window.setHistoryModel(nullptr);
+    m_history.reset();
+    if (m_bridge) {
+        m_bridge->quit();
+        m_bridge.reset();
+    }
+}
+
+void AppShell::disconnectDrive()
+{
+    if (m_disconnecting) return;
+    const QString name = m_settings ? DrivesTab::driveName(loadDriveSettings(m_settings, m_env)) : QString();
+    if (!m_driveSettings || !m_settings || !driveIsPlaced(loadDriveSettings(m_settings, m_env))) {
+        const QString message = QCoreApplication::translate("jd::AppShell", "There is no drive on this computer to disconnect.");
+        m_window.showDisconnectProblem(message);
+        Q_EMIT disconnectFinished(false, message);
+        return;
+    }
+    m_disconnecting = true;
+    ++m_generation;   // (the answer of a start that is still waiting for the password store is dropped)
+    m_startFinished = true;
+    stopDrive();
+    // The settings go first: they are what says this computer has a drive. If they cannot be removed nothing else was touched, and the drive
+    // starts again; once they are gone the drive is disconnected whatever the password store does next.
+    QString problem;
+    if (!removeDriveSettings(*m_driveSettings, &problem)) {
+        m_disconnecting = false;
+        const QString message = QCoreApplication::translate("jd::AppShell", "%1 This computer is still connected to the %2 drive, and nothing was changed.").arg(problem, name);
+        retryStart();
+        m_window.showDisconnectProblem(message);
+        Q_EMIT disconnectFinished(false, message);
+        return;
+    }
+    m_disconnectedName = name;
+    if (!m_token) {
+        m_token = std::make_shared<StartToken>();
+        m_token->shell = this;
+    }
+    // The keys go on a thread of their own (the store may ask the person to unlock it). Setup is not shown until it is done: a Setup that
+    // finished meanwhile would have its new keys removed.
+    std::thread([secrets = m_secrets, token = m_token]() {
+        const QStringList left = secrets ? removeDriveSecrets(*secrets) : QStringList();
+        std::lock_guard<std::mutex> g(token->m);
+        AppShell *shell = token->shell;
+        if (!shell) return;
+        QMetaObject::invokeMethod(shell, [shell, left] { shell->finishDisconnect(left); }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void AppShell::finishDisconnect(const QStringList &keysLeft)
+{
+    m_disconnecting = false;
+    m_controller.setFolder(QString());
+    m_controller.setStatus(SyncStatus());
+    QString message = QCoreApplication::translate("jd::AppShell", "This computer is disconnected from the %1 drive. Your files are still in the folder and in your drive.").arg(m_disconnectedName);
+    if (!keysLeft.isEmpty()) {
+        QStringList names;
+        for (const QString &k : keysLeft) names << secretNameForPeople(k);
+        message += QLatin1Char(' ') + QCoreApplication::translate("jd::AppShell", "JeffDrive could not remove these keys from this computer's password store: %1. Remove them there to finish.").arg(listed(names));
+    }
+    m_window.hide();   // (with no drive, Setup is what shows)
+    retryStart();      // (no drive is placed now: "not set up", and Setup when it is allowed at launch)
+    showSetup();
+    if (m_tray) m_tray->showMessage(QCoreApplication::translate("jd::AppShell", "Disconnected"), message, QSystemTrayIcon::Information, 10000);
+    Q_EMIT noticeShown(QCoreApplication::translate("jd::AppShell", "Disconnected"), message);
+    Q_EMIT disconnectFinished(true, message);
 }
 
 void AppShell::updateTray()

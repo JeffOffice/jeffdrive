@@ -1,0 +1,420 @@
+#include "testmain.h"
+
+#include "appsettings.h"
+#include "appshell.h"
+#include "driveconfig.h"
+#include "drivestab.h"
+#include "mainwindow.h"
+#include "secretstore.h"
+#include "settingspage.h"
+#include "setupmodel.h"
+#include "setupwindow.h"
+#include "teststore.h"
+
+#include "app/icons.h"
+#include "app/theme.h"
+
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
+#include <QSignalSpy>
+#include <QSystemTrayIcon>
+#include <QTemporaryDir>
+#include <QTest>
+
+#include <functional>
+#include <map>
+
+using jdtest::kWait;
+using S = jd::SyncStatus::State;
+
+namespace {
+
+// Every file and folder under `root`: its path from the root, and its bytes (a folder is marked).
+std::map<QString, QByteArray> snapshot(const QString &root)
+{
+    std::map<QString, QByteArray> all;
+    QDirIterator it(root, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        const QString rel = QDir(root).relativeFilePath(path);
+        if (it.fileInfo().isDir()) {
+            all[rel] = "<folder>";
+            continue;
+        }
+        QFile f(path);
+        if (f.open(QIODevice::ReadOnly)) all[rel] = f.readAll();
+    }
+    return all;
+}
+
+// A password store in memory that notes the order of removals, can refuse one of them, and can run a hook when one is asked for.
+class WatchedSecrets : public jd::MemorySecretStore {
+public:
+    jd::SecretError remove(const QString &name) override
+    {
+        removals << name;
+        if (onRemove) onRemove(name);
+        if (removals.size() == failOnRemoval) return jd::SecretError::Other;
+        return jd::MemorySecretStore::remove(name);
+    }
+    QStringList removals;
+    int failOnRemoval = 0;   // the nth call (1 is the first) fails and removes nothing
+    std::function<void(const QString &)> onRemove;
+};
+
+// A drive on this computer: a folder with files, a bucket that is a folder, the settings and keys setup would have saved, and a
+// running program over them. Everything is in a temporary folder or in memory.
+struct Rig {
+    QTemporaryDir dir;
+    QString folder, bucket, state, cfg;
+    std::unique_ptr<QSettings> driveSettings, appStore;
+    std::shared_ptr<WatchedSecrets> secrets = std::make_shared<WatchedSecrets>();
+    std::unique_ptr<jd::AppSettings> appSettings;
+    std::unique_ptr<jd::AppShell> shell;
+
+    explicit Rig(bool tray = false)
+    {
+        folder = dir.filePath("Home");
+        bucket = dir.filePath("bucket");
+        state = dir.filePath("state");
+        cfg = dir.filePath("cfg");
+        QDir().mkpath(folder + "/notes");
+        QDir().mkpath(cfg);
+        write(folder + "/a.txt", "alpha");
+        write(folder + "/notes/b.bin", QByteArray(5000, '\x07'));
+        driveSettings = std::make_unique<QSettings>(cfg + "/drive.ini", QSettings::IniFormat);
+        driveSettings->setValue("drive/folder", folder);
+        driveSettings->setValue("drive/endpoint", "file://" + bucket);
+        driveSettings->setValue("drive/region", "garage");
+        driveSettings->setValue("drive/bucket", "b");
+        driveSettings->setValue("drive/prefix", "jeffdrive/");
+        driveSettings->setValue("drive/pathStyle", false);
+        driveSettings->setValue("drive/computerName", "Desk");
+        driveSettings->sync();
+        secrets->write("drive/accessKey", "AK");
+        secrets->write("drive/secretKey", "SK");
+        appStore = std::make_unique<QSettings>(cfg + "/app.ini", QSettings::IniFormat);
+        appSettings = std::make_unique<jd::AppSettings>(appStore.get(), secrets);
+        shell = std::make_unique<jd::AppShell>(tray);
+        shell->setAppSettings(appSettings.get());
+        shell->setDriveSettings(driveSettings.get());
+        shell->setSetupServices([this] {
+            jd::SetupModel::Services s;
+            s.secrets = secrets;
+            s.settings = driveSettings.get();
+            s.stateFolder = state;
+            s.homeFolder = dir.filePath("home");
+            s.hostName = "desk";
+            return s;
+        });
+    }
+    ~Rig()
+    {
+        shell.reset();
+        QFile::setPermissions(cfg, QFileDevice::Permissions(0700));   // (a test may have made it read-only)
+    }
+    static void write(const QString &path, const QByteArray &bytes)
+    {
+        QFile f(path);
+        QVERIFY2(f.open(QIODevice::WriteOnly), qPrintable(path));
+        f.write(bytes);
+    }
+    // Starts the drive and waits until it is up to date. The drive key is added to the store only now (the running drive has its
+    // keys; the store is what Disconnect has to empty, and a made-up drive key would not open an unencrypted drive).
+    void run()
+    {
+        QSettings *s = driveSettings.get();
+        shell->startDrive([s](const QString &k, const QVariant &d) { return s->value(k, d); }, QProcessEnvironment(), state, secrets);
+        QTRY_VERIFY_WITH_TIMEOUT(shell->bridge(), kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(shell->controller()->status().state, S::UpToDate, kWait);
+        secrets->write("drive/driveKey", "not-a-real-key");
+    }
+    jd::SettingsPage *settingsPage()
+    {
+        shell->window()->resize(900, 640);
+        shell->window()->show();
+        shell->window()->showPage("settings");
+        auto *page = shell->window()->findChild<jd::SettingsPage *>();
+        if (page) page->showTab("drives");
+        return page;
+    }
+    // What a person does: Disconnect This Computer, and the answer to the question.
+    void disconnectByHand(jd::SettingsPage *page, const char *answer)
+    {
+        auto *button = page->findChild<QPushButton *>("disconnectButton");
+        QVERIFY(button);
+        button->click();
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = page->findChild<QMessageBox *>("disconnectQuestion")) != nullptr, kWait);
+        auto *choice = box->findChild<QPushButton *>(answer);
+        QVERIFY(choice);
+        choice->click();
+    }
+};
+
+QString textOf(QWidget *page, const char *name)
+{
+    auto *l = page->findChild<QLabel *>(QLatin1String(name));
+    return l ? l->text() : QStringLiteral("<missing>");
+}
+
+jd::DriveConfig sampleDrive(const QString &endpoint)
+{
+    jd::DriveConfig c;
+    c.folder = "/home/jeff/Home";
+    c.endpoint = endpoint;
+    c.bucket = "my-bucket";
+    c.prefix = "jeffdrive/";
+    c.computerName = "Desk";
+    c.encrypted = true;
+    return c;
+}
+
+} // namespace
+
+class DrivesTabTests : public QObject {
+    Q_OBJECT
+    QTemporaryDir m_tmp;
+    std::unique_ptr<QSettings> m_store;
+    std::unique_ptr<jd::AppSettings> m_settings;
+
+    std::unique_ptr<jd::SettingsPage> pageFor(std::optional<jd::DriveConfig> drive)
+    {
+        m_store = std::make_unique<QSettings>(m_tmp.filePath("page.ini"), QSettings::IniFormat);
+        m_settings = std::make_unique<jd::AppSettings>(m_store.get(), std::make_shared<jd::MemorySecretStore>());
+        auto page = std::make_unique<jd::SettingsPage>(m_settings.get(), nullptr);
+        page->setDriveSource([drive] { return drive; });
+        page->resize(760, 560);
+        page->show();
+        page->showTab("drives");
+        return page;
+    }
+
+private Q_SLOTS:
+    void cleanup() { jp::applyUiTheme(1); }
+
+    void theTabShowsTheDrivesFacts()
+    {
+        auto page = pageFor(sampleDrive("https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"));
+        QVERIFY(page->tabKeys().contains("drives"));
+        QCOMPARE(page->tabTitles().last(), QString("Drives"));
+        QCOMPARE(page->currentTab(), QString("drives"));
+        auto text = [&](const char *name) { return textOf(page.get(), name); };
+        QCOMPARE(text("driveFolder"), QDir::toNativeSeparators("/home/jeff/Home"));
+        QCOMPARE(text("driveService"), QString("Cloudflare R2"));
+        QCOMPARE(text("driveBucket"), QString("my-bucket"));
+        QCOMPARE(text("drivePrefix"), QString("jeffdrive"));
+        QCOMPARE(text("driveComputer"), QString("Desk"));
+        QVERIFY(text("driveEncryption").startsWith("On"));
+        QVERIFY(page->findChild<QPushButton *>("openFolderButton"));
+    }
+    void aServiceThatIsNoPresetIsNamedByItsHostAndAnOpenDriveSaysSo()
+    {
+        jd::DriveConfig c = sampleDrive("https://s3.garage.example:3900");
+        c.encrypted = false;
+        c.prefix.clear();
+        auto page = pageFor(c);
+        QCOMPARE(textOf(page.get(), "driveService"), QString("s3.garage.example"));
+        QVERIFY(textOf(page.get(), "driveEncryption").startsWith("Off"));
+        QVERIFY(page->findChild<QLabel *>("drivePrefix") && !page->findChild<QLabel *>("drivePrefix")->isVisibleTo(page.get()));
+    }
+    void withNoDriveThereIsNoDrivesTab()
+    {
+        auto page = pageFor(std::nullopt);
+        QVERIFY(!page->tabKeys().contains("drives"));
+        QVERIFY(!page->findChild<QPushButton *>("disconnectButton"));
+    }
+    void onlyTheFirstPartIsOffered()
+    {
+        auto page = pageFor(sampleDrive("https://e.example"));
+        QStringList texts;
+        for (QPushButton *b : page->findChildren<QPushButton *>()) texts << b->text();
+        for (QLabel *l : page->findChildren<QLabel *>()) texts << l->text();
+        for (const QString &t : texts)
+            for (const char *later : {"Choose Folders to Keep", "Add a Drive", "Change Passphrase", "Show Recovery Key", "Enter New Keys"})
+                QVERIFY2(!t.contains(QLatin1String(later)), qPrintable(t));
+    }
+    void disconnectSitsAloneOnTheLeftInRed()
+    {
+        auto page = pageFor(sampleDrive("https://e.example"));
+        auto *button = page->findChild<QPushButton *>("disconnectButton");
+        QVERIFY(button);
+        QCOMPARE(button->text(), QString("Disconnect This Computer"));
+        const QLabel *firstLabel = page->findChild<QLabel *>("driveFolderLabel");
+        QVERIFY(firstLabel && page->findChild<QPushButton *>("openFolderButton"));
+        const QPoint at = button->mapTo(page.get(), QPoint(0, 0));
+        const QPoint labelAt = firstLabel->mapTo(page.get(), QPoint(0, 0));
+        QCOMPARE(at.x(), labelAt.x() - 14);   // (the card's own margin: the button is on the card's left edge)
+        QVERIFY(at.y() > page->findChild<QPushButton *>("openFolderButton")->mapTo(page.get(), QPoint(0, 0)).y());   // (below the drive's facts)
+        QVERIFY(button->styleSheet().contains(jp::uiDanger().name()));
+        // nothing sits beside it that is a button
+        for (QPushButton *other : page->findChildren<QPushButton *>(QString(), Qt::FindChildrenRecursively)) {
+            if (other == button || other->objectName() == "openFolderButton") continue;
+            QVERIFY2(other->mapTo(page.get(), QPoint(0, 0)).y() != at.y(), qPrintable(other->text()));
+        }
+    }
+    void everyControlHasANameAndIsReachableByKeyboardAndEveryLabelIsPlain()
+    {
+        auto page = pageFor(sampleDrive("https://e.example"));
+        for (const char *name : {"disconnectButton", "openFolderButton"}) {
+            auto *b = page->findChild<QPushButton *>(name);
+            QVERIFY(b);
+            QVERIFY(b->focusPolicy() != Qt::NoFocus);
+            QVERIFY(!b->accessibleName().isEmpty());
+        }
+        for (QLabel *l : page->findChildren<QLabel *>()) QVERIFY2(l->textFormat() == Qt::PlainText, qPrintable(l->objectName()));
+    }
+    void theQuestionIsAskedFirstAndCancelIsTheDefault()
+    {
+        auto page = pageFor(sampleDrive("https://e.example"));
+        QVERIFY(page->findChild<jd::DrivesTab *>() && page->findChild<QPushButton *>("disconnectButton"));
+        QSignalSpy confirmed(page->findChild<jd::DrivesTab *>(), &jd::DrivesTab::disconnectConfirmed);
+        QSignalSpy asked(page.get(), &jd::SettingsPage::disconnectRequested);
+        page->findChild<QPushButton *>("disconnectButton")->click();
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = page->findChild<QMessageBox *>("disconnectQuestion")) != nullptr, kWait);
+        QCOMPARE(box->text(), QString("Stop syncing the Home drive on this computer? The files stay in this folder and in your drive."));
+        QCOMPARE(box->textFormat(), Qt::PlainText);
+        QVERIFY(box->defaultButton());
+        QCOMPARE(box->defaultButton()->text(), QString("Cancel"));
+        QCOMPARE(box->findChildren<QPushButton *>().size(), 2);
+        QCOMPARE(asked.count(), 0);   // (asking is not disconnecting)
+        box->findChild<QPushButton *>("disconnectCancel")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!page->findChild<QMessageBox *>("disconnectQuestion"), kWait);
+        QCOMPARE(confirmed.count(), 0);
+        QCOMPARE(asked.count(), 0);
+        QVERIFY(page->findChild<QPushButton *>("disconnectButton")->isEnabled());
+    }
+    void cancelChangesNothingInARunningProgram()
+    {
+        Rig rig;
+        rig.run();
+        auto *page = rig.settingsPage();
+        QVERIFY(page);
+        const auto files = snapshot(rig.folder), bucket = snapshot(rig.bucket);
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.disconnectByHand(page, "disconnectCancel");
+        QTRY_VERIFY_WITH_TIMEOUT(!page->findChild<QMessageBox *>("disconnectQuestion"), kWait);
+        QTest::qWait(50);   // (a moment for anything that was wrongly started)
+        QCOMPARE(done.count(), 0);
+        QVERIFY(rig.shell->bridge());
+        QVERIFY(rig.secrets->removals.isEmpty());
+        QCOMPARE(rig.secrets->names().size(), 3);
+        QVERIFY(rig.driveSettings->contains("drive/folder"));
+        QVERIFY(!rig.shell->setupWindow());
+        QVERIFY(files == snapshot(rig.folder));
+        QVERIFY(bucket == snapshot(rig.bucket));
+    }
+    void disconnectRemovesTheKeysAndTheSettingsAndLeavesTheFilesAndTheBucketAlone()
+    {
+        Rig rig(true);
+        rig.run();
+        auto *page = rig.settingsPage();
+        QVERIFY(page);
+        const auto files = snapshot(rig.folder), bucket = snapshot(rig.bucket);
+        QVERIFY(files.size() >= 3);
+        QVERIFY(bucket.size() >= 3);
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.disconnectByHand(page, "disconnectConfirm");
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QVERIFY(done.at(0).at(0).toBool());
+        QCOMPARE(done.at(0).at(1).toString(), QString("This computer is disconnected from the Home drive. Your files are still in the folder and in your drive."));
+        // the keys: each one asked for, each one gone
+        QCOMPARE(rig.secrets->removals, QStringList({"drive/accessKey", "drive/secretKey", "drive/driveKey"}));
+        QVERIFY(rig.secrets->names().isEmpty());
+        // the saved drive: gone, so the next start is Setup
+        QVERIFY(rig.driveSettings->allKeys().filter("drive/").isEmpty());
+        QVERIFY(!QFile(rig.cfg + "/drive.ini").readAll().contains("Home"));
+        // the files and the bucket: byte for byte as they were
+        QVERIFY(files == snapshot(rig.folder));
+        QVERIFY(bucket == snapshot(rig.bucket));
+        // the program: no runner, "not set up", and Setup's first step on the screen
+        QVERIFY(!rig.shell->bridge());
+        QVERIFY(rig.shell->needsSetup());
+        QVERIFY(!rig.shell->controller()->status().setUp);
+        QVERIFY(rig.shell->tray() && rig.shell->tray()->toolTip().contains("not set up"));
+        QVERIFY(rig.shell->setupWindow());
+        QVERIFY(rig.shell->setupWindow() && rig.shell->setupWindow()->isVisible());
+        QVERIFY(rig.shell->setupWindow() && rig.shell->setupWindow()->model()->step() == jd::SetupStep::Start);
+        QVERIFY(!rig.shell->disconnecting());
+    }
+    void aKeyThatWillNotGoIsNamedAndTheOthersAreRemoved()
+    {
+        Rig rig;
+        rig.run();
+        rig.secrets->failOnRemoval = 2;   // the secret key
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.shell->disconnectDrive();
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QVERIFY(done.at(0).at(0).toBool());   // (disconnected: the drive's settings are gone, so the program is not connected)
+        const QString message = done.at(0).at(1).toString();
+        QVERIFY2(message.contains("secret key"), qPrintable(message));
+        QVERIFY2(!message.contains("access key") && !message.contains("drive key"), qPrintable(message));
+        QCOMPARE(rig.secrets->removals, QStringList({"drive/accessKey", "drive/secretKey", "drive/driveKey"}));   // (the third was still tried)
+        QCOMPARE(rig.secrets->names(), QStringList({"drive/secretKey"}));
+        QVERIFY(rig.driveSettings->allKeys().filter("drive/").isEmpty());
+        QVERIFY(!rig.shell->bridge());
+        QVERIFY(rig.shell->needsSetup());
+        QVERIFY(rig.shell->setupWindow());
+        QVERIFY(!message.contains("SK"));   // (never a value)
+    }
+    void settingsThatCannotBeRemovedLeaveTheDriveConnectedAndRunning()
+    {
+        Rig rig;
+        rig.run();
+        rig.secrets->MemorySecretStore::remove("drive/driveKey");   // (the made-up drive key would stop the drive from starting again)
+        rig.driveSettings->sync();
+        QFile::setPermissions(rig.cfg, QFileDevice::Permissions(0500));   // (the settings file cannot be written)
+        if (QFileInfo(rig.cfg).isWritable()) QSKIP("this account can write to a read-only folder");
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.shell->disconnectDrive();
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QVERIFY(!done.at(0).at(0).toBool());
+        QVERIFY(done.at(0).at(1).toString().contains("still connected"));
+        QVERIFY(rig.secrets->removals.isEmpty());   // (no key was touched)
+        QCOMPARE(rig.secrets->names().size(), 2);
+        QCOMPARE(rig.driveSettings->value("drive/folder").toString(), rig.folder);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.shell->bridge(), kWait);   // (syncing again)
+        QVERIFY(!rig.shell->needsSetup());
+        QVERIFY(!rig.shell->setupWindow());
+        QVERIFY(!rig.shell->disconnecting());
+    }
+    void theRunnerIsStoppedBeforeAnyKeyIsRemoved()
+    {
+        Rig rig;
+        rig.run();
+        QStringList seen;
+        jd::AppShell *shell = rig.shell.get();
+        QSettings *settings = rig.driveSettings.get();
+        rig.secrets->onRemove = [&seen, shell, settings](const QString &name) {
+            // (runs on the store's own thread; the window's thread is waiting for it, so nothing here changes under it)
+            seen << QStringLiteral("%1: runner %2, settings %3").arg(name, shell->bridge() ? "running" : "stopped", settings->contains("drive/folder") ? "there" : "gone");
+        };
+        QSignalSpy done(shell, &jd::AppShell::disconnectFinished);
+        shell->disconnectDrive();
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QCOMPARE(seen.size(), 3);
+        for (const QString &s : seen) QVERIFY2(s.contains("runner stopped"), qPrintable(s));
+    }
+    void aSecondDisconnectWhileOneIsUnderWayDoesNothing()
+    {
+        Rig rig;
+        rig.run();
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.shell->disconnectDrive();
+        rig.shell->disconnectDrive();
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QTest::qWait(50);
+        QCOMPARE(done.count(), 1);
+        QCOMPARE(rig.secrets->removals.size(), 3);
+    }
+};
+
+JD_TEST(DrivesTabTests);
+
+#include "drivestab_test.moc"

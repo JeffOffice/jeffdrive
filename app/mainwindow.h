@@ -4,9 +4,12 @@
 // tray; with no tray there is nowhere to hide to, so it is minimized and
 // Quit is in the sidebar.
 
+#include "driveconfig.h"
 #include "synccontroller.h"
 
 #include <QPointer>
+#include <functional>
+#include <optional>
 #include <QWidget>
 
 class QAbstractButton;
@@ -43,6 +46,10 @@ public:
     // What the Settings page changes (null: no program settings here; the page is then a plain title). `autostart` null: the choice to
     // start at sign-in is not offered. Neither is owned.
     void setSettings(AppSettings *settings, Autostart *autostart);
+    // Where the Settings page asks which drive this computer has (settings only; see SettingsPage::setDriveSource). Null: no Drives tab.
+    void setDriveSource(std::function<std::optional<DriveConfig>()> source);
+    // The Disconnect that was asked for did not happen: the Drives tab says why.
+    void showDisconnectProblem(const QString &problem);
     // Opens Version History on a file (its path as this computer has it; one outside the drive's folder is refused with a sentence).
     void showVersionHistory(const QString &path);
     // From now on closing really closes: the program is quitting.
@@ -55,6 +62,7 @@ Q_SIGNALS:
     void retryRequested();
     void setUpRequested();
     void reenterKeysRequested();
+    void disconnectRequested();   // the person confirmed Disconnect This Computer on the Drives tab
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -70,6 +78,8 @@ private:
     QPointer<HistoryModel> m_history;
     QPointer<ExportModel> m_export;
     QPointer<ExportPage> m_exportPage;
+    std::function<std::optional<DriveConfig>()> m_driveSource;
+    QPointer<SettingsPage> m_settingsPage;
     AppSettings *m_settings = nullptr;
     Autostart *m_autostart = nullptr;
     QPointer<VersionHistoryPage> m_versionPage;

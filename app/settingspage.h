@@ -3,7 +3,11 @@
 // AppSettings, which saves it and applies it); there is no Save button. Only tabs that have something on them are in the bar: a later
 // tab joins it with addTab().
 
+#include "driveconfig.h"
+
 #include <QList>
+#include <functional>
+#include <optional>
 #include <QPointer>
 #include <QString>
 #include <QWidget>
@@ -19,6 +23,7 @@ namespace jd {
 
 class AppSettings;
 class Autostart;
+class DrivesTab;
 
 class SettingsPage : public QWidget {
     Q_OBJECT
@@ -34,6 +39,14 @@ public:
     void showTab(const QString &key);
     // Shows what the settings and the disk say now (the page does this each time it is shown).
     void refresh();
+    // Where the page asks which drive this computer has (the settings only, never a secret). Nothing, or no drive: no Drives tab.
+    void setDriveSource(std::function<std::optional<DriveConfig>()> source);
+    // The disconnect did not happen: the Drives tab says why and its button works again.
+    void showDisconnectProblem(const QString &problem);
+
+Q_SIGNALS:
+    void openFolderRequested();
+    void disconnectRequested();
 
 protected:
     void showEvent(QShowEvent *e) override;
@@ -57,6 +70,8 @@ private:
     void applyPassword();
     void syncAutostart();
     void recolor();
+    void updateDrives();
+    void removeTab(const QString &key);
 
     AppSettings *m_settings;
     Autostart *m_autostart;
@@ -67,6 +82,8 @@ private:
     LimitRow m_up, m_down;
     QLabel *m_autostartProblem = nullptr, *m_speedProblem = nullptr, *m_proxyProblem = nullptr;
     QWidget *m_proxyFields = nullptr;
+    std::function<std::optional<DriveConfig>()> m_driveSource;
+    QPointer<DrivesTab> m_drives;
     QLineEdit *m_host = nullptr, *m_port = nullptr, *m_user = nullptr, *m_password = nullptr;
     QList<QLabel *> m_muted, m_danger;
     bool m_applying = false, m_recoloring = false;

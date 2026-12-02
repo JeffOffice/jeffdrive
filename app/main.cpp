@@ -47,6 +47,7 @@ int main(int argc, char *argv[])
     std::unique_ptr<jd::Autostart> autostart = jd::makeSystemAutostart();
     jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
     shell.setAppSettings(&appSettings, autostart.get());
+    shell.setDriveSettings(&driveSettings);
     shell.setSetupServices([&driveSettings, secrets] {
         jd::SetupModel::Services s;
         s.secrets = secrets;

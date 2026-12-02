@@ -11,6 +11,8 @@ add_library(jdapp STATIC
   clipboardguard.cpp
   bucketcheck.cpp
   driveconfig.cpp
+  drivedisconnect.cpp
+  drivestab.cpp
   drivestore.cpp
   exportmodel.cpp
   exportpage.cpp
@@ -74,6 +76,7 @@ add_executable(jeffdriveapptests
   tests/autostart_test.cpp
   tests/conflictnotice_test.cpp
   tests/settingspage_test.cpp
+  tests/drivestab_test.cpp
   tests/aboutpage_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp

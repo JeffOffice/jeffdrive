@@ -114,7 +114,14 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             m_exportPage = page;
             return page;
         }
-        if (key == QLatin1String("settings") && m_settings) return new SettingsPage(m_settings, m_autostart);
+        if (key == QLatin1String("settings") && m_settings) {
+            auto *page = new SettingsPage(m_settings, m_autostart);
+            m_settingsPage = page;
+            connect(page, &SettingsPage::openFolderRequested, this, &MainWindow::openFolderRequested);
+            connect(page, &SettingsPage::disconnectRequested, this, &MainWindow::disconnectRequested);
+            page->setDriveSource(m_driveSource);
+            return page;
+        }
         if (key == QLatin1String("about")) return new AboutPage;
         for (const PageDef &p : kPages)
             if (key == QLatin1String(p.key)) return titlePage(QCoreApplication::translate("jd::MainWindow", p.title));
@@ -145,6 +152,17 @@ void MainWindow::setSettings(AppSettings *settings, Autostart *autostart)
 {
     m_settings = settings;
     m_autostart = autostart;
+}
+
+void MainWindow::setDriveSource(std::function<std::optional<DriveConfig>()> source)
+{
+    m_driveSource = std::move(source);
+    if (m_settingsPage) m_settingsPage->setDriveSource(m_driveSource);
+}
+
+void MainWindow::showDisconnectProblem(const QString &problem)
+{
+    if (m_settingsPage) m_settingsPage->showDisconnectProblem(problem);
 }
 
 void MainWindow::showVersionHistory(const QString &path)

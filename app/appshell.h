@@ -16,6 +16,7 @@
 #include "traymenu.h"
 
 #include <QObject>
+#include <QSettings>
 #include <QSystemTrayIcon>
 
 #include <QPointer>
@@ -56,6 +57,16 @@ public:
     bool needsSetup() const { return m_needsSetup; }
     SetupWindow *setupWindow() const { return m_setup.data(); }
     void showSetup(bool reenterKeys = false);
+    // Disconnect This Computer. `settings` is where setup saved the drive (not owned; it outlives the shell); the keys are removed from the
+    // password store startDrive was given. Without these two there is nothing to disconnect from.
+    void setDriveSettings(QSettings *settings) { m_driveSettings = settings; }
+    // Stops syncing here and forgets the drive: the runner is stopped (a pass in progress is asked to pause), the saved settings go, then the
+    // keys go from the password store, and Setup's first step is shown. The files in the drive's folder, everything in the bucket, and this
+    // computer's record of the drive (the state folder) are never touched. Returns at once; disconnectFinished says how it ended. A failure
+    // before the settings are gone leaves the drive connected (and running again); after that the drive is disconnected, and a key the store
+    // would not remove is named in the message.
+    void disconnectDrive();
+    bool disconnecting() const { return m_disconnecting; }
     // The program's settings and the sign-in entry (neither owned; they outlive the shell): the Settings page changes them, and the
     // shell follows them (the notice when a file is kept twice, the limits and proxy a drive starts with). `autostart` may be null.
     void setAppSettings(AppSettings *settings, Autostart *autostart = nullptr);
@@ -72,6 +83,8 @@ public:
 
 Q_SIGNALS:
     void startSettled();   // startFinished() just became true
+    // Disconnect This Computer ended: `disconnected` (else the drive is still connected, and running), and what to tell the person.
+    void disconnectFinished(bool disconnected, const QString &message);
     void noticeShown(const QString &title, const QString &text);   // a notice was given (to the tray, when there is one)
 
 private:
@@ -79,6 +92,8 @@ private:
     void begin(const DriveConfig &config, const StoreTuning &tuning);
     void settle(int generation, DriveConfig config, StoreTuning tuning);
     void updateTray();
+    void stopDrive();
+    void finishDisconnect(const QStringList &keysLeft);
     SyncController m_controller;
     std::unique_ptr<RunnerBridge> m_bridge;
     std::unique_ptr<HistoryModel> m_history;
@@ -98,6 +113,9 @@ private:
     std::function<SetupModel::Services()> m_makeServices;
     QPointer<SetupWindow> m_setup;
     std::function<void()> m_quitAction;
+    QSettings *m_driveSettings = nullptr;
+    bool m_disconnecting = false;
+    QString m_disconnectedName;
     bool m_needsSetup = false, m_showSetupAtLaunch = true;
 };
 

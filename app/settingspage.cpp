@@ -2,6 +2,8 @@
 
 #include "appsettings.h"
 #include "autostart.h"
+#include "driveconfig.h"
+#include "drivestab.h"
 #include "pagekit.h"
 
 #include "app/icons.h"
@@ -96,6 +98,47 @@ void SettingsPage::showTab(const QString &key)
 {
     const int i = m_keys.indexOf(key);
     if (i >= 0) m_tabs->setCurrentIndex(i);
+}
+
+void SettingsPage::setDriveSource(std::function<std::optional<DriveConfig>()> source)
+{
+    m_driveSource = std::move(source);
+    updateDrives();
+}
+
+void SettingsPage::showDisconnectProblem(const QString &problem)
+{
+    if (m_drives) m_drives->showDisconnectProblem(problem);
+}
+
+void SettingsPage::updateDrives()
+{
+    const std::optional<DriveConfig> drive = m_driveSource ? m_driveSource() : std::nullopt;
+    if (!drive || !driveIsPlaced(*drive)) {   // (a tab with nothing on it is not in the bar)
+        removeTab(QStringLiteral("drives"));
+        return;
+    }
+    if (m_drives) {
+        m_drives->setDrive(*drive);
+        return;
+    }
+    auto *tab = new DrivesTab(*drive);
+    m_drives = tab;
+    connect(tab, &DrivesTab::openFolderRequested, this, &SettingsPage::openFolderRequested);
+    connect(tab, &DrivesTab::disconnectConfirmed, this, &SettingsPage::disconnectRequested);
+    addTab(QStringLiteral("drives"), say("Drives"), scrolling(tab));
+    recolor();
+}
+
+void SettingsPage::removeTab(const QString &key)
+{
+    const int i = m_keys.indexOf(key);
+    if (i < 0) return;
+    QWidget *w = m_tabs->widget(i);
+    m_tabs->removeTab(i);
+    m_keys.removeAt(i);
+    delete w;   // (the tab inside it goes too)
+    if (key == QLatin1String("drives")) m_drives.clear();
 }
 
 QWidget *SettingsPage::card(QWidget *parent) { return new Card(parent); }
@@ -413,6 +456,7 @@ void SettingsPage::refresh()
     showLimit(m_up, m_settings->uploadLimit());
     showLimit(m_down, m_settings->downloadLimit());
     showProxy();
+    updateDrives();
 }
 
 void SettingsPage::showEvent(QShowEvent *e)
