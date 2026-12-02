@@ -72,6 +72,15 @@ class SettingsPageTests : public QObject {
     std::unique_ptr<jd::SettingsPage> m_page;
 
     QString autostartFile() const { return m_tmp.filePath(QStringLiteral("%1-autostart/jeffdrive.desktop").arg(QTest::currentTestFunction())); }
+    // Whether the entry is there: its file on Linux, the object's own say elsewhere.
+    bool entryThere() const
+    {
+#ifdef JD_AUTOSTART_DESKTOP_ENTRY
+        return QFileInfo(autostartFile()).isFile();
+#else
+        return m_autostart->enabled();
+#endif
+    }
     void build(jd::Autostart *own = nullptr)
     {
         m_page.reset();
@@ -81,7 +90,7 @@ class SettingsPageTests : public QObject {
         if (own) {
             m_page = std::make_unique<jd::SettingsPage>(m_settings.get(), own);
         } else {
-            m_autostart = jd::makeDesktopEntryAutostart(QFileInfo(autostartFile()).absolutePath(), QStringLiteral("/opt/Jeff Drive/jeffdrive"));
+            m_autostart = jd::makeTestAutostart(QFileInfo(autostartFile()).absolutePath(), QStringLiteral("/opt/Jeff Drive/jeffdrive"));
             m_page = std::make_unique<jd::SettingsPage>(m_settings.get(), m_autostart.get());
         }
         m_page->resize(720, 520);
@@ -143,13 +152,17 @@ private Q_SLOTS:
         QVERIFY(shown(*m_page, box));
         QCOMPARE(box->text(), QString("Start JeffDrive when I sign in"));
         QVERIFY(!box->isChecked());
-        QVERIFY(!QFileInfo::exists(autostartFile()));
+        QVERIFY(!entryThere());
         box->click();
         QVERIFY(box->isChecked());
-        QVERIFY(QFileInfo(autostartFile()).isFile());
+        QVERIFY(entryThere());
         QVERIFY(m_autostart->enabled());
         // removed behind the page's back: the box says so the next time it is looked at
+#ifdef JD_AUTOSTART_DESKTOP_ENTRY
         QVERIFY(QFile::remove(autostartFile()));
+#else
+        QVERIFY(m_autostart->setEnabled(false));
+#endif
         m_page->refresh();
         QVERIFY(!box->isChecked());
         // put there by something else
@@ -158,12 +171,15 @@ private Q_SLOTS:
         m_page->show();
         QVERIFY(box->isChecked());
         box->click();
-        QVERIFY(!QFileInfo::exists(autostartFile()));
+        QVERIFY(!entryThere());
         QVERIFY(!box->isChecked());
         QVERIFY(!shown(*m_page, label(*m_page, "autostartProblem")));
     }
     void aFailedAutostartIsSaidAndTheBoxGoesBack()
     {
+#ifndef JD_AUTOSTART_DESKTOP_ENTRY
+        QSKIP("A blocked entry folder is how the desktop-entry (Linux) autostart fails; the in-memory one never does.");
+#else
         QFile blocker(m_tmp.filePath("blocker"));
         QVERIFY(blocker.open(QIODevice::WriteOnly));
         blocker.close();
@@ -175,6 +191,7 @@ private Q_SLOTS:
         QVERIFY(shown(*m_page, label(*m_page, "autostartProblem")));
         QVERIFY(!label(*m_page, "autostartProblem")->text().isEmpty());
         m_page.reset();
+#endif
     }
     void theAutostartChoiceIsHiddenWhereItCannotBeHad()
     {

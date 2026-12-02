@@ -55,7 +55,7 @@ class SettingsShotTests : public QObject {
             jp::applyUiTheme(theme);
             QSettings store(m_tmp.filePath(QStringLiteral("shots-%1-%2.ini").arg(m_n).arg(theme)), QSettings::IniFormat);
             AppSettings settings(&store, std::make_shared<jd::MemorySecretStore>());
-            auto autostart = jd::makeDesktopEntryAutostart(m_tmp.filePath(QStringLiteral("autostart-%1-%2").arg(m_n).arg(theme)), QStringLiteral("/opt/JeffDrive/jeffdrive"));
+            auto autostart = jd::makeTestAutostart(m_tmp.filePath(QStringLiteral("autostart-%1-%2").arg(m_n).arg(theme)), QStringLiteral("/opt/JeffDrive/jeffdrive"));
             jd::SyncController controller;
             jd::MainWindow w(&controller, true);
             w.setSettings(&settings, autostart.get());

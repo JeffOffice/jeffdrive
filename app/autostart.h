@@ -26,6 +26,10 @@ public:
 // This system's own: the entry in the sign-in folder of the person's configuration (Linux), or one that says it is not available.
 std::unique_ptr<Autostart> makeSystemAutostart();
 
+// For tests, on every system: where the entry is a file (Linux), the desktop-entry one over `folder`; elsewhere a small in-memory one that
+// is available and holds its state in the object (`folder` and `program` are unused there).
+std::unique_ptr<Autostart> makeTestAutostart(const QString &folder, const QString &program = QStringLiteral("/opt/jd/jeffdrive"));
+
 #ifdef JD_AUTOSTART_DESKTOP_ENTRY
 // The Linux one over a folder of the caller's choosing (tests give theirs): `program` is the path of the program to start, and the
 // entry starts it with "--background", so that it waits in the tray with no window.

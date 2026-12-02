@@ -175,9 +175,25 @@ std::unique_ptr<Autostart> makeSystemAutostart()
     return makeDesktopEntryAutostart(defaultAutostartFolder(), QCoreApplication::applicationFilePath());
 }
 
+std::unique_ptr<Autostart> makeTestAutostart(const QString &folder, const QString &program) { return makeDesktopEntryAutostart(folder, program); }
+
 #else
 
 std::unique_ptr<Autostart> makeSystemAutostart() { return std::make_unique<Unavailable>(); }
+
+namespace {
+class MemoryAutostart : public Autostart {
+public:
+    bool available() const override { return true; }
+    bool enabled() const override { return m_on; }
+    bool setEnabled(bool on, QString *) override { m_on = on; return true; }
+
+private:
+    bool m_on = false;
+};
+} // namespace
+
+std::unique_ptr<Autostart> makeTestAutostart(const QString &, const QString &) { return std::make_unique<MemoryAutostart>(); }
 
 #endif
 
