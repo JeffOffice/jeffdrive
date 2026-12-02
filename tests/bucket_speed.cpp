@@ -1,5 +1,15 @@
 #include "bucket_speed.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -187,11 +197,21 @@ void printGets(const char *what, std::vector<GetRecord> recs, const std::map<std
     }
 }
 
+#ifdef _WIN32
+// 100-nanosecond ticks of a FILETIME
+static double ticksSeconds(const FILETIME &t) { return double((uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 1e7; }
+double cpuSeconds() {
+    FILETIME creation, exitTime, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernel, &user)) return 0;
+    return ticksSeconds(kernel) + ticksSeconds(user);
+}
+#else
 double cpuSeconds() {
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
     return double(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) + double(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
 }
+#endif
 
 // The process's peak resident memory since the last reset, in MB. The reset (writing 5 to clear_refs) makes
 // each phase's peak its own; where that is not allowed the number is the peak of the whole run so far.
@@ -204,9 +224,17 @@ double peakMb() {
     std::string line;
     while (std::getline(in, line))
         if (line.compare(0, 6, "VmHWM:") == 0) return double(std::stoll(line.substr(6))) / 1024.0;
+#ifdef _WIN32
+    return 0;   // (no /proc here; the number is only a report)
+#else
     rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
-    return double(ru.ru_maxrss) / 1024.0;
+#ifdef __APPLE__
+    return double(ru.ru_maxrss) / (1024.0 * 1024.0);   // (macOS: bytes)
+#else
+    return double(ru.ru_maxrss) / 1024.0;   // (Linux: kilobytes)
+#endif
+#endif
 }
 
 void fill(Bytes &b, std::mt19937_64 &g) {
