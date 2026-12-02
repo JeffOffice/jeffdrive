@@ -10,6 +10,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QElapsedTimer>
 #include <QSignalSpy>
 #include <QThread>
 #include <QTableView>
@@ -136,7 +137,7 @@ private Q_SLOTS:
         QCOMPARE(tm->index(0, 0).data(Qt::DisplayRole).toString(), odd);
         QVERIFY(tm->index(0, 0).data(Qt::ToolTipRole).toString().contains(odd.toHtmlEscaped()));   // (it reads markup, so it is given the name escaped)
         t->selectRow(0);
-        QTRY_VERIFY(canPress(page, "restoreDeleted"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "restoreDeleted"), kWait);
         QTest::mouseClick(buttonNamed(page, "restoreDeleted"), Qt::LeftButton);
         QTRY_VERIFY_WITH_TIMEOUT(page.restoreStatus()->finished(), kWait);
         const QString tags = "<b>x</b>.txt";
@@ -178,7 +179,7 @@ private Q_SLOTS:
         QTableView *t = page.findChild<QTableView *>("versionList");
         QTRY_COMPARE_WITH_TIMEOUT(rows(t), 3, kWait);
         t->selectRow(1);
-        QTRY_VERIFY(canPress(page, "restoreVersion"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "restoreVersion"), kWait);
         QVERIFY(canPress(page, "showMore"));
         QVERIFY(canPress(page, "saveCopy"));
         a.getDelay->store(80);
@@ -188,7 +189,7 @@ private Q_SLOTS:
         QVERIFY(canPress(page, "cancelRestore"));
         QTRY_VERIFY_WITH_TIMEOUT(!m.restoring(), kWait);
         a.getDelay->store(0);
-        QTRY_VERIFY(canPress(page, "restoreVersion"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "restoreVersion"), kWait);
         QVERIFY(canPress(page, "chooseFile"));
         // the Deleted Files and the day pages follow the same busy flag
         DeletedFilesPage deleted;
@@ -233,11 +234,11 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(rows(t), 3, kWait);
         QCOMPARE(t->model()->index(0, 0).data(Qt::DisplayRole).toString().contains("current"), true);
         const QString first = t->model()->index(0, 0).data(Qt::DisplayRole).toString();
-        QTRY_VERIFY(canPress(page, "showMore"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "showMore"), kWait);
         QTest::mouseClick(buttonNamed(page, "showMore"), Qt::LeftButton);
         QTRY_COMPARE_WITH_TIMEOUT(rows(t), 5, kWait);
         QCOMPARE(t->model()->index(0, 0).data(Qt::DisplayRole).toString(), first);   // (the first rows stay)
-        QTRY_VERIFY(!buttonNamed(page, "showMore")->isVisibleTo(&page));   // nothing more to show
+        QTRY_VERIFY_WITH_TIMEOUT(!buttonNamed(page, "showMore")->isVisibleTo(&page), kWait);   // nothing more to show
     }
 
     void aFailedListShowsTheModelsSentenceAndNoModelSaysNoDrive()
@@ -321,7 +322,7 @@ private Q_SLOTS:
         QTest::mouseClick(buttonNamed(page, "cancelPreview"), Qt::LeftButton);
         QCOMPARE(page.step(), RestoreDayPage::Step::Pick);
         QTRY_VERIFY_WITH_TIMEOUT(!m.previewing(), kWait);
-        QTRY_VERIFY(canPress(page, "previewDay"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "previewDay"), kWait);
         a.getDelay->store(0);
     }
 
@@ -364,7 +365,7 @@ private Q_SLOTS:
         page.show();
         QTableView *t = page.findChild<QTableView *>("deletedList");
         QTRY_COMPARE_WITH_TIMEOUT(rows(t), 3, kWait);
-        QTRY_VERIFY(canPress(page, "restoreFolder"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "restoreFolder"), kWait);
         QTest::mouseClick(buttonNamed(page, "restoreFolder"), Qt::LeftButton);
         auto *box = page.findChild<QMessageBox *>("confirmRestoreAll");
         QVERIFY(box && box->isVisible());
@@ -398,7 +399,7 @@ private Q_SLOTS:
         page.showFolder("d");
         QTableView *t = page.findChild<QTableView *>("deletedList");
         QTRY_COMPARE_WITH_TIMEOUT(rows(t), 2, kWait);
-        QTRY_VERIFY(canPress(page, "restoreFolder"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "restoreFolder"), kWait);
         QTest::mouseClick(buttonNamed(page, "restoreFolder"), Qt::LeftButton);
         auto *box = page.findChild<QMessageBox *>("confirmRestoreAll");
         QVERIFY(box && box->isVisible());
@@ -406,7 +407,7 @@ private Q_SLOTS:
         QVERIFY2(!box->text().contains(" KB") && !box->text().contains(" bytes"), qPrintable(box->text()));   // the size of the rest is not known
         box->button(QMessageBox::Cancel)->click();
         t->selectRow(0);
-        QTRY_VERIFY(canPress(page, "restoreDeleted"));
+        QTRY_VERIFY_WITH_TIMEOUT(canPress(page, "restoreDeleted"), kWait);
         QTest::mouseClick(buttonNamed(page, "restoreDeleted"), Qt::LeftButton);
         QVERIFY(m.restoring() || page.restoreStatus()->isVisibleTo(&page));   // it started at once
         for (QMessageBox *q : page.findChildren<QMessageBox *>()) QVERIFY(!q->isVisible());
@@ -494,7 +495,18 @@ private Q_SLOTS:
         deleted.setModel(&m);
         deleted.show();
         QTableView *t = deleted.findChild<QTableView *>("deletedList");
-        QTRY_COMPARE_WITH_TIMEOUT(rows(t), 1, kWait);
+        // The restore takes the file off the disk; the drive's own sync pass then publishes that as a deletion, a moment later
+        // (a long moment on a busy machine). A list read before that shows no row, as it should: the page says so by marking
+        // the lists out of date. So read again, as the person would with Refresh, each time the page says the drive moved.
+        QElapsedTimer waited;
+        waited.start();
+        for (int tries = 1;; ++tries) {
+            QTRY_VERIFY_WITH_TIMEOUT(!m.deletedLoading(), kWait);
+            if (rows(t) == 1) break;
+            QVERIFY2(waited.elapsed() < 4 * kWait, "the deletion was never published");
+            if (!m.outOfDate()) QSignalSpy(&m, &HistoryModel::outOfDateChanged).wait(2000);
+            deleted.showFolder(QString());
+        }
         QCOMPARE(t->model()->index(0, 0).data(Qt::DisplayRole).toString(), QString("newer.txt"));
     }
 
