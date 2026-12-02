@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -175,7 +176,7 @@ struct In {
     std::string str() {
         uint32_t n = u32();
         if (bad || n > left()) { bad = true; return {}; }
-        std::string s(b.begin() + long(at), b.begin() + long(at + n));
+        std::string s(b.begin() + std::ptrdiff_t(at), b.begin() + std::ptrdiff_t(at + n));
         at += n;
         return s;
     }
@@ -267,7 +268,7 @@ bool readSegment(const fs::path &path, uint64_t first, uint64_t last, std::vecto
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t len = in.u32();
         if (in.bad || len > body - in.at) return false;
-        out.emplace_back(raw.begin() + long(in.at), raw.begin() + long(in.at + len));
+        out.emplace_back(raw.begin() + std::ptrdiff_t(in.at), raw.begin() + std::ptrdiff_t(in.at + len));
         in.at += len;
     }
     return in.at == body;
@@ -1038,7 +1039,7 @@ bool Device::checkpointDue() const {
 
 void Device::loadCheckpointTime() {
     checkpointTimeLoaded_ = true;
-    std::ifstream in(state_ / "checkpoint-time");
+    std::ifstream in(state_ / "checkpoint-time", std::ios::binary);
     long long ms = 0;
     if (in >> ms && ms > 0) {
         checkpointLastWriteMs_ = ms;
@@ -2177,7 +2178,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         }
         joinRoster();  // just before the first batch of a computer the roster lacks (never fails the publish)
         const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
-        auto w = writer_->append(std::move(chunk), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + long(announce)));
+        auto w = writer_->append(std::move(chunk), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + std::ptrdiff_t(announce)));
         if (!w.ok()) {
             // A batch of this computer's stands where its next one goes: another program used this identity, or
             // this one's idea of its journal is out of date. Read it all again, then write.

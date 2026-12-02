@@ -13,6 +13,8 @@
 #include <QMetaObject>
 #include <QRegularExpression>
 #include <QSysInfo>
+#include <cstddef>
+#include <type_traits>
 
 #ifdef Q_OS_UNIX
 #include <cerrno>
@@ -68,7 +70,7 @@ public:
         const uint64_t size = r.value.size();
         const uint64_t from = std::min(offset, size);
         const uint64_t to = std::min(size, from + length);
-        r.value = Bytes(r.value.begin() + long(from), r.value.begin() + long(to));
+        r.value = Bytes(r.value.begin() + std::ptrdiff_t(from), r.value.begin() + std::ptrdiff_t(to));
         return r;
     }
     Result<Tail> getTail(const std::string &key, uint64_t length) override
@@ -79,7 +81,7 @@ public:
         if (!all.ok()) return r;
         r.value.objectSize = all.value.size();
         const size_t n = size_t(std::min<uint64_t>(length, all.value.size()));
-        r.value.bytes = Bytes(all.value.end() - long(n), all.value.end());
+        r.value.bytes = Bytes(all.value.end() - std::ptrdiff_t(n), all.value.end());
         return r;
     }
     Result<bool> exists(const std::string &key) override

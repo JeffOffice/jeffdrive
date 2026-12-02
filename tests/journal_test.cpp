@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <random>
 #include "check.h"
@@ -371,7 +372,7 @@ TEST(journal_damage_is_refused_cleanly) {
     std::string key = journalKey(b.device, b.sequence);
     // every truncation
     for (size_t n = 0; n < ok.size(); ++n) {
-        Bytes t(ok.begin(), ok.begin() + long(n));
+        Bytes t(ok.begin(), ok.begin() + std::ptrdiff_t(n));
         CHECK_EQ(decodeBatch(t, key).status.code, Status::Corrupt);
     }
     Bytes extra = ok;

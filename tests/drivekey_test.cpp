@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cctype>
+#include <cstddef>
 #include "check.h"
 #include "drivekey.h"
 #include "memstore.h"
@@ -41,7 +43,7 @@ Bytes withBogusPassphraseLocks(const Bytes &obj, const DriveKey &k, int locks, u
     Bytes o(obj.begin(), obj.end() - 32);
     for (int i = 0; i < locks; ++i) {
         Bytes l = bogusPassphraseLock(uint8_t(firstSalt + i));
-        o.insert(o.begin() + long(kHeader), l.begin(), l.end());
+        o.insert(o.begin() + std::ptrdiff_t(kHeader), l.begin(), l.end());
     }
     uint16_t count = uint16_t(o[kCountAt] | (o[kCountAt + 1] << 8)) + uint16_t(locks);
     o[kCountAt] = uint8_t(count);
@@ -227,7 +229,7 @@ TEST(drivekey_altered_lock_list_detected) {
     CHECK(openWithPassphrase(s, "pw").error == KeyError::NoKeyObject);
     // The recovery lock cut out (the passphrase lock is first), count lowered.
     size_t lockLen = 1 + 4 + (16 + 4 + 8 + 24 + 48);
-    Bytes cut(good.begin(), good.begin() + long(kHeader + lockLen));
+    Bytes cut(good.begin(), good.begin() + std::ptrdiff_t(kHeader + lockLen));
     cut.insert(cut.end(), good.end() - 32, good.end());
     cut[kCountAt] = 1;
     s.objects[name] = cut;

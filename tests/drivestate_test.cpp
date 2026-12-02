@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -803,7 +804,7 @@ Simulation simulate(uint64_t seed, int devices, int steps, int pathCount) {
             std::string path = pool[g() % pool.size()];
             if (g() % 100 < 12 && !st.files.empty()) {  // act on a file the state shows, a copy included
                 auto it = st.files.begin();
-                std::advance(it, long(g() % st.files.size()));
+                std::advance(it, std::ptrdiff_t(g() % st.files.size()));
                 path = it->first;
             }
             auto it = st.files.find(path);

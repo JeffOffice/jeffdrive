@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -362,7 +363,7 @@ TEST(pack_hostile_trailers_and_indexes) {
     { expectCorrupt("empty", Bytes()); }
     // truncated at every length: always an error, never a crash
     for (size_t n = 0; n < g.bytes.size(); n += 7) {
-        Bytes b(g.bytes.begin(), g.bytes.begin() + long(n));
+        Bytes b(g.bytes.begin(), g.bytes.begin() + std::ptrdiff_t(n));
         Outcome o = readEverything(b);
         CHECK(!o.status.ok());
         CHECK(o.biggestAlloc <= 64 * 1024);

@@ -3,6 +3,7 @@
 // with exactly the state of one that read everything. The rest is what a bucket may do to a checkpoint
 // (every damage is skipped and the full read happens), and when a computer writes and deletes them.
 #include <algorithm>
+#include <cstddef>
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -407,7 +408,7 @@ TEST(a_checkpoint_that_does_not_open_or_parse_is_skipped_and_the_whole_drive_is_
         int n = 0;
         auto reset = [&] { r.mem.objects = saved; };
         // truncated
-        tamperAll(r, [](const std::string &, const Bytes &o) { return Bytes(o.begin(), o.begin() + long(o.size() / 2)); });
+        tamperAll(r, [](const std::string &, const Bytes &o) { return Bytes(o.begin(), o.begin() + std::ptrdiff_t(o.size() / 2)); });
         joinersAgree(r, ("trunc" + std::to_string(n++)).c_str(), 0, 1);
         reset();
         // a bit flipped in the middle (on a plain drive only its digest catches a flip inside a path)

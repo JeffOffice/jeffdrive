@@ -1,6 +1,7 @@
 // Uploads in parts and time-limited links, with no network: an honest in-memory S3 for the round trips, scripted
 // replies for the hostile ones, and the resume record that must never be believed without asking the service.
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include "check.h"
@@ -57,7 +58,7 @@ PartSource memorySource(const Bytes &data, size_t *biggestRead = nullptr, std::v
         if (biggestRead) *biggestRead = std::max(*biggestRead, length);
         if (offsets) offsets->push_back(offset);
         if (offset + length > data.size()) return Status::error(Status::IoError, "past the end");
-        out.assign(data.begin() + long(offset), data.begin() + long(offset + length));
+        out.assign(data.begin() + std::ptrdiff_t(offset), data.begin() + std::ptrdiff_t(offset + length));
         return Status::good();
     };
     return s;
@@ -349,7 +350,7 @@ TEST(partsFileSource) {
     const fs::path f = fs::path(JD_TEST_TMP) / "partsource.bin";
     fs::create_directories(f.parent_path());
     const Bytes data = patternBytes(9, 1000);
-    { std::ofstream o(f, std::ios::binary); o.write(reinterpret_cast<const char *>(data.data()), long(data.size())); }
+    { std::ofstream o(f, std::ios::binary); o.write(reinterpret_cast<const char *>(data.data()), std::ptrdiff_t(data.size())); }
     PartSource s = fileSource(f.string());
     CHECK_EQ(s.size, uint64_t(1000));
     Bytes out;

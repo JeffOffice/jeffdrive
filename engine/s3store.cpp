@@ -3,6 +3,7 @@
 #include <sodium/randombytes.h>
 #include <sodium/utils.h>
 #include <algorithm>
+#include <cstddef>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -380,7 +381,7 @@ std::string cleanRegion(const std::string &r) {
 
 // An HTML page sent where an S3 answer should be, even with no content type.
 bool bodyLooksHtml(const HttpResponse &r) {
-    std::string head(r.body.begin(), r.body.begin() + long(std::min<size_t>(r.body.size(), 512)));
+    std::string head(r.body.begin(), r.body.begin() + std::ptrdiff_t(std::min<size_t>(r.body.size(), 512)));
     for (char &c : head) c = char(std::tolower(static_cast<unsigned char>(c)));
     return head.find("<html") != std::string::npos || head.find("<!doctype html") != std::string::npos;
 }
@@ -648,7 +649,7 @@ struct S3Store::Impl {
         if (r.status != 400) return false;
         std::string code = errorCode(r);
         if (code != "NotImplemented" && code != "InvalidArgument") return false;
-        std::string body(r.body.begin(), r.body.begin() + long(std::min<size_t>(r.body.size(), kSmallBody)));
+        std::string body(r.body.begin(), r.body.begin() + std::ptrdiff_t(std::min<size_t>(r.body.size(), kSmallBody)));
         for (char &c : body) c = char(std::tolower(static_cast<unsigned char>(c)));
         return body.find("if-none-match") != std::string::npos;
     }

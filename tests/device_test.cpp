@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -376,7 +377,7 @@ TEST(device_follows_edit_delete_rename_new_folder_and_touch) {
     CHECK_EQ(r.value.filesStored, uint64_t(0));
     // edit, delete, rename, new empty folder
     Disk before = readDisk(rig.root);
-    auto nth = [&](size_t k) { auto it = before.files.begin(); std::advance(it, long(k)); return it->first; };
+    auto nth = [&](size_t k) { auto it = before.files.begin(); std::advance(it, std::ptrdiff_t(k)); return it->first; };
     writeFile(rig.root / nth(3), randomBytes(901, 777));
     fs::remove(rig.root / nth(5));
     fs::create_directories(rig.root / "moved");
@@ -412,7 +413,7 @@ void aloneOverRandomRounds(int files, int rounds) {
             Disk d = readDisk(rig.root);
             if (d.files.empty()) break;
             auto it = d.files.begin();
-            std::advance(it, long(g() % d.files.size()));
+            std::advance(it, std::ptrdiff_t(g() % d.files.size()));
             const fs::path p = rig.root / it->first;
             switch (g() % 8) {
             case 0: case 1: writeFile(p, randomBytes(g(), size_t(g() % 4000))); break;  // edit (maybe to empty)
@@ -456,7 +457,7 @@ void changeTree(const fs::path &root) {
     writeFile(root / "new/b.txt", randomBytes(2, 5000));
     writeFile(root / "new/e.txt", Bytes());
     Disk d = readDisk(root);
-    auto nth = [&](size_t k) { auto it = d.files.begin(); std::advance(it, long(k)); return it->first; };
+    auto nth = [&](size_t k) { auto it = d.files.begin(); std::advance(it, std::ptrdiff_t(k)); return it->first; };
     writeFile(root / nth(1), randomBytes(3, 4000));
     writeFile(root / nth(2), randomBytes(4, 100));
     fs::remove(root / nth(4));
