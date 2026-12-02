@@ -803,7 +803,7 @@ void Device::dropCache() {
     std::error_code ec;
     for (fs::directory_iterator it(state_ / "cache", ec), end; !ec && it != end; it.increment(ec)) {
         const std::string n = it->path().filename().string();
-        if (n.compare(0, 2, "j-") == 0 || n == "meta") fs::remove(it->path());
+        if (n.compare(0, 2, "j-") == 0 || n == "meta") fs::remove(it->path(), ec);
     }
     unsaved_.clear();
     cachedLast_.clear();
@@ -840,14 +840,14 @@ void Device::loadCache() {
     std::map<DeviceId, std::vector<Seg>> segs;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
-        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) { fs::remove(it->path()); continue; }
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) { fs::remove(it->path(), ec); continue; }
         if (name.compare(0, 2, "j-") != 0) continue;
         DeviceId d;
         Seg sg;
         sg.path = it->path();
         if (!parseSegmentName(name, d, sg.first, sg.last)) {
             ++cacheDamaged_;
-            fs::remove(it->path());
+            fs::remove(it->path(), ec);
             continue;
         }
         segs[d].push_back(sg);
@@ -859,7 +859,7 @@ void Device::loadCache() {
         uint64_t expected = 1;
         bool broken = false;
         for (const Seg &sg : list) {
-            if (broken || sg.last < expected) { fs::remove(sg.path); continue; }  // after a damaged file, or an old piece of a joined one
+            if (broken || sg.last < expected) { fs::remove(sg.path, ec); continue; }  // after a damaged file, or an old piece of a joined one
             std::vector<Bytes> raws;
             bool good = sg.first <= expected && readSegment(sg.path, sg.first, sg.last, raws);
             std::vector<Batch> batches;
@@ -871,7 +871,7 @@ void Device::loadCache() {
             if (!good) {
                 ++cacheDamaged_;
                 broken = true;
-                fs::remove(sg.path);
+                fs::remove(sg.path, ec);
                 continue;
             }
             for (size_t i = 0; i < batches.size(); ++i) {
@@ -920,7 +920,7 @@ void Device::loadCache() {
         }
         if (!good) {
             ++cacheDamaged_;
-            fs::remove(dir / "meta");
+            fs::remove(dir / "meta", ec);
         }
     }
 }

@@ -1054,6 +1054,25 @@ TEST(device_open_removes_only_its_own_temporary_files) {
     CHECK(fs::exists(a.root / "f.txt"));
 }
 
+// A cache entry that cannot be deleted (a folder with something in it, here; a locked file on Windows) is a damaged
+// entry that stays: opening the drive must not throw.
+TEST(device_a_cache_entry_it_cannot_delete_is_counted_and_opening_goes_on) {
+    Rig a("dev_cache_stuck");
+    MemStore mem;
+    {
+        Device d(mem, a.root, a.state, smallReserve());
+        writeFile(a.root / "f.txt", randomBytes(1, 100));
+        CHECK(d.publish().ok());
+    }
+    writeFile(a.state / "cache" / "j-notasegment" / "inner", randomBytes(2, 10));
+    Device d(mem, a.root, a.state, smallReserve());
+    const Status st = d.open();
+    CHECK(st.ok());
+    CHECK(d.openReport().cacheFilesDamaged > 0);
+    CHECK(d.publish().ok());
+    CHECK(fs::exists(a.state / "cache" / "j-notasegment" / "inner"));
+}
+
 TEST(device_pull_goes_on_past_a_folder_it_may_not_write) {
     Rig a("dev_ro_a"), b("dev_ro_b");
     MemStore mem;
