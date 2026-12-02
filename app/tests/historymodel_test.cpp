@@ -13,6 +13,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
+#include <stdexcept>
 
 #include <algorithm>
 #include <atomic>

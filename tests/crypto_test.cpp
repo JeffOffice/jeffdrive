@@ -1,3 +1,4 @@
+#include <cctype>
 #include <cstring>
 #include "check.h"
 #include "crypto.h"

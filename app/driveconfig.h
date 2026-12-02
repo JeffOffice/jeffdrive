@@ -8,6 +8,7 @@
 #include <QProcessEnvironment>
 #include <QSettings>
 #include <QString>
+#include <cstdint>
 #include <functional>
 #include <optional>
 

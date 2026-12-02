@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QMetaObject>
 #include <QRegularExpression>
+#include <chrono>
 
 #include <algorithm>
 #include <mutex>

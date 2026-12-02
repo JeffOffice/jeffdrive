@@ -2,6 +2,7 @@
 // small honest S3 in memory. Neither opens a socket.
 #pragma once
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <map>

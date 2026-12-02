@@ -1,5 +1,6 @@
 #include "http.h"
 #include "putprobe.h"
+#include <cstdio>
 #include <curl/curl.h>
 #include <algorithm>
 #include <cctype>

@@ -3,6 +3,7 @@
 #include "crypto.h"
 
 #include <QStandardPaths>
+#include <algorithm>
 
 namespace jd {
 

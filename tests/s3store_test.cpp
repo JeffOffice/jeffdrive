@@ -3,6 +3,8 @@
 // broken proxy). Every hostile case must end in a short error and no more
 // memory than was asked for.
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include "check.h"

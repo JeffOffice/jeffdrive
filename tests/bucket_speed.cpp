@@ -11,8 +11,10 @@
 #include <sys/resource.h>
 #endif
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>

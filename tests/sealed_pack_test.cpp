@@ -2,6 +2,7 @@
 // with a pack of the wrong kind or one that was tampered with.
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>

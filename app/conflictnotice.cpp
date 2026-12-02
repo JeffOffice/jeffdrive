@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QLocale>
 #include <QTimer>
+#include <utility>
 
 namespace jd {
 

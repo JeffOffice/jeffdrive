@@ -1,4 +1,5 @@
 #include "platform.h"
+#include <ctime>
 #include <fcntl.h>
 #ifdef __linux__
 #include <sys/syscall.h>
