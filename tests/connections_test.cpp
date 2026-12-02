@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <iomanip>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -97,6 +98,21 @@ private:
 // Only a hang can use it up: a loaded machine is slow, not stuck, and must not fail a test for being slow.
 constexpr int kHangGuardSeconds = 120;
 
+// The meeting of LineStore's requests, as a count of times the group has been full. A request that arrives takes the count; it
+// is let go once the group has been full at any moment since (its own arrival included), not only if it still is when the
+// request gets the lock to look: the others it met may have been let go, finished, and left by then, and a request that
+// looked late (a busy or single core, or a slow wake as on a Mac) then found the group gone and waited out the guard.
+class MeetGate {
+public:
+    size_t ticket() const { return full_; }
+    // Under the store's lock, whenever the group may have become full: an arrival, or a change of the count wanted.
+    void update(bool groupFull) { if (groupFull) ++full_; }
+    bool released(size_t ticket) const { return full_ != ticket; }
+
+private:
+    size_t full_ = 0;
+};
+
 // A store over memory whose replies are paid for on the line's clock. With `meet`, a request waits until as many
 // requests as the count in use (or as many as can still come) are inside, so the connections are really full.
 class LineStore : public ObjectStore {
@@ -110,9 +126,14 @@ public:
     std::function<void(size_t ordinal)> onRequest;  // called with 1, 2, ... as each request begins
     std::function<bool(size_t ordinal)> failAt;     // true: that request fails
     std::vector<std::pair<size_t, int>> insideAtStart;  // (ordinal, requests inside when it began)
+    std::string stalls;  // each wait that used up the guard: what it waited for and what was there (read after the pull)
     std::atomic<bool> frozen{false};  // set by the test before it raises the count: no more samples go into insideAtStart
     bool network = true, limited = false;
-    void poke() { std::lock_guard<std::mutex> lock(m_); cv_.notify_all(); }
+    void poke() {
+        std::lock_guard<std::mutex> lock(m_);
+        if (meet) meetGate_.update(groupFull());
+        cv_.notify_all();
+    }
     Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
     Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
     Result<Bytes> get(const std::string &k) override {
@@ -152,11 +173,15 @@ private:
             if (now > s_.maxActive) s_.maxActive = now;
             s_.cv_.notify_all();
             if (pack && s_.meet) {
-                auto full = [&] {
-                    const size_t want = s_.limit();
-                    return size_t(s_.active) >= want || s_.started_ + (want - size_t(s_.active)) > s_.packs_;
-                };
-                if (!s_.cv_.wait_for(lock, std::chrono::seconds(s_.guardSeconds), full)) ++s_.timeouts;
+                const size_t ticket = s_.meetGate_.ticket();
+                s_.meetGate_.update(s_.groupFull());
+                s_.cv_.notify_all();
+                const auto released = [&] { return s_.meetGate_.released(ticket) || s_.groupFull(); };
+                if (!s_.cv_.wait_for(lock, std::chrono::seconds(s_.guardSeconds), released)) {
+                    ++s_.timeouts;
+                    s_.stalls += " [request " + std::to_string(ordinal) + " waited for " + std::to_string(s_.limit()) + ", " +
+                                 std::to_string(s_.active.load()) + " inside, " + std::to_string(s_.started_) + " begun of " + std::to_string(s_.packs_) + "]";
+                }
             }
             // A request numbered before the raise may wake only after it (it waits to meet the others), when later requests
             // are inside too: only what was seen before the raise is a sample of the old count.
@@ -183,8 +208,14 @@ private:
         while (in.counted && r.value.size() > seen && !maxReply.compare_exchange_weak(seen, r.value.size())) {}
         return std::move(r);
     }
+    // As many requests inside as the count in use, or as many as can still come (under m_).
+    bool groupFull() const {
+        const size_t want = limit();
+        return size_t(active) >= want || started_ + (want - size_t(active)) > packs_;
+    }
     ObjectStore &inner_;
     const size_t packs_;
+    MeetGate meetGate_;
     std::mutex m_;
     std::condition_variable cv_;
     size_t started_ = 0;
@@ -392,7 +423,13 @@ Pull pullWith(Rig &rig, Run &run) {
     run.maxReply = store.maxReply.load();
     if (run.after) run.after(store);
     CHECK_EQ(store.active.load(), 0);
-    CHECK_EQ(store.timeouts.load(), 0);
+    if (store.timeouts.load() != 0) {
+        std::lock_guard<std::mutex> lock(m);
+        std::string counts;
+        for (size_t c : out.changes) counts += " " + std::to_string(c);
+        jdtest::fail(__FILE__, __LINE__, "a request waited out the guard " + std::to_string(store.timeouts.load()) + " times:" + store.stalls +
+                                             "; counts put into force:" + counts + "; replies held " + std::to_string(out.entered) + ", released " + std::to_string(out.released));
+    }
     return out;
 }
 
@@ -712,10 +749,16 @@ TEST(replies_held_in_bytes_never_pass_the_budget_through_a_grow_and_a_shrink) {
     const double rounding = double(allocatorHeld(size_t(first.maxReply))) / double(first.maxReply);
     CHECK(rounding >= 1.0);
     const double liveBound = double(run.budget) * rounding + double(1 << 20);
-    if (double(p.liveDelta) > liveBound)
-        std::fprintf(stderr, "live bytes %zu over the bound %.0f (budget %zu, largest reply %llu, allocator rounding %.3f, engine counted %zu)\n", p.liveDelta, liveBound,
-                     run.budget, static_cast<unsigned long long>(first.maxReply), rounding, p.peakHeldBytes);
-    CHECK(double(p.liveDelta) <= liveBound);
+    if (double(p.liveDelta) > liveBound) {
+        // The numbers go into the FAIL line itself (a CI summary shows only that line).
+        std::ostringstream o;
+        o << "live bytes " << p.liveDelta << " over the bound " << std::fixed << std::setprecision(0) << liveBound << " (budget " << run.budget
+          << ", largest reply " << first.maxReply << ", allocator rounding " << std::setprecision(3) << rounding << ", engine counted "
+          << p.peakHeldBytes << ", most held " << p.peakHeld << ", counts";
+        for (size_t c : p.counts()) o << " " << c;
+        o << ")";
+        jdtest::fail(__FILE__, __LINE__, o.str());
+    }
     // The places the engine gave (p.held: places taken as each reply took one, and the places there were at that moment, each
     // pair read under the gate's own lock) never passed the places there were. Before the step back as many as 10 were held;
     // in the last third of the pull, at the count of 6, never over 8 (6 + 2).
@@ -735,6 +778,46 @@ TEST(replies_held_in_bytes_never_pass_the_budget_through_a_grow_and_a_shrink) {
     CHECK_EQ(placesLastThird, size_t(8));
     CHECK(lastThird <= 8);
     CHECK_EQ(p.entered, p.released);
+}
+
+// The fake store's meeting: a request that waited for the group is let go once the group has been full, even if by the time
+// it looks the others have gone (with one core a woken request often looks last).
+TEST(a_meeting_request_is_let_go_once_the_group_was_full_even_after_it_has_dissolved) {
+    MeetGate g;
+    const size_t early = g.ticket();  // the first request arrives; the group (2) is not full
+    g.update(false);
+    CHECK(!g.released(early));
+    const size_t second = g.ticket();  // the second arrives and completes it
+    g.update(true);
+    CHECK(g.released(second));
+    // the second has finished and left: one inside, and the group is not full now, but the first still was let go
+    CHECK(g.released(early));
+    // a request that arrives later takes a new ticket and waits for its own group
+    const size_t third = g.ticket();
+    g.update(false);
+    CHECK(!g.released(third));
+    // a change of the count (2 -> 1) that makes the group full at once lets the waiting one go
+    g.update(true);
+    CHECK(g.released(third));
+}
+
+// The same through the store, with threads: two requests meet and both go on, whichever of them looks last.
+TEST(the_fake_store_meets_two_requests_and_lets_both_go) {
+    Rig rig("meetpair", 4, 50000);
+    LineStore store(rig.mem, rig.packs);
+    store.meet = true;
+    store.guardSeconds = 30;
+    store.limit = [] { return size_t(2); };
+    std::vector<std::string> packs;
+    for (const auto &kv : rig.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) packs.push_back(kv.first);
+    CHECK(packs.size() >= 2);
+    for (int round = 0; round < 50; ++round) {
+        auto one = std::async(std::launch::async, [&] { return store.get(packs[0]).ok(); });
+        auto two = std::async(std::launch::async, [&] { return store.get(packs[1]).ok(); });
+        CHECK(one.get() && two.get());
+    }
+    CHECK_EQ(store.timeouts.load(), 0);
 }
 
 TEST(replies_held_stay_within_the_count_in_use_through_a_grow_and_a_shrink) {
