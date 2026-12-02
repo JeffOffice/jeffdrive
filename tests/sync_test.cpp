@@ -247,7 +247,7 @@ TEST(sync_second_device_gets_the_tree_byte_for_byte_with_times_and_flags) {
     CHECK(imageOf(b.root).files.size() == 60);
     bool anyExec = false;
     for (const auto &kv : b.image().files) anyExec = anyExec || kv.second.exec;
-    CHECK(anyExec);
+    if (hasExecutableFlag()) CHECK(anyExec);   // (a drive with no executable flag, such as NTFS, has none to carry)
     // nothing more to do for anyone
     const size_t batches = journalObjects(w.mem);
     auto again = b.sync();
