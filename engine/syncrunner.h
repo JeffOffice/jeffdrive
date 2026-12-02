@@ -201,6 +201,7 @@ private:
     void loop();
     void runTasks();
     void serviceWatcher(int64_t now);
+    void adoptPulled();
     void absorb(const WatchChanges &c, int64_t now);
     bool publishDue(int64_t now, int64_t &next);
     void fullSync(int64_t now);

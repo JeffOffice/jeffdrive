@@ -829,6 +829,38 @@ TEST(runner_a_quiet_hour_wakes_only_for_the_polls) {
     a->runner->stop();
 }
 
+// Where no system watcher exists (macOS, Windows' fallback) the scanning watcher only knows the files it has looked at. A file a pull
+// put in place that is removed before the next scan was never looked at: its removal showed nowhere, and the drive kept the file.
+TEST(runner_with_the_scanning_watcher_a_pulled_file_removed_before_any_scan_is_published_as_deleted) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    mo.scanningWatcher = true;
+    auto a = makeComputer("Alpha", bucket, "runner_pull_rm_a", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_pull_rm_b");  // fed by hand
+    writeFile(a->folder / "seed.txt", body(9, 1000));
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    const int bputs0 = bucketPuts(*b);
+    writeFile(b->folder / "theirs.txt", body(10, 4000));
+    b->manual->push("theirs.txt");
+    CHECK(b->clock->advance(1500));  // B publishes it
+    CHECK(untilTrue([&] { return bucketPuts(*b) > bputs0; }, 5000));
+    CHECK(a->clock->advance(30000));  // A's poll finds it, and pulls
+    CHECK(untilTrue([&] { return fs::exists(a->folder / "theirs.txt"); }, 5000));
+    // The person (or a restore) removes it at once, before A's next scan.
+    std::error_code ec;
+    fs::remove(a->folder / "theirs.txt", ec);
+    CHECK(!ec);
+    CHECK(a->clock->advance(30000));  // the scan
+    CHECK(a->clock->advance(5000));
+    CHECK(b->clock->advance(30000));  // B's poll finds the deletion
+    CHECK(untilTrue([&] { return !fs::exists(b->folder / "theirs.txt"); }, 5000));
+    CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
+    b->runner->stop();
+}
+
 TEST(runner_a_quiet_hour_with_the_scanning_watcher_wakes_for_polls_and_scans) {
     MemStore bucket;
     MakeOptions mo;

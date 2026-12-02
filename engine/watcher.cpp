@@ -93,6 +93,21 @@ public:
         heldDue_ = INT64_MAX;
         for (const auto &kv : held_) heldDue_ = std::min(heldDue_, kv.second.lookMs + opt_.settleMs);
     }
+    void adopt(const std::vector<std::string> &paths, int64_t nowMs) override {
+        if (!armed_) return;  // the first scan has not begun: what is there now is the baseline
+        for (const std::string &path : paths) {
+            if (known_.count(path) || held_.count(path)) continue;  // a scan has seen it (or will report it as changed)
+            const FileFacts f = fileFacts(root_ / fs::u8path(path));
+            if (f.kind != FileFacts::File) continue;
+            Entry cur;
+            cur.kind = f.kind;
+            cur.size = f.size;
+            cur.mtimeMs = f.mtimeMs;
+            held_[path] = Held{cur, nowMs};
+        }
+        heldDue_ = INT64_MAX;
+        for (const auto &kv : held_) heldDue_ = std::min(heldDue_, kv.second.lookMs + opt_.settleMs);
+    }
     WatchChanges take() override { return changes_.take(); }
     bool pending() const override { return changes_.any(); }
     int64_t nextServiceMs() const override { return armed_ ? std::min(next_, heldDue_) : INT64_MAX; }

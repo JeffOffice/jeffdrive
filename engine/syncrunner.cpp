@@ -790,6 +790,14 @@ void SyncRunner::doPoll(int64_t now) {
     if (r.value.somethingNew) doPull(now);
 }
 
+// A scanning watcher must keep in sight the files a pull put in place until it has looked at them itself.
+void SyncRunner::adoptPulled() {
+    std::vector<std::string> paths;
+    for (const auto &kv : ownWrites_)
+        if (!kv.second.deleted && !kv.second.dirOnly) paths.push_back(kv.first);
+    if (!paths.empty()) watcher_->adopt(paths, clock_->nowMs());
+}
+
 void SyncRunner::serviceWatcher(int64_t now) {
     watcher_->service(now);
     scanFlag_ = watcher_->scanning();
@@ -808,6 +816,7 @@ void SyncRunner::doPull(int64_t now) {
     // What the pull wrote is in the watcher's queue now: take it in, and drop the echo.
     serviceWatcher(clock_->nowMs());
     absorb(watcher_->take(), clock_->nowMs());
+    adoptPulled();
     ownWrites_.clear();
     if (!r.ok()) return failed(r.status, now);
     if (r.value.paused) {
@@ -875,6 +884,7 @@ void SyncRunner::fullSync(int64_t now) {
     bump(&RunnerStatus::pullPasses);
     serviceWatcher(clock_->nowMs());
     absorb(watcher_->take(), clock_->nowMs());
+    adoptPulled();
     ownWrites_.clear();
     if (!b.ok()) return failed(b.status, now);
     if (b.value.paused) return;

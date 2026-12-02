@@ -97,6 +97,10 @@ public:
     // True while the watched folder itself is gone (deleted, moved away, unmounted). service() looks for it
     // again each time and reports everything changed when it is back; until then nothing can be reported.
     virtual bool rootLost() const { return false; }
+    // Files this program has just put in place (a pull wrote them), as paths relative to the root, in the clock service() is
+    // given. A scanning watcher only knows what it has looked at, so a file made and removed between two scans would show
+    // nowhere: it keeps these in sight until they are at rest. The native kinds see every change already and ignore this.
+    virtual void adopt(const std::vector<std::string> &paths, int64_t nowMs) { (void)paths; (void)nowMs; }
 };
 
 // The scanning kind, on every system.
