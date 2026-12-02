@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include "partupload.h"
+#include "portable.h"
 #include "sigv4.h"
 
 namespace jd {
@@ -100,7 +101,7 @@ int64_t daysFromCivil(int64_t y, int m, int d) {
 std::string stampOf(int64_t t) {
     std::time_t tt = std::time_t(t);
     std::tm tm{};
-    gmtime_r(&tt, &tm);
+    utcTm(tt, tm);
     char buf[32];
     std::snprintf(buf, sizeof buf, "%04d%02d%02dT%02d%02d%02dZ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     return buf;

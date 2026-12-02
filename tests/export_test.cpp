@@ -13,6 +13,7 @@
 #include "export.h"
 #include "memstore.h"
 #include "pack.h"
+#include "portable.h"
 #include "platform.h"
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -449,11 +450,10 @@ struct SysTmp {
     explicit SysTmp(const fs::path &d) : dir(d) {
         fs::create_directories(dir);
         if (const char *e = std::getenv("TMPDIR")) { had = true; old = e; }
-        setenv("TMPDIR", dir.c_str(), 1);
+        setEnv("TMPDIR", dir.string().c_str());
     }
     ~SysTmp() {
-        if (had) setenv("TMPDIR", old.c_str(), 1);
-        else unsetenv("TMPDIR");
+        setEnv("TMPDIR", had ? old.c_str() : nullptr);
     }
 };
 

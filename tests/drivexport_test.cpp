@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -17,6 +18,7 @@
 #include "export.h"
 #include "journal.h"
 #include "memstore.h"
+#include "portable.h"
 #ifndef _WIN32
 #include <csignal>
 #include <fcntl.h>
@@ -46,12 +48,11 @@ struct Zone {
     bool had = false;
     explicit Zone(const char *tz) {
         if (const char *v = std::getenv("TZ")) { had = true; before = v; }
-        setenv("TZ", tz, 1);
+        setEnv("TZ", tz);
         tzset();
     }
     ~Zone() {
-        if (had) setenv("TZ", before.c_str(), 1);
-        else unsetenv("TZ");
+        setEnv("TZ", had ? before.c_str() : nullptr);
         tzset();
     }
 };

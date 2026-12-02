@@ -10,12 +10,11 @@
 #include <set>
 #include <random>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
-#ifdef __linux__
-#include <unistd.h>
-#endif
 #ifndef _WIN32
 #include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #endif
 #include "check.h"
