@@ -457,9 +457,17 @@ private Q_SLOTS:
         QTRY_COMPARE(w2ring(), QString());
     }
 
+    void aRealPreviewMovesANewerFileAndTheBoldLineIsTheMoveLine_data()
+    {
+        QTest::addColumn<bool>("scanning");
+        QTest::newRow("this system's watcher") << false;
+        QTest::newRow("the scanning watcher") << true;   // (what macOS has: a file a pull wrote and the restore removed must still be published as deleted)
+    }
+
     void aRealPreviewMovesANewerFileAndTheBoldLineIsTheMoveLine()
     {
-        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        QFETCH(bool, scanning);
+        Comp a(root(), "Desk", bucket(), true, scanning), b(root(), "Laptop", bucket());
         put(a, b, "old.txt", randomBytes(100, 1));
         QThread::msleep(400);
         const QDateTime then = QDateTime::currentDateTimeUtc();

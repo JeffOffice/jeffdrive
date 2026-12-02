@@ -7,6 +7,7 @@
 #include "historymodel.h"
 #include "runnerbridge.h"
 #include "synccontroller.h"
+#include "watcher.h"
 #include "teststore.h"
 
 #include <QDir>
@@ -67,7 +68,8 @@ struct Comp {
     std::unique_ptr<jd::RunnerBridge> bridge;
     QString folder;
 
-    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true) : folder(root + "/" + name + "/folder")
+    // `scanning`: the watcher that only looks at the folder every so often (what macOS has), whatever this system offers.
+    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true, bool scanning = false) : folder(root + "/" + name + "/folder")
     {
         QDir().mkpath(folder);
         jd::DriveConfig cfg;
@@ -84,6 +86,12 @@ struct Comp {
         setup.stateFolder = root + "/" + name + "/state";
         setup.computerName = name;
         setup.runner.clock = std::make_shared<FastClock>();
+        if (scanning) {
+            jd::WatchOptions w;
+            w.root = std::filesystem::u8path(folder.toStdString());
+            w.stateFolder = std::filesystem::u8path(setup.stateFolder.toStdString());
+            setup.runner.watcher = jd::makeScanningWatcher(w);
+        }
         setup.runner.settleMs = 2000;
         setup.runner.backoffStartMs = 2000;
         setup.runner.backoffMaxMs = 10000;
