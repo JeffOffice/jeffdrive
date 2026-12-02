@@ -179,12 +179,19 @@ bool isSystemFolder(const QString &path)
     return roots.match(path).hasMatch() || trees.match(path).hasMatch() || users.match(path).hasMatch();
 #else
     const Qt::CaseSensitivity cs = kPathCase;
-    static const char *const exact[] = {"/", "/home", "/Users", "/mnt", "/media", "/Volumes", "/opt", "/srv", "/root", "/tmp", "/run", "/var", "/private"};
+    static const char *const exact[] = {"/", "/home", "/Users", "/mnt", "/media", "/Volumes", "/opt", "/srv", "/root", "/tmp", "/run", "/var"
+#ifdef Q_OS_MACOS
+                                        // /var, /etc, and /tmp are links into /private there, and the rules are applied to where a folder really is.
+                                        // As on other systems, the folders themselves are refused and what is made inside /tmp, /var/tmp, and the
+                                        // per-user folders of /var/folders (where the temporary folders live) is not.
+                                        , "/private", "/private/var", "/private/tmp", "/private/var/tmp", "/private/var/folders"
+#endif
+                                        };
     static const char *const trees[] = {"/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sbin", "/sys", "/usr",
                                         "/System", "/Library", "/Applications"
 #ifdef Q_OS_MACOS
-                                        // /var, /etc, and /tmp are links into /private there, and the rules are applied to where a folder really is
-                                        , "/private"
+                                        , "/private/etc", "/private/var/log", "/private/var/db", "/private/var/root", "/private/var/run",
+                                        "/private/var/spool", "/private/var/vm", "/private/var/protected", "/private/var/mobile"
 #endif
                                         };
     for (const char *e : exact)

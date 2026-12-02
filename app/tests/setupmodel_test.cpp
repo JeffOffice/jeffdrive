@@ -1258,10 +1258,19 @@ private Q_SLOTS:
             QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
         }
 #ifdef Q_OS_MACOS
-        for (const QString &sys : {"/var/log", "/etc/x", "/tmp", "/private/var"}) {   // (/var, /etc, and /tmp really are in /private there)
+        // /var, /etc, and /tmp really are in /private there. Refused: the system's own folders, by either name.
+        for (const QString &sys : {"/var/log", "/etc/x", "/tmp", "/private", "/private/var", "/private/etc/hosts", "/private/tmp", "/private/var/tmp",
+                                   "/private/var/db", "/private/var/root/x", "/private/var/folders", "/var/folders"}) {
             c = problem(sys);
             QVERIFY2(!c.ok, qPrintable(sys));
             QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
+        }
+        // Not refused as system folders: what is made inside /tmp or /var/tmp, in the per-user temporary folders (the test's own
+        // folders are there), and in the user's own folders.
+        for (const QString &mine : {"/private/tmp/mine", "/tmp/mine", "/private/var/tmp/mine", "/private/var/folders/zz/abc/T/mine", "/var/folders/zz/abc/T/mine",
+                                    "/Users/someone/Documents/mine", r.homeDir() + "/Work/mine"}) {
+            c = problem(mine);
+            QVERIFY2(c.problem != QString("That is a folder your computer needs for itself. Choose a folder of your own."), qPrintable(mine));
         }
 #endif
         c = problem(r.homeDir() + "/Work/JeffDrive");
