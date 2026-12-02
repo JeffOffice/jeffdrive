@@ -268,7 +268,7 @@ int daysInMonth(int y, int m) {
     return m == 2 && leap ? 29 : d[m - 1];
 }
 
-bool localOf(time_t t, std::tm &out) {
+bool systemLocalOf(time_t t, std::tm &out) {
 #ifdef _WIN32
     return localtime_s(&out, &t) == 0;
 #else
@@ -278,7 +278,7 @@ bool localOf(time_t t, std::tm &out) {
 
 // The local wall time as seconds since 1970 UTC. A time that does not exist (the clocks skipped it) or happens twice (they went
 // back) gets the later instant, and `note` says so. False if the system cannot make the time.
-bool localSeconds(int y, int mo, int d, int h, int mi, int s, int64_t &sec, std::string &note) {
+bool localSeconds(const LocalClock &clock, int y, int mo, int d, int h, int mi, int s, int64_t &sec, std::string &note) {
     std::tm base{};
     base.tm_year = y - 1900;
     base.tm_mon = mo - 1;
@@ -289,11 +289,11 @@ bool localSeconds(int y, int mo, int d, int h, int mi, int s, int64_t &sec, std:
     auto make = [&](int isdst) {
         std::tm t = base;
         t.tm_isdst = isdst;
-        return std::mktime(&t);
+        return clock.make(t);
     };
     auto matches = [&](time_t t) {
         std::tm l{};
-        return t != time_t(-1) && localOf(t, l) && l.tm_year == base.tm_year && l.tm_mon == base.tm_mon && l.tm_mday == base.tm_mday &&
+        return t != time_t(-1) && clock.local(t, l) && l.tm_year == base.tm_year && l.tm_mon == base.tm_mon && l.tm_mday == base.tm_mday &&
                l.tm_hour == h && l.tm_min == mi && l.tm_sec == s;
     };
     const time_t a = make(0), b = make(1);
@@ -356,7 +356,14 @@ Args parseArgs(const std::vector<std::string> &args) {
     return a;
 }
 
-AsOf parseAsOf(const std::string &s, int64_t nowMs) {
+const LocalClock &systemClock() {
+    static const LocalClock c{[](std::tm &t) { return std::mktime(&t); }, systemLocalOf};
+    return c;
+}
+
+AsOf parseAsOf(const std::string &s, int64_t nowMs) { return parseAsOf(s, nowMs, systemClock()); }
+
+AsOf parseAsOf(const std::string &s, int64_t nowMs, const LocalClock &clock) {
     const char *shape = "--as-of takes YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS] with an optional Z or +HH:MM, such as 2026-11-27T14:30:00Z";
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
     if (s.size() < 10 || !digitsAt(s, 0, 4, y) || s[4] != '-' || !digitsAt(s, 5, 2, mo) || s[7] != '-' || !digitsAt(s, 8, 2, d)) {
@@ -375,7 +382,7 @@ AsOf parseAsOf(const std::string &s, int64_t nowMs) {
     std::string note;
     const bool dayOnly = s.size() == 10;
     if (dayOnly) {
-        if (!localSeconds(y, mo, d, 23, 59, 59, sec, note)) return asOfFail("this computer cannot work out that local time");
+        if (!localSeconds(clock, y, mo, d, 23, 59, 59, sec, note)) return asOfFail("this computer cannot work out that local time");
         r.ms = sec * 1000 + 999;
     } else {
         if (s[10] != 'T' || !digitsAt(s, 11, 2, h) || s.size() < 16 || s[13] != ':' || !digitsAt(s, 14, 2, mi)) {
@@ -391,7 +398,7 @@ AsOf parseAsOf(const std::string &s, int64_t nowMs) {
         if (mi > 59) return asOfFail("the minute must be 00 to 59");
         if (se > 59) return asOfFail("the second must be 00 to 59 (60 is not accepted)");
         if (at == s.size()) {
-            if (!localSeconds(y, mo, d, h, mi, se, sec, note)) return asOfFail("this computer cannot work out that local time");
+            if (!localSeconds(clock, y, mo, d, h, mi, se, sec, note)) return asOfFail("this computer cannot work out that local time");
         } else {
             int64_t offset = 0;
             if (s[at] == 'Z' && at + 1 == s.size()) {

@@ -3,6 +3,7 @@
 // descriptor), the clock, the environment, the bucket, and the two output streams are passed in.
 #pragma once
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,9 +50,20 @@ struct AsOf {
     std::string note;        // one line to tell the person, if a local time had to be settled (daylight saving)
     std::string error;       // when !ok: one line
 };
+// How a local wall time becomes an instant. The system's own is mktime and localtime; a test gives one of its own, since the
+// C library of Windows knows neither zone names nor the rules of a TZ setting.
+struct LocalClock {
+    // Like mktime: the wall time in the fields, tm_isdst 0 or 1 as the hint; seconds since 1970 UTC, or -1.
+    std::function<time_t(std::tm &)> make;
+    // Like localtime_r: the wall time at that instant. False if it cannot be said.
+    std::function<bool(time_t, std::tm &)> local;
+};
+const LocalClock &systemClock();
 // "YYYY-MM-DD" (the end of that day, local time) or "YYYY-MM-DDTHH:MM[:SS]" with an optional "Z" or "+HH:MM" / "-HH:MM".
 // `nowMs`: a moment after it is refused.
 AsOf parseAsOf(const std::string &text, int64_t nowMs);
+// The same with the local time read through `clock`.
+AsOf parseAsOf(const std::string &text, int64_t nowMs, const LocalClock &clock);
 
 // The passphrase or recovery key from a file: refuses a folder, an empty file, and one over kMaxSecretBytes; removes one
 // final line end ("\n" or "\r\n") and a UTF-8 byte-order mark. `warning` (not a refusal): the file can be read by other users.

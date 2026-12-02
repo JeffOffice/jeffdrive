@@ -231,33 +231,108 @@ TEST(drivexport_help_has_an_example_and_the_exit_codes) {
 
 // ---- --as-of
 
-TEST(drivexport_as_of_accepts_the_two_forms) {
-    Zone z(kEastern);
+namespace {
+// The local time of these tests is a clock written out in the test, US Eastern with the rules of 2007 on (daylight time from
+// 02:00 on the second Sunday of March to 02:00 on the first Sunday of November), so every system, Windows included, settles
+// local times the same way. The Windows C library knows neither a zone name nor the rules in TZ, so the same tests run
+// against the system's real zone only where TZ works (the "_in_the_real_system_zone" ones; not on Windows).
+using Parse = std::function<cli::AsOf(const std::string &, int64_t)>;
+
+int64_t daysFromCivilT(int64_t y, int m, int d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const int64_t yoe = y - era * 400;
+    const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+// The day of the month of the n-th Sunday (n from 1) of that month.
+int nthSunday(int y, int m, int n) {
+    const int64_t first = daysFromCivilT(y, m, 1);
+    const int wd = int(((first % 7) + 11) % 7);  // 0 = Sunday (1970-01-01 was a Thursday)
+    return 1 + (7 - wd) % 7 + 7 * (n - 1);
+}
+// The offset from UTC, in seconds, at a UTC instant.
+int64_t easternOffsetAt(int64_t utc) {
+    const int64_t days = utc >= 0 ? utc / 86400 : -((-utc + 86399) / 86400);
+    // Which year: from the civil date of that day.
+    int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t doe = z - era * 146097;
+    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const int64_t mp = (5 * doy + 2) / 153;
+    const int month = int(mp < 10 ? mp + 3 : mp - 9);
+    const int year = int(yoe + era * 400 + (month <= 2));
+    const int64_t start = (daysFromCivilT(year, 3, nthSunday(year, 3, 2)) * 86400) + 2 * 3600 + 5 * 3600;   // 02:00 EST
+    const int64_t stop = (daysFromCivilT(year, 11, nthSunday(year, 11, 1)) * 86400) + 2 * 3600 + 4 * 3600;  // 02:00 EDT
+    return utc >= start && utc < stop ? -4 * 3600 : -5 * 3600;
+}
+bool brokenDown(int64_t local, std::tm &t) {
+    const int64_t days = local >= 0 ? local / 86400 : -((-local + 86399) / 86400);
+    const int64_t rest = local - days * 86400;
+    int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t doe = z - era * 146097;
+    const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const int64_t mp = (5 * doy + 2) / 153;
+    const int d = int(doy - (153 * mp + 2) / 5 + 1);
+    const int m = int(mp < 10 ? mp + 3 : mp - 9);
+    t = std::tm{};
+    t.tm_year = int(yoe + era * 400 + (m <= 2)) - 1900;
+    t.tm_mon = m - 1;
+    t.tm_mday = d;
+    t.tm_hour = int(rest / 3600);
+    t.tm_min = int(rest % 3600 / 60);
+    t.tm_sec = int(rest % 60);
+    return true;
+}
+// A local clock from a rule: offsetAt(utc) in seconds, and the two hints of mktime (0: standard, 1: daylight; `std` and `dst` offsets).
+cli::LocalClock clockOf(std::function<int64_t(int64_t)> offsetAt, int64_t stdOff, int64_t dstOff) {
+    cli::LocalClock c;
+    c.make = [=](std::tm &t) {
+        const int64_t wall = daysFromCivilT(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday) * 86400 + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+        return time_t(wall - (t.tm_isdst > 0 ? dstOff : stdOff));
+    };
+    c.local = [=](time_t t, std::tm &out) { return brokenDown(int64_t(t) + offsetAt(int64_t(t)), out); };
+    return c;
+}
+Parse eastern() {
+    static const cli::LocalClock c = clockOf(easternOffsetAt, -5 * 3600, -4 * 3600);
+    return [](const std::string &s, int64_t n) { return cli::parseAsOf(s, n, c); };
+}
+Parse utcClock() {
+    static const cli::LocalClock c = clockOf([](int64_t) { return int64_t(0); }, 0, 0);
+    return [](const std::string &s, int64_t n) { return cli::parseAsOf(s, n, c); };
+}
+cli::AsOf systemParse(const std::string &s, int64_t n) { return cli::parseAsOf(s, n); }
+
+void asOf_accepts_the_two_forms(const Parse &parse) {
     const int64_t far = int64_t(1) << 50;
-    cli::AsOf a = cli::parseAsOf("2026-11-27T14:30:00Z", far);
+    cli::AsOf a = parse("2026-11-27T14:30:00Z", far);
     CHECK(a.ok);
     CHECK_EQ(a.ms, int64_t(1795789800000));
     CHECK(a.note.empty());
-    CHECK_EQ(cli::parseAsOf("2026-11-27T14:30Z", far).ms, a.ms);
-    CHECK_EQ(cli::parseAsOf("2026-11-27T09:30:00-05:00", far).ms, a.ms);
-    CHECK_EQ(cli::parseAsOf("2026-11-27T16:30:00+02:00", far).ms, a.ms);
-    CHECK_EQ(cli::parseAsOf("2026-11-27T14:30:00+14:00", far).ms, a.ms - 14 * 3600 * 1000);
-    CHECK(cli::parseAsOf("2026-11-27T14:30:00-14:00", far).ok);
+    CHECK_EQ(parse("2026-11-27T14:30Z", far).ms, a.ms);
+    CHECK_EQ(parse("2026-11-27T09:30:00-05:00", far).ms, a.ms);
+    CHECK_EQ(parse("2026-11-27T16:30:00+02:00", far).ms, a.ms);
+    CHECK_EQ(parse("2026-11-27T14:30:00+14:00", far).ms, a.ms - 14 * 3600 * 1000);
+    CHECK(parse("2026-11-27T14:30:00-14:00", far).ok);
     // Local time (US Eastern in this test): 14:30 is 19:30 UTC in November.
-    CHECK_EQ(cli::parseAsOf("2026-11-27T14:30", far).ms, a.ms + 5 * 3600 * 1000);
-    CHECK_EQ(cli::parseAsOf("2026-11-27T14:30:15", far).ms, a.ms + 5 * 3600 * 1000 + 15000);
+    CHECK_EQ(parse("2026-11-27T14:30", far).ms, a.ms + 5 * 3600 * 1000);
+    CHECK_EQ(parse("2026-11-27T14:30:15", far).ms, a.ms + 5 * 3600 * 1000 + 15000);
     // A date alone is the last millisecond of that local day: 23:59:59.999 EDT in July is 03:59:59.999 UTC the next day.
-    cli::AsOf day = cli::parseAsOf("2026-07-01", far);
+    cli::AsOf day = parse("2026-07-01", far);
     CHECK(day.ok);
     CHECK_EQ(day.ms, int64_t(1782964800000) - 1);
     CHECK(day.note.empty());
-    CHECK(cli::parseAsOf("2200-12-31", far).ok);
-    CHECK(cli::parseAsOf("2020-01-01", far).ok);
-    CHECK(cli::parseAsOf("2028-02-29", far).ok);   // a leap day
+    CHECK(parse("2200-12-31", far).ok);
+    CHECK(parse("2020-01-01", far).ok);
+    CHECK(parse("2028-02-29", far).ok);   // a leap day
 }
 
-TEST(drivexport_as_of_refuses_what_is_not_a_moment) {
-    Zone z(kEastern);
+void asOf_refuses_what_is_not_a_moment(const Parse &parse) {
     const int64_t far = int64_t(1) << 50;
     const char *bad[] = {"2026-02-31", "2026-13-01", "2026-00-10", "2026-04-31", "2027-02-29", "2026-11-27T14:30:60", "2026-11-27T24:00",
                          "2026-11-27T14:60", "2026-11-27T14:30:00+14:30", "2026-11-27T14:30:00+15:00", "2026-11-27T14:30:00-14:01",
@@ -265,59 +340,106 @@ TEST(drivexport_as_of_refuses_what_is_not_a_moment) {
                          "2026-11-27T14:30:00.5Z", "2019-12-31", "2201-01-01", "1999-01-01", "26-11-27", "2026-1-5", "yesterday", "", "2026-11-27T14",
                          "2026-11-27T14:30:00+0200", "2026-11-27t14:30", "2026-11-27T14:30z", " 2026-11-27", "2026/11/27", "+2026-11-27"};
     for (const char *s : bad) {
-        cli::AsOf r = cli::parseAsOf(s, far);
+        cli::AsOf r = parse(s, far);
         if (r.ok) std::fprintf(stdout, "accepted: [%s]\n", s);
         CHECK(!r.ok);
         CHECK(oneLine(r.error));
         CHECK(r.error.find("--as-of") != std::string::npos);
     }
     // The reason names the problem.
-    CHECK(cli::parseAsOf("2026-02-31", far).error.find("February") != std::string::npos);
-    CHECK(cli::parseAsOf("2026-13-01", far).error.find("month") != std::string::npos);
-    CHECK(cli::parseAsOf("2026-11-27T14:30:60", far).error.find("second") != std::string::npos);
-    CHECK(cli::parseAsOf("2026-11-27T14:30:00+15:00", far).error.find("14:00") != std::string::npos);
-    CHECK(cli::parseAsOf("2019-12-31", far).error.find("2020") != std::string::npos);
+    CHECK(parse("2026-02-31", far).error.find("February") != std::string::npos);
+    CHECK(parse("2026-13-01", far).error.find("month") != std::string::npos);
+    CHECK(parse("2026-11-27T14:30:60", far).error.find("second") != std::string::npos);
+    CHECK(parse("2026-11-27T14:30:00+15:00", far).error.find("14:00") != std::string::npos);
+    CHECK(parse("2019-12-31", far).error.find("2020") != std::string::npos);
 }
 
-TEST(drivexport_as_of_refuses_the_future) {
-    Zone z(kEastern);
-    const int64_t now = cli::parseAsOf("2026-11-27T14:30:00Z", int64_t(1) << 50).ms;
-    CHECK(cli::parseAsOf("2026-11-27T14:30:00Z", now).ok);          // exactly now
-    cli::AsOf f = cli::parseAsOf("2026-11-27T14:30:01Z", now);
+void asOf_refuses_the_future(const Parse &parse) {
+    const int64_t now = parse("2026-11-27T14:30:00Z", int64_t(1) << 50).ms;
+    CHECK(parse("2026-11-27T14:30:00Z", now).ok);          // exactly now
+    cli::AsOf f = parse("2026-11-27T14:30:01Z", now);
     CHECK(!f.ok);
     CHECK(oneLine(f.error));
     CHECK(f.error.find("not happened") != std::string::npos);
-    CHECK(!cli::parseAsOf("2026-11-27T14:31", now).ok);
-    CHECK(!cli::parseAsOf("2026-11-27", now).ok);     // the end of today has not come
-    const cli::AsOf today = cli::parseAsOf("2026-11-27", now);
+    CHECK(!parse("2026-11-27T14:31", now).ok);
+    CHECK(!parse("2026-11-27", now).ok);     // the end of today has not come
+    const cli::AsOf today = parse("2026-11-27", now);
     CHECK(oneLine(today.error));
     CHECK(today.error.find("The end of that day has not come yet. Leave out --as-of to export the drive as it is now.") != std::string::npos);
-    CHECK(cli::parseAsOf("2026-11-26", now).ok);
+    CHECK(parse("2026-11-26", now).ok);
 }
 
-TEST(drivexport_as_of_settles_a_local_time_that_is_missing_or_twice) {
-    Zone z(kEastern);
+void asOf_settles_a_local_time_that_is_missing_or_twice(const Parse &parse, const Parse &parseUtc) {
     const int64_t far = int64_t(1) << 50;
     // 2026-03-08: at 02:00 the clocks jump to 03:00, so 02:30 does not exist. The later instant is 03:30 EDT = 07:30 UTC.
-    cli::AsOf gap = cli::parseAsOf("2026-03-08T02:30", far);
+    cli::AsOf gap = parse("2026-03-08T02:30", far);
     CHECK(gap.ok);
-    CHECK_EQ(gap.ms, cli::parseAsOf("2026-03-08T07:30:00Z", far).ms);
+    CHECK_EQ(gap.ms, parse("2026-03-08T07:30:00Z", far).ms);
     CHECK(oneLine(gap.note));
     CHECK(gap.note.find("does not exist") != std::string::npos);
     // 2026-11-01: at 02:00 the clocks go back to 01:00, so 01:30 happens twice. The later one is 01:30 EST = 06:30 UTC.
-    cli::AsOf twice = cli::parseAsOf("2026-11-01T01:30", far);
+    cli::AsOf twice = parse("2026-11-01T01:30", far);
     CHECK(twice.ok);
-    CHECK_EQ(twice.ms, cli::parseAsOf("2026-11-01T06:30:00Z", far).ms);
+    CHECK_EQ(twice.ms, parse("2026-11-01T06:30:00Z", far).ms);
     CHECK(oneLine(twice.note));
     CHECK(twice.note.find("twice") != std::string::npos);
     // An ordinary time near the change has no note, and an explicit offset never does.
-    CHECK(cli::parseAsOf("2026-11-01T03:30", far).note.empty());
-    CHECK(cli::parseAsOf("2026-03-08T02:30-05:00", far).note.empty());
+    CHECK(parse("2026-11-01T03:30", far).note.empty());
+    CHECK(parse("2026-03-08T02:30-05:00", far).note.empty());
     // A zone with no daylight saving is never ambiguous.
-    Zone utc("UTC0");
-    CHECK(cli::parseAsOf("2026-03-08T02:30", far).note.empty());
-    CHECK_EQ(cli::parseAsOf("2026-03-08T02:30", far).ms, cli::parseAsOf("2026-03-08T02:30:00Z", far).ms);
+    CHECK(parseUtc("2026-03-08T02:30", far).note.empty());
+    CHECK_EQ(parseUtc("2026-03-08T02:30", far).ms, parseUtc("2026-03-08T02:30:00Z", far).ms);
 }
+
+}  // namespace
+
+TEST(drivexport_as_of_accepts_the_two_forms) {
+    asOf_accepts_the_two_forms(eastern());
+}
+
+#ifndef _WIN32
+TEST(drivexport_as_of_accepts_the_two_forms_in_the_real_system_zone) {
+    Zone z(kEastern);
+    asOf_accepts_the_two_forms(systemParse);
+}
+#endif
+
+TEST(drivexport_as_of_refuses_what_is_not_a_moment) {
+    asOf_refuses_what_is_not_a_moment(eastern());
+}
+
+#ifndef _WIN32
+TEST(drivexport_as_of_refuses_what_is_not_a_moment_in_the_real_system_zone) {
+    Zone z(kEastern);
+    asOf_refuses_what_is_not_a_moment(systemParse);
+}
+#endif
+
+TEST(drivexport_as_of_refuses_the_future) {
+    asOf_refuses_the_future(eastern());
+}
+
+#ifndef _WIN32
+TEST(drivexport_as_of_refuses_the_future_in_the_real_system_zone) {
+    Zone z(kEastern);
+    asOf_refuses_the_future(systemParse);
+}
+#endif
+
+TEST(drivexport_as_of_settles_a_local_time_that_is_missing_or_twice) {
+    asOf_settles_a_local_time_that_is_missing_or_twice(eastern(), utcClock());
+}
+
+#ifndef _WIN32
+TEST(drivexport_as_of_settles_a_local_time_that_is_missing_or_twice_in_the_real_system_zone) {
+    Zone z(kEastern);
+    asOf_settles_a_local_time_that_is_missing_or_twice(systemParse, [](const std::string &s, int64_t n) {
+        Zone utc("UTC0");
+        return cli::parseAsOf(s, n);
+    });
+}
+#endif
+
 
 // ---- the key file
 
