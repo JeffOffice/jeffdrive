@@ -17,16 +17,34 @@
 #include <random>
 #include <set>
 
+// macOS spells the nanosecond file times st_mtimespec and st_ctimespec.
+#ifdef __APPLE__
+#define JD_ST_MTIM st_mtimespec
+#define JD_ST_CTIM st_ctimespec
+#else
+#define JD_ST_MTIM st_mtim
+#define JD_ST_CTIM st_ctim
+#endif
+
 namespace jd {
 
 static std::atomic<bool> g_durable{true};
 void setDurableCalls(bool on) { g_durable = on; }
 bool durableCalls() { return g_durable; }
 
+// macOS's fsync does not push the data out of the drive's own cache; F_FULLFSYNC does. A file system
+// that cannot do it (some network and FAT volumes) says so, and then plain fsync is the best there is.
+static int syncFd(int fd) {
+#ifdef __APPLE__
+    if (::fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+    return ::fsync(fd);
+}
+
 static bool syncPath(const std::filesystem::path &p, int flags) {
     int fd = ::open(p.c_str(), flags);
     if (fd < 0) return false;
-    bool ok = ::fsync(fd) == 0;
+    bool ok = syncFd(fd) == 0;
     ::close(fd);
     return ok;
 }
@@ -107,9 +125,9 @@ FileFacts fileFacts(const std::filesystem::path &path) {
     else if (S_ISLNK(st.st_mode)) f.kind = FileFacts::Link;
     else f.kind = FileFacts::Other;
     f.size = uint64_t(st.st_size);
-    f.mtimeMs = int64_t(st.st_mtim.tv_sec) * 1000 + int64_t(st.st_mtim.tv_nsec / 1000000);
+    f.mtimeMs = int64_t(st.JD_ST_MTIM.tv_sec) * 1000 + int64_t(st.JD_ST_MTIM.tv_nsec / 1000000);
     f.executable = !g_noExec && (st.st_mode & S_IXUSR) != 0;
-    f.changeNs = int64_t(st.st_ctim.tv_sec) * 1000000000LL + int64_t(st.st_ctim.tv_nsec);
+    f.changeNs = int64_t(st.JD_ST_CTIM.tv_sec) * 1000000000LL + int64_t(st.JD_ST_CTIM.tv_nsec);
     f.inode = uint64_t(st.st_ino);
     return f;
 }
@@ -211,7 +229,7 @@ std::vector<std::filesystem::path> oldPrivateFolders(const std::filesystem::path
         if (::fstatat(::dirfd(d), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
         if (!S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) continue;
         if (st.st_uid != ::geteuid()) continue;
-        if (int64_t(st.st_mtim.tv_sec) * 1000 + int64_t(st.st_mtim.tv_nsec / 1000000) >= olderThanMs) continue;
+        if (int64_t(st.JD_ST_MTIM.tv_sec) * 1000 + int64_t(st.JD_ST_MTIM.tv_nsec / 1000000) >= olderThanMs) continue;
         out.push_back(dir / name);
     }
     ::closedir(d);
@@ -227,9 +245,9 @@ FileFacts factsOfStat(const struct stat &st) {
     else if (S_ISLNK(st.st_mode)) f.kind = FileFacts::Link;
     else f.kind = FileFacts::Other;
     f.size = uint64_t(st.st_size);
-    f.mtimeMs = int64_t(st.st_mtim.tv_sec) * 1000 + int64_t(st.st_mtim.tv_nsec / 1000000);
+    f.mtimeMs = int64_t(st.JD_ST_MTIM.tv_sec) * 1000 + int64_t(st.JD_ST_MTIM.tv_nsec / 1000000);
     f.executable = !g_noExec && (st.st_mode & S_IXUSR) != 0;
-    f.changeNs = int64_t(st.st_ctim.tv_sec) * 1000000000LL + int64_t(st.st_ctim.tv_nsec);
+    f.changeNs = int64_t(st.JD_ST_CTIM.tv_sec) * 1000000000LL + int64_t(st.JD_ST_CTIM.tv_nsec);
     f.inode = uint64_t(st.st_ino);
     return f;
 }
@@ -380,7 +398,7 @@ public:
         if (!ok) why = "the temporary file is not what was made";
         if (ok) ok = ::fchmod(fd, (executable && !g_noExec ? 0777 : 0666) & ~currentUmask()) == 0;
         if (ok) ok = stampTime(fd, mtimeMs);
-        if (ok && g_durable && ::fsync(fd) != 0) { ok = false; why = "the disk would not save the file"; }
+        if (ok && g_durable && syncFd(fd) != 0) { ok = false; why = "the disk would not save the file"; }
         if (!ok && why.empty()) why = "the file's time or mode could not be set";
         ::close(fd);
         return ok;
@@ -413,7 +431,7 @@ public:
             default: why = std::string("the file could not be put in place: ") + std::strerror(errno); break;
             }
         }
-        if (result == Place::Placed && g_durable) ::fsync(w.fd);
+        if (result == Place::Placed && g_durable) syncFd(w.fd);
         ::close(w.fd);
         return result;
     }
