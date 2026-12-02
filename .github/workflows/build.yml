@@ -183,9 +183,10 @@ jobs:
       # ---- tests (run directly, not through the bash scripts)
       # The engine tests; the slow ones only on Linux for now. The app tests need no display (offscreen).
       # The Windows and macOS test steps continue on error until the first green run; then remove.
+      # During the bring-up a test program runs whenever its file exists, even if the build step failed (the job stays red then).
       - name: Engine tests
         id: engine
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/drivetests', 'build/drivetests.exe') != '') }}
         shell: bash
         timeout-minutes: 40
         continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
@@ -201,7 +202,7 @@ jobs:
 
       - name: App tests
         id: app
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/app/jeffdriveapptests', 'build/app/jeffdriveapptests.exe') != '') }}
         shell: bash
         timeout-minutes: 20
         continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
