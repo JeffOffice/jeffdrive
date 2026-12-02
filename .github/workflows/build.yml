@@ -200,22 +200,26 @@ jobs:
           EXE=./drivetests; if [ "$RUNNER_OS" = "Windows" ]; then EXE=./drivetests.exe; fi
           (cd build && $EXE $SLOW) > logs/drivetests.log 2>&1 || code=$?
           echo "$code" > logs/drivetests.code
+          grep -E "^(FAIL|CRASH|  in test)" logs/drivetests.log | head -n 60 || true
+          echo "tests started: $(grep -c '^START ' logs/drivetests.log || true)"
           tail -n 15 logs/drivetests.log
           echo "drivetests exit $code"
           exit $code
 
       - name: App tests
         id: app
-        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/app/jeffdriveapptests', 'build/app/jeffdriveapptests.exe') != '') }}
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/app/jeffdriveapptests', 'build/jeffdriveapptests.exe', 'build/app/jeffdriveapptests.exe') != '') }}
         shell: bash
         timeout-minutes: 20
         continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
         run: |
           mkdir -p logs
           code=0
-          . .github/ci-needs.sh build/app/jeffdriveapptests > logs/apptests.needs.log 2>&1 || true   # (names the DLLs on Windows)
+          # (Windows puts every program in build/ itself, the others in build/app/: the log of Dec 2 showed jeffdriveapptests.exe linked there.)
+          APPDIR=app; if [ "$RUNNER_OS" = "Windows" ]; then APPDIR=.; fi
+          . .github/ci-needs.sh build/$APPDIR/jeffdriveapptests > logs/apptests.needs.log 2>&1 || true   # (names the DLLs on Windows)
           cat logs/apptests.needs.log
-          EXE=./app/jeffdriveapptests; if [ "$RUNNER_OS" = "Windows" ]; then EXE=./app/jeffdriveapptests.exe; fi
+          EXE=./$APPDIR/jeffdriveapptests; if [ "$RUNNER_OS" = "Windows" ]; then EXE=./jeffdriveapptests.exe; fi
           (cd build && $EXE) > logs/apptests.log 2>&1 || code=$?
           echo "$code" > logs/apptests.code
           grep -E "^(FAIL|XPASS|SKIP)" logs/apptests.log | tail -n 30 || true
