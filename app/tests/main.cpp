@@ -6,6 +6,7 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QProcess>
@@ -34,38 +35,69 @@ static int runEachClassApart(int argc, char *argv[])
         if (!names.contains(name)) names << name;
     }
     QStringList args = core.arguments().mid(1);
+    // Nothing waits in a buffer: a run that is killed or hangs still shows everything printed so far.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int failed = 0;
+    // A class that hangs is stopped after JD_TEST_CLASS_SECONDS (default 900), so a stuck one cannot hold the whole run.
+    const int limitSeconds = qEnvironmentVariableIntValue("JD_TEST_CLASS_SECONDS") > 0 ? qEnvironmentVariableIntValue("JD_TEST_CLASS_SECONDS") : 900;
+    const QString exe = core.applicationFilePath();
+    std::printf("test program: %s, %d classes\n", qPrintable(exe), int(names.size()));
     for (const QString &name : names) {
         QProcess child;
-        child.setProcessChannelMode(QProcess::ForwardedChannels);
+        // The child's output (both channels) is read here and written out at once: forwarding it through the handles the
+        // parent inherited lost all of it on Windows, and Qt sends its own messages to the debugger there unless told not to.
+        child.setProcessChannelMode(QProcess::MergedChannels);
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("JD_TEST_ONLY"), name);
+        env.insert(QStringLiteral("QT_LOGGING_TO_CONSOLE"), QStringLiteral("1"));
         child.setProcessEnvironment(env);
-        child.start(core.applicationFilePath(), args);
-        // A class that hangs is stopped after JD_TEST_CLASS_SECONDS (default 900), so a stuck one cannot hold the whole run.
-        const int limitSeconds = qEnvironmentVariableIntValue("JD_TEST_CLASS_SECONDS") > 0 ? qEnvironmentVariableIntValue("JD_TEST_CLASS_SECONDS") : 900;
+        child.start(exe, args);
         // A class that crashes, hangs, or does not start prints no Totals line, so the run would show only a smaller count:
         // this line names it (the workflow summary shows it).
         QString why;
+        const auto pass = [&child] {
+            const QByteArray out = child.readAll();
+            if (!out.isEmpty()) {
+                std::fwrite(out.constData(), 1, size_t(out.size()), stdout);
+                std::fflush(stdout);
+            }
+        };
         if (!child.waitForStarted()) {
-            why = QStringLiteral("did not start");
-        } else if (!child.waitForFinished(limitSeconds * 1000)) {
-            child.kill();
-            child.waitForFinished(10000);
-            why = QStringLiteral("timed out after %1 s and was stopped").arg(limitSeconds);
-        } else if (child.exitStatus() != QProcess::NormalExit) {
+            why = QStringLiteral("did not start: %1").arg(child.errorString());
+        } else {
+            QElapsedTimer clock;
+            clock.start();
+            bool timedOut = false;
+            while (child.state() != QProcess::NotRunning) {
+                child.waitForReadyRead(200);
+                pass();
+                if (clock.elapsed() > qint64(limitSeconds) * 1000) { timedOut = true; break; }
+            }
+            if (timedOut) {
+                child.kill();
+                child.waitForFinished(10000);
+                why = QStringLiteral("timed out after %1 s and was stopped").arg(limitSeconds);
+            }
+            pass();
+            if (why.isEmpty() && child.exitStatus() != QProcess::NormalExit) {
 #ifdef Q_OS_WIN
-            why = QStringLiteral("crashed (exit code 0x%1)").arg(quint32(child.exitCode()), 8, 16, QLatin1Char('0'));
+                why = QStringLiteral("crashed (exit code 0x%1)").arg(quint32(child.exitCode()), 8, 16, QLatin1Char('0'));
 #else
-            why = QStringLiteral("crashed (signal %1)").arg(child.exitCode());
+                why = QStringLiteral("crashed (signal %1)").arg(child.exitCode());
 #endif
+                if (!child.errorString().isEmpty()) why += QStringLiteral(": ") + child.errorString();
+            }
         }
+        if (why.isEmpty() && child.exitCode() != 0)
+            why = QStringLiteral("ended with exit code %1").arg(child.exitCode());
         if (!why.isEmpty()) {
             std::printf("CLASS FAILED: %s %s\n", qPrintable(name), qPrintable(why));
-            std::fflush(stdout);
+            ++failed;
+        } else {
+            std::printf("class ended: %s\n", qPrintable(name));
         }
-        if (!why.isEmpty() || child.exitCode() != 0) ++failed;
     }
+    std::printf("classes run: %d, failed: %d\n", int(names.size()), failed);
     return failed ? 1 : 0;
 }
 
