@@ -498,6 +498,30 @@ TEST(watcher_scanning_waits_for_a_growing_file_to_stop) {
     CHECK(w->take().covers("old.txt"));
 }
 
+// A file that is new and still young is held back, and is in no signature yet. If it is removed meanwhile, the scanning watcher
+// still has to say so: the file may have arrived through a pull, and the drive has it (found on macOS, where this is the only
+// watcher: a restore removed a file that had arrived a moment before, and the deletion was never published).
+TEST(watcher_scanning_reports_a_held_file_that_is_removed_before_it_settles) {
+    for (int path = 0; path < 2; ++path) {   // 0: the next scan finds it gone; 1: the look at held files does
+        const fs::path root = watchDir(path ? "w_scan_held_gone_b" : "w_scan_held_gone_a");
+        WatchOptions o = optionsFor(root);
+        o.scanPeriodMs = path ? 5000 : 1000;
+        o.settleMs = 1000;
+        auto w = makeScanningWatcher(o);
+        CHECK(w->start());
+        w->service(0);
+        put(root / "pulled.txt", "x");   // (new by the real wall clock: young)
+        w->service(o.scanPeriodMs);       // the scan: held back
+        CHECK(!w->pending());
+        fs::remove(root / "pulled.txt");
+        w->service(o.scanPeriodMs + 1000);
+        CHECK(w->pending());
+        CHECK(w->take().covers("pulled.txt"));
+        w->service(o.scanPeriodMs * 3);   // and nothing more to say
+        CHECK(!w->pending());
+    }
+}
+
 TEST(watcher_scanning_scan_can_be_interrupted_and_loses_nothing) {
     const fs::path root = watchDir("w_scan_interrupt");
     for (int d = 0; d < 10; ++d)

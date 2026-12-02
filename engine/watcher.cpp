@@ -84,6 +84,9 @@ public:
         }
         for (const auto &kv : before_)
             if (!s.sigs.count(kv.first)) changes_.add(kv.first, false);
+        // A file held back was in no signature, so its removal would show nowhere: say it here (it may have come from a pull).
+        for (const auto &kv : held_)
+            if (!s.held.count(kv.first) && !s.known.count(kv.first)) changes_.add(kv.first, false);
         before_ = std::move(s.sigs);
         known_ = std::move(s.known);
         held_ = std::move(s.held);
@@ -207,7 +210,9 @@ private:
             cur.size = f.size;
             cur.mtimeMs = f.mtimeMs;
             if (f.kind != FileFacts::File) {
-                it = held_.erase(it);  // gone (or something else now): the next scan says
+                // Gone (or something else now). It was in no signature, so the scan cannot see the difference: say it here.
+                changes_.add(path, false);
+                it = held_.erase(it);
             } else if (!(cur == it->second.entry)) {
                 it->second = Held{cur, nowMs};
                 ++it;
