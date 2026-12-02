@@ -66,7 +66,7 @@ struct DeletedRow {
 
 // One line of the explanation a Restore to a Day preview gives. The screen draws `emphasized` lines in bold; the text has no markup.
 struct PreviewLine {
-    enum Kind { Opening, NothingToChange, GoBack, BringBack, MovesToDeleted, NewerLeft, NewerKept, CannotRestore, Download, Reassurance };
+    enum Kind { Opening, NothingToChange, GoBack, BringBack, MovesToDeleted, NewerLeft, NewerKept, CannotRestore, LeftOut, Download, Reassurance };
     Kind kind = Opening;
     QString text;
     bool emphasized = false;   // true only for MovesToDeleted
@@ -83,6 +83,7 @@ struct DayPreview {
     quint64 newerFiles = 0, newerBytes = 0;
     quint64 sameFiles = 0;
     quint64 unavailableFiles = 0, unavailableBytes = 0;
+    quint64 leftOutFiles = 0;           // not in the counts above: their names are on this computer's Leave Out list, so an apply skips them
     quint64 downloadBytes = 0;          // what apply fetches: the two kinds that change, less what cannot be had
     QStringList unavailablePaths;       // the first few (at most kUnavailableListed), each with no reason of its own: they share one
     std::vector<PreviewLine> explanation;   // the sentences, ready to show, in order
@@ -196,6 +197,7 @@ public:
     static QString filesText(quint64 n, const QLocale &locale);       // "1 file", "2 files"
     static QString movedSentence(quint64 n, const QLocale &locale);       // after a day restore: "38 newer files moved to Deleted Files."
     static QString newerKeptSentence(quint64 n, const QLocale &locale);   // newer files with unsaved changes, left in place
+    static QString leftOutSentence(quint64 n, const QLocale &locale);   // after a day restore: files skipped for their names
     static std::vector<PreviewLine> previewLines(const DayPreview &p, quint64 goBack, quint64 bringBack, quint64 newer, quint64 newerKept, quint64 unavailable,
                                                  bool newerMoves, const QLocale &locale);
     static QString outcomeSentence(const RestoreOutcome &o);

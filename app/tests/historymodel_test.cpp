@@ -213,6 +213,7 @@ private Q_SLOTS:
         QCOMPARE(say(R::InTheWay), QString("Something is in the way of “Budget 2027.xlsx”: a file where a folder must go, or a folder where the file goes. Move it and try again."));
         QCOMPARE(say(R::Failed, "", "the disk said no"), QString("“Budget 2027.xlsx” could not be restored: the disk said no"));
         QCOMPARE(say(R::Failed), QString("“Budget 2027.xlsx” could not be restored."));
+        QCOMPARE(say(R::LeftOut), QString("This name is on this computer's Leave Out list. Remove it from the list in Settings to restore the file here."));
         QCOMPARE(say(R::Cancelled), QString("Stopped before “Budget 2027.xlsx” was restored."));
         QCOMPARE(say(R::Killed), QString("Stopped before “Budget 2027.xlsx” was restored."));
         for (R r : {R::Restored, R::AlreadyThere, R::NoSuchVersion, R::MissingPiece, R::NoSpace, R::NameNotAllowed, R::OutsideFolder, R::InTheWay, R::Failed, R::Cancelled, R::Killed})
@@ -270,6 +271,29 @@ private Q_SLOTS:
         QCOMPARE(HistoryModel::movedSentence(38, us()), QString("38 newer files moved to Deleted Files."));
         QCOMPARE(HistoryModel::newerKeptSentence(1, us()), QString("1 newer file has changes that are not saved to the drive yet, so it was left in place."));
         QCOMPARE(HistoryModel::newerKeptSentence(2, us()), QString("2 newer files have changes that are not saved to the drive yet, so they were left in place."));
+        // files skipped for their names: a plain line (not emphasized) between the unavailable files and the download size
+        p.nothingToDo = false;
+        p.downloadBytes = 2048;
+        for (const auto &c : {std::make_pair(quint64(1), QString("1 file on this computer's Leave Out list will be skipped.")),
+                              std::make_pair(quint64(1204), QString("1,204 files on this computer's Leave Out list will be skipped."))}) {
+            p.leftOutFiles = c.first;
+            const std::vector<jd::PreviewLine> withLeftOut = all(1, 0, 0, 1);
+            int found = 0;
+            for (size_t i = 0; i < withLeftOut.size(); ++i) {
+                if (withLeftOut[i].kind != jd::PreviewLine::LeftOut) continue;
+                ++found;
+                QCOMPARE(withLeftOut[i].text, c.second);
+                QVERIFY(!withLeftOut[i].emphasized);
+                QCOMPARE(withLeftOut[i - 1].kind, jd::PreviewLine::CannotRestore);
+                QCOMPARE(withLeftOut[i + 1].kind, jd::PreviewLine::Download);
+            }
+            QCOMPARE(found, 1);
+        }
+        p.leftOutFiles = 0;
+        for (const jd::PreviewLine &l : all(1, 0, 0, 1)) QVERIFY(l.kind != jd::PreviewLine::LeftOut);
+        QCOMPARE(HistoryModel::leftOutSentence(1, us()), QString("1 file on the Leave Out list was skipped."));
+        QCOMPARE(HistoryModel::leftOutSentence(2, us()), QString("2 files on the Leave Out list were skipped."));
+        QCOMPARE(HistoryModel::leftOutSentence(1204, us()), QString("1,204 files on the Leave Out list were skipped."));
     }
 
     // ---- Version History
@@ -515,6 +539,40 @@ private Q_SLOTS:
         QVERIFY(a.has("n/x.bin", data(410, 71)));
         QTRY_VERIFY_WITH_TIMEOUT(b.has("n/x.bin", data(410, 71)), kWait);
         QVERIFY(!QFile::exists(b.file("n/y.bin")));
+    }
+
+    // A real engine run: one file of the day has a name on this computer's Leave Out list. The preview counts it apart, the apply skips it,
+    // and the result says so.
+    void aFileWhoseNameIsLeftOutIsCountedAndSkippedByARestoreToADay()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        const qint64 then = twoDays(a, b);
+        a.runner()->setLeaveOut({"f1.bin"});   // (d1/f1.bin was deleted since: it would have come back)
+        QTRY_VERIFY_WITH_TIMEOUT(!a.runner()->device().leaveOut()->empty(), kWait);
+        HistoryModel m(a.runner(), opts());
+        const jd::DayPreview p = preview(m, then);
+        QVERIFY(p.valid);
+        QCOMPARE(p.leftOutFiles, quint64(1));
+        QCOMPARE(p.bringBackFiles, quint64(0));
+        QCOMPARE(p.goBackFiles, quint64(1));
+        int found = 0;
+        for (const jd::PreviewLine &l : p.explanation) {
+            if (l.kind != jd::PreviewLine::LeftOut) continue;
+            ++found;
+            QVERIFY(!l.emphasized);
+            QCOMPARE(l.text, QString("1 file on this computer's Leave Out list will be skipped."));
+        }
+        QCOMPARE(found, 1);
+        QVERIFY(p.lines.contains("1 file on this computer's Leave Out list will be skipped."));
+        QSignalSpy done(&m, &HistoryModel::restoreFinished);
+        QVERIFY(m.applyDay(p).ok);
+        const RestoreReport r = finished(done);
+        QVERIFY(r.state == RestoreReport::State::Done);
+        QCOMPARE(r.headline, QString("Restored 1 file."));
+        QCOMPARE(r.notRestored, quint64(0));
+        QVERIFY(r.details.contains("1 file on the Leave Out list was skipped."));
+        QVERIFY(a.has("d0/f0.bin", data(5000, 20)));
+        QVERIFY(!QFile::exists(a.file("d1/f1.bin")));
     }
 
     void applyWithAStalePreviewIsRefusedAndChangesNothing()

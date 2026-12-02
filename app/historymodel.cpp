@@ -318,6 +318,7 @@ QString HistoryModel::outcomeSentence(const RestoreOutcome &o)
     case RestoreResult::Killed: return tr("Stopped before %1 was restored.").arg(name);
     case RestoreResult::MovedToDeleted: return tr("%1 moved to Deleted Files.").arg(name);
     case RestoreResult::NewerKept: return tr("%1 has changes that are not saved to the drive yet, so it stays in place.").arg(name);
+    case RestoreResult::LeftOut: return tr("This name is on this computer's Leave Out list. Remove it from the list in Settings to restore the file here.");
     }
     return tr("%1 could not be restored.").arg(name);
 }
@@ -750,6 +751,7 @@ RestoreReport buildReport(RestoreReport::Kind kind, Fate fate, const QString &de
         if (nc.movedToDeleted > 0) rep.details << HistoryModel::movedSentence(nc.movedToDeleted, locale);
         if (nc.newerKept > 0) rep.details << HistoryModel::newerKeptSentence(nc.newerKept, locale);
     }
+    if (f.leftOut > 0) rep.details << HistoryModel::leftOutSentence(f.leftOut, locale);
     if (f.alreadyThere == 1) rep.details << tr("1 file was already as it should be.");
     else if (f.alreadyThere > 1) rep.details << tr("%1 files were already as they should be.").arg(locale.toString(f.alreadyThere));
     return rep;
@@ -786,6 +788,11 @@ QString HistoryModel::newerKeptSentence(quint64 n, const QLocale &locale)
                   : tr("%1 newer files have changes that are not saved to the drive yet, so they were left in place.").arg(locale.toString(n));
 }
 
+QString HistoryModel::leftOutSentence(quint64 n, const QLocale &locale)
+{
+    return n == 1 ? tr("1 file on the Leave Out list was skipped.") : tr("%1 files on the Leave Out list were skipped.").arg(locale.toString(n));
+}
+
 std::vector<PreviewLine> HistoryModel::previewLines(const DayPreview &p, quint64 goBack, quint64 bringBack, quint64 newer, quint64 newerKept, quint64 unavailable,
                                                     bool newerMoves, const QLocale &loc)
 {
@@ -812,6 +819,8 @@ std::vector<PreviewLine> HistoryModel::previewLines(const DayPreview &p, quint64
     }
     if (unavailable == 1) add(PreviewLine::CannotRestore, tr("1 file cannot be restored because part of it is no longer in the drive."));
     else if (unavailable > 1) add(PreviewLine::CannotRestore, tr("%1 files cannot be restored because part of each is no longer in the drive.").arg(localeN(unavailable, loc)));
+    if (p.leftOutFiles == 1) add(PreviewLine::LeftOut, tr("1 file on this computer's Leave Out list will be skipped."));
+    else if (p.leftOutFiles > 1) add(PreviewLine::LeftOut, tr("%1 files on this computer's Leave Out list will be skipped.").arg(localeN(p.leftOutFiles, loc)));
     if (p.downloadBytes > 0) add(PreviewLine::Download, tr("%1 will be downloaded.").arg(sizeText(qint64(p.downloadBytes), loc)));
     add(PreviewLine::Reassurance, tr("Nothing is removed for good. Today's versions stay in Version History, so you can undo this."));
     return l;
@@ -858,7 +867,7 @@ Started HistoryModel::launchRestore(RestoreReport::Kind kind, quint64 filesTotal
             };
             c.onFile = [prog, note](const RestoreOutcome &o) {
                 if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) return;
-                if (o.result != RestoreResult::MovedToDeleted && o.result != RestoreResult::NewerKept) ++prog->filesDone;   // the total counts files restored
+                if (o.result != RestoreResult::MovedToDeleted && o.result != RestoreResult::NewerKept && o.result != RestoreResult::LeftOut) ++prog->filesDone;   // the total counts files restored
                 if (o.result == RestoreResult::Restored) prog->bytesDone += o.bytes;
                 note(QString::fromStdString(o.path), &o);
             };
@@ -1024,6 +1033,7 @@ Started HistoryModel::previewDay(const QDateTime &moment, const QString &folder)
             p.sameFiles = t.sameFiles;
             p.unavailableFiles = t.unavailableFiles;
             p.unavailableBytes = t.unavailableBytes;
+            p.leftOutFiles = t.leftOutFiles;
             const quint64 want = t.goBackBytes + t.bringBackBytes;
             p.downloadBytes = want > t.unavailableBytes ? want - t.unavailableBytes : 0;
             p.unavailablePaths = r.unavailable;
