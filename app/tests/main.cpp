@@ -11,6 +11,7 @@
 #include <QProcess>
 #include <QTest>
 
+#include <cstdio>
 #include <memory>
 
 namespace jdtest {
@@ -41,7 +42,29 @@ static int runEachClassApart(int argc, char *argv[])
         env.insert(QStringLiteral("JD_TEST_ONLY"), name);
         child.setProcessEnvironment(env);
         child.start(core.applicationFilePath(), args);
-        if (!child.waitForFinished(-1) || child.exitStatus() != QProcess::NormalExit || child.exitCode() != 0) ++failed;
+        // A class that hangs is stopped after JD_TEST_CLASS_SECONDS (default 900), so a stuck one cannot hold the whole run.
+        const int limitSeconds = qEnvironmentVariableIntValue("JD_TEST_CLASS_SECONDS") > 0 ? qEnvironmentVariableIntValue("JD_TEST_CLASS_SECONDS") : 900;
+        // A class that crashes, hangs, or does not start prints no Totals line, so the run would show only a smaller count:
+        // this line names it (the workflow summary shows it).
+        QString why;
+        if (!child.waitForStarted()) {
+            why = QStringLiteral("did not start");
+        } else if (!child.waitForFinished(limitSeconds * 1000)) {
+            child.kill();
+            child.waitForFinished(10000);
+            why = QStringLiteral("timed out after %1 s and was stopped").arg(limitSeconds);
+        } else if (child.exitStatus() != QProcess::NormalExit) {
+#ifdef Q_OS_WIN
+            why = QStringLiteral("crashed (exit code 0x%1)").arg(quint32(child.exitCode()), 8, 16, QLatin1Char('0'));
+#else
+            why = QStringLiteral("crashed (signal %1)").arg(child.exitCode());
+#endif
+        }
+        if (!why.isEmpty()) {
+            std::printf("CLASS FAILED: %s %s\n", qPrintable(name), qPrintable(why));
+            std::fflush(stdout);
+        }
+        if (!why.isEmpty() || child.exitCode() != 0) ++failed;
     }
     return failed ? 1 : 0;
 }

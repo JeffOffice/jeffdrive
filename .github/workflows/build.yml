@@ -222,7 +222,7 @@ jobs:
           EXE=./$APPDIR/jeffdriveapptests; if [ "$RUNNER_OS" = "Windows" ]; then EXE=./jeffdriveapptests.exe; fi
           (cd build && $EXE) > logs/apptests.log 2>&1 || code=$?
           echo "$code" > logs/apptests.code
-          grep -E "^(FAIL|XPASS|SKIP)" logs/apptests.log | tail -n 30 || true
+          grep -E "^(FAIL|XPASS|SKIP|CLASS FAILED)" logs/apptests.log | tail -n 30 || true
           echo "jeffdriveapptests exit $code"
           exit $code
 
@@ -254,6 +254,11 @@ jobs:
           line="${{ matrix.name }}: engine tests: $eng (exit $engcode); app tests: $app (exit $appcode)"
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          # A test class that crashed, hung, or did not start (the runner prints "CLASS FAILED: <name> <why>"): named, not only missing from the count.
+          grep -h "^CLASS FAILED" logs/apptests.log 2>/dev/null | while IFS= read -r l; do
+            echo "${{ matrix.name }}: $l"
+            echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+          done || true
 
       - name: Logs
         if: ${{ !cancelled() && (steps.engine.outcome == 'failure' || steps.app.outcome == 'failure' || job.status == 'failure') }}
