@@ -605,9 +605,13 @@ TEST(device_skips_invalid_names_and_counts_them) {
     writeFile(rig.root / "badfolder\x01/inside.txt", randomBytes(4, 100));  // the folder name has one
     writeFile(rig.root / ".jd-private", randomBytes(5, 100));            // a name kept for the program
 #ifndef _WIN32
+    // Some disks (APFS) refuse a name that is not UTF-8, so the file cannot exist there and there is nothing to skip: the
+    // counts below are those of the names this disk really holds.
+    bool rawNameMade = false;
     {
         std::string raw = (rig.root / "bad\xff" "utf8.txt").string();  // not UTF-8
         std::ofstream o(raw, std::ios::binary);
+        rawNameMade = o.is_open();
         o << "x";
         fs::create_symlink("good.txt", rig.root / "link");
     }
@@ -617,8 +621,8 @@ TEST(device_skips_invalid_names_and_counts_them) {
     auto r = dev.publish();
     CHECK(r.ok());
 #ifndef _WIN32
-    CHECK_EQ(r.value.skippedInvalidName, uint64_t(3));
-    CHECK_EQ(r.value.skipped, uint64_t(5));  // and the program's own name and the link
+    CHECK_EQ(r.value.skippedInvalidName, uint64_t(rawNameMade ? 3 : 2));
+    CHECK_EQ(r.value.skipped, uint64_t(rawNameMade ? 5 : 4));  // and the program's own name and the link
 #else
     CHECK_EQ(r.value.skippedInvalidName, uint64_t(2));
 #endif
