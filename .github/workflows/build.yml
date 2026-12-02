@@ -1,0 +1,242 @@
+name: build
+
+on:
+  push:
+    branches: [main, 'ci/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+# No secrets are used anywhere in this file.
+env:
+  # Where the build keeps libsodium's and libcurl's source tarballs (cmake/libsodium.cmake, cmake/libcurl.cmake);
+  # with them restored from the cache, configuring needs no download.
+  JD_DEPS_CACHE: ${{ github.workspace }}/deps-cache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1000M
+  CCACHE_COMPILERCHECK: content
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-24.04 }
+          - { name: windows, os: windows-2022 }
+          - { name: macos, os: macos-15 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # ---- Qt 6.8.3 (JeffDrive's version): the modules the CMakeLists.txt asks for (Core, Gui, Widgets, PrintSupport, Svg,
+      # Network, Test, and DBus where it exists) are all in Qt's base package, so no extra modules are installed.
+      # (aqtinstall pinned to the commit JeffOffice's build uses)
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        if: runner.os == 'Linux'
+        with:
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7'
+          version: '6.8.3'
+          cache: true
+
+      # Windows builds with MinGW-w64 (GCC 13.1), the compiler Qt ships for Windows.
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        if: runner.os == 'Windows'
+        with:
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7'
+          version: '6.8.3'
+          arch: 'win64_mingw'
+          tools: 'tools_mingw1310'
+          cache: true
+
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        if: runner.os == 'macOS'
+        with:
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7'
+          version: '6.8.3'
+          host: 'mac'
+          target: 'desktop'
+          arch: 'clang_64'
+          cache: true
+
+      # ---- tools
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        # libssl-dev: libcurl's TLS (OpenSSL); libdbus-1-dev: Qt DBus and the Secret Service store; the rest is what Qt's
+        # offscreen platform and its plugins load.
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core
+
+      - name: Packages (macOS)
+        if: runner.os == 'macOS'
+        # libcurl needs OpenSSL here (current curl has no Secure Transport, and cmake/libcurl.cmake asks for OpenSSL off Windows):
+        # the runner's Homebrew openssl@3 is used, and its prefix is handed to cmake below (OPENSSL_ROOT_DIR).
+        run: |
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          brew list ccache >/dev/null 2>&1 || brew install ccache
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+
+      - name: MinGW, Ninja, and ccache (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # The compiler comes from install-qt-action (tools_mingw1310; IQTA_TOOLS is its folder). ccache is from its own release on GitHub,
+        # checked against the published SHA-256 (as JeffOffice's build does); without it the build goes on without the cache.
+        run: |
+          "$env:IQTA_TOOLS\mingw1310_64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          pip install ninja
+          $v = '4.14.2'; $sum = '6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84'
+          $zip = "$env:RUNNER_TEMP\ccache.zip"; $dir = "$env:RUNNER_TEMP\ccache"
+          foreach ($try in 1..3) {
+            try {
+              Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v$v/ccache-$v-windows-x86_64.zip" -OutFile $zip
+              if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $sum) { throw 'checksum mismatch' }
+              Expand-Archive $zip -DestinationPath $dir -Force
+              (Get-ChildItem $dir -Recurse -Filter ccache.exe | Select-Object -First 1).DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              exit 0
+            } catch { Write-Host "ccache download: $_"; Start-Sleep -Seconds 10 }
+          }
+          Write-Host "ccache is missing: building without it"
+          exit 0
+
+      # ---- caches
+      - name: Dependency tarballs (cache)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: deps-cache
+          key: deps-${{ hashFiles('cmake/libsodium.cmake', 'cmake/libcurl.cmake') }}
+
+      - name: JeffOffice commit
+        id: jo
+        shell: bash
+        # The commit of JeffOffice's source that cmake/jdlook.cmake pins.
+        run: |
+          sha=$(sed -n 's/^set(JD_JEFFOFFICE_SHA \([0-9a-f]\{40\}\)).*/\1/p' cmake/jdlook.cmake)
+          [ -n "$sha" ] || { echo "no JD_JEFFOFFICE_SHA in cmake/jdlook.cmake"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: JeffOffice source (cache)
+        id: jocache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: jeffoffice-src
+          key: jeffoffice-src-${{ steps.jo.outputs.sha }}
+
+      - name: JeffOffice source (fetch)
+        if: steps.jocache.outputs.cache-hit != 'true'
+        shell: bash
+        # One shallow fetch of the pinned commit (the public repository); git checks that the commit is the one asked for.
+        run: |
+          rm -rf jeffoffice-src && mkdir jeffoffice-src && cd jeffoffice-src
+          git init -q
+          git remote add origin https://github.com/JeffOffice/jeffoffice
+          git fetch -q --depth 1 origin "${{ steps.jo.outputs.sha }}"
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "${{ steps.jo.outputs.sha }}" ]
+          rm -rf .git
+
+      - name: Compiler cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+
+      # ---- build (a failure here fails the job)
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then CC=gcc CXX=g++; else CC=cc CXX=c++; fi
+          EXTRA=""
+          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA="-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"; fi
+          LAUNCH=""
+          if command -v ccache >/dev/null 2>&1; then LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; else echo "ccache is missing: building without it"; fi
+          JO="$PWD/jeffoffice-src"
+          if command -v cygpath >/dev/null 2>&1; then JO=$(cygpath -m "$JO"); fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX $LAUNCH $EXTRA -DJD_JEFFOFFICE_DIR="$JO"
+
+      - name: Build
+        shell: bash
+        run: |
+          ccache -z >/dev/null 2>&1 || true
+          cmake --build build
+          ccache -s 2>/dev/null | head -n 8 || true
+
+      # ---- tests (run directly, not through the bash scripts)
+      # The engine tests; the slow ones only on Linux for now. The app tests need no display (offscreen).
+      # The Windows and macOS test steps continue on error until the first green run; then remove.
+      - name: Engine tests
+        id: engine
+        shell: bash
+        timeout-minutes: 40
+        continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
+        run: |
+          mkdir -p logs
+          SLOW=""; if [ "$RUNNER_OS" = "Linux" ]; then SLOW="--slow"; fi
+          code=0
+          (cd build && ./drivetests $SLOW) > logs/drivetests.log 2>&1 || code=$?
+          echo "$code" > logs/drivetests.code
+          tail -n 15 logs/drivetests.log
+          echo "drivetests exit $code"
+          exit $code
+
+      - name: App tests
+        id: app
+        shell: bash
+        timeout-minutes: 20
+        continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
+        run: |
+          mkdir -p logs
+          code=0
+          (cd build && ./app/jeffdriveapptests) > logs/apptests.log 2>&1 || code=$?
+          echo "$code" > logs/apptests.code
+          grep -E "^(FAIL|XPASS)" logs/apptests.log | tail -n 30 || true
+          echo "jeffdriveapptests exit $code"
+          exit $code
+
+      - name: Simulator (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 15
+        # A short pass of tools/sim.sh's own invocation: 4 seeds of 1000 steps, 2 to 5 computers by seed.
+        run: |
+          mkdir -p logs
+          failed=0
+          for seed in 1 2 3 4; do
+            if ! ./build/drivesim --seed $seed --steps 1000 --devices $((2 + seed % 4)) --dir build/sim/$seed > logs/sim-$seed.log 2>&1; then
+              echo "seed $seed FAILED"; tail -n 5 logs/sim-$seed.log; failed=$((failed + 1))
+            fi
+          done
+          echo "$failed" > logs/sim.failed
+          echo "sim: 4 seeds, $failed failed"
+          [ "$failed" -eq 0 ]
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          eng=$(tail -n 1 logs/drivetests.log 2>/dev/null || echo "not run")
+          engcode=$(cat logs/drivetests.code 2>/dev/null || echo "-")
+          app=$(awk '/^Totals:/ { gsub(",", "", $0); p += $2; f += $4; k += $6; n++ } END { if (n) printf "%d passed, %d failed, %d skipped in %d classes", p, f, k, n; else printf "no totals" }' logs/apptests.log 2>/dev/null || echo "not run")
+          appcode=$(cat logs/apptests.code 2>/dev/null || echo "-")
+          line="${{ matrix.name }}: engine tests: $eng (exit $engcode); app tests: $app (exit $appcode)"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs
+        if: failure() || steps.engine.outcome == 'failure' || steps.app.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: logs-${{ matrix.name }}
+          path: |
+            logs
+            build/testtmp
+          if-no-files-found: ignore
+          retention-days: 14
