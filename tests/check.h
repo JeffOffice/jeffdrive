@@ -2,6 +2,8 @@
 // TEST(name) { CHECK(cond); CHECK_EQ(a, b); } registers a test; main() runs
 // them all, prints one line per failed check and a final summary line.
 #pragma once
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -25,6 +27,22 @@ void checkEq(const A &a, const B &b, const char *as, const char *bs, const char 
         fail(file, line, o.str());
     }
 }
+// Whether this system lets a file with this name be made. Windows never holds a name with any of ? : * < > | " in it,
+// so a test about a name the drive refuses can build that scene with real files only where this says yes; elsewhere it
+// says why it did not run (a test line "SKIP ...") and returns.
+inline bool canMakeName(const std::filesystem::path &dir, const std::string &name) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path p = dir / name;
+    {
+        std::ofstream o(p, std::ios::binary);
+        o << "x";
+    }
+    const bool made = std::filesystem::exists(p, ec);
+    std::filesystem::remove(p, ec);
+    return made;
+}
+inline void skip(const char *test, const char *why) { std::cout << "SKIP " << test << ": " << why << "\n"; }
 }  // namespace jdtest
 
 #define TEST(name)                                                        \

@@ -925,6 +925,7 @@ TEST(runner_a_full_disk_is_reported_and_clears_when_there_is_room) {
 }
 
 TEST(runner_a_name_this_drive_refuses_is_listed_and_the_rest_is_synced) {
+    if (!jdtest::canMakeName(runnerDir("name_probe"), "what?.txt")) return jdtest::skip("runner_a_name_this_drive_refuses_is_listed_and_the_rest_is_synced", "this system cannot hold a file named what?.txt");
     MemStore bucket;
     auto a = makeComputer("Alpha", bucket, "runner_names");
     writeFile(a->folder / "fine.txt", body(80, 500));
@@ -1080,6 +1081,7 @@ TEST(runner_stop_while_polling_starts_no_pull_and_returns) {
 }
 
 TEST(runner_pause_between_publish_and_pull_starts_no_pull) {
+    if (!jdtest::canMakeName(runnerDir("name_probe"), "bad:name.txt")) return jdtest::skip("runner_pause_between_publish_and_pull_starts_no_pull", "this system cannot hold a file named bad:name.txt");
     MemStore bucket;
     std::atomic<bool> done{false};
     std::function<void()> pauseOnce;
@@ -1111,6 +1113,7 @@ TEST(runner_pause_between_publish_and_pull_starts_no_pull) {
 }
 
 TEST(runner_pause_during_the_bad_name_walk_stops_the_walk) {
+    if (!jdtest::canMakeName(runnerDir("name_probe"), "what?.txt")) return jdtest::skip("runner_pause_during_the_bad_name_walk_stops_the_walk", "this system cannot hold a file named what?.txt");
     MemStore bucket;
     MakeOptions mo;
     std::atomic<int> steps{0};
@@ -1426,6 +1429,7 @@ TEST(runner_a_missing_folder_publishes_nothing_and_is_resumed_when_it_returns) {
 
 // A publish that writes a batch is followed by a pull in the same cycle: from outside it is one pass, never "up to date" in between.
 TEST(runner_a_publish_and_the_pull_after_it_are_one_pass_from_outside) {
+    if (!jdtest::canMakeName(runnerDir("name_probe"), "bad:name.txt")) return jdtest::skip("runner_a_publish_and_the_pull_after_it_are_one_pass_from_outside", "this system cannot hold a file named bad:name.txt");
     MemStore bucket;
     std::atomic<int> gapLooks{0};
     std::atomic<int> gapUpToDate{0};
