@@ -30,6 +30,7 @@ namespace fs = std::filesystem;
 // Bytes held by the test program's allocator (pack_test.cpp counts every allocation).
 extern std::atomic<size_t> gLiveBytes;
 extern std::atomic<size_t> gPeakBytes;
+size_t allocatorHeld(size_t n);  // pack_test.cpp: bytes the allocator holds for a request of n
 
 namespace {
 
@@ -705,8 +706,16 @@ TEST(replies_held_in_bytes_never_pass_the_budget_through_a_grow_and_a_shrink) {
     CHECK(p.peakHeld <= 10);
     CHECK(p.peakHeldBytes > 0);
     CHECK(double(p.peakHeldBytes) <= double(run.budget) / kReplyMemoryFactor);  // the bytes the engine counted
-    // and the bytes the allocator held: replies, and everything else a pull holds (a little)
-    CHECK(double(p.liveDelta) <= double(run.budget) + double(1 << 20));
+    // and the bytes the allocator held: replies, and everything else a pull holds (a little). The budget counts the bytes
+    // of a reply as asked for; an allocator holds more for each (a Mac's rounds up to its own size classes), by the factor
+    // it gives the largest reply, measured here: not a guess, and the 1 MiB for everything else is the same on every system.
+    const double rounding = double(allocatorHeld(size_t(first.maxReply))) / double(first.maxReply);
+    CHECK(rounding >= 1.0);
+    const double liveBound = double(run.budget) * rounding + double(1 << 20);
+    if (double(p.liveDelta) > liveBound)
+        std::fprintf(stderr, "live bytes %zu over the bound %.0f (budget %zu, largest reply %llu, allocator rounding %.3f, engine counted %zu)\n", p.liveDelta, liveBound,
+                     run.budget, static_cast<unsigned long long>(first.maxReply), rounding, p.peakHeldBytes);
+    CHECK(double(p.liveDelta) <= liveBound);
     // The places the engine gave (p.held: places taken as each reply took one, and the places there were at that moment, each
     // pair read under the gate's own lock) never passed the places there were. Before the step back as many as 10 were held;
     // in the last third of the pull, at the count of 6, never over 8 (6 + 2).
@@ -785,12 +794,13 @@ TEST(replies_held_stay_within_the_count_in_use_through_a_grow_and_a_shrink) {
 // Two changes of the count reported out of order: the first report is held up after the engine has put its count into
 // force, the second change is made and reported meanwhile, and the held report is let go last. The harness's idea of
 // the count must still end as the engine's own: a meet that waits for more requests than the engine will ever ask
-// for would stall until the hang guard (here 5 s, counted as a timeout, which pullWith checks is zero).
+// for would stall until the hang guard (here 60 s, counted as a timeout, which pullWith checks is zero: a slow machine is not a
+// stall, so the guard is far above what a slow one needs, and a stall still fails).
 TEST(count_reports_cannot_cross_and_leave_the_line_waiting_for_a_count_not_in_force) {
     Rig rig("f", 120, 50000);
     Run run;
     run.meet = true;
-    run.guardSeconds = 5;
+    run.guardSeconds = 60;
     std::mutex m;
     std::condition_variable cv;
     bool second = false;
@@ -801,7 +811,7 @@ TEST(count_reports_cannot_cross_and_leave_the_line_waiting_for_a_count_not_in_fo
     run.holdReport = [&](size_t call) {
         if (call != 1) return;
         std::unique_lock<std::mutex> lock(m);
-        cv.wait_for(lock, std::chrono::seconds(3), [&] { return second; });  // a way out when the second cannot come first
+        cv.wait_for(lock, std::chrono::seconds(30), [&] { return second; });  // a way out when the second cannot come first
     };
     run.afterReport = [&](size_t call) {
         if (call != 2) return;

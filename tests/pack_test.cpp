@@ -54,6 +54,13 @@ void release(void *p) {
     std::free(p);
 }
 }  // namespace
+// What this allocator holds for a request of `n` bytes (the same count as above): a platform rounds sizes up its own way.
+size_t allocatorHeld(size_t n) {
+    void *p = std::malloc(n ? n : 1);
+    const size_t held = p ? usable(p) : 0;
+    std::free(p);
+    return held;
+}
 void *operator new(size_t n) { return counted(n); }
 void *operator new[](size_t n) { return counted(n); }
 void operator delete(void *p) noexcept { release(p); }
