@@ -1257,6 +1257,13 @@ private Q_SLOTS:
             QVERIFY2(!c.ok, qPrintable(sys));
             QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
         }
+#ifdef Q_OS_MACOS
+        for (const QString &sys : {"/var/log", "/etc/x", "/tmp", "/private/var"}) {   // (/var, /etc, and /tmp really are in /private there)
+            c = problem(sys);
+            QVERIFY2(!c.ok, qPrintable(sys));
+            QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
+        }
+#endif
         c = problem(r.homeDir() + "/Work/JeffDrive");
         QCOMPARE(c.problem, QString("That folder belongs to another JeffDrive drive on this computer, or is inside or around it. Choose a folder apart from it."));
         QVERIFY(!problem(r.homeDir() + "/Work/JeffDrive/inner").ok);

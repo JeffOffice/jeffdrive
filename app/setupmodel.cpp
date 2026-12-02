@@ -181,7 +181,12 @@ bool isSystemFolder(const QString &path)
     const Qt::CaseSensitivity cs = kPathCase;
     static const char *const exact[] = {"/", "/home", "/Users", "/mnt", "/media", "/Volumes", "/opt", "/srv", "/root", "/tmp", "/run", "/var", "/private"};
     static const char *const trees[] = {"/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/sbin", "/sys", "/usr",
-                                        "/System", "/Library", "/Applications"};
+                                        "/System", "/Library", "/Applications"
+#ifdef Q_OS_MACOS
+                                        // /var, /etc, and /tmp are links into /private there, and the rules are applied to where a folder really is
+                                        , "/private"
+#endif
+                                        };
     for (const char *e : exact)
         if (path.compare(QLatin1String(e), cs) == 0) return true;
     for (const char *t : trees)
