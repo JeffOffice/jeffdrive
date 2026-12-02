@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QRegularExpression>
+#include <QUrl>
 
 namespace jd {
 
@@ -157,6 +158,18 @@ QList<Preset> makePresets()
 QList<Preset> presets()
 {
     return makePresets();
+}
+
+QString serviceNameForEndpoint(const QString &endpoint)
+{
+    const QString host = QUrl(endpoint.trimmed()).host().toLower();
+    if (host.isEmpty()) return endpoint;
+    auto under = [&host](const char *domain) { return host.endsWith(QLatin1Char('.') + QLatin1String(domain)); };
+    if (under("r2.cloudflarestorage.com")) return preset(Service::CloudflareR2).name;
+    if (under("amazonaws.com") || under("amazonaws.com.cn")) return preset(Service::AmazonS3).name;
+    if (under("backblazeb2.com")) return preset(Service::BackblazeB2).name;
+    if (under("wasabisys.com")) return preset(Service::Wasabi).name;
+    return host;
 }
 
 const Preset &preset(Service service)

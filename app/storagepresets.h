@@ -52,6 +52,9 @@ struct StorageCheck {
 };
 
 QList<Preset> presets();
+// What to call the service an address belongs to: a preset's name when the address is one of that service's, else the address's host
+// (the whole address when it has none). No widgets, no network.
+QString serviceNameForEndpoint(const QString &endpoint);
 const Preset &preset(Service service);
 
 // Spaces around anything are dropped, a pasted "https://" or a closing "/" is accepted, a pasted address stands in for

@@ -274,6 +274,19 @@ private Q_SLOTS:
         QVERIFY(jd::preset(Service::Wasabi).advice.contains("90 days"));
         QVERIFY(jd::preset(Service::CloudflareR2).advice.isEmpty());
     }
+    void anAddressIsNamedByItsServiceOrItsHost()
+    {
+        QCOMPARE(jd::serviceNameForEndpoint("https://" + kId32 + ".r2.cloudflarestorage.com"), jd::preset(Service::CloudflareR2).name);
+        QCOMPARE(jd::serviceNameForEndpoint("https://" + kId32 + ".eu.r2.cloudflarestorage.com"), jd::preset(Service::CloudflareR2).name);
+        QCOMPARE(jd::serviceNameForEndpoint("https://s3.us-east-1.amazonaws.com"), jd::preset(Service::AmazonS3).name);
+        QCOMPARE(jd::serviceNameForEndpoint("https://s3.cn-north-1.amazonaws.com.cn"), jd::preset(Service::AmazonS3).name);
+        QCOMPARE(jd::serviceNameForEndpoint("https://s3.us-west-004.backblazeb2.com"), jd::preset(Service::BackblazeB2).name);
+        QCOMPARE(jd::serviceNameForEndpoint("https://s3.eu-central-1.wasabisys.com"), jd::preset(Service::Wasabi).name);
+        QCOMPARE(jd::serviceNameForEndpoint("https://s3.garage.example:3900"), QString("s3.garage.example"));
+        QCOMPARE(jd::serviceNameForEndpoint("http://127.0.0.1:9000"), QString("127.0.0.1"));
+        QCOMPARE(jd::serviceNameForEndpoint("file:///tmp/bucket"), QString("file:///tmp/bucket"));   // (no host: the whole address)
+        QCOMPARE(jd::serviceNameForEndpoint("https://notamazonaws.com.evil.example"), QString("notamazonaws.com.evil.example"));
+    }
 };
 
 JD_TEST(StoragePresetTests);
