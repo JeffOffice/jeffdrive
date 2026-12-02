@@ -1167,6 +1167,9 @@ int64_t soon() {
 // the same modification time, with other contents.
 void editKeepingSizeAndTime(const fs::path &p, uint8_t fill) {
     const FileFacts before = fileFacts(p);
+    // The change time of a file comes from a coarse kernel clock (4 ms on Linux): an edit within the same tick as the write
+    // before it keeps the same change time, and no program can tell it. Let one tick pass, as a person's edit always does.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     Bytes b = readFile(p);
     for (uint8_t &x : b) x = fill;
     {

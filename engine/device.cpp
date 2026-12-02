@@ -195,7 +195,7 @@ constexpr int64_t kRacyMs = 2000;
 constexpr int64_t kRacyChangeMs = 100;
 
 bool readWhole(const fs::path &p, Bytes &out) {
-    std::ifstream in(p, std::ios::binary);
+    IFile in(p, std::ios::binary);
     if (!in) return false;
     try {  // reading a folder as a file throws
         out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -211,7 +211,7 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
     fs::path tmp = dest;
     tmp += ".tmp";
     {
-        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        OFile o(tmp, std::ios::binary | std::ios::trunc);
         if (!o) return io("cannot write " + tmp.string());
         if (!data.empty()) o.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size()));
         o.flush();
@@ -219,8 +219,7 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
     }
     if (!syncFile(tmp)) return io("cannot flush " + tmp.string());
     std::error_code ec;
-    fs::rename(tmp, dest, ec);
-    if (ec) return io("cannot rename " + tmp.string());
+    if (!replaceFile(tmp, dest, ec)) return io("cannot rename " + tmp.string());
     syncFolder(dest.parent_path());
     return Status::good();
 }
@@ -1039,7 +1038,7 @@ bool Device::checkpointDue() const {
 
 void Device::loadCheckpointTime() {
     checkpointTimeLoaded_ = true;
-    std::ifstream in(state_ / "checkpoint-time", std::ios::binary);
+    IFile in(state_ / "checkpoint-time", std::ios::binary);
     long long ms = 0;
     if (in >> ms && ms > 0) {
         checkpointLastWriteMs_ = ms;
@@ -1188,7 +1187,10 @@ void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
 bool Device::trusted(const Entry &e, const FileFacts &f) {
     if (e.recordedAtMs == 0) return false;                    // from an older snapshot, or made without a look
     if (e.recordedAtMs - f.mtimeMs < kRacyMs) return false;  // modified too near the moment of the record to tell
-    if (f.changeNs != 0 && e.recordedAtMs - f.changeNs / 1000000 < kRacyChangeMs) return false;  // changed too near the record
+    // Without a change time and an identity (the system gave none) an edit that keeps the size and the modification time
+    // cannot be seen, so nothing is trusted: the file is read.
+    if (f.changeNs == 0 || f.inode == 0) return false;
+    if (e.recordedAtMs - f.changeNs / 1000000 < kRacyChangeMs) return false;  // changed too near the record
     return e.changeNs == f.changeNs && e.inode == f.inode;
 }
 

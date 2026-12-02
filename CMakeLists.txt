@@ -109,6 +109,7 @@ add_executable(drivetests
   tests/startup_test.cpp
   tests/checkpoint_test.cpp
   tests/history_test.cpp
+  tests/platform_test.cpp
   tests/export_test.cpp
   tests/drivexport_test.cpp
   tests/pollschedule_test.cpp

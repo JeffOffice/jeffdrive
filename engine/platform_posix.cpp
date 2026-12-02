@@ -77,6 +77,8 @@ bool syncFiles(const std::vector<std::filesystem::path> &files) {
 bool syncFolder(const std::filesystem::path &dir) { return !g_durable || syncPath(dir, O_RDONLY); }
 
 static std::atomic<bool> g_noExec{false};
+static std::atomic<bool> g_noIdentity{false};
+void setNoIdentityForTest(bool on) { g_noIdentity = on; }
 static std::mutex g_faultLock;
 static std::function<bool(const std::filesystem::path &)> g_fault;
 void setNoExecutableFlag(bool on) { g_noExec = on; }
@@ -128,9 +130,27 @@ FileFacts fileFacts(const std::filesystem::path &path) {
     f.size = uint64_t(st.st_size);
     f.mtimeMs = int64_t(st.JD_ST_MTIM.tv_sec) * 1000 + int64_t(st.JD_ST_MTIM.tv_nsec / 1000000);
     f.executable = !g_noExec && (st.st_mode & S_IXUSR) != 0;
-    f.changeNs = int64_t(st.JD_ST_CTIM.tv_sec) * 1000000000LL + int64_t(st.JD_ST_CTIM.tv_nsec);
-    f.inode = uint64_t(st.st_ino);
+    if (!g_noIdentity) {
+        f.changeNs = int64_t(st.JD_ST_CTIM.tv_sec) * 1000000000LL + int64_t(st.JD_ST_CTIM.tv_nsec);
+        f.inode = uint64_t(st.st_ino);
+    }
     return f;
+}
+
+bool replaceFile(const std::filesystem::path &from, const std::filesystem::path &to, std::error_code &ec) {
+    std::filesystem::rename(from, to, ec);  // rename(2) replaces in one step, whoever has the old file open
+    return !ec;
+}
+
+bool makeHardLink(const std::filesystem::path &existing, const std::filesystem::path &link, std::error_code &ec) {
+    std::filesystem::create_hard_link(existing, link, ec);
+    return !ec;
+}
+
+std::unique_ptr<std::filebuf> openFileBuf(const std::filesystem::path &path, std::ios::openmode mode) {
+    std::unique_ptr<std::filebuf> b(new std::filebuf);
+    if (!b->open(path.c_str(), mode)) return nullptr;
+    return b;
 }
 
 MoveResult renameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to) {
@@ -248,8 +268,10 @@ FileFacts factsOfStat(const struct stat &st) {
     f.size = uint64_t(st.st_size);
     f.mtimeMs = int64_t(st.JD_ST_MTIM.tv_sec) * 1000 + int64_t(st.JD_ST_MTIM.tv_nsec / 1000000);
     f.executable = !g_noExec && (st.st_mode & S_IXUSR) != 0;
-    f.changeNs = int64_t(st.JD_ST_CTIM.tv_sec) * 1000000000LL + int64_t(st.JD_ST_CTIM.tv_nsec);
-    f.inode = uint64_t(st.st_ino);
+    if (!g_noIdentity) {
+        f.changeNs = int64_t(st.JD_ST_CTIM.tv_sec) * 1000000000LL + int64_t(st.JD_ST_CTIM.tv_nsec);
+        f.inode = uint64_t(st.st_ino);
+    }
     return f;
 }
 

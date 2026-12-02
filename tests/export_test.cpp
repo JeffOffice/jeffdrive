@@ -911,6 +911,24 @@ TEST(export_resumes_after_a_stop_at_each_point) {
     }
 }
 
+// A system that cannot say which file is which (Windows, when a file's information cannot be had) must not make one
+// unknown identity stand for every file: two files would look like one name, and a resume would call its own files collisions.
+// What the export cannot tell is left alone and reported, never written over.
+TEST(export_leaves_a_file_whose_identity_the_system_will_not_give) {
+    Story s("exp_no_identity");
+    CHECK(run(s.r.dev(0), s.r.dest()).ok());
+    const Tree want = treeOf(s.r.root(0));
+    setNoIdentityForTest(true);
+    ExportResult y = run(s.r.dev(0), s.r.dest());
+    setNoIdentityForTest(false);
+    CHECK(!y.ok());
+    CHECK_EQ(y.written, uint64_t(0));
+    CHECK(y.failed > 0);
+    CHECK(!y.failures.empty() && y.failures[0].reason.find("which file") != std::string::npos);
+    CHECK(treeOf(s.r.dest()) == want);
+    CHECK(run(s.r.dev(0), s.r.dest()).ok());  // and with identities again, the resume is clean
+}
+
 TEST(export_resume_rewrites_a_file_that_is_there_but_wrong) {
     Story s("exp_resume_wrong");
     CHECK(run(s.r.dev(0), s.r.dest()).ok());

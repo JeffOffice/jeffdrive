@@ -13,6 +13,7 @@
 #include "check.h"
 #include "device.h"
 #include "memstore.h"
+#include "platform.h"
 #include "filestore.h"
 #include "folderstore.h"
 #include "ratelimit.h"
@@ -1163,6 +1164,33 @@ TEST(a_silently_altered_local_file_is_left_as_an_edit_and_never_feeds_the_new_ve
     CHECK_EQ(r.value.waiting, uint64_t(1));
     CHECK(readFile(p) == mine);
     CHECK_EQ(r.value.reusedPieces, uint64_t(0));  // the file was not a source: the pull stopped at the first check
+}
+
+// The same, on a system that gives neither a change time nor a file identity (the facts say 0, "unknown"): the record
+// then proves nothing about a quiet edit, so the file is read, never trusted. (Without that, the edit was overwritten.)
+TEST(a_quiet_edit_is_found_even_where_the_system_gives_no_change_time_or_identity) {
+    struct NoIdentity {
+        NoIdentity() { setNoIdentityForTest(true); }
+        ~NoIdentity() { setNoIdentityForTest(false); }
+    } noIdentity;
+    EditRig rig("reuse_altered_noid");
+    rig.editMiddle(100 * 1024);
+    const fs::path p = rig.root / "b" / "big.bin";
+    const auto when = fs::last_write_time(p);
+    Bytes mine = readFile(p);
+    mine[5u << 20] ^= 0x55;
+    {
+        IOFile f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(std::streamoff(5u << 20));
+        f.write(reinterpret_cast<const char *>(&mine[5u << 20]), 1);
+    }
+    fs::last_write_time(p, when);
+    Device b(rig.mem, rig.root / "b", rig.root / "sb", rig.opts);
+    auto r = b.pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.fetched, uint64_t(0));
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK(readFile(p) == mine);
 }
 
 // A local file truncated, or gone, since this computer's record: nothing is reused, and the pull does what it did

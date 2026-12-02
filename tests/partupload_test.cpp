@@ -351,14 +351,18 @@ TEST(partsFileSource) {
     fs::create_directories(f.parent_path());
     const Bytes data = patternBytes(9, 1000);
     { std::ofstream o(f, std::ios::binary); o.write(reinterpret_cast<const char *>(data.data()), std::ptrdiff_t(data.size())); }
-    PartSource s = fileSource(f.string());
-    CHECK_EQ(s.size, uint64_t(1000));
-    Bytes out;
-    CHECK(s.read(100, 50, out).ok());
-    CHECK(out == Bytes(data.begin() + 100, data.begin() + 150));
-    CHECK(!s.read(990, 50, out).ok());
-    CHECK(!fileSource((f.parent_path() / "no-such-file").string()).read(0, 1, out).ok());
-    fs::remove(f);
+    {
+        PartSource s = fileSource(f.string());
+        CHECK_EQ(s.size, uint64_t(1000));
+        Bytes out;
+        CHECK(s.read(100, 50, out).ok());
+        CHECK(out == Bytes(data.begin() + 100, data.begin() + 150));
+        CHECK(!s.read(990, 50, out).ok());
+        CHECK(!fileSource((f.parent_path() / "no-such-file").string()).read(0, 1, out).ok());
+    }  // the source holds the file open: Windows removes a file only once it is closed
+    std::error_code rec;
+    fs::remove(f, rec);
+    CHECK(!rec);
 }
 
 TEST(uploadInPartsWholeFile) {

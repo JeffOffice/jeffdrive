@@ -96,7 +96,7 @@ bool bytesAreSafeInHistory(const Recipe &bytes, const Recipe *synced, const std:
 }
 
 bool sameBytes(const fs::path &a, const fs::path &b) {
-    std::ifstream x(a, std::ios::binary), y(b, std::ios::binary);
+    IFile x(a, std::ios::binary), y(b, std::ios::binary);
     if (!x || !y) return false;
     char bx[65536], by[65536];
     for (;;) {
@@ -617,7 +617,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
         bool linked = true;
         {
             std::error_code lec;
-            fs::create_hard_link(dest, q, lec);
+            makeHardLink(dest, q, lec);
             if (lec) {
                 linked = false;
                 if (!copyFileDurably(dest, q)) {
@@ -638,7 +638,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
         // a version of this path already has.
         const FileFacts now = fileFacts(q);
         bool safe = false;
-        if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && (!linked || now.inode == before.inode)) {
+        if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && (!linked || sameIdentity(now, before))) {
             auto e = d_.snap_.files.find(w.target);
             if (e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before)) safe = true;
             if (!safe) {
@@ -680,8 +680,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
             o.detail = "another program changed the file there; nothing was changed";
             return o;
         }
-        fs::rename(stage, dest, ec);
-        if (ec) {
+        if (!replaceFile(stage, dest, ec)) {
             fs::remove(stage, ec);
             if (safe) fs::remove(q, ec);
             o.result = RestoreResult::Failed;

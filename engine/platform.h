@@ -4,9 +4,12 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace jd {
@@ -43,11 +46,21 @@ struct FileFacts {
     int64_t mtimeMs = 0;  // modification time, ms since 1970 UTC
     bool executable = false;
     // Where the system has them: when the file's metadata last changed (ns
-    // since 1970 UTC) and which file it is. 0 where there is no such thing.
-    // A copy that keeps size and modification time still changes both.
+    // since 1970 UTC) and which file it is. 0 where there is no such thing,
+    // or where the system would not say (Windows, when the file's own
+    // information could not be had): 0 always means "unknown", never "the
+    // same as another unknown", so no caller may decide that two files are
+    // one on a 0 identity (sameIdentity). A race check, that a name still
+    // holds what a look a moment before saw, may compare the numbers as
+    // they are, since size and time are compared with them. A copy that
+    // keeps size and modification time still changes both.
     int64_t changeNs = 0;
     uint64_t inode = 0;
+    bool identityKnown() const { return inode != 0; }
 };
+// Two looks found the very same file: the identity is known and equal. An unknown identity (0) is never the same as anything,
+// itself included.
+inline bool sameIdentity(const FileFacts &a, const FileFacts &b) { return a.inode != 0 && a.inode == b.inode; }
 FileFacts fileFacts(const std::filesystem::path &path);
 // Why a file cannot be opened for reading. Locked: another program holds it (a sharing or lock violation; busy;
 // a mandatory lock). NoPermission: this user may not read it. Other: anything else (gone, a bad disk, ...).
@@ -67,6 +80,25 @@ inline ReadFault readFaultFromWinError(unsigned long e) {
     if (e == 5) return ReadFault::NoPermission;
     return e == 0 ? ReadFault::None : ReadFault::Other;
 }
+// Windows keeps times as 100 ns steps since 1601 (FILETIME) and names a file by a volume serial number and a file index
+// (64 bits on NTFS, 128 on ReFS). These are pure so that the arithmetic is the same on every system and tested on one.
+inline int64_t unixMsFromFileTime(uint64_t ticks) { return int64_t(ticks / 10000) - 11644473600000LL; }
+inline int64_t unixNsFromFileTime(uint64_t ticks) { return (int64_t(ticks) - 116444736000000000LL) * 100; }
+inline uint64_t fileTimeFromUnixMs(int64_t ms) { return uint64_t(ms + 11644473600000LL) * 10000; }
+// One 64-bit identity from the volume and the file's index: the same file (any of its names) always gives the same number,
+// two files of a volume give two numbers (for a 64-bit index, always; for a 128-bit one, but for a hash collision), and
+// the result is never 0 (which means unknown).
+inline uint64_t fileIdentity(uint64_t volumeSerial, uint64_t indexLow, uint64_t indexHigh) {
+    uint64_t id = indexLow ^ (indexHigh * 0xC2B2AE3D27D4EB4FULL) ^ (volumeSerial * 0x9E3779B97F4A7C15ULL);
+    return id == 0 ? 1 : id;
+}
+// What a move that must not replace answers to the system's own error code (Windows: 80 file exists, 183 already exists).
+enum class MoveResult { Moved, Exists, Failed, NotSupported };
+inline MoveResult moveResultFromWinError(unsigned long e) {
+    if (e == 0) return MoveResult::Moved;
+    return e == 80 || e == 183 ? MoveResult::Exists : MoveResult::Failed;
+}
+
 // Opens the file for reading and closes it again: None if that works, otherwise why not. A test switch
 // (setReadFault) can answer for chosen paths first (a function returning None: no answer, ask the system).
 ReadFault whyUnreadable(const std::filesystem::path &path);
@@ -79,6 +111,8 @@ bool hasExecutableFlag();
 // this system behave as one with no executable flag.
 void setFactsFault(std::function<bool(const std::filesystem::path &)> fault);
 void setNoExecutableFlag(bool on);
+// Makes fileFacts give no change time and no identity (both 0, "unknown"), as a system that has neither would.
+void setNoIdentityForTest(bool on);
 // How much room the file system holding `path` has. `available` is what a
 // program running as this user may still write; `total` is the file system's
 // size. `known` is false if the system would not say.
@@ -95,8 +129,57 @@ FreeSpace freeSpace(const std::filesystem::path &path);
 //   Failed:       any other failure; nothing was changed.
 //   NotSupported: this system cannot do it (the Windows build, until its port
 //                 has the call): the caller keeps its old, wider-gap behavior.
-enum class MoveResult { Moved, Exists, Failed, NotSupported };
 MoveResult renameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to);
+// Moves `from` to `to`, replacing what is there, even a file another program has open (Windows: the replace is made with
+// POSIX semantics where the system has them, else MoveFileEx, and is tried again for a moment if the file is busy; a
+// reader that opened its file with sharing keeps reading the old one). False, with `ec` (the system's own code), if it
+// could not be done; nothing is changed then.
+bool replaceFile(const std::filesystem::path &from, const std::filesystem::path &to, std::error_code &ec);
+// A second name for an existing file (no copy). False, with `ec`, if the system or the file system cannot.
+bool makeHardLink(const std::filesystem::path &existing, const std::filesystem::path &link, std::error_code &ec);
+
+// A file stream that opens the way this engine's files must be opened. On Windows the standard streams open a file without
+// FILE_SHARE_DELETE, so while the engine reads a user's file (or a stored object) no program can rename, replace, or
+// delete it, and the engine's own replace of a state file fails while a reader has it open. These open with every kind of
+// sharing. Same use as std::fstream: the constructors and open() take the open mode; a failed open sets failbit (the
+// system's reason is then asked for with whyUnreadable). The engine opens no file with a std::fstream.
+std::unique_ptr<std::filebuf> openFileBuf(const std::filesystem::path &path, std::ios::openmode mode);
+class FileStream : public std::iostream {
+public:
+    // (Like std::fstream, it always has a buffer, closed until a file is opened; so a closed stream keeps its state.)
+    FileStream() : std::iostream(nullptr), buf_(new std::filebuf) { rdbuf(buf_.get()); }
+    FileStream(const std::filesystem::path &path, std::ios::openmode mode) : FileStream() { open(path, mode); }
+    FileStream(const FileStream &) = delete;
+    FileStream &operator=(const FileStream &) = delete;
+    ~FileStream() override { buf_->close(); }
+    bool is_open() const { return buf_->is_open(); }
+    void open(const std::filesystem::path &path, std::ios::openmode mode) {
+        if (buf_->is_open()) { setstate(std::ios::failbit); return; }
+        std::unique_ptr<std::filebuf> b = openFileBuf(path, mode);
+        if (!b) { setstate(std::ios::failbit); return; }
+        buf_ = std::move(b);
+        rdbuf(buf_.get());  // clears the state, as a successful fstream::open does
+    }
+    void close() {
+        if (!buf_->is_open() || !buf_->close()) setstate(std::ios::failbit);
+    }
+
+private:
+    std::unique_ptr<std::filebuf> buf_;
+};
+// The three forms the engine uses, as std::ifstream, std::ofstream, and std::fstream are.
+class IFile : public FileStream {
+public:
+    IFile() {}
+    explicit IFile(const std::filesystem::path &path, std::ios::openmode mode = std::ios::in) : FileStream(path, mode | std::ios::in) {}
+};
+class OFile : public FileStream {
+public:
+    OFile() {}
+    explicit OFile(const std::filesystem::path &path, std::ios::openmode mode = std::ios::out) : FileStream(path, mode | std::ios::out) {}
+};
+using IOFile = FileStream;
+
 // Sets a file's modification time (ms since 1970 UTC) and, where the system
 // has such a flag, its executable flag. Both return false if they could not.
 bool setModifiedTime(const std::filesystem::path &file, int64_t mtimeMs);

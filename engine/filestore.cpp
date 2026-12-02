@@ -49,7 +49,7 @@ Result<Recipe> cutRecipe(const fs::path &path, const DriveCrypto *crypto) {
         r.status = io("not a readable file: " + path.string());
         return r;
     }
-    std::ifstream in(path, std::ios::binary);
+    IFile in(path, std::ios::binary);
     if (!in) {
         r.status = io("cannot open " + path.string());
         return r;
@@ -80,7 +80,7 @@ Result<Recipe> FileStore::storeFile(const fs::path &path) {
         r.status = io("not a readable file: " + path.string());
         return r;
     }
-    std::ifstream in(path, std::ios::binary);
+    IFile in(path, std::ios::binary);
     if (!in) {
         r.status = io("cannot open " + path.string());
         return r;
@@ -156,7 +156,7 @@ Status FileStore::restoreFile(const Recipe &recipe, const fs::path &outPath) {
     tmp += ".jdpart" + std::to_string(counter++);
     Status result;
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        OFile out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return io("cannot create " + tmp.string());
         for (const RecipePiece &p : recipe.pieces) {
             auto bytes = readAnyLocation(p);
@@ -177,8 +177,7 @@ Status FileStore::restoreFile(const Recipe &recipe, const fs::path &outPath) {
     }
     if (result.ok() && !syncFile(tmp)) result = io("cannot sync " + tmp.string());
     if (result.ok()) {
-        fs::rename(tmp, outPath, ec);
-        if (ec) result = io("cannot move into place: " + ec.message());
+        if (!replaceFile(tmp, outPath, ec)) result = io("cannot move into place: " + ec.message());
     }
     if (!result.ok()) fs::remove(tmp, ec);
     return result;
@@ -209,7 +208,7 @@ struct LateWant {
 // closes it and makes it durable. The file is made (opened) by its first piece. Written only before the calling
 // thread looks at it again (or under the lock).
 struct JobFile {
-    std::fstream f;
+    IOFile f;
     std::mutex m;
     size_t left = 0;         // pieces still to be written (a piece wanted twice counts twice)
     uint64_t unsynced = 0;   // bytes written since the last sync
@@ -509,7 +508,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
                 if (it != oldAt.end() && it->second.second == p.length) { any = true; break; }
             }
             if (!any) return;
-            std::ifstream in(jobs[j].localPath, std::ios::binary);
+            IFile in(jobs[j].localPath, std::ios::binary);
             if (!in) return;
             ++openFiles;
             rise(peakFiles, openFiles.load());
@@ -519,7 +518,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             {
                 std::error_code e2;
                 if (jobs[j].tmp.has_parent_path()) fs::create_directories(jobs[j].tmp.parent_path(), e2);
-                std::fstream out(jobs[j].tmp, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+                IOFile out(jobs[j].tmp, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
                 if (out) {
                     ++openFiles;
                     rise(peakFiles, openFiles.load());
@@ -672,7 +671,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             continue;
         }
         if (files[j].left == 0) {  // an empty file: made now, finished at once
-            std::ofstream empty(jobs[j].tmp, std::ios::binary | std::ios::trunc);
+            OFile empty(jobs[j].tmp, std::ios::binary | std::ios::trunc);
             if (!empty) { fail(j, localIo("cannot create " + jobs[j].tmp.string())); continue; }
             empty.close();
             completed.push_back(j);

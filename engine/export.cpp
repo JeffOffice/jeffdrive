@@ -192,7 +192,7 @@ bool ExportRun::markerLines(std::vector<std::string> &lines) const {
     const fs::path m = root_ / kExportMarker;
     const FileFacts f = fileFacts(m);
     if (f.kind != FileFacts::File) return false;
-    std::ifstream in(m, std::ios::binary);
+    IFile in(m, std::ios::binary);
     std::string text(kMaxMarkerBytes + 1, '\0');
     in.read(&text[0], std::streamsize(text.size()));
     text.resize(size_t(in.gcount()));
@@ -400,7 +400,7 @@ ExportResult ExportRun::go() {
         fs::path tmp;
         if (!sf_->newTempFile(name, tmp, why)) { sf_->removeTemp(); return refuse(Status::LocalIo, "the destination could not be written: " + why); }
         {
-            std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+            OFile o(tmp, std::ios::binary | std::ios::trunc);
             o.write(text.data(), std::streamsize(text.size()));
             o.close();
             if (!o) { sf_->removeTemp(); return refuse(Status::LocalIo, "the destination could not be written"); }
@@ -491,7 +491,10 @@ ExportResult ExportRun::go() {
                 continue;
             }
             if (here.kind == FileFacts::File) {
-                // On a disk that folds names, this may be another drive path's file: one name, one file.
+                // On a disk that folds names, this may be another drive path's file: one name, one file. That is told by
+                // the file's identity; if the system would not give one, nothing can be said, and the file is not touched
+                // (an unknown identity is never "the same file as" another unknown one).
+                if (!here.identityKnown()) { m.how = 2; m.why = "the disk would not say which file that is"; continue; }
                 if (!claimed_.insert(here.inode).second) { m.how = 2; m.why = kFoldReason; continue; }
                 m.replaces = here.inode;
             }
@@ -582,7 +585,7 @@ ExportResult ExportRun::go() {
                             std::string fwhy;
                             const FileFacts now = sf_->facts(m.target, fwhy);
                             if (m.replaces) claimed_.erase(m.replaces);
-                            if (now.kind == FileFacts::File) claimed_.insert(now.inode);
+                            if (now.kind == FileFacts::File && now.identityKnown()) claimed_.insert(now.inode);
                             if (kill("placed", m.target)) break;
                             ++r_.written;
                             r_.bytesWritten += m.e->size;
@@ -591,7 +594,7 @@ ExportResult ExportRun::go() {
                             if (placed == SafeFolder::Place::Taken) {
                                 std::string fwhy;
                                 const FileFacts now = sf_->facts(m.target, fwhy);
-                                why = now.kind == FileFacts::File && claimed_.count(now.inode) ? kFoldReason
+                                why = now.kind == FileFacts::File && now.identityKnown() && claimed_.count(now.inode) ? kFoldReason
                                                                                                  : "something else has taken that name since it was looked at";
                             } else {
                                 why = pwhy;

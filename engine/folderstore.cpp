@@ -62,7 +62,7 @@ Status FolderStore::store(const std::string &key, const Bytes &data, bool noRepl
     if (ec) return ioError("cannot create temp folder", ec);
     fs::path tmp = tmpDir / uniqueName();
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        OFile out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return ioError("cannot create temp file");
         if (!data.empty()) out.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size()));
         out.flush();
@@ -93,8 +93,7 @@ Status FolderStore::store(const std::string &key, const Bytes &data, bool noRepl
             std::error_code ec3;
             if (fs::is_regular_file(dest, ec3)) m = MoveResult::Exists;
             else {
-                fs::rename(tmp, dest, ec);
-                m = ec ? MoveResult::Failed : MoveResult::Moved;
+                m = replaceFile(tmp, dest, ec) ? MoveResult::Moved : MoveResult::Failed;
             }
         }
         if (m == MoveResult::Exists) {
@@ -108,8 +107,7 @@ Status FolderStore::store(const std::string &key, const Bytes &data, bool noRepl
         syncFolder(dest.parent_path());
         return Status::good();
     }
-    fs::rename(tmp, dest, ec);
-    if (ec) {
+    if (!replaceFile(tmp, dest, ec)) {
         std::error_code ec2;
         fs::remove(tmp, ec2);
         return ioError("rename failed", ec);
@@ -135,7 +133,7 @@ Result<Bytes> FolderStore::getRange(const std::string &key, uint64_t offset, uin
     if (ec) { r.status = ioError("cannot get size", ec); return r; }
     if (offset >= size || length == 0) return r;
     uint64_t n = std::min(length, size - offset);
-    std::ifstream in(p, std::ios::binary);
+    IFile in(p, std::ios::binary);
     if (!in) { r.status = ioError("cannot open object"); return r; }
     in.seekg(std::streamoff(offset));
     r.value.resize(size_t(n));
@@ -161,7 +159,7 @@ Result<Tail> FolderStore::getTail(const std::string &key, uint64_t length) {
     r.value.objectSize = size;
     uint64_t n = std::min(length, size);
     if (n == 0) return r;
-    std::ifstream in(p, std::ios::binary);
+    IFile in(p, std::ios::binary);
     if (!in) { r.status = ioError("cannot open object"); return r; }
     in.seekg(std::streamoff(size - n));
     r.value.bytes.resize(size_t(n));

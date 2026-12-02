@@ -1,4 +1,5 @@
 #include "partupload.h"
+#include "platform.h"
 #include <algorithm>
 #include <fstream>
 #include <memory>
@@ -27,7 +28,7 @@ Status fail(Status::Code c, const char *m) { return Status::error(c, m); }
 
 PartSource fileSource(const std::string &path) {
     PartSource s;
-    auto in = std::make_shared<std::ifstream>(path, std::ios::binary);
+    auto in = std::make_shared<IFile>(path, std::ios::binary);
     if (in->is_open()) {
         in->seekg(0, std::ios::end);
         const std::streamoff n = in->tellg();
