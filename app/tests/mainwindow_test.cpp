@@ -70,7 +70,7 @@ private Q_SLOTS:
             w.showPage(e.key);
             QCOMPARE(w.screen()->currentPage(), e.key);
             QCOMPARE(visibleTexts(w.screen()).filter(e.label).size() >= 1, true);
-            if (e.key == "history" || e.key == "deleted" || e.key == "restore" || e.key == "export") continue;   // (these have their own pages now)
+            if (e.key == "history" || e.key == "deleted" || e.key == "restore" || e.key == "export" || e.key == "about") continue;   // (these have their own pages now)
             for (QPushButton *b : w.screen()->findChildren<QPushButton *>()) QVERIFY(!b->isVisibleTo(&w));
         }
     }

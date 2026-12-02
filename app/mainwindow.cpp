@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "aboutpage.h"
 #include "appsettings.h"
 #include "autostart.h"
 #include "exportmodel.h"
@@ -114,6 +115,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             return page;
         }
         if (key == QLatin1String("settings") && m_settings) return new SettingsPage(m_settings, m_autostart);
+        if (key == QLatin1String("about")) return new AboutPage;
         for (const PageDef &p : kPages)
             if (key == QLatin1String(p.key)) return titlePage(QCoreApplication::translate("jd::MainWindow", p.title));
         for (const PageDef &p : kComputerPages)

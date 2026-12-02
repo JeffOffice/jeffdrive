@@ -1,5 +1,12 @@
 <RCC>
   <qresource prefix="/">
     <file alias="app.png">../resources/app.png</file>
+    <file alias="licenses/manifest.json">../resources/licenses/manifest.json</file>
+    <file alias="licenses/LICENSE">../LICENSE</file>
+    <file alias="licenses/qt-lgpl-3.0.txt">../resources/licenses/qt-lgpl-3.0.txt</file>
+    <file alias="licenses/libsodium.txt">../resources/licenses/libsodium.txt</file>
+    <file alias="licenses/curl.txt">../resources/licenses/curl.txt</file>
+    <file alias="licenses/openssl.txt">../resources/licenses/openssl.txt</file>
+    <file alias="licenses/lucide.txt">../resources/licenses/lucide.txt</file>
   </qresource>
 </RCC>

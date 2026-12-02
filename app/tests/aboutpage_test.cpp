@@ -1,0 +1,200 @@
+#include "testmain.h"
+
+#include "aboutpage.h"
+
+#include "app/theme.h"
+
+#include <QAbstractButton>
+#include <QApplication>
+#include <QClipboard>
+#include <QDir>
+#include <QFile>
+#include <QLabel>
+#include <QMimeData>
+#include <QPlainTextEdit>
+#include <QRegularExpression>
+#include <QSet>
+#include <QSysInfo>
+#include <QTest>
+#include <QTreeWidget>
+
+using jd::AboutPage;
+using jd::Component;
+
+namespace {
+
+// Components whose license text is not bundled yet (each is reported to the lead; remove it from here when the text is added).
+const QStringList kNoTextYet = {};
+
+QString sourcePath(const char *rel) { return QStringLiteral(JD_SOURCE_DIR "/") + QLatin1String(rel); }
+QByteArray fileBytes(const QString &path)
+{
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+QString fileText(const QString &path) { return QString::fromUtf8(fileBytes(path)); }
+
+// Sets the application version for one test, and puts the old one back.
+struct Version {
+    QString old = QCoreApplication::applicationVersion();
+    explicit Version(const QString &v) { QCoreApplication::setApplicationVersion(v); }
+    ~Version() { QCoreApplication::setApplicationVersion(old); }
+};
+
+} // namespace
+
+class AboutPageTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void cleanup() { jp::applyUiTheme(1); }
+
+    void theVersionLineMatchesTheApplicationVersion()
+    {
+        Version v(QStringLiteral("9.8.7"));
+        AboutPage page;
+        auto *ver = page.findChild<QLabel *>(QStringLiteral("aboutVersion"));
+        auto *sys = page.findChild<QLabel *>(QStringLiteral("aboutSystem"));
+        QVERIFY(ver && sys);
+        QCOMPARE(ver->text(), QStringLiteral("JeffDrive 9.8.7"));
+        QCOMPARE(ver->textFormat(), Qt::PlainText);
+        QVERIFY2(sys->text().startsWith(QStringLiteral("Qt ") + QLatin1String(QT_VERSION_STR) + QStringLiteral(" on ")), qPrintable(sys->text()));
+        QVERIFY2(sys->text().endsWith(QSysInfo::buildCpuArchitecture()), qPrintable(sys->text()));
+    }
+    void copyPutsTheVersionLinesOnTheClipboardAsPlainText()
+    {
+        Version v(QStringLiteral("9.8.7"));
+        AboutPage page;
+        page.show();
+        QApplication::clipboard()->setText(QStringLiteral("before"));
+        auto *copy = page.findChild<QAbstractButton *>(QStringLiteral("aboutCopy"));
+        QVERIFY(copy);
+        QTest::mouseClick(copy, Qt::LeftButton);
+        const QString expected = QStringLiteral("JeffDrive 9.8.7\n") + page.findChild<QLabel *>(QStringLiteral("aboutSystem"))->text();
+        QCOMPARE(QApplication::clipboard()->text(), expected);
+        QVERIFY(expected.contains(QStringLiteral("Qt %1 on ").arg(QLatin1String(QT_VERSION_STR))));
+        QVERIFY(!QApplication::clipboard()->mimeData()->hasHtml());
+    }
+    void theLicenseShownIsTheRepositoryFileByteForByte()
+    {
+        const QByteArray file = fileBytes(sourcePath("LICENSE"));
+        QVERIFY(file.size() > 30000);
+        AboutPage page;
+        auto *view = page.findChild<QPlainTextEdit *>(QStringLiteral("aboutLicenseText"));
+        QVERIFY(view);
+        QVERIFY(view->isReadOnly());
+        QCOMPARE(view->toPlainText().toUtf8(), file);
+        QCOMPARE(jd::repositoryLicenseText().toUtf8(), file);
+        auto *sentence = page.findChild<QLabel *>(QStringLiteral("aboutLicenseSentence"));
+        QVERIFY(sentence);
+        QVERIFY2(sentence->text().contains(QStringLiteral("GNU General Public License, version 3")), qPrintable(sentence->text()));
+    }
+    void everyComponentHasABundledTextOrIsOnTheAllowlist()
+    {
+        QString problem;
+        const QList<Component> all = jd::aboutComponents(&problem);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        QVERIFY(all.size() >= 4);
+        QStringList ids;
+        for (const Component &c : all) {
+            ids << c.id;
+            QVERIFY2(!c.name.isEmpty() && !c.version.isEmpty() && !c.license.isEmpty(), qPrintable(c.id));
+            if (kNoTextYet.contains(c.id)) continue;
+            QVERIFY2(!jd::componentText(c).trimmed().isEmpty(), qPrintable(QStringLiteral("no bundled license text for ") + c.id));
+        }
+        for (const QString &a : kNoTextYet) QVERIFY2(ids.contains(a), qPrintable(QStringLiteral("allowlist names no component: ") + a));
+        QCOMPARE(QSet<QString>(ids.begin(), ids.end()).size(), ids.size());   // (an id is used once)
+    }
+    void selectingAComponentShowsItsTextAsPlainText()
+    {
+        AboutPage page;
+        page.resize(720, 800);
+        page.show();
+        auto *tree = page.findChild<QTreeWidget *>(QStringLiteral("aboutParts"));
+        auto *text = page.findChild<QPlainTextEdit *>(QStringLiteral("aboutPartText"));
+        QVERIFY(tree && text);
+        QVERIFY(text->isReadOnly());
+        QVERIFY(text->toPlainText().isEmpty());
+        int shown = 0;
+        for (const Component &c : jd::aboutComponents())
+            if (c.shipsHere()) ++shown;
+        QVERIFY(shown >= 3);
+        QCOMPARE(tree->topLevelItemCount(), shown);
+        // a person walks down the list with the keyboard
+        tree->setFocus();
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTest::keyClick(tree, i == 0 ? Qt::Key_Home : Qt::Key_Down);
+            QTreeWidgetItem *item = tree->currentItem();
+            QVERIFY(item);
+            const QString name = item->text(0);
+            Component found;
+            for (const Component &c : jd::aboutComponents())
+                if (c.name == name) found = c;
+            QVERIFY2(!found.id.isEmpty(), qPrintable(name));
+            QCOMPARE(text->toPlainText(), jd::componentText(found));
+            QVERIFY(!text->toPlainText().isEmpty());
+        }
+        // and a text that looks like markup stays what it is
+        page.selectComponent(jd::aboutComponents().first().id);
+        QCOMPARE(text->toPlainText(), jd::componentText(jd::aboutComponents().first()));
+    }
+    void everyControlHasAnAccessibleNameAndTheKeyboardReachesIt()
+    {
+        AboutPage page;
+        for (const char *n : {"aboutCopy", "aboutLicenseText", "aboutParts", "aboutPartText"}) {
+            auto *w = page.findChild<QWidget *>(QLatin1String(n));
+            QVERIFY2(w, n);
+            QVERIFY2(!w->accessibleName().isEmpty(), n);
+            QVERIFY2(w->focusPolicy() != Qt::NoFocus, n);
+        }
+    }
+    void theAboutListAndTheBuildStayInStep()
+    {
+        const QList<Component> all = jd::aboutComponents();
+        QVERIFY(!all.isEmpty());
+        QString cmake = fileText(sourcePath("CMakeLists.txt"));
+        const QStringList files = QDir(sourcePath("cmake")).entryList({QStringLiteral("*.cmake")}, QDir::Files);
+        QVERIFY(!files.isEmpty());
+        for (const QString &f : files) cmake += QLatin1Char('\n') + fileText(sourcePath("cmake/") + f);
+        // (comment lines name things too)
+        cmake.remove(QRegularExpression(QStringLiteral("(?m)#.*$")));
+
+        // every FetchContent_Declare is a component of the manifest
+        QStringList declared;
+        auto fetches = QRegularExpression(QStringLiteral("FetchContent_Declare\\(\\s*(\\w+)")).globalMatch(cmake);
+        while (fetches.hasNext()) declared << fetches.next().captured(1);
+        QVERIFY2(declared.size() >= 3, "found no FetchContent_Declare in the build files");
+        for (const QString &d : declared) {
+            bool named = false;
+            for (const Component &c : all) named = named || c.fetch == d;
+            QVERIFY2(named, qPrintable(QStringLiteral("the build fetches %1, which resources/licenses/manifest.json does not name").arg(d)));
+        }
+        // and what the manifest says is fetched is, and at the version the build sets
+        for (const Component &c : all) {
+            if (!c.fetch.isEmpty()) QVERIFY2(declared.contains(c.fetch), qPrintable(c.id + " is not fetched by the build"));
+            if (c.versionVar.isEmpty()) continue;
+            QRegularExpression set(QStringLiteral("set\\(\\s*%1\\s+([^\\s)]+)").arg(QRegularExpression::escape(c.versionVar)));
+            const auto m = set.match(cmake);
+            QVERIFY2(m.hasMatch(), qPrintable(c.versionVar + " is not set in the build files"));
+            QVERIFY2(m.captured(1).startsWith(c.version), qPrintable(QStringLiteral("%1: the manifest says %2, the build says %3").arg(c.id, c.version, m.captured(1))));
+        }
+        // every Qt module the program links is named by Qt's entry
+        QStringList modules;
+        const auto fp = QRegularExpression(QStringLiteral("find_package\\(Qt6\\s+REQUIRED\\s+COMPONENTS\\s+([^)]*)\\)")).match(cmake);
+        QVERIFY(fp.hasMatch());
+        for (const QString &w : fp.captured(1).split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts)) {
+            if (w == QLatin1String("Test")) continue;   // (the tests only)
+            modules << w;
+        }
+        modules.removeAll(QStringLiteral("OPTIONAL_COMPONENTS"));
+        QVERIFY(modules.contains(QStringLiteral("Widgets")));
+        QStringList qtModules;
+        for (const Component &c : all)
+            if (c.id == QLatin1String("qt")) qtModules = c.modules;
+        QVERIFY(!qtModules.isEmpty());
+        for (const QString &m : modules) QVERIFY2(qtModules.contains(m), qPrintable(QStringLiteral("Qt module %1 is linked but not in the manifest").arg(m)));
+    }
+};
+
+JD_TEST(AboutPageTests);
+
+#include "aboutpage_test.moc"

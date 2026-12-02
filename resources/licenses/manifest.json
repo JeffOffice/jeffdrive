@@ -1,0 +1,15 @@
+{
+  "components": [
+    {"id": "qt", "name": "Qt", "version": "@QT@", "license": "LGPL-3.0", "text": "qt-lgpl-3.0.txt",
+     "modules": ["Core", "Gui", "Widgets", "PrintSupport", "Svg", "Network", "DBus"]},
+    {"id": "libsodium", "name": "libsodium", "version": "1.0.22", "license": "ISC", "text": "libsodium.txt",
+     "fetch": "libsodium_src", "versionVar": "JD_SODIUM_VERSION"},
+    {"id": "libcurl", "name": "libcurl", "version": "8.23.0", "license": "curl license", "text": "curl.txt",
+     "fetch": "libcurl_src", "versionVar": "JD_CURL_VERSION"},
+    {"id": "openssl", "name": "OpenSSL", "version": "3.5.9", "license": "Apache-2.0", "text": "openssl.txt",
+     "platforms": ["linux", "macos"]},
+    {"id": "jeffoffice", "name": "JeffOffice shared code", "version": "6c5cd3871e07", "license": "GPL-3.0", "text": "LICENSE",
+     "fetch": "jeffoffice_src", "versionVar": "JD_JEFFOFFICE_SHA"},
+    {"id": "lucide", "name": "Lucide icons", "version": "from JeffOffice 6c5cd3871e07", "license": "ISC", "text": "lucide.txt"}
+  ]
+}

@@ -3,6 +3,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
 add_library(jdapp STATIC
+  aboutpage.cpp
   appshell.cpp
   appsettings.cpp
   autostart.cpp
@@ -73,6 +74,7 @@ add_executable(jeffdriveapptests
   tests/autostart_test.cpp
   tests/conflictnotice_test.cpp
   tests/settingspage_test.cpp
+  tests/aboutpage_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp
   tests/runnerbridge_test.cpp
@@ -93,9 +95,10 @@ add_executable(jeffdriveapptests
   tests/statusshots_test.cpp
   tests/historyshots_test.cpp
   tests/exportshots_test.cpp
-  tests/settingsshots_test.cpp)
+  tests/settingsshots_test.cpp
+  tests/aboutshots_test.cpp)
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
-target_compile_definitions(jeffdriveapptests PRIVATE JD_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(jeffdriveapptests PRIVATE JD_VERSION="${PROJECT_VERSION}" JD_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME jeffdriveapptests COMMAND jeffdriveapptests)
 set_tests_properties(jeffdriveapptests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
