@@ -80,7 +80,7 @@ jobs:
         if: runner.os == 'Linux'
         # libssl-dev: libcurl's TLS (OpenSSL); libdbus-1-dev: Qt DBus and the Secret Service store; the rest is what Qt's
         # offscreen platform and its plugins load.
-        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring
 
       - name: Packages (macOS)
         if: runner.os == 'macOS'
@@ -174,8 +174,11 @@ jobs:
         shell: bash
         run: |
           ccache -z >/dev/null 2>&1 || true
-          cmake --build build
+          # -k 0: keep going after an error, so one run lists every compile error; the step still fails if any command failed.
+          code=0
+          cmake --build build -- -k 0 || code=$?
           ccache -s 2>/dev/null | head -n 8 || true
+          exit $code
 
       # ---- tests (run directly, not through the bash scripts)
       # The engine tests; the slow ones only on Linux for now. The app tests need no display (offscreen).
@@ -207,7 +210,7 @@ jobs:
           code=0
           (cd build && ./app/jeffdriveapptests) > logs/apptests.log 2>&1 || code=$?
           echo "$code" > logs/apptests.code
-          grep -E "^(FAIL|XPASS)" logs/apptests.log | tail -n 30 || true
+          grep -E "^(FAIL|XPASS|SKIP)" logs/apptests.log | tail -n 30 || true
           echo "jeffdriveapptests exit $code"
           exit $code
 
