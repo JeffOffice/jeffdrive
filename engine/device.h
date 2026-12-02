@@ -336,6 +336,9 @@ public:
     State knownDriveState() { return drive_ ? currentState() : State(); }
     const OpenReport &openReport() const { return openReport_; }
     const DeviceId &id() const { return id_; }
+    // What this computer's snapshot says about a path next to what is on disk now, and which branch of trusted() decides
+    // (for a failure report; changes nothing).
+    std::string explainFile(const std::string &rel) const;
     // Every request this device has made to the store, and the bytes it has downloaded, since it was made.
     // The history queries (history.h) read these before and after to say what a query cost.
     // Forgets a request to stop that no pass or restore has answered (called by the runner after it has run a task).
@@ -445,6 +448,8 @@ private:
     // file was last modified well before the entry was made, and its change
     // time and identity are the same.
     static bool trusted(const Entry &e, const FileFacts &f);
+    // "trusted", or the first reason it is not.
+    static const char *trustReason(const Entry &e, const FileFacts &f);
     // True if the file on disk is exactly what the entry says: size, time, and
     // flag agree and, when the facts are not trusted, a fresh cut of the file
     // gives the recorded recipe. `rechecked` is counted up if the file was read.

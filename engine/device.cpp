@@ -1184,14 +1184,30 @@ void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
     e.recordedAtMs = atMs;
 }
 
-bool Device::trusted(const Entry &e, const FileFacts &f) {
-    if (e.recordedAtMs == 0) return false;                    // from an older snapshot, or made without a look
-    if (e.recordedAtMs - f.mtimeMs < kRacyMs) return false;  // modified too near the moment of the record to tell
+const char *Device::trustReason(const Entry &e, const FileFacts &f) {
+    if (e.recordedAtMs == 0) return "not-recorded";                    // from an older snapshot, or made without a look
+    if (e.recordedAtMs - f.mtimeMs < kRacyMs) return "modified-near-record";  // too near the moment of the record to tell
     // Without a change time and an identity (the system gave none) an edit that keeps the size and the modification time
     // cannot be seen, so nothing is trusted: the file is read.
-    if (f.changeNs == 0 || f.inode == 0) return false;
-    if (e.recordedAtMs - f.changeNs / 1000000 < kRacyChangeMs) return false;  // changed too near the record
-    return e.changeNs == f.changeNs && e.inode == f.inode;
+    if (f.changeNs == 0 || f.inode == 0) return "no-change-time-or-identity";
+    if (e.recordedAtMs - f.changeNs / 1000000 < kRacyChangeMs) return "changed-near-record";  // changed too near the record
+    if (e.changeNs != f.changeNs) return "change-time-moved";
+    if (e.inode != f.inode) return "identity-differs";
+    return "trusted";
+}
+
+bool Device::trusted(const Entry &e, const FileFacts &f) { return std::strcmp(trustReason(e, f), "trusted") == 0; }
+
+std::string Device::explainFile(const std::string &rel) const {
+    const auto it = snap_.files.find(rel);
+    const FileFacts f = fileFacts(folder_ / fs::u8path(rel));
+    std::string out = "on disk: kind " + std::to_string(int(f.kind)) + " size " + std::to_string(f.size) + " mtime " +
+                      std::to_string(f.mtimeMs) + " changeNs " + std::to_string(f.changeNs) + " identity " + std::to_string(f.inode);
+    if (it == snap_.files.end()) return out + "; no entry in the snapshot";
+    const Entry &e = it->second;
+    return out + "; snapshot: size " + std::to_string(e.recipe.size) + " mtime " + std::to_string(e.mtimeMs) + " changeNs " +
+           std::to_string(e.changeNs) + " identity " + std::to_string(e.inode) + " recordedAtMs " + std::to_string(e.recordedAtMs) +
+           "; trust decision: " + trustReason(e, f);
 }
 
 bool Device::unchangedOnDisk(const fs::path &file, const FileFacts &f, const Entry &e, uint64_t *rechecked) const {

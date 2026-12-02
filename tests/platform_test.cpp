@@ -3,6 +3,7 @@
 // test needs a system's own behavior, it runs on every system that has one (Windows included, where it is the only test of
 // the Windows code that CI can run).
 #include <chrono>
+#include <cstdio>
 #include <thread>
 #include "check.h"
 #include "platform.h"
@@ -106,6 +107,23 @@ TEST(platform_a_quiet_edit_still_moves_the_change_time) {
     const FileFacts none = fileFacts(p);
     setNoIdentityForTest(false);
     CHECK(none.changeNs == 0 && none.inode == 0 && none.kind == FileFacts::File && none.size == before.size);
+}
+
+// A change of the modification time alone (what touch -r and a restore do) moves the change time too. On Windows this is
+// SetFileTime and FILE_BASIC_INFO.ChangeTime; the quiet-edit test above counts on the write, this one on the time set.
+TEST(platform_setting_only_the_time_moves_the_change_time) {
+    const fs::path d = platDir("plat_timeonly");
+    const fs::path p = d / "f.bin";
+    writeText(p, "aaaaaaaa");
+    setModifiedTime(p, 1700000000123LL);
+    const FileFacts before = fileFacts(p);
+    if (before.changeNs == 0) return;
+    napMs(60);
+    setModifiedTime(p, 1700000005123LL);
+    const FileFacts after = fileFacts(p);
+    CHECK_EQ(after.mtimeMs, int64_t(1700000005123LL));
+    if (!(after.changeNs > before.changeNs)) std::printf("  change time before %lld, after %lld\n", (long long)before.changeNs, (long long)after.changeNs);
+    CHECK(after.changeNs > before.changeNs);
 }
 
 TEST(platform_files_open_with_full_sharing_so_nothing_is_locked_by_the_engine) {

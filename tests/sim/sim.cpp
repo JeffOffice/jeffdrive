@@ -509,6 +509,8 @@ struct Entry {  // a version the user made that is not published yet
     int64_t mtime = 0;
     bool exec = false;
     std::string key;
+    int64_t changeNs = 0;  // what the system said when it was noted (for a failure report)
+    uint64_t inode = 0;
 };
 
 struct Dev {
@@ -797,7 +799,7 @@ struct Sim {
     }
     void ledgerNote(Dev &d, const std::string &rel, const Bytes &bytes, bool exec) {
         FileFacts f = fileFacts(d.root / rel);
-        d.ledger[rel] = {f.size, f.mtimeMs, exec, keyOfBytes(bytes)};
+        d.ledger[rel] = {f.size, f.mtimeMs, exec, keyOfBytes(bytes), f.changeNs, f.inode};
     }
     // The tree at `from` moved to `to`: its ledger entries move with it.
     void ledgerMove(Dev &d, const std::string &from, const std::string &to) {
@@ -865,9 +867,25 @@ struct Sim {
             // A change that keeps size and time (the quiet-edit step) is a different version all the same.
             if (same && keyOfBytes(readFile(d.root / it->first)) != it->second.key) same = false;
             if (same) { ++it; continue; }
-            if (!inJournals(it->first, it->second.key))
-                fail("pull-keeps", it->first, std::string(when) + ": " + d.name + " lost a version that was never published",
-                     1u << d.idx);
+            if (!inJournals(it->first, it->second.key)) {
+                // What each side saw, so that a failure on a system that cannot be run here says which part changed.
+                std::string why = std::string(when) + ": " + d.name + " lost a version that was never published; noted: size " +
+                                  std::to_string(it->second.size) + " mtime " + std::to_string(it->second.mtime) + " exec " +
+                                  std::to_string(it->second.exec) + " changeNs " + std::to_string(it->second.changeNs) + " identity " +
+                                  std::to_string(it->second.inode) + "; now: kind " + std::to_string(int(f.kind)) + " size " +
+                                  std::to_string(f.size) + " mtime " + std::to_string(f.mtimeMs) + " exec " + std::to_string(f.executable) +
+                                  " changeNs " + std::to_string(f.changeNs) + " identity " + std::to_string(f.inode);
+                if (f.kind == FileFacts::File)
+                    why += std::string("; content ") + (keyOfBytes(readFile(d.root / it->first)) == it->second.key ? "the same" : "different");
+                if (d.dev) why += "; " + d.dev->explainFile(it->first);
+                DriveState ds;
+                readAll(ds);
+                why += "; history:";
+                for (const HistoryEntry &h : ds.history(it->first))
+                    why += " " + std::string(h.kind == Change::Put ? "put" : "other") + "(" + toHex(h.version.device).substr(0, 6) + "#" +
+                           std::to_string(h.version.sequence) + ")";
+                fail("pull-keeps", it->first, why, 1u << d.idx);
+            }
             ++nLedgerGone;
             it = d.ledger.erase(it);  // safe in the bucket; the path holds something newer now
         }
@@ -1780,6 +1798,7 @@ struct Sim {
         const std::string p = pick(files);
         const FileFacts before = fileFacts(d.root / p);
         Bytes b = readFile(d.root / p);
+        const Bytes original = b;
         b[size_t(rnd(b.size()))] ^= uint8_t(1 + rnd(255));
         {
             std::ofstream o(d.root / p, std::ios::binary | std::ios::trunc);
@@ -1791,6 +1810,15 @@ struct Sim {
         for (int tries = 0; before.changeNs != 0 && fileFacts(d.root / p).changeNs == before.changeNs && tries < 500; ++tries) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             setModifiedTime(d.root / p, before.mtimeMs);
+        }
+        if (before.changeNs != 0 && fileFacts(d.root / p).changeNs == before.changeNs) {
+            // The system never moved the change time (a coarse clock, or a time set that does not count): no program could
+            // see this edit, so it is taken back: the old bytes and the old time.
+            std::ofstream o(d.root / p, std::ios::binary | std::ios::trunc);
+            o.write(reinterpret_cast<const char *>(original.data()), std::streamsize(original.size()));
+            o.close();
+            setModifiedTime(d.root / p, before.mtimeMs);
+            return;
         }
         ledgerNote(d, p, b, before.executable);
         ++nQuiet;
