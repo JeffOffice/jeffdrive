@@ -338,7 +338,7 @@ TEST(partSizes) {
     CHECK(big > 0 && (tib5 + big - 1) / big <= kMaxParts);
     CHECK(choosePartSize(tib5 - 1) > 0);
     CHECK_EQ(choosePartSize(tib5 + 1), uint64_t(0));
-    for (uint64_t n : {uint64_t(1), 5 * kMiB, 50 * kMiB * 1000, tib5 / 3}) {
+    for (uint64_t n : {uint64_t(1), uint64_t(5 * kMiB), uint64_t(50 * kMiB * 1000), tib5 / 3}) {
         const uint64_t p = std::max<uint64_t>(choosePartSize(n), 1);
         CHECK(p >= 5 * kMiB && (n + p - 1) / p <= kMaxParts);  // (p is never 0 for these)
     }
