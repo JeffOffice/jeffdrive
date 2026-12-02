@@ -954,6 +954,21 @@ void SyncRunner::loop() {
     }
     bool watching = false;
     fullScan_ = true;
+    // A pass that ends on an exception (a file call that throws, an allocation that fails) is a failed pass, tried
+    // again after the usual wait: it must never end this thread, which would stop the whole program.
+    auto guarded = [&](auto &&pass) {
+        std::string why;
+        try {
+            pass();
+            return;
+        } catch (const std::exception &e) {
+            why = e.what();
+        } catch (...) {
+            why = "an unknown error";
+        }
+        endPass();
+        failed(Status::error(Status::IoError, "a pass stopped on an error: " + why), clock_->nowMs());
+    };
     for (;;) {
         runTasks();
         {
@@ -1026,13 +1041,13 @@ void SyncRunner::loop() {
                 dirty_[std::string()] = d;
             }
             if (fullScan_) {
-                fullSync(now);
+                guarded([&] { fullSync(now); });
                 acted = true;
             } else if (publishDue(now, next)) {
-                doPublish(now);
+                guarded([&] { doPublish(now); });
                 acted = true;
             } else if (sched_.pollDue(now)) {
-                doPoll(now);
+                guarded([&] { doPoll(now); });
                 acted = true;
             }
             if (acted) continue;  // look at everything again before sleeping

@@ -1257,6 +1257,30 @@ TEST(runner_a_file_another_program_holds_is_told_apart_and_is_tried_again) {
     a->runner->stop();
 }
 
+// A file call that throws inside a pass must not end the sync thread (an uncaught exception there stops the program).
+TEST(runner_an_exception_inside_a_pass_is_a_problem_and_the_pass_is_tried_again) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_pass_throws");
+    writeFile(a->folder / "fine.txt", body(10, 1000));
+    std::atomic<bool> throwing{true};
+    setFactsFault([&](const fs::path &p) -> bool {
+        if (throwing && p.filename() == "fine.txt") throw std::runtime_error("a file call threw");
+        return false;
+    });
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().state == RunState::NeedsAttention);
+    CHECK_EQ(a->countOf(ProblemKind::Other), size_t(1));
+    // The call works again: the next try (5 s) syncs the file, and the problem goes.
+    throwing = false;
+    CHECK(a->clock->advance(5000));
+    setFactsFault(nullptr);
+    CHECK(a->st().problems.empty());
+    CHECK(a->st().state == RunState::UpToDate);
+    CHECK_EQ(a->st().filesKnown, uint64_t(1));
+    a->runner->stop();
+}
+
 TEST(runner_a_file_this_user_may_not_read_is_told_apart) {
     MemStore bucket;
     auto a = makeComputer("Alpha", bucket, "runner_noperm");
