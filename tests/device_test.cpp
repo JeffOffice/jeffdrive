@@ -44,10 +44,15 @@ Bytes randomBytes(uint64_t seed, size_t n) {
 
 // Every call gives the file a time no other call gave, so an edit never hides
 // behind an unchanged size and time.
-void setMtime(const fs::path &p) {
+void setMtime(const fs::path &p, std::error_code &ec) {
     static const fs::file_time_type base = fs::file_time_type::clock::now() - std::chrono::hours(24);
     static int counter = 0;
-    fs::last_write_time(p, base + std::chrono::seconds(++counter));
+    fs::last_write_time(p, base + std::chrono::seconds(++counter), ec);
+}
+void setMtime(const fs::path &p) {
+    std::error_code ec;
+    setMtime(p, ec);
+    if (ec) throw fs::filesystem_error("cannot set file time", p, ec);
 }
 
 void writeFile(const fs::path &p, const Bytes &b) {
@@ -599,32 +604,47 @@ TEST(device_a_file_that_changes_while_it_is_read_waits_for_the_next_round) {
 
 TEST(device_skips_invalid_names_and_counts_them) {
     Rig rig("dev_names");
-    writeFile(rig.root / "good.txt", randomBytes(1, 100));
-    writeFile(rig.root / "dir/also good.txt", randomBytes(2, 100));
-    writeFile(rig.root / "line\nbreak.txt", randomBytes(3, 100));        // a control character
-    writeFile(rig.root / "badfolder\x01/inside.txt", randomBytes(4, 100));  // the folder name has one
-    writeFile(rig.root / ".jd-private", randomBytes(5, 100));            // a name kept for the program
-#ifndef _WIN32
-    // Some disks (APFS) refuse a name that is not UTF-8, so the file cannot exist there and there is nothing to skip: the
-    // counts below are those of the names this disk really holds.
+    // Setup never throws: a name this disk refuses is left out and the counts below follow what it really holds (Windows
+    // refuses control characters in a name, APFS a name that is not UTF-8).
+    const auto make = [&](const std::string &name, uint32_t seed) {
+        std::error_code ec;
+        const fs::path p = rig.root / name;
+        fs::create_directories(p.parent_path(), ec);
+        if (ec) return false;
+        {
+            std::ofstream o(p, std::ios::binary | std::ios::trunc);
+            if (!o.is_open()) return false;
+            const Bytes b = randomBytes(seed, 100);
+            o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+        }
+        setMtime(p, ec);
+        return !ec;
+    };
+    CHECK(make("good.txt", 1));
+    CHECK(make("dir/also good.txt", 2));
+    const bool lineMade = jdtest::canMakeName(rig.root, "line\nbreak.txt") && make("line\nbreak.txt", 3);      // a control character
+    const bool folderMade = jdtest::canMakeName(rig.root, "badfolder\x01") && make("badfolder\x01/inside.txt", 4);  // the folder name has one
+    CHECK(make(".jd-private", 5));                                                                         // a name kept for the program
     bool rawNameMade = false;
+#ifndef _WIN32
     {
         std::string raw = (rig.root / "bad\xff" "utf8.txt").string();  // not UTF-8
         std::ofstream o(raw, std::ios::binary);
         rawNameMade = o.is_open();
         o << "x";
-        fs::create_symlink("good.txt", rig.root / "link");
+        std::error_code ec;
+        fs::create_symlink("good.txt", rig.root / "link", ec);
+        CHECK(!ec);
     }
 #endif
+    const uint64_t invalid = uint64_t(lineMade) + uint64_t(folderMade) + uint64_t(rawNameMade);
     MemStore mem;
     Device dev(mem, rig.root, rig.state, smallReserve());
     auto r = dev.publish();
     CHECK(r.ok());
+    CHECK_EQ(r.value.skippedInvalidName, invalid);
 #ifndef _WIN32
-    CHECK_EQ(r.value.skippedInvalidName, uint64_t(rawNameMade ? 3 : 2));
-    CHECK_EQ(r.value.skipped, uint64_t(rawNameMade ? 5 : 4));  // and the program's own name and the link
-#else
-    CHECK_EQ(r.value.skippedInvalidName, uint64_t(2));
+    CHECK_EQ(r.value.skipped, invalid + 2);  // and the program's own name and the link
 #endif
     CHECK_EQ(r.value.putsJournaled, uint64_t(2));
     State s = stateOf(mem);
@@ -633,7 +653,7 @@ TEST(device_skips_invalid_names_and_counts_them) {
     // the same names stay skipped, and nothing else happens
     r = dev.publish();
     CHECK_EQ(r.value.batchesWritten, uint64_t(0));
-    CHECK(r.value.skippedInvalidName >= 2);
+    CHECK(r.value.skippedInvalidName >= invalid);
 }
 
 #ifndef _WIN32
@@ -1179,6 +1199,29 @@ void editKeepingSizeAndTime(const fs::path &p, uint8_t fill) {
     setModifiedTime(p, before.mtimeMs);
 }
 }  // namespace
+
+// What a failure report says about a file (the sim prints it when a pull lost a version): the snapshot's record, the disk's
+// facts now, and which branch of the trust decision applies.
+TEST(device_explains_a_file_by_the_branch_that_trusts_or_doubts_it) {
+    Rig a("dev_explain");
+    MemStore mem;
+    writeFile(a.root / "f.txt", randomBytes(1, 3000));
+    Device da(mem, a.root, a.state, smallReserve());
+    da.hooks.clock = soon;
+    CHECK(da.explainFile("f.txt").find("no entry in the snapshot") != std::string::npos);
+    CHECK(da.publish().ok());
+    const auto has = [&](const char *what) { return da.explainFile("f.txt").find(what) != std::string::npos; };
+    if (fileFacts(a.root / "f.txt").changeNs != 0) {
+        CHECK(has("trust decision: trusted"));
+        editKeepingSizeAndTime(a.root / "f.txt", 'Z');
+        CHECK(has("trust decision: change-time-moved"));
+    }
+    setNoIdentityForTest(true);
+    CHECK(has("trust decision: no-change-time-or-identity"));
+    setNoIdentityForTest(false);
+    CHECK(has("size 3000"));
+    CHECK(da.explainFile("nothing.txt").find("kind 0") != std::string::npos);  // missing, and no entry
+}
 
 TEST(device_publish_sees_an_edit_that_keeps_the_size_and_time) {
     Rig a("dev_same_pub");
