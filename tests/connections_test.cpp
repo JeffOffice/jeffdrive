@@ -704,14 +704,23 @@ TEST(replies_held_in_bytes_never_pass_the_budget_through_a_grow_and_a_shrink) {
     CHECK(double(p.peakHeldBytes) <= double(run.budget) / kReplyMemoryFactor);  // the bytes the engine counted
     // and the bytes the allocator held: replies, and everything else a pull holds (a little)
     CHECK(double(p.liveDelta) <= double(run.budget) + double(1 << 20));
-    // The bytes are the replies; this counts them: asked for and not yet given back, seen by the store at each request.
-    // Before the step back as many as 10 were held; in the last third of the pull, at the count of 6, never over 8.
-    size_t most = 0, lastThird = 0;
-    for (const auto &h : p.heldAtRequest) {
-        most = std::max(most, h.second);
-        if (h.first > p.heldAtRequest.size() * 2 / 3) lastThird = std::max(lastThird, h.second);
+    // The places the engine gave (p.held: places taken as each reply took one, and the places there were at that moment, each
+    // pair read under the gate's own lock) never passed the places there were. Before the step back as many as 10 were held;
+    // in the last third of the pull, at the count of 6, never over 8 (6 + 2).
+    // (The store's own tally, requests begun less places given back, is not exact: a fetch thread gives its place back and
+    // only then reports it, and under load a new request can begin in between, so that tally can read 9 or 10 at the count of
+    // 6 with the engine holding 8.)
+    size_t most = 0, lastThird = 0, placesLastThird = 0;
+    for (size_t i = 0; i < p.held.size(); ++i) {
+        CHECK(p.held[i].first <= p.held[i].second);
+        most = std::max(most, p.held[i].first);
+        if (i >= p.held.size() * 2 / 3) {
+            lastThird = std::max(lastThird, p.held[i].first);
+            placesLastThird = std::max(placesLastThird, p.held[i].second);
+        }
     }
     CHECK(most >= 9);
+    CHECK_EQ(placesLastThird, size_t(8));
     CHECK(lastThird <= 8);
     CHECK_EQ(p.entered, p.released);
 }
