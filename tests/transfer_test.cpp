@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -159,6 +160,34 @@ private:
     ObjectStore &inner_;
     std::mutex m_;
     std::condition_variable cv_;
+};
+
+// A pool of threads that counts the jobs that are over (a job is over when its last line has run). A pack's job ends by
+// noting a failed put and freeing its connection in one step, so a failed pack's job being over is the failure being noted.
+class CountingPool : public TransferPool {
+public:
+    explicit CountingPool(int workers) : inner_(makeThreadPool(workers)) {}
+    size_t workers() const override { return inner_->workers(); }
+    Ticket submit(std::function<void()> job) override {
+        return inner_->submit([this, job = std::move(job)] {
+            job();
+            std::lock_guard<std::mutex> lock(m_);
+            ++finished_;
+            cv_.notify_all();
+        });
+    }
+    void wait(Ticket t) override { inner_->wait(t); }
+    void discard(Ticket t) override { inner_->discard(t); }
+    bool waitFinished(int n) {
+        std::unique_lock<std::mutex> lock(m_);
+        return cv_.wait_for(lock, std::chrono::seconds(30), [&] { return finished_ >= n; });
+    }
+
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    int finished_ = 0;
+    std::shared_ptr<TransferPool> inner_;  // last: its threads end before the members above are gone
 };
 
 // `count` files of `size` bytes each, small packs: many packs.
@@ -518,17 +547,20 @@ TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behi
     HoldStore store(mem);
     store.failIds.insert(1);
     makeFiles(root / "a", 60, 30000);
-    Device a(store, root / "a", root / "sa", smallPacks(4));
+    Device::Options opts = smallPacks(4);
+    auto pool = std::make_shared<CountingPool>(4);
+    opts.pool = pool;
+    Device a(store, root / "a", root / "sa", opts);
     Result<PublishSummary> r;
     std::thread t([&] { r = a.publish(); });
     CHECK(store.waitEntered(4));
     store.release(1);  // the failure; the packs waiting for a connection find it when the connection frees
     CHECK(store.waitReturned(1));
     // The store counts the put as returned before the engine has it back and notes the failure (it does that, and frees the
-    // connection, in one step under its own lock). The other three are still held, so no connection can free until they are let
-    // go: let the failing put's thread get back to the engine first (on a slow machine it can be a moment), or a connection that
-    // frees before the failure is noted rightly starts a fifth put, which is not what this test is about.
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // connection, in one step under its own lock, as the last thing its job does). The other three are still held, so no job
+    // but that one can be over: when one is, the failure is noted, and only then are the others let go. A connection that frees
+    // before the failure is noted would rightly start a fifth put, which is not what this test is about.
+    CHECK(pool->waitFinished(1));
     store.releaseAll();
     t.join();
     CHECK(!r.ok());
