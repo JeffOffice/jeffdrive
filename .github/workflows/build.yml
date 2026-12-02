@@ -19,6 +19,7 @@ env:
   CCACHE_MAXSIZE: 1000M
   CCACHE_COMPILERCHECK: content
   QT_QPA_PLATFORM: offscreen
+  JD_TEST_NAMES: "1"
 
 jobs:
   build:
@@ -194,7 +195,10 @@ jobs:
           mkdir -p logs
           SLOW=""; if [ "$RUNNER_OS" = "Linux" ]; then SLOW="--slow"; fi
           code=0
-          (cd build && ./drivetests $SLOW) > logs/drivetests.log 2>&1 || code=$?
+          . .github/ci-needs.sh build/drivetests > logs/drivetests.needs.log 2>&1 || true   # (names the DLLs on Windows)
+          cat logs/drivetests.needs.log
+          EXE=./drivetests; if [ "$RUNNER_OS" = "Windows" ]; then EXE=./drivetests.exe; fi
+          (cd build && $EXE $SLOW) > logs/drivetests.log 2>&1 || code=$?
           echo "$code" > logs/drivetests.code
           tail -n 15 logs/drivetests.log
           echo "drivetests exit $code"
@@ -209,7 +213,10 @@ jobs:
         run: |
           mkdir -p logs
           code=0
-          (cd build && ./app/jeffdriveapptests) > logs/apptests.log 2>&1 || code=$?
+          . .github/ci-needs.sh build/app/jeffdriveapptests > logs/apptests.needs.log 2>&1 || true   # (names the DLLs on Windows)
+          cat logs/apptests.needs.log
+          EXE=./app/jeffdriveapptests; if [ "$RUNNER_OS" = "Windows" ]; then EXE=./app/jeffdriveapptests.exe; fi
+          (cd build && $EXE) > logs/apptests.log 2>&1 || code=$?
           echo "$code" > logs/apptests.code
           grep -E "^(FAIL|XPASS|SKIP)" logs/apptests.log | tail -n 30 || true
           echo "jeffdriveapptests exit $code"
