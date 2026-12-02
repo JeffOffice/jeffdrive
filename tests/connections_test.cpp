@@ -299,12 +299,14 @@ struct Run {
 
 Pull pullWith(Rig &rig, Run &run) {
     Pull out;
-    Line line;
+    // The tuner outlives this function (the caller reads its timeline, which asks the clock), so the clock is shared.
+    auto lineBox = std::make_shared<Line>();
+    Line &line = *lineBox;
     ConnectionTuner::Config cfg;
     cfg.start = run.start;
     cfg.cap = run.cap;
-    cfg.now = [&line] { return line.now(); };
-    cfg.arrived = [&line] { return line.bytes(); };
+    cfg.now = [lineBox] { return lineBox->now(); };
+    cfg.arrived = [lineBox] { return lineBox->bytes(); };
     cfg.mayGrow = [&run] { return run.mayGrow; };
     out.tuner = std::make_shared<ConnectionTuner>(cfg);
     line.perConnection = run.perConnection;
