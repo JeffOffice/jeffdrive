@@ -1313,23 +1313,27 @@ struct Sim {
         d.listBreakArmed = false;
     }
     // A computer's Leave Out list changes (a name goes on it, or comes off it) while its program runs, and it syncs once. Nothing it
-    // holds, and nothing in the drive, may be deleted or changed because of the new list. So: the computer is settled first (a sync
-    // with nothing to blame), every file the new list matches goes into the ledger (so that any later change, replacement, move, or
-    // removal of it by a sync is caught, also a file that was synced long ago), and the next sync must journal no delete anywhere
-    // and leave the drive holding every file it held before. nR3b..nR3e count the cases that were really there (a step each; nR3d
+    // holds may be deleted or changed because of the new list. So: the computer is settled first (a sync with nothing to blame),
+    // every file the new list matches goes into the ledger (so that any later change, replacement, move, or removal of it by a sync
+    // is caught, also a file that was synced long ago), and what the computer itself journals from then on must hold no delete, no
+    // change at a path the new list leaves out, and only Puts or Folder changes at the names that came off the list. nR3b..nR3e count the cases that were really there (a step each; nR3d
     // is counted by the pulls that keep a folder).
     void leaveOutStep(Dev &d) {
         const std::vector<std::string> now = someList();
         const LeaveOutList before = d.left;
         const bool checked = d.refused.empty() && !d.listBreakArmed && !d.diskFail && !d.offline && !d.down;
-        std::map<std::string, std::pair<VersionId, std::string>> driveBefore;   // path -> the drive's version and the key of its bytes
-        size_t deletesBefore = 0;
+        std::map<std::string, std::string> driveBefore;   // path -> key of the drive's version
+        DeviceId idBefore{};
+        uint64_t seqBefore = 0;   // this computer's own journal position right after its settling sync
         if (checked) {
             syncClean(d);
             DriveState ds;
             readAll(ds);
-            for (const auto &kv : ds.state().files) driveBefore[kv.first] = {kv.second.version, keyOfRecipe(kv.second.recipe())};
-            deletesBefore = journaledDeletes();
+            for (const auto &kv : ds.state().files) driveBefore[kv.first] = keyOfRecipe(kv.second.recipe());
+            idBefore = d.id;
+            JournalReader reader(truth, cr());
+            auto top = reader.highestSequence(idBefore);
+            if (top.ok()) seqBefore = top.value;
         }
         d.left = LeaveOutList(now);
         d.opts.leaveOut = d.left.patterns();
@@ -1353,64 +1357,33 @@ struct Sim {
         for (const auto &kv : driveBefore)
             if (isLeft(d, kv.first)) {
                 const auto f = fileFacts(d.root / kv.first);
-                if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second.second) c = true;
+                if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second) c = true;
             }
         nR3b += b;
         nR3c += c;
         nR3e += e;
         if (checked) {
             syncClean(d);
-            const size_t deletesAfter = journaledDeletes();
-            if (deletesAfter != deletesBefore)
-                fail("leave-out", "", d.name + " journaled " + std::to_string(deletesAfter - deletesBefore) + " delete(s) in the sync after its Leave Out list changed", 1u << d.idx);
-            DriveState ds;
-            readAll(ds);
-            // Every file the drive held is still there: (a) at its path with the same version, or (b) as a copy of that version at a
-            // conflict name when entries under its name shadow it (docs/format.md, "A file under a file's name"), or (c) the path
-            // (or a copy of it) holds a newer live file that a Put journaled (a name that came off the list, whose disk file was
-            // edited meanwhile, is published as an ordinary new version), while the old version is still a Put in the path's history,
-            // so the drive can still produce its bytes, and no Delete of the path follows it.
-            const auto &after = ds.state().files;
-            for (const auto &kv : driveBefore) {
-                const auto at = after.find(kv.first);
-                bool kept = at != after.end() && at->second.version == kv.second.first;
-                bool live = at != after.end();
-                std::vector<VersionId> heads;
-                if (live) heads.push_back(at->second.version);
-                for (auto it = after.begin(); it != after.end(); ++it)
-                    if (it->second.conflictOf == kv.first) {
-                        live = true;
-                        heads.push_back(it->second.version);
-                        kept = kept || (it->second.version == kv.second.first && keyOfRecipe(it->second.recipe()) == kv.second.second);
+            // Only what this computer itself journaled from its settling sync to here is judged (other computers write nothing in this
+            // step, and are judged by the ordinary checks): (1) no Delete at any path, (2) no change at a path the new list leaves out,
+            // (3) a change at a name that just came off the list is a Put or a Folder change (the folder exists). A newer version of some other path in the same sync is that
+            // path's ordinary pending work, and is none of this check's business.
+            JournalReader reader(truth, cr());
+            std::vector<std::pair<DeviceId, uint64_t>> mine = {{idBefore, seqBefore}};
+            if (!(d.id == idBefore)) mine.push_back({d.id, 0});   // a computer whose own journal was damaged takes a new id
+            for (const auto &from : mine)
+                for (const Batch &bt : reader.readAfter(from.first, from.second).value)
+                    for (const Change &c : bt.changes) {
+                        const std::string at = d.name + "'s Leave Out list changed, and its own sync journaled a change (batch " + std::to_string(bt.sequence) + " of " + d.name + ") ";
+                        if (c.kind == Change::Delete)
+                            fail("leave-out", c.path, "[1] " + at + "that is a Delete", 1u << d.idx);
+                        if (isLeft(d, c.path))
+                            fail("leave-out", c.path, "[2] " + at + "at a path the new list leaves out", 1u << d.idx);
+                        if (!before.empty() && before.matchesPath(c.path) && c.kind != Change::Put && c.kind != Change::Folder)
+                            fail("leave-out", c.path, "[3] " + at + "at a name that just came off the list that is not a Put or Folder (kind " + std::to_string(int(c.kind)) + ")", 1u << d.idx);
                     }
-                if (kept) continue;
-                const std::string who = d.name + "'s Leave Out list changed, and the drive lost this version of the file: ";
-                if (!live) fail("leave-out", kv.first, who + "the path has no live file and no shadow copy", 1u << d.idx);
-                const std::vector<VersionRef> refs = ds.versionRefs(kv.first);
-                int vAt = -1;
-                for (size_t i = 0; i < refs.size(); ++i)
-                    if (refs[i].kind == Change::Put && refs[i].version == kv.second.first) vAt = int(i);
-                if (vAt < 0) fail("leave-out", kv.first, who + "the old version is no longer a Put in the path's history", 1u << d.idx);
-                bool deleted = false;
-                for (size_t i = size_t(vAt) + 1; i < refs.size(); ++i) deleted = deleted || refs[i].kind == Change::Delete;
-                if (deleted) fail("leave-out", kv.first, who + "a Delete of the path follows the old version in its history", 1u << d.idx);
-                bool byPut = false;
-                for (const VersionId &h : heads)
-                    for (const VersionRef &r : refs) byPut = byPut || (r.kind == Change::Put && r.version == h && !(h == kv.second.first));
-                if (!byPut) fail("leave-out", kv.first, who + "the newer version at the path was not journaled by a Put", 1u << d.idx);
-            }
         }
         net(d, "sprg"[rnd(4)], Fault::None);
-    }
-    size_t journaledDeletes() {
-        size_t n = 0;
-        JournalReader reader(truth, cr());
-        for (const DeviceId &id : reader.devices().value) {
-            if (junkIds.count(id)) continue;
-            for (const Batch &b : reader.readAfter(id, 0).value)
-                for (const Change &c : b.changes) n += c.kind == Change::Delete;
-        }
-        return n;
     }
     // ---- restores (engine/history.h): one version, a deleted file, a copy under another name, and the drive as of a
     // moment. The drive is made quiet first (as at a check), so the only thing that happens to the path is the
