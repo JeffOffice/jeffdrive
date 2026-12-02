@@ -80,6 +80,10 @@ export_check() {
             $cap timeout -k 10 300 "$bin/drivexport" "$work/export-out" <"$pw" >"$work/export.out" || ok=0
             tail -n 1 "$work/export.out"
             diff -r -x .jd-export "$src" "$work/export-out" >"$work/export.diff" 2>&1 || ok=0
+            # An --as-of moment is cut to the whole second, and the publish's last batch is stamped inside the second it ended in:
+            # a moment taken in that same second falls before that batch and rightly leaves its files out (drivexport refuses a
+            # moment in the future, so a second cannot be added). Wait until the clock is a whole second past the publish.
+            sleep 1.1
             $cap timeout -k 10 300 "$bin/drivexport" --as-of "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$work/export-now" <"$pw" >/dev/null || ok=0
             diff -r -x .jd-export "$src" "$work/export-now" >>"$work/export.diff" 2>&1 || ok=0
             $cap timeout -k 10 300 "$bin/drivexport" --as-of 2020-01-01 "$work/export-then" <"$pw" >/dev/null || ok=0
