@@ -1365,15 +1365,39 @@ struct Sim {
                 fail("leave-out", "", d.name + " journaled " + std::to_string(deletesAfter - deletesBefore) + " delete(s) in the sync after its Leave Out list changed", 1u << d.idx);
             DriveState ds;
             readAll(ds);
-            // Every file the drive held is still there: at its path with the same version, or, if entries under its name shadow it,
-            // as a copy of that same version at a conflict name (docs/format.md, "A file under a file's name").
+            // Every file the drive held is still there: (a) at its path with the same version, or (b) as a copy of that version at a
+            // conflict name when entries under its name shadow it (docs/format.md, "A file under a file's name"), or (c) the path
+            // (or a copy of it) holds a newer live file that a Put journaled (a name that came off the list, whose disk file was
+            // edited meanwhile, is published as an ordinary new version), while the old version is still a Put in the path's history,
+            // so the drive can still produce its bytes, and no Delete of the path follows it.
             const auto &after = ds.state().files;
             for (const auto &kv : driveBefore) {
                 const auto at = after.find(kv.first);
                 bool kept = at != after.end() && at->second.version == kv.second.first;
-                for (auto it = after.begin(); !kept && it != after.end(); ++it)
-                    kept = it->second.conflictOf == kv.first && it->second.version == kv.second.first && keyOfRecipe(it->second.recipe()) == kv.second.second;
-                if (!kept) fail("leave-out", kv.first, d.name + "'s Leave Out list changed, and the drive lost this version of the file", 1u << d.idx);
+                bool live = at != after.end();
+                std::vector<VersionId> heads;
+                if (live) heads.push_back(at->second.version);
+                for (auto it = after.begin(); it != after.end(); ++it)
+                    if (it->second.conflictOf == kv.first) {
+                        live = true;
+                        heads.push_back(it->second.version);
+                        kept = kept || (it->second.version == kv.second.first && keyOfRecipe(it->second.recipe()) == kv.second.second);
+                    }
+                if (kept) continue;
+                const std::string who = d.name + "'s Leave Out list changed, and the drive lost this version of the file: ";
+                if (!live) fail("leave-out", kv.first, who + "the path has no live file and no shadow copy", 1u << d.idx);
+                const std::vector<VersionRef> refs = ds.versionRefs(kv.first);
+                int vAt = -1;
+                for (size_t i = 0; i < refs.size(); ++i)
+                    if (refs[i].kind == Change::Put && refs[i].version == kv.second.first) vAt = int(i);
+                if (vAt < 0) fail("leave-out", kv.first, who + "the old version is no longer a Put in the path's history", 1u << d.idx);
+                bool deleted = false;
+                for (size_t i = size_t(vAt) + 1; i < refs.size(); ++i) deleted = deleted || refs[i].kind == Change::Delete;
+                if (deleted) fail("leave-out", kv.first, who + "a Delete of the path follows the old version in its history", 1u << d.idx);
+                bool byPut = false;
+                for (const VersionId &h : heads)
+                    for (const VersionRef &r : refs) byPut = byPut || (r.kind == Change::Put && r.version == h && !(h == kv.second.first));
+                if (!byPut) fail("leave-out", kv.first, who + "the newer version at the path was not journaled by a Put", 1u << d.idx);
             }
         }
         net(d, "sprg"[rnd(4)], Fault::None);
