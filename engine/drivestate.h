@@ -143,7 +143,9 @@ private:
     Key keyOf(uint32_t v) const;
     // Superseded puts of one path by a hash of their content.
     using ContentIndex = std::unordered_map<uint64_t, std::vector<uint32_t>>;
+    int64_t countedBase(uint32_t v) const;
     bool repeatsSuperseded(const ContentIndex &superseded, uint32_t v) const;
+    bool isStaleCopy(const ContentIndex &superseded, uint32_t v) const;
     void resolve(PathRec &p) const;
     State assemble() const;
 

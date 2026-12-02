@@ -468,6 +468,143 @@ TEST(state_twins_then_one_deleted_keep_the_other) {
     });
 }
 
+// ---- a twin made by a computer that lost its records (same bytes, no base) ----
+// B is the first version (content 1). V (content 7, base B) is C's, and T (content 7, no base) is what C's
+// new identity published when it scanned the folder again. P is made later from V.
+namespace {
+std::vector<Batch> twinBatches() {
+    return {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+            batch(3, 1, 2, kT0, {put("f.txt", 7, vid(1, 1))}, "C"),
+            batch(4, 1, 3, kT0, {put("f.txt", 7)}, "C again")};
+}
+}  // namespace
+
+TEST(state_a_twin_without_a_base_does_not_outrank_an_edit_made_from_what_it_twins) {
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(2, 1, 5, kT0, {put("f.txt", 9, vid(3, 1))}, "B"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK_EQ(copies(s), size_t(0));
+        CHECK(hasContent(file(s, "f.txt"), 9));
+    });
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    CHECK_EQ(ds.history("f.txt").size(), size_t(4));  // the twin is kept in the history
+}
+
+TEST(state_a_stale_copy_can_still_bring_back_a_deleted_file_known_limit) {
+    // KNOWN LIMIT (docs/design.md): with a delete head at the path the stale-copy rule is off, because a restore of
+    // a deleted file looks the same (a put with no base and the deleted bytes). So a computer that lost its records
+    // and published the old bytes again brings the deleted file back. A future fix must change this test on purpose.
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(2, 1, 5, kT0, {del("f.txt", vid(3, 1))}, "B"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 7));
+    });
+}
+
+TEST(state_going_back_to_content_that_a_twin_shares_still_keeps_the_restore) {
+    // 1; 2 on 1; 1 again on 2: the restore has the bytes of a superseded version but sits on top of its successor.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {put("f.txt", 1, vid(1, 2))})};
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 1));
+    });
+    // and with a twin without a base beside the first version, the restore is still the file
+    bs.push_back(batch(4, 1, 1, kT0, {put("f.txt", 1)}, "C again"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 1));
+        CHECK(file(s, "f.txt")->version == vid(1, 3));
+    });
+}
+
+TEST(state_a_twin_that_was_edited_keeps_its_line_as_a_conflict) {
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(2, 1, 5, kT0, {put("f.txt", 9, vid(3, 1))}, "B"));
+    bs.push_back(batch(4, 2, 6, kT0, {put("f.txt", 12, vid(4, 1))}, "C again"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 9));
+    });
+}
+
+TEST(state_three_twins_and_an_edit_leave_only_the_edit) {
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(5, 1, 4, kT0, {put("f.txt", 7)}, "C third"));
+    bs.push_back(batch(2, 1, 6, kT0, {put("f.txt", 9, vid(3, 1))}, "B"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 9));
+    });
+}
+
+TEST(state_an_edit_made_from_the_twin_and_the_original_are_both_kept) {
+    // The original has a base, so it is an edit, not a stale copy, and the base graph cannot tell it from seed 15903
+    // (see the test above): nothing is lost; the earlier of the two keeps the name, the other is a conflict copy.
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(2, 1, 5, kT0, {put("f.txt", 9, vid(4, 1))}, "B"));
+    checkEveryOrder(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 7));
+    });
+}
+
+TEST(state_twin_rule_gives_one_state_in_every_arrival_order) {
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(5, 1, 4, kT0, {put("f.txt", 7)}, "C third"));
+    bs.push_back(batch(2, 1, 6, kT0, {put("f.txt", 9, vid(3, 1))}, "B"));
+    bs.push_back(batch(4, 2, 7, kT0, {put("f.txt", 12, vid(4, 1))}, "C again"));
+    const State first = build(bs);
+    CHECK_EQ(first.files.size(), size_t(2));
+    std::vector<size_t> idx(bs.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+    size_t orders = 0;
+    do {
+        std::vector<Batch> v;
+        for (size_t i : idx) v.push_back(bs[i]);
+        CHECK(build(v) == first);
+        ++orders;
+    } while (std::next_permutation(idx.begin(), idx.end()));
+    CHECK_EQ(orders, size_t(720));
+}
+
+TEST(state_twin_rule_is_cheap_on_a_path_with_20000_versions) {
+    // A chain of 10,000 edits, then 10,000 more heads: some twins of the first version with no base (dropped
+    // at once), some restores of it on top of the chain (kept).
+    auto chg = [](uint32_t content, VersionId base) {
+        Change c;
+        c.kind = Change::Put;
+        c.path = "f.txt";
+        c.base = base;
+        Fingerprint f{};
+        for (int k = 0; k < 4; ++k) f[size_t(k)] = uint8_t(content >> (8 * k));
+        c.recipe.pieces.push_back({f, 100});
+        c.recipe.size = 100;
+        c.mtimeMs = kT0;
+        return c;
+    };
+    const int chain = 10000;
+    DriveState ds;
+    for (int i = 1; i <= chain; ++i) ds.addBatch(batch(1, uint64_t(i), uint64_t(i), kT0, {chg(uint32_t(i), i == 1 ? VersionId() : vid(1, uint64_t(i - 1)))}));
+    for (int i = 1; i <= chain; ++i) {
+        // twin of content 1 without a base on even i, restore of content 1 on chain version i on odd i
+        VersionId base = i % 2 ? vid(1, uint64_t(1 + (i % 4000)) ) : VersionId();
+        ds.addBatch(batch(2, uint64_t(i), uint64_t(chain + i), kT0, {chg(1, base)}));
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    State s = ds.state();
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ds.versionCount() == 20000);
+    CHECK(!s.files.empty());
+    CHECK(secs < 5.0);
+}
+
 TEST(state_a_version_whose_base_has_not_arrived) {
     Batch a1 = batch(1, 1, 1, kT0, {put("f.txt", 1)});
     Batch a2 = batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))});

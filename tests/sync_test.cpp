@@ -315,6 +315,53 @@ TEST(sync_a_file_becomes_a_folder_and_back_in_both_directions) {
     CHECK(copiesIn(a.root).empty());
 }
 
+TEST(sync_a_computer_that_lost_its_state_does_not_make_a_later_edit_a_conflict) {
+    World w("sync_lost_state_twin");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "keep.txt", randomBytes(1, 500));
+    writeFile(a.root / "f.txt", randomBytes(2, 4000));
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f.txt", randomBytes(3, 4100));  // A's own edit, so the file has a base
+    a.sync();
+    b.sync();
+    // A loses its state folder and joins again under a new identity. Its rescan runs before it can read its own old
+    // journal (the listing is late), so it publishes the same bytes again with no base.
+    const DeviceId oldId = a.dev->id();
+    a.dev.reset();
+    fs::remove_all(a.state);
+    std::map<std::string, Bytes> hidden;
+    for (uint64_t n = 1; n < 10; ++n) {
+        auto it = w.mem.objects.find(journalKey(oldId, n));
+        if (it == w.mem.objects.end()) continue;
+        hidden[it->first] = it->second;
+        w.mem.objects.erase(it);
+    }
+    CHECK(!hidden.empty());
+    a.restart();
+    CHECK(a.dev->publish().ok());
+    w.mem.objects.insert(hidden.begin(), hidden.end());
+    a.sync();
+    {
+        DriveState dd;
+        stateOf(w.mem, &dd);
+        CHECK_EQ(dd.history("f.txt").size(), size_t(3));  // A's two versions and the twin
+    }
+    CHECK(copiesIn(a.root).empty());
+    // B edits the file it holds (A's second version) before it has read the twin; A and B must both end with
+    // the edit as the file itself.
+    const Bytes edit = randomBytes(4, 4200);
+    writeFile(b.root / "f.txt", edit);
+    CHECK(b.dev->publish().ok());
+    a.sync();
+    b.sync();
+    CHECK(copiesIn(a.root).empty());
+    CHECK(copiesIn(b.root).empty());
+    CHECK(readFile(a.root / "f.txt") == edit);
+    CHECK(readFile(b.root / "f.txt") == edit);
+    CHECK(same(a.image(), b.image(), true, "after the edit"));
+}
+
 TEST(sync_never_destroys_a_local_edit_when_a_newer_version_arrives) {
     World w("sync_nd_edit");
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);

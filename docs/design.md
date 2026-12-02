@@ -167,6 +167,8 @@ One thread, the sync runner (`engine/syncrunner.h`), keeps a folder in sync. A f
 6. **Online-only files** on Windows, then macOS, and folder choice on Linux.
 7. **Preview release.** Before the preview release: bundle Qt's third-party notices for the modules shipped (About page, manifest 'notices: pending').
 
+   **Known limit, to fix before the first beta:** a computer that lost its local records can bring back a file that was deleted meanwhile, if its copy has the same bytes as the deleted version. The fix needs each computer to remember the deletes it has applied, and a restore to name the delete it undoes.
+
 ## Open questions
 
 - **The name.** "JeffDrive" needs the same trademark check the other app names had.

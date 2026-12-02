@@ -233,6 +233,14 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
     return true;
 }
 
+// The version `v` names as its base, if that base counts (it has been read and sorts before `v`), else -1.
+int64_t DriveState::countedBase(uint32_t v) const {
+    const Change &c = changeOf(v);
+    if (c.kind == Change::Folder || c.base.none()) return -1;
+    auto it = byId_.find(c.base);
+    return it != byId_.end() && keyOf(it->second) < keyOf(v) ? int64_t(it->second) : -1;
+}
+
 // True if some superseded put at this path is the same edit as `v`: the same
 // content and the same base (no base on both counts as the same). That is one
 // edit made twice, and the path has moved on from it. A version with the same
@@ -244,6 +252,19 @@ bool DriveState::repeatsSuperseded(const ContentIndex &superseded, uint32_t v) c
     if (bucket == superseded.end()) return false;
     for (uint32_t u : bucket->second)
         if (u != v && changeOf(u).base == cv.base && sameRecipe(changeOf(u).recipe, cv.recipe)) return true;
+    return false;
+}
+
+// True if `v` has no counted base and some superseded put at this path has its content: a stale copy of that
+// version, found again by a computer that knew nothing of the path's past. (Not asked while the path has a
+// delete head: a restore or a re-creation of a deleted file looks the same.)
+bool DriveState::isStaleCopy(const ContentIndex &superseded, uint32_t v) const {
+    if (countedBase(v) >= 0) return false;
+    const Recipe &r = changeOf(v).recipe;
+    auto bucket = superseded.find(contentHash(r));
+    if (bucket == superseded.end()) return false;
+    for (uint32_t u : bucket->second)
+        if (sameRecipe(changeOf(u).recipe, r)) return true;
     return false;
 }
 
@@ -274,16 +295,20 @@ void DriveState::resolve(PathRec &p) const {
     // Delete heads never matter: a delete does not beat a put, and with no
     // put head the path is gone anyway.
     if (puts.empty()) return;
-    // A head whose content is something this path already had and moved on
-    // from tells the user nothing as a conflict copy, so it counts as
-    // superseded. Never when that would drop every head (the file would be
-    // lost, and a delete does not beat an edit).
+    // A head that only repeats content this path already had and moved on from tells the user nothing as a conflict
+    // copy, so it counts as superseded: the same edit made twice, or (when no delete head is there) a copy with no
+    // base of a version the path moved on from. Never when that would drop every head (the file would be lost,
+    // and a delete does not beat an edit).
     ContentIndex superseded;
-    for (uint32_t u : p.versions)
-        if (vers_[u].superseded && changeOf(u).kind == Change::Put) superseded[contentHash(changeOf(u).recipe)].push_back(u);
+    bool deleteHead = false;
+    for (uint32_t u : p.versions) {
+        const Change &cu = changeOf(u);
+        if (vers_[u].superseded && cu.kind == Change::Put) superseded[contentHash(cu.recipe)].push_back(u);
+        if (!vers_[u].superseded && cu.kind == Change::Delete) deleteHead = true;
+    }
     std::vector<uint32_t> live;
     for (uint32_t v : puts)
-        if (!repeatsSuperseded(superseded, v)) live.push_back(v);
+        if (!repeatsSuperseded(superseded, v) && !(!deleteHead && isStaleCopy(superseded, v))) live.push_back(v);
     if (!live.empty()) puts.swap(live);
     std::sort(puts.begin(), puts.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
     // Of the heads with the same content only the earliest stays.
