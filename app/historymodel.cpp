@@ -998,7 +998,7 @@ Started HistoryModel::previewDay(const QDateTime &moment, const QString &folder)
                 Q_EMIT previewFailed(m_problem.sentence);
                 return;
             }
-            if (r.cancelled) {
+            if (r.cancelled || token->stop) {   // (a cancel that came as the plan was finished still cancels it)
                 Q_EMIT previewCancelled();
                 return;
             }
