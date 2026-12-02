@@ -15,6 +15,9 @@ include(FetchContent)
 set(JD_JEFFOFFICE_SHA 6c5cd3871e07de557a63133787b0428964d36690)
 set(JD_JEFFOFFICE_DIR "" CACHE PATH "A folder with the JeffOffice source at commit ${JD_JEFFOFFICE_SHA} (empty: fetch it)")
 
+if(JD_JEFFOFFICE_DIR)
+  file(TO_CMAKE_PATH "${JD_JEFFOFFICE_DIR}" JD_JEFFOFFICE_DIR)   # (forward slashes, whoever passed it)
+endif()
 if(NOT JD_JEFFOFFICE_DIR)
   FetchContent_Declare(jeffoffice_src
     GIT_REPOSITORY https://github.com/JeffOffice/jeffoffice

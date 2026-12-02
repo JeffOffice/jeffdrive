@@ -16,10 +16,12 @@ endif()
 # build needs no network. Set JD_DEPS_CACHE in the environment to share one
 # folder between checkouts.
 if(DEFINED ENV{JD_DEPS_CACHE})
-  set(JD_DEPS_CACHE $ENV{JD_DEPS_CACHE})
+  set(JD_DEPS_CACHE "$ENV{JD_DEPS_CACHE}")
 else()
   set(JD_DEPS_CACHE ${CMAKE_CURRENT_SOURCE_DIR}/build/deps-cache)
 endif()
+# (forward slashes: a Windows path with backslashes would be parsed as escapes in the generated download projects)
+file(TO_CMAKE_PATH "${JD_DEPS_CACHE}" JD_DEPS_CACHE)
 include(cmake/libsodium.cmake)
 include(cmake/libcurl.cmake)
 
