@@ -32,6 +32,10 @@ namespace jd {
 
 enum class SetupStep { Start, Storage, Test, Encryption, RecoveryKey, Folder, Done };
 enum class SetupIntent { None, NewDrive, ExistingDrive };
+// Which system's folder rules apply (tests give one besides the running system's).
+enum class SystemKind { Linux, Mac, Windows };
+// True when `path` (where a folder really is: links already followed) is a folder the system keeps for itself.
+bool isSystemFolderOn(const QString &path, SystemKind kind);
 // Ready: it can be used now. Locked: it is there and will ask the person to unlock it when the keys are kept (it is not asked
 // before then). NoStore: there is none. Denied: it refused. Other: it could not be told.
 enum class PasswordStore { Checking, Ready, NoStore, Denied, Other, Locked };

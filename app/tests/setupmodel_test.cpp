@@ -245,8 +245,18 @@ QStringList filesUnder(const QString &dir)
     return out;
 }
 
+// The model's password-store probe thread is let go on purpose (it may wait for ever on a prompt), and on a slow machine it can
+// first run after the test that started it has ended: what it calls then must not reach into the rig that is gone.
+struct SetupRig;
+struct RigGate {
+    std::mutex m;
+    SetupRig *rig = nullptr;
+    std::atomic<int> late{0};   // traces that came after the rig was gone (they are ignored)
+};
+
 struct SetupRig {
     QTemporaryDir dir;
+    std::shared_ptr<RigGate> gate = std::make_shared<RigGate>();
     std::unique_ptr<QSettings> settings;
     std::shared_ptr<jd::MemorySecretStore> secrets = std::make_shared<jd::MemorySecretStore>();
     std::function<jd::BucketOutcome(const jd::BucketRequest &, const std::function<void(int, int)> &, const std::atomic<bool> &)> check;
@@ -259,8 +269,14 @@ struct SetupRig {
     std::function<void(const char *)> traceHook;      // called on the thread that does each slow piece of work
     std::shared_ptr<StoreHooks> hooks;                // wraps every store the model opens, when a test wants it
 
+    ~SetupRig()
+    {
+        std::lock_guard<std::mutex> g(gate->m);
+        gate->rig = nullptr;
+    }
     SetupRig()
     {
+        gate->rig = this;
         QDir().mkpath(bucketDir());
         QDir().mkpath(homeDir());
         settings = std::make_unique<QSettings>(dir.filePath("settings.ini"), QSettings::IniFormat);
@@ -316,12 +332,18 @@ struct SetupRig {
             std::lock_guard<std::mutex> g(lock);
             started.push_back(jd::DriveConfig());
         };
-        s.trace = [this](const char *what) {
-            {
-                std::lock_guard<std::mutex> g(lock);
-                slowThreads.push_back(QThread::currentThread());
+        s.trace = [gate = gate](const char *what) {
+            std::lock_guard<std::mutex> g(gate->m);   // (held across the hook: the rig cannot go while it runs)
+            SetupRig *rig = gate->rig;
+            if (!rig) {
+                ++gate->late;
+                return;
             }
-            if (traceHook) traceHook(what);
+            {
+                std::lock_guard<std::mutex> g2(rig->lock);
+                rig->slowThreads.push_back(QThread::currentThread());
+            }
+            if (rig->traceHook) rig->traceHook(what);
         };
         return s;
     }
@@ -597,6 +619,16 @@ struct TwoComputers {
 };
 
 } // namespace
+
+// The Mac rules of the Setup folder step, as tables: run through isSystemFolderOn on every system (with the real paths), and
+// through the model itself on a Mac (where the typed /var/log, /etc, and /var/folders lead into /private).
+static const QStringList kMacRefused = {"/", "/Users", "/home", "/tmp", "/var", "/private", "/private/var", "/private/tmp", "/private/var/tmp", "/private/var/folders",
+                                 "/private/etc", "/private/etc/hosts", "/private/var/db", "/private/var/db/x/y", "/private/var/root", "/private/var/root/x",
+                                 "/private/var/log", "/private/var/log/x", "/private/var/run", "/private/var/spool", "/private/var/vm", "/private/var/protected",
+                                 "/private/var/mobile", "/System", "/System/Library", "/Library/x", "/Applications", "/usr/local/jeffdrive", "/PRIVATE/ETC/x", "/private/Var/DB"};
+static const QStringList kMacRefusedTyped = {"/var/log", "/etc/x", "/var/folders"};
+static const QStringList kMacAllowed = {"/private/tmp/mine", "/tmp/mine", "/private/var/tmp/mine", "/private/var/folders/zz/abc/T/mine", "/var/folders/zz/abc/T/mine",
+                                 "/Users/someone", "/Users/someone/Documents/mine", "/Volumes/Disk/mine", "/private/var/folders/zz/abc"};
 
 class SetupModelTests : public QObject {
     Q_OBJECT
@@ -1231,6 +1263,39 @@ private Q_SLOTS:
         QCOMPARE(int(jd::openUnencryptedDrive(bucket).error), int(jd::KeyError::None));
     }
 
+    void aProbeThatRunsAfterTheRigIsGoneLeavesItAlone()
+    {
+        std::shared_ptr<RigGate> gate;
+        std::function<void(const char *)> trace;
+        {
+            SetupRig r;
+            gate = r.gate;
+            trace = r.services().trace;
+            trace("store");
+            QCOMPARE(gate->late.load(), 0);
+            QCOMPARE(r.slowThreads.size(), size_t(1));
+        }
+        trace("store");   // (what the probe thread does when it first runs after the test has ended)
+        QCOMPARE(gate->late.load(), 1);
+    }
+    void theSystemFolderRulesOfEachSystemAreChecked()
+    {
+        for (const QString &p : kMacRefused) QVERIFY2(jd::isSystemFolderOn(p, jd::SystemKind::Mac), qPrintable(p));
+        for (const QString &p : kMacAllowed) QVERIFY2(!jd::isSystemFolderOn(p, jd::SystemKind::Mac), qPrintable(p));
+        // the /private rules are the Mac's alone, and the other systems' tables are as they were
+        QVERIFY(!jd::isSystemFolderOn("/private/var/db", jd::SystemKind::Linux));
+        QVERIFY(!jd::isSystemFolderOn("/private", jd::SystemKind::Linux));
+        QVERIFY(jd::isSystemFolderOn("/etc/x", jd::SystemKind::Linux));
+        QVERIFY(jd::isSystemFolderOn("/tmp", jd::SystemKind::Linux));
+        QVERIFY(!jd::isSystemFolderOn("/tmp/mine", jd::SystemKind::Linux));
+        QVERIFY(!jd::isSystemFolderOn("/PRIVATE", jd::SystemKind::Linux));
+        QVERIFY(!jd::isSystemFolderOn("/ETC/x", jd::SystemKind::Linux));   // (a case-sensitive disk: another name)
+        QVERIFY(jd::isSystemFolderOn("C:/", jd::SystemKind::Windows));
+        QVERIFY(jd::isSystemFolderOn("c:/windows/system32", jd::SystemKind::Windows));
+        QVERIFY(jd::isSystemFolderOn("C:/Users", jd::SystemKind::Windows));
+        QVERIFY(!jd::isSystemFolderOn("C:/Users/me/Documents", jd::SystemKind::Windows));
+        QVERIFY(!jd::isSystemFolderOn("/usr", jd::SystemKind::Windows));
+    }
     // ---- Folder
     void folderRules()
     {
@@ -1258,21 +1323,21 @@ private Q_SLOTS:
             QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
         }
 #ifdef Q_OS_MACOS
-        // /var, /etc, and /tmp really are in /private there. Refused: the system's own folders, by either name.
-        for (const QString &sys : {"/var/log", "/etc/x", "/tmp", "/private", "/private/var", "/private/etc/hosts", "/private/tmp", "/private/var/tmp",
-                                   "/private/var/db", "/private/var/root/x", "/private/var/folders", "/var/folders"}) {
+        constexpr bool onMac = true;
+#else
+        constexpr bool onMac = false;
+#endif
+        if (onMac) {   // (compiled everywhere, run on a Mac) /var, /etc, and /tmp really are in /private there: a typed path is followed to where it is.
+        for (const QString &sys : kMacRefused + kMacRefusedTyped) {
             c = problem(sys);
             QVERIFY2(!c.ok, qPrintable(sys));
             QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
         }
-        // Not refused as system folders: what is made inside /tmp or /var/tmp, in the per-user temporary folders (the test's own
-        // folders are there), and in the user's own folders.
-        for (const QString &mine : {"/private/tmp/mine", "/tmp/mine", "/private/var/tmp/mine", "/private/var/folders/zz/abc/T/mine", "/var/folders/zz/abc/T/mine",
-                                    "/Users/someone/Documents/mine", r.homeDir() + "/Work/mine"}) {
+        for (const QString &mine : kMacAllowed + QStringList{r.homeDir() + "/Work/mine"}) {
             c = problem(mine);
             QVERIFY2(c.problem != QString("That is a folder your computer needs for itself. Choose a folder of your own."), qPrintable(mine));
         }
-#endif
+        }
         c = problem(r.homeDir() + "/Work/JeffDrive");
         QCOMPARE(c.problem, QString("That folder belongs to another JeffDrive drive on this computer, or is inside or around it. Choose a folder apart from it."));
         QVERIFY(!problem(r.homeDir() + "/Work/JeffDrive/inner").ok);
