@@ -16,7 +16,9 @@
 #include <QSet>
 #include <QSysInfo>
 #include <QTest>
-#include <QTreeWidget>
+#include <QFontMetrics>
+#include <QHeaderView>
+#include <QTableView>
 
 using jd::AboutPage;
 using jd::Component;
@@ -109,7 +111,7 @@ private Q_SLOTS:
         AboutPage page;
         page.resize(720, 800);
         page.show();
-        auto *tree = page.findChild<QTreeWidget *>(QStringLiteral("aboutParts"));
+        auto *tree = page.findChild<QTableView *>(QStringLiteral("aboutParts"));
         auto *text = page.findChild<QPlainTextEdit *>(QStringLiteral("aboutPartText"));
         QVERIFY(tree && text);
         QVERIFY(text->isReadOnly());
@@ -118,14 +120,13 @@ private Q_SLOTS:
         for (const Component &c : jd::aboutComponents())
             if (c.shipsHere()) ++shown;
         QVERIFY(shown >= 3);
-        QCOMPARE(tree->topLevelItemCount(), shown);
+        QCOMPARE(tree->model()->rowCount(), shown);
         // a person walks down the list with the keyboard
         tree->setFocus();
-        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        for (int i = 0; i < tree->model()->rowCount(); ++i) {
             QTest::keyClick(tree, i == 0 ? Qt::Key_Home : Qt::Key_Down);
-            QTreeWidgetItem *item = tree->currentItem();
-            QVERIFY(item);
-            const QString name = item->text(0);
+            QVERIFY(tree->currentIndex().isValid());
+            const QString name = tree->model()->index(tree->currentIndex().row(), 0).data().toString();
             Component found;
             for (const Component &c : jd::aboutComponents())
                 if (c.name == name) found = c;
@@ -136,6 +137,74 @@ private Q_SLOTS:
         // and a text that looks like markup stays what it is
         page.selectComponent(jd::aboutComponents().first().id);
         QCOMPARE(text->toPlainText(), jd::componentText(jd::aboutComponents().first()));
+    }
+    void thePartsTableIsDrawnLikeTheHistoryTablesAndCutsNothingOff()
+    {
+        AboutPage page;
+        page.resize(720, 800);
+        page.show();
+        auto *t = page.findChild<QTableView *>(QStringLiteral("aboutParts"));
+        QVERIFY(t);
+        QVERIFY(!t->showGrid());
+        QCOMPARE(t->verticalHeader()->defaultSectionSize(), 36);
+        QVERIFY(!t->verticalHeader()->isVisible());
+        QCOMPARE(t->selectionBehavior(), QAbstractItemView::SelectRows);
+        QVERIFY(t->styleSheet().contains(QStringLiteral("border-radius: 8px")));
+        QVERIFY(t->styleSheet().contains(QStringLiteral("QHeaderView::section")));
+        QCOMPARE(t->horizontalHeader()->sectionResizeMode(0), QHeaderView::Stretch);
+        QCOMPARE(t->horizontalHeader()->sectionResizeMode(2), QHeaderView::ResizeToContents);
+        QTRY_VERIFY(t->isVisible() && t->width() > 400);
+        const QFontMetrics fm(t->font());
+        const int pad = 20;   // (10 pixels each side, from the style sheet)
+        QVERIFY(t->model()->rowCount() >= 3);
+        for (int r = 0; r < t->model()->rowCount(); ++r)
+            for (int c = 0; c < t->model()->columnCount(); ++c) {
+                const QString cell = t->model()->index(r, c).data().toString();
+                QVERIFY2(fm.horizontalAdvance(cell) + pad <= t->columnWidth(c),
+                         qPrintable(QStringLiteral("cell cut off: \"%1\" needs %2, column %3 is %4").arg(cell).arg(fm.horizontalAdvance(cell) + pad).arg(c).arg(t->columnWidth(c))));
+            }
+        // and the three columns fill the card, with no sideways scroll
+        QCOMPARE(t->columnWidth(0) + t->columnWidth(1) + t->columnWidth(2), t->viewport()->width());
+    }
+    void theQtEntryAdmitsItsThirdPartyNoticesAreNotBundledYet()
+    {
+        Component qt;
+        for (const Component &c : jd::aboutComponents())
+            if (c.id == QLatin1String("qt")) qt = c;
+        QCOMPARE(qt.notices, QStringLiteral("pending"));
+        AboutPage page;
+        auto *note = page.findChild<QLabel *>(QStringLiteral("aboutNotices"));
+        QVERIFY(note);
+        QCOMPARE(note->text(), QStringLiteral("Qt includes other open-source code with its own notices. The full list will be added with the installers."));
+        QCOMPARE(note->textFormat(), Qt::PlainText);
+    }
+    void aPendingNoticeIsFoundByTheReleaseCheck()
+    {
+        Component a, b;
+        a.id = QStringLiteral("a");
+        a.notices = QStringLiteral("pending");
+        b.id = QStringLiteral("b");
+        QCOMPARE(jd::pendingNotices({a, b}), QStringList{QStringLiteral("a")});
+        QVERIFY(jd::pendingNotices({b}).isEmpty());
+    }
+    void aReleaseBuildHasNoNoticesPending()
+    {
+#ifdef JD_RELEASE_BUILD
+        const QStringList open = jd::pendingNotices(jd::aboutComponents());
+        QVERIFY2(open.isEmpty(), qPrintable(QStringLiteral("JD_RELEASE_BUILD is ON but notices are pending for: ") + open.join(QLatin1Char(','))));
+#else
+        QSKIP("not a release build (JD_RELEASE_BUILD is OFF)");
+#endif
+    }
+    void theOpenSslTextIsOpenSslsOwnLicenseFile()
+    {
+        for (const Component &c : jd::aboutComponents()) {
+            if (c.id != QLatin1String("openssl")) continue;
+            const QString t = jd::componentText(c);
+            QVERIFY(t.trimmed().startsWith(QStringLiteral("Apache License")));
+            QVERIFY(!t.contains(QStringLiteral("Format: https://www.debian.org")));
+            QVERIFY(!c.textSource.isEmpty());
+        }
     }
     void everyControlHasAnAccessibleNameAndTheKeyboardReachesIt()
     {

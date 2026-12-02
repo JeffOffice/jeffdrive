@@ -7,6 +7,7 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPaintEvent>
+#include <QTableView>
 
 namespace jd {
 
@@ -97,6 +98,15 @@ QLabel *titleLabel(const QString &text, QWidget *parent, qreal pixels)
     f.setWeight(QFont::DemiBold);
     l->setFont(f);
     return l;
+}
+
+void styleTable(QTableView *t)
+{
+    t->setStyleSheet(QStringLiteral("QTableView { background: %1; border: 1px solid %2; border-radius: 8px; outline: 0; }"
+                                    "QTableView::item { padding: 0 10px; border: none; }"
+                                    "QHeaderView { background: transparent; border: none; }"
+                                    "QHeaderView::section { background: transparent; color: %3; border: none; border-bottom: 1px solid %2; padding: 6px 10px; font-size: 11px; }")
+                         .arg(jp::uiCard().name(), jp::uiLine().name(), jp::uiMuted().name()));
 }
 
 } // namespace jd

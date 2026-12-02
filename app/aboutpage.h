@@ -9,7 +9,7 @@
 #include <QWidget>
 
 class QPlainTextEdit;
-class QTreeWidget;
+class QTableView;
 
 namespace jd {
 
@@ -20,11 +20,15 @@ struct Component {
     QString versionVar;      // the CMake variable that holds its version, when the build sets one
     QStringList platforms;   // "linux", "windows", "macos"; empty: all of them
     QStringList modules;     // the Qt modules the program links (Qt only)
+    QString notices;         // "pending": the third-party notices of this component are not bundled yet
+    QString textSource;      // where the bundled text came from
     bool shipsHere() const;  // in the program built for this system
 };
 
 // Every component of the manifest, or none (and `problem` says why) when it cannot be read.
 QList<Component> aboutComponents(QString *problem = nullptr);
+// The ids of the components (that ship on this system) whose notices are still pending. A release build must have none.
+QStringList pendingNotices(const QList<Component> &all);
 QString componentText(const Component &c);   // its bundled license text; empty when none is bundled
 QString repositoryLicenseText();             // the program's own LICENSE
 

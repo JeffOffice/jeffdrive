@@ -19,7 +19,8 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSysInfo>
-#include <QTreeWidget>
+#include <QStandardItemModel>
+#include <QTableView>
 #include <QVBoxLayout>
 
 // (a static library's resources are linked in by name, from the global namespace)
@@ -76,6 +77,8 @@ QList<Component> aboutComponents(QString *problem)
         c.textFile = o.value(QLatin1String("text")).toString();
         c.fetch = o.value(QLatin1String("fetch")).toString();
         c.versionVar = o.value(QLatin1String("versionVar")).toString();
+        c.notices = o.value(QLatin1String("notices")).toString();
+        c.textSource = o.value(QLatin1String("textSource")).toString();
         for (const QJsonValue &p : o.value(QLatin1String("platforms")).toArray()) c.platforms << p.toString();
         for (const QJsonValue &m : o.value(QLatin1String("modules")).toArray()) c.modules << m.toString();
         if (c.id.isEmpty() || c.name.isEmpty()) return fail(QStringLiteral("manifest.json: a component has no id or name"));
@@ -83,6 +86,14 @@ QList<Component> aboutComponents(QString *problem)
     }
     if (problem) problem->clear();
     return all;
+}
+
+QStringList pendingNotices(const QList<Component> &all)
+{
+    QStringList ids;
+    for (const Component &c : all)
+        if (c.shipsHere() && c.notices == QLatin1String("pending")) ids << c.id;
+    return ids;
 }
 
 QString componentText(const Component &c) { return c.textFile.isEmpty() ? QString() : resourceText(c.textFile); }
@@ -155,25 +166,47 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
     QLabel *intro = plainLabel(tr("JeffDrive is built from the parts below. Select one to read its license."), content, "aboutPartsIntro");
     m_muted << intro;
     v->addWidget(intro);
-    auto *tree = new QTreeWidget(content);
-    tree->setObjectName(QStringLiteral("aboutParts"));
-    tree->setAccessibleName(tr("Open-source parts"));
-    tree->setColumnCount(3);
-    tree->setHeaderLabels({tr("Name"), tr("Version"), tr("License")});
-    tree->setRootIsDecorated(false);
-    tree->setUniformRowHeights(true);
-    tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tree->header()->setStretchLastSection(false);
-    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    auto *table = new QTableView(content);
+    table->setObjectName(QStringLiteral("aboutParts"));
+    table->setAccessibleName(tr("Open-source parts"));
+    auto *model = new QStandardItemModel(0, 3, table);
+    model->setHorizontalHeaderLabels({tr("Name"), tr("Version"), tr("License")});
     for (const Component &c : aboutComponents()) {
         if (!c.shipsHere()) continue;
-        auto *item = new QTreeWidgetItem(tree, QStringList{c.name, c.version, c.license});
-        item->setData(0, Qt::UserRole, c.id);
+        QList<QStandardItem *> row{new QStandardItem(c.name), new QStandardItem(c.version), new QStandardItem(c.license)};
+        row[0]->setData(c.id, Qt::UserRole);
+        model->appendRow(row);
     }
-    tree->setFixedHeight(qMax(110, tree->header()->sizeHint().height() + 8 + tree->topLevelItemCount() * 26));
-    v->addWidget(tree);
+    table->setModel(model);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setShowGrid(false);
+    table->setWordWrap(false);
+    table->setTextElideMode(Qt::ElideRight);
+    table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    table->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    table->verticalHeader()->hide();
+    table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    table->verticalHeader()->setDefaultSectionSize(36);
+    table->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    table->horizontalHeader()->setHighlightSections(false);
+    table->horizontalHeader()->setSectionsClickable(false);
+    table->horizontalHeader()->setStretchLastSection(false);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->setFocusPolicy(Qt::StrongFocus);
+    styleTable(table);
+    table->setFixedHeight(table->horizontalHeader()->sizeHint().height() + model->rowCount() * 36 + 2);
+    v->addWidget(table);
+    if (!pendingNotices(aboutComponents()).isEmpty()) {
+        QLabel *note = plainLabel(tr("Qt includes other open-source code with its own notices. The full list will be added with the installers."), content,
+                                  "aboutNotices");
+        note->setWordWrap(true);
+        m_muted << note;
+        v->addWidget(note);
+    }
     auto *text = new QPlainTextEdit(content);
     text->setObjectName(QStringLiteral("aboutPartText"));
     text->setReadOnly(true);
@@ -183,10 +216,10 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
     text->setFixedHeight(220);
     v->addWidget(text);
     v->addStretch(1);
-    connect(tree, &QTreeWidget::currentItemChanged, this, [text](QTreeWidgetItem *now) {
+    connect(table->selectionModel(), &QItemSelectionModel::currentRowChanged, this, [text, model](const QModelIndex &now) {
         QString shown;
-        if (now) {
-            const QString id = now->data(0, Qt::UserRole).toString();
+        if (now.isValid()) {
+            const QString id = model->item(now.row(), 0)->data(Qt::UserRole).toString();
             for (const Component &c : aboutComponents())
                 if (c.id == id) shown = componentText(c);
         }
@@ -201,9 +234,9 @@ QString AboutPage::systemLine() { return tr("Qt %1 on %2 %3").arg(QStringLiteral
 
 void AboutPage::selectComponent(const QString &id)
 {
-    auto *tree = findChild<QTreeWidget *>(QStringLiteral("aboutParts"));
-    for (int i = 0; tree && i < tree->topLevelItemCount(); ++i)
-        if (tree->topLevelItem(i)->data(0, Qt::UserRole).toString() == id) tree->setCurrentItem(tree->topLevelItem(i));
+    auto *table = findChild<QTableView *>(QStringLiteral("aboutParts"));
+    for (int i = 0; table && i < table->model()->rowCount(); ++i)
+        if (table->model()->index(i, 0).data(Qt::UserRole).toString() == id) table->setCurrentIndex(table->model()->index(i, 0));
 }
 
 void AboutPage::recolor()
@@ -212,6 +245,7 @@ void AboutPage::recolor()
     if (auto *s = findChild<QScrollArea *>(QStringLiteral("aboutScroll")))
         if (s->widget()) onWindowColor(s->widget());
     for (QWidget *w : m_muted) setColor(w, jp::uiMuted());
+    for (QTableView *t : findChildren<QTableView *>()) styleTable(t);
 }
 
 void AboutPage::showEvent(QShowEvent *e)

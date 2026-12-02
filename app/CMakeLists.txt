@@ -100,5 +100,8 @@ add_executable(jeffdriveapptests
 target_include_directories(jeffdriveapptests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/tests)
 target_link_libraries(jeffdriveapptests PRIVATE jdapp Qt6::Test)
 target_compile_definitions(jeffdriveapptests PRIVATE JD_VERSION="${PROJECT_VERSION}" JD_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+if(JD_RELEASE_BUILD)
+  target_compile_definitions(jeffdriveapptests PRIVATE JD_RELEASE_BUILD=1)
+endif()
 add_test(NAME jeffdriveapptests COMMAND jeffdriveapptests)
 set_tests_properties(jeffdriveapptests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

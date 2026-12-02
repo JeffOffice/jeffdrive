@@ -6,6 +6,7 @@
 #include <QLabel>
 
 class QColor;
+class QTableView;
 
 namespace jd {
 
@@ -39,6 +40,8 @@ QLabel *plainLabel(const QString &text, QWidget *parent, const char *name);
 void setColor(QWidget *w, const QColor &c);
 // The small capital heading above a card ("RECENT").
 QLabel *sectionHeading(const QString &text, QWidget *parent, const char *name);
+// The look of a list on a page: on a card, rounded, with a quiet header (the rows are 36 pixels high, set by the view).
+void styleTable(QTableView *t);
 QLabel *titleLabel(const QString &text, QWidget *parent, qreal pixels);
 
 } // namespace jd

@@ -165,7 +165,7 @@ One thread, the sync runner (`engine/syncrunner.h`), keeps a folder in sync. A f
 4. **The app:** setup, the tray icon, Settings, Version History, Deleted Files, restore to a day, Export, and cleanup.
 5. **Share links,** file manager marks, and the ties in the four JeffOffice apps.
 6. **Online-only files** on Windows, then macOS, and folder choice on Linux.
-7. **Preview release.**
+7. **Preview release.** Before the preview release: bundle Qt's third-party notices for the modules shipped (About page, manifest 'notices: pending').
 
 ## Open questions
 

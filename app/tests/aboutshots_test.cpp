@@ -9,7 +9,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTest>
-#include <QTreeWidget>
+#include <QTableView>
 
 // Pictures of the About page for people to look at: runs only when JD_ABOUT_SHOT_DIR names a folder (applyUiTheme changes the whole
 // program's style). Each is taken in the light and the dark theme, in the main window.
@@ -28,7 +28,7 @@ class AboutShotTests : public QObject {
         w.show();
         if (!QTest::qWaitForWindowExposed(&w)) return false;
         if (select) {
-            auto *tree = w.findChild<QTreeWidget *>(QStringLiteral("aboutParts"));
+            auto *tree = w.findChild<QTableView *>(QStringLiteral("aboutParts"));
             if (!tree) return false;
             tree->setFocus();
             QTest::keyClick(tree, Qt::Key_Home);
