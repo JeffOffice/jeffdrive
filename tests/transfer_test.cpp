@@ -524,6 +524,11 @@ TEST(a_put_that_fails_with_packs_waiting_stops_the_rest_and_leaves_no_batch_behi
     CHECK(store.waitEntered(4));
     store.release(1);  // the failure; the packs waiting for a connection find it when the connection frees
     CHECK(store.waitReturned(1));
+    // The store counts the put as returned before the engine has it back and notes the failure (it does that, and frees the
+    // connection, in one step under its own lock). The other three are still held, so no connection can free until they are let
+    // go: let the failing put's thread get back to the engine first (on a slow machine it can be a moment), or a connection that
+    // frees before the failure is noted rightly starts a fifth put, which is not what this test is about.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
     store.releaseAll();
     t.join();
     CHECK(!r.ok());
