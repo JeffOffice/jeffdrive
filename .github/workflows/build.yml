@@ -14,11 +14,8 @@ concurrency:
 
 # No secrets are used anywhere in this file.
 env:
-  # Where the build keeps libsodium's and libcurl's source tarballs (cmake/libsodium.cmake, cmake/libcurl.cmake);
-  # with them restored from the cache, configuring needs no download.
-  JD_DEPS_CACHE: ${{ github.workspace }}/deps-cache
-  CCACHE_BASEDIR: ${{ github.workspace }}
-  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  # (JD_DEPS_CACHE, the folder of libsodium's and libcurl's source tarballs, and the ccache folders are set by the
+  # "Paths with forward slashes" step below.)
   CCACHE_MAXSIZE: 1000M
   CCACHE_COMPILERCHECK: content
   QT_QPA_PLATFORM: offscreen
@@ -37,6 +34,16 @@ jobs:
           - { name: macos, os: macos-15 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Paths with forward slashes
+        shell: bash
+        # (a Windows path with backslashes in an environment variable breaks CMake's generated download projects)
+        run: |
+          W="$GITHUB_WORKSPACE"
+          if command -v cygpath >/dev/null 2>&1; then W=$(cygpath -m "$W"); fi
+          echo "JD_DEPS_CACHE=$W/deps-cache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$W" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$W/.ccache" >> "$GITHUB_ENV"
 
       # ---- Qt 6.8.3 (JeffDrive's version): the modules the CMakeLists.txt asks for (Core, Gui, Widgets, PrintSupport, Svg,
       # Network, Test, and DBus where it exists) are all in Qt's base package, so no extra modules are installed.
@@ -163,6 +170,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX $LAUNCH $EXTRA -DJD_JEFFOFFICE_DIR="$JO"
 
       - name: Build
+        id: build
         shell: bash
         run: |
           ccache -z >/dev/null 2>&1 || true
@@ -174,6 +182,7 @@ jobs:
       # The Windows and macOS test steps continue on error until the first green run; then remove.
       - name: Engine tests
         id: engine
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 40
         continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
@@ -189,6 +198,7 @@ jobs:
 
       - name: App tests
         id: app
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 20
         continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
@@ -202,7 +212,7 @@ jobs:
           exit $code
 
       - name: Simulator (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
         shell: bash
         timeout-minutes: 15
         # A short pass of tools/sim.sh's own invocation: 4 seeds of 1000 steps, 2 to 5 computers by seed.
@@ -219,7 +229,7 @@ jobs:
           [ "$failed" -eq 0 ]
 
       - name: Summary
-        if: always()
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           eng=$(tail -n 1 logs/drivetests.log 2>/dev/null || echo "not run")
@@ -231,12 +241,10 @@ jobs:
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Logs
-        if: failure() || steps.engine.outcome == 'failure' || steps.app.outcome == 'failure'
+        if: ${{ !cancelled() && (steps.engine.outcome == 'failure' || steps.app.outcome == 'failure' || job.status == 'failure') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: logs-${{ matrix.name }}
-          path: |
-            logs
-            build/testtmp
+          path: logs/*.log
           if-no-files-found: ignore
           retention-days: 14
