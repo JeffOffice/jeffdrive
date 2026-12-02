@@ -21,8 +21,10 @@
 
 #include <thread>
 
+#ifdef Q_OS_LINUX
 #include <signal.h>
 #include <sys/types.h>
+#endif
 
 using jd::SecretError;
 
@@ -187,6 +189,9 @@ private Q_SLOTS:
     }
     void theSystemStoreWithNoPasswordServiceSaysSoAndWritesNothingElsewhere()
     {
+#ifndef Q_OS_LINUX
+        QSKIP("a bus address that nothing listens on says nothing about this computer's own password store");
+#endif
         // a bus address nothing listens on: the same thing a Linux session with no Secret Service shows
         QTemporaryDir home;
         qputenv("HOME", home.path().toUtf8());
@@ -250,6 +255,9 @@ private Q_SLOTS:
     }
     void aProbeWithNoServiceSaysNoneAndMakesNothing()
     {
+#ifndef Q_OS_LINUX
+        QSKIP("a bus address that nothing listens on says nothing about this computer's own password store");
+#endif
         QTemporaryDir home;
         qputenv("HOME", home.path().toUtf8());
         qputenv("XDG_DATA_HOME", home.filePath("data").toUtf8());
