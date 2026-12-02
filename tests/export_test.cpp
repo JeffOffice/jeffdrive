@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include "check.h"
@@ -804,7 +805,20 @@ struct FoldGuard {
     ~FoldGuard() { setFoldNamesForTest(false); }
 };
 
+// Does the disk the tests write on treat "a" and "A" as one name (a Mac's usual disk, and a Windows one)?
+static bool testDiskFolds() {
+    const fs::path dir = fs::path(JD_TEST_TMP) / "folds_probe";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    put(dir / "a", bytesOf(9, 3));
+    const bool folds = fs::exists(dir / "A", ec);
+    fs::remove_all(dir, ec);
+    return folds;
+}
+
 TEST(export_never_lets_a_name_that_folds_replace_another_file) {
+    if (testDiskFolds()) return;   // (this test builds its drive from two names on one disk; export_names_that_fold_on_this_disk covers a real one)
     Rig r("exp_fold");
     put(r.root(0) / "Case.txt", bytesOf(1, 3000), kStart - kDay);
     put(r.root(0) / "case.txt", bytesOf(2, 4000), kStart - kDay);
@@ -824,6 +838,45 @@ TEST(export_never_lets_a_name_that_folds_replace_another_file) {
         }
         CHECK(slurp(r.dest() / "case.txt") == bytesOf(1, 3000));   // the first in name order keeps the name
         CHECK(slurp(r.dest() / "other.txt") == bytesOf(3, 100));
+    }
+}
+
+// Two computers put two names that differ only by case into one drive (each had only its own file when it published, so a
+// disk that folds names was no obstacle). Exported on THIS machine's disk: where the disk folds names (a Mac's, whatever the
+// simulated hook), the second name must fail and the first file must stay; where it does not, both files are written.
+TEST(export_names_that_fold_on_this_disk) {
+    const bool real = testDiskFolds();
+    for (int mode = 0; mode < (real ? 1 : 2); ++mode) {   // mode 1: a disk that does not fold, made to by the test hook
+        const bool folds = real || mode == 1;
+        Rig r(std::string("exp_fold_real") + char('0' + mode));
+        put(r.root(0) / "Case.txt", bytesOf(1, 3000), kStart - kDay);
+        put(r.root(1) / "case.txt", bytesOf(2, 4000), kStart - kDay);
+        CHECK(r.dev(0).publish().ok());
+        CHECK(r.dev(1).publish().ok());
+        CHECK(createUnencryptedDrive(r.mem).ok());
+        std::optional<FoldGuard> hook;
+        if (mode == 1) hook.emplace();
+        const char *reason = "Another file in the drive has the same name on this disk (names differ only by letter case or accents).";
+        for (int round = 0; round < 3; ++round) {   // the same answer every time: no flip-flop
+            ExportResult x = exportFromBucket(r.store, "", r.dest(), {});
+            CHECK(x.status.ok());
+            if (folds) {
+                CHECK_EQ(x.failed, uint64_t(1));
+                CHECK_EQ(x.written, uint64_t(round == 0 ? 1 : 0));
+                CHECK_EQ(x.alreadyThere, uint64_t(round == 0 ? 0 : 1));
+                if (x.failures.size() == 1) {
+                    CHECK(x.failures[0].path == "case.txt");
+                    CHECK(x.failures[0].reason == reason);
+                }
+                CHECK(slurp(r.dest() / "case.txt") == bytesOf(1, 3000));   // the first in name order keeps the name, whole
+                // (the simulated disk keeps the folded spelling; a real one, the first's own: one file either way)
+            } else {
+                CHECK_EQ(x.failed, uint64_t(0));
+                CHECK_EQ(x.written, uint64_t(round == 0 ? 2 : 0));
+                CHECK(slurp(r.dest() / "Case.txt") == bytesOf(1, 3000));
+                CHECK(slurp(r.dest() / "case.txt") == bytesOf(2, 4000));
+            }
+        }
     }
 }
 #endif
