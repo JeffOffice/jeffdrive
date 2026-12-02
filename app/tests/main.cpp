@@ -6,6 +6,8 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QFileInfo>
+#include <QFontDatabase>
 #include <QProcess>
 #include <QTest>
 
@@ -50,6 +52,14 @@ int main(int argc, char *argv[])
     qputenv("QT_QPA_PLATFORM", qEnvironmentVariableIsSet("QT_QPA_PLATFORM") ? qgetenv("QT_QPA_PLATFORM") : QByteArray("offscreen"));
     qputenv("JP_TESTING", "1");   // the settings of a test run are kept apart from the person's
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    // The offscreen platform on Windows has no fonts of its own, and text that is measured or drawn needs one: the system's.
+    if (QFontDatabase::families().isEmpty()) {
+        const QString fonts = qEnvironmentVariable("WINDIR", QStringLiteral("C:/Windows")) + QStringLiteral("/Fonts");
+        for (const QString &f : {"segoeui.ttf", "arial.ttf", "consola.ttf"})
+            if (QFileInfo::exists(fonts + QLatin1Char('/') + f)) QFontDatabase::addApplicationFont(fonts + QLatin1Char('/') + f);
+    }
+#endif
     QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));   // (the sentences and times the tests expect, whatever this machine speaks)
     jp::keepSettingsApart();
     jd::setUpLook();
