@@ -41,6 +41,11 @@ target_include_directories(drivesodium
 target_compile_definitions(drivesodium PUBLIC SODIUM_STATIC)
 target_compile_definitions(drivesodium PRIVATE CONFIGURED=1)
 set_target_properties(drivesodium PROPERTIES C_VISIBILITY_PRESET default)
+if(WIN32)
+  # randombytes calls RtlGenRandom (SystemFunction036), which lives in advapi32. (The sources ask for it
+  # with a #pragma comment, which MinGW ignores.)
+  target_link_libraries(drivesodium PUBLIC advapi32)
+endif()
 if(NOT MSVC)
   # Optimized even in Debug builds: SHA-256 at -O0 would make every test slow.
   target_compile_options(drivesodium PRIVATE -O2 -w)
