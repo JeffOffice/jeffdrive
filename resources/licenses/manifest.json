@@ -8,7 +8,7 @@
      "fetch": "libcurl_src", "versionVar": "JD_CURL_VERSION"},
     {"id": "openssl", "name": "OpenSSL", "version": "3.5.9", "license": "Apache-2.0", "text": "openssl.txt", "textSource": "LICENSE.txt of openssl-3.5.9, from the official openssl/openssl repository (tag openssl-3.5.9), not edited",
      "platforms": ["linux", "macos"]},
-    {"id": "jeffoffice", "name": "JeffOffice shared code", "version": "6c5cd3871e07", "license": "GPL-3.0", "text": "LICENSE",
+    {"id": "jeffoffice", "name": "JeffOffice shared code", "version": "6c5cd3871e07", "license": "GPL-3.0 with Additional Terms", "text": "LICENSE+ADDITIONAL-TERMS.md",
      "fetch": "jeffoffice_src", "versionVar": "JD_JEFFOFFICE_SHA"},
     {"id": "lucide", "name": "Lucide icons", "version": "from JeffOffice 6c5cd3871e07", "license": "ISC", "text": "lucide.txt"}
   ]

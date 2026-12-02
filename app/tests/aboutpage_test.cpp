@@ -19,6 +19,8 @@
 #include <QFontMetrics>
 #include <QHeaderView>
 #include <QTableView>
+#include <QTabBar>
+#include <QFontDatabase>
 
 using jd::AboutPage;
 using jd::Component;
@@ -89,6 +91,75 @@ private Q_SLOTS:
         auto *sentence = page.findChild<QLabel *>(QStringLiteral("aboutLicenseSentence"));
         QVERIFY(sentence);
         QVERIFY2(sentence->text().contains(QStringLiteral("GNU General Public License, version 3")), qPrintable(sentence->text()));
+    }
+    void theRepositoryAdditionalTermsNameJeffDriveInBothLists()
+    {
+        const QString terms = fileText(sourcePath("ADDITIONAL-TERMS.md"));
+        QCOMPARE(terms.count(QStringLiteral("JeffCrunch, JeffDrive, and any later app")), 1);
+        QCOMPARE(terms.count(QStringLiteral("JeffCrunch, JeffDrive, JeffMail, and JeffBase")), 1);
+    }
+    void theEmbeddedAdditionalTermsAreTheRepositoryFileByteForByte()
+    {
+        const QByteArray file = fileBytes(sourcePath("ADDITIONAL-TERMS.md"));
+        QVERIFY(file.size() > 3000);
+        QCOMPARE(jd::additionalTermsText().toUtf8(), file);
+    }
+    void theSentenceNamesTheLicenseAndTheAdditionalTerms()
+    {
+        AboutPage page;
+        auto *sentence = page.findChild<QLabel *>(QStringLiteral("aboutLicenseSentence"));
+        QVERIFY(sentence);
+        QCOMPARE(sentence->text(), QStringLiteral("JeffDrive is free software under the GNU General Public License, version 3, with the Additional Terms that section 7 of the license allows. It comes with ABSOLUTELY NO WARRANTY; see the license for details."));
+        QCOMPARE(sentence->textFormat(), Qt::PlainText);
+    }
+    void theCopyrightAndIndependenceLinesAreOnThePage()
+    {
+        AboutPage page;
+        auto *copyright = page.findChild<QLabel *>(QStringLiteral("aboutCopyright"));
+        auto *independent = page.findChild<QLabel *>(QStringLiteral("aboutIndependence"));
+        QVERIFY(copyright && independent);
+        QCOMPARE(copyright->text(), QStringLiteral("Copyright \u00A9 2026 JeffOffice LLC."));
+        QCOMPARE(independent->text(), QStringLiteral("JeffDrive is an independent open-source project. It is not affiliated with, endorsed by, or supported by any other software company. Product names are trademarks of their owners."));
+        QCOMPARE(copyright->textFormat(), Qt::PlainText);
+        QCOMPARE(independent->textFormat(), Qt::PlainText);
+    }
+    void choosingAdditionalTermsShowsThatFileAsPlainText()
+    {
+        AboutPage page;
+        page.resize(720, 800);
+        page.show();
+        auto *choice = page.findChild<QTabBar *>(QStringLiteral("aboutLicenseChoice"));
+        auto *view = page.findChild<QPlainTextEdit *>(QStringLiteral("aboutLicenseText"));
+        QVERIFY(choice && view);
+        QCOMPARE(choice->count(), 2);
+        QCOMPARE(choice->tabText(0), QStringLiteral("License"));
+        QCOMPARE(choice->tabText(1), QStringLiteral("Additional Terms"));
+        QVERIFY(!choice->accessibleName().isEmpty());
+        QCOMPARE(view->toPlainText().toUtf8(), fileBytes(sourcePath("LICENSE")));
+        choice->setCurrentIndex(1);
+        QCOMPARE(view->toPlainText().toUtf8(), fileBytes(sourcePath("ADDITIONAL-TERMS.md")));
+        QVERIFY(view->isReadOnly());
+        QVERIFY(view->toPlainText().contains(QStringLiteral("## ")) || view->toPlainText().contains(QStringLiteral("# ")));   // the raw markup, not rendered
+        QCOMPARE(view->font().family(), QFontDatabase::systemFont(QFontDatabase::FixedFont).family());
+        choice->setCurrentIndex(0);
+        QCOMPARE(view->toPlainText().toUtf8(), fileBytes(sourcePath("LICENSE")));
+    }
+    void theJeffOfficeComponentIsTheLicenseThenTheAdditionalTerms()
+    {
+        Component jo;
+        for (const Component &c : jd::aboutComponents())
+            if (c.id == QLatin1String("jeffoffice")) jo = c;
+        QCOMPARE(jo.license, QStringLiteral("GPL-3.0 with Additional Terms"));
+        const QString text = jd::componentText(jo);
+        QVERIFY(text.startsWith(jd::repositoryLicenseText()));
+        QVERIFY(text.endsWith(jd::additionalTermsText()));
+        QCOMPARE(text.size(), jd::repositoryLicenseText().size() + jd::licenseSeparator().size() + jd::additionalTermsText().size());
+    }
+    void theReadmeLinksTheLicenseAndTheAdditionalTerms()
+    {
+        const QString readme = fileText(sourcePath("README.md"));
+        QVERIFY(readme.contains(QStringLiteral("[GNU General Public License v3.0](LICENSE)")));
+        QVERIFY(readme.contains(QStringLiteral("[Additional Terms](ADDITIONAL-TERMS.md)")));
     }
     void everyComponentHasABundledTextOrIsOnTheAllowlist()
     {

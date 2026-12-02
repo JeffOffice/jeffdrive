@@ -31,6 +31,8 @@ QList<Component> aboutComponents(QString *problem = nullptr);
 QStringList pendingNotices(const QList<Component> &all);
 QString componentText(const Component &c);   // its bundled license text; empty when none is bundled
 QString repositoryLicenseText();             // the program's own LICENSE
+QString additionalTermsText();               // the program's ADDITIONAL-TERMS.md, as written
+QString licenseSeparator();                  // the lines between the two texts where they are shown as one
 
 class AboutPage : public QWidget {
     Q_OBJECT

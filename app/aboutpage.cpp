@@ -20,6 +20,7 @@
 #include <QScrollArea>
 #include <QSysInfo>
 #include <QStandardItemModel>
+#include <QTabBar>
 #include <QTableView>
 #include <QVBoxLayout>
 
@@ -96,9 +97,18 @@ QStringList pendingNotices(const QList<Component> &all)
     return ids;
 }
 
-QString componentText(const Component &c) { return c.textFile.isEmpty() ? QString() : resourceText(c.textFile); }
+QString componentText(const Component &c)
+{
+    QStringList parts;   // (a text file named "A+B" is shown as A, the separator, then B, so no third copy is kept)
+    for (const QString &name : c.textFile.split(QLatin1Char('+'), Qt::SkipEmptyParts)) parts << resourceText(name);
+    return parts.join(licenseSeparator());
+}
 
 QString repositoryLicenseText() { return resourceText(QStringLiteral("LICENSE")); }
+
+QString additionalTermsText() { return resourceText(QStringLiteral("ADDITIONAL-TERMS.md")); }
+
+QString licenseSeparator() { return QStringLiteral("\n\n") + QString(72, QLatin1Char('=')) + QStringLiteral("\n\n"); }
 
 AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
 {
@@ -150,7 +160,29 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
     // the license
     v->addSpacing(8);
     v->addWidget(sectionHeading(tr("License"), content, "aboutLicenseHeading"));
-    v->addWidget(plainLabel(tr("JeffDrive is free software under the GNU General Public License, version 3."), content, "aboutLicenseSentence"));
+    v->addWidget(plainLabel(tr("Copyright \u00A9 2026 JeffOffice LLC."), content, "aboutCopyright"));
+    QLabel *sentence = plainLabel(tr("JeffDrive is free software under the GNU General Public License, version 3, with the Additional Terms that section 7 of the license allows. "
+                                     "It comes with ABSOLUTELY NO WARRANTY; see the license for details."),
+                                  content, "aboutLicenseSentence");
+    sentence->setWordWrap(true);
+    v->addWidget(sentence);
+    QLabel *independent = plainLabel(tr("JeffDrive is an independent open-source project. It is not affiliated with, endorsed by, or supported by any other software company. "
+                                        "Product names are trademarks of their owners."),
+                                     content, "aboutIndependence");
+    independent->setWordWrap(true);
+    m_muted << independent;
+    v->addWidget(independent);
+    auto *choice = new QTabBar(content);
+    choice->setObjectName(QStringLiteral("aboutLicenseChoice"));
+    choice->setAccessibleName(tr("Which text to show"));
+    choice->setExpanding(false);
+    choice->setDrawBase(false);
+    choice->setFocusPolicy(Qt::StrongFocus);
+    choice->addTab(tr("License"));
+    choice->addTab(tr("Additional Terms"));
+    choice->setTabToolTip(0, tr("The GNU General Public License, version 3"));
+    choice->setTabToolTip(1, tr("The Additional Terms that section 7 of the license allows"));
+    v->addWidget(choice, 0, Qt::AlignLeft);
     auto *license = new QPlainTextEdit(content);
     license->setObjectName(QStringLiteral("aboutLicenseText"));
     license->setReadOnly(true);
@@ -159,6 +191,7 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
     license->setPlainText(repositoryLicenseText());
     license->setFixedHeight(220);
     v->addWidget(license);
+    connect(choice, &QTabBar::currentChanged, license, [license](int i) { license->setPlainText(i == 1 ? additionalTermsText() : repositoryLicenseText()); });
 
     // the parts made by others
     v->addSpacing(8);

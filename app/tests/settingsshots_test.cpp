@@ -61,9 +61,9 @@ class SettingsShotTests : public QObject {
             w.setSettings(&settings, autostart.get());
             w.setDriveSource([] {
                 jd::DriveConfig c;
-                c.folder = QStringLiteral("/home/jeff/Home");
+                c.folder = QStringLiteral("/home/alex/Home");
                 c.endpoint = QStringLiteral("https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com");
-                c.bucket = QStringLiteral("jeff-files");
+                c.bucket = QStringLiteral("alex-files");
                 c.prefix = QStringLiteral("jeffdrive/");
                 c.computerName = QStringLiteral("Desk");
                 c.encrypted = true;
@@ -117,7 +117,7 @@ private Q_SLOTS:
             p.mode = AppSettings::ProxyMode::Manual;
             p.host = "proxy.example.com";
             p.port = 3128;
-            p.user = "jeff";
+            p.user = "alex";
             s.setProxy(p);
         });
     }

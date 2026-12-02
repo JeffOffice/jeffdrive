@@ -18,7 +18,7 @@ By default cmake fetches the pinned JeffOffice commit with git. To build with no
 
 ## License
 
-JeffDrive is free software under the GNU General Public License, version 3 ([LICENSE](LICENSE)). Copyright © 2026 JeffOffice LLC.
+JeffDrive is free software under the [GNU General Public License v3.0](LICENSE), with the [Additional Terms](ADDITIONAL-TERMS.md) that section 7 of the license allows. You may use, study, change, and share it. If you distribute a modified version, you must share its source under the same license, mark it as modified, and give it your own name. Copyright © 2026 JeffOffice LLC.
 
 JeffDrive, JeffOffice, and their icons are trademarks of JeffOffice LLC. The license gives you the right to copy, change, and share the code; it does not give you the right to use these names or icons as your own product's name or brand.
 
