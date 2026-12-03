@@ -293,6 +293,8 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
       options_(std::move(options)) {
     if (options_.changesPerBatch == 0) options_.changesPerBatch = 1;
     if (options_.changesPerBatch > kMaxChangesPerBatch) options_.changesPerBatch = kMaxChangesPerBatch;
+    if (options_.maxReplacesPerBatch == 0) options_.maxReplacesPerBatch = 1;
+    if (options_.maxReplacesPerBatch > kMaxReplacesPerBatch) options_.maxReplacesPerBatch = kMaxReplacesPerBatch;
     // A pack this program has just put is written down at once, before any batch can announce it.
     index_.onPackWritten = [this](const std::string &key) {
         Fingerprint name;
@@ -2130,6 +2132,18 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         units.push_back(std::move(unit));
     }
 
+    // What each put and delete names (docs/format.md, "Heads") is chosen now, from the drive as it stands, for every unit
+    // before any of them is written: each batch added below changes the heads, and the units of one publish must all see
+    // the same drive. A keep is never chosen for (it is not the last change of its unit); a restore or re-create of a
+    // deleted path takes a delete as its base but is still reported as new.
+    std::set<std::string> recreated;
+    for (std::vector<Change> &unit : units) {
+        Change &c = unit.back();
+        const bool noBase = c.base.none();
+        chooseNames(*drive_, drive, c);
+        if (noBase && !c.base.none()) recreated.insert(c.path);
+    }
+
     // The order matters, and there is no other: (1) the pieces, (2) the
     // journal, (3) the snapshot. A batch must never name a piece that is not
     // stored, and the snapshot must never be ahead of the journal.
@@ -2152,7 +2166,12 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     }
     for (size_t at = 0; at < units.size();) {
         std::vector<Change> chunk;
-        while (at < units.size() && (chunk.empty() || chunk.size() + units[at].size() <= options_.changesPerBatch)) {
+        size_t ids = 0;  // replaced versions named in the chunk so far
+        while (at < units.size()) {
+            size_t unitIds = 0;
+            for (const Change &c : units[at]) unitIds += c.replaces.size();
+            if (!chunk.empty() && (chunk.size() + units[at].size() > options_.changesPerBatch || ids + unitIds > options_.maxReplacesPerBatch)) break;
+            ids += unitIds;
             for (Change &c : units[at]) chunk.push_back(std::move(c));
             ++at;
         }
@@ -2188,7 +2207,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (observer.published)
             for (const Change &c : w.value.changes) {
                 if (!changedPaths.count(c.path)) continue;
-                if (c.kind == Change::Put) observer.published(c.path, c.base.none() ? Note::Added : Note::Changed);
+                if (c.kind == Change::Put) observer.published(c.path, c.base.none() || recreated.count(c.path) ? Note::Added : Note::Changed);
                 else if (c.kind == Change::Delete && !c.base.none()) observer.published(c.path, Note::Deleted);
             }
         for (const Change &c : w.value.changes) {

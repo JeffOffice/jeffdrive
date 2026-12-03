@@ -176,6 +176,9 @@ public:
     struct Options {
         std::string displayName = "This computer";  // used only when the device is created
         size_t changesPerBatch = kChangesPerWrittenBatch;
+        // A written batch carries at most this many replaced versions in all its changes (a unit of a put and its keeps is
+        // never split, so a batch with one unit is written whatever it names). 100,000 at most.
+        size_t maxReplacesPerBatch = kMaxReplacesPerBatch;
         size_t packTarget = kPackTarget;  // small in tests, to make many packs
         size_t saveEvery = 200;           // pull() saves its snapshot after this many applied files
         // pull() fetches a file only if that leaves at least this much of the

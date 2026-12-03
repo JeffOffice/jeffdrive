@@ -1333,3 +1333,327 @@ TEST(device_a_listing_that_breaks_off_leaves_the_names_last_in_name_order_unseen
     CHECK_EQ(s.files.size(), size_t(3));
     for (const char *n : {"f00", "f01", "f02"}) CHECK(s.files.count(n) == 1);
 }
+
+// ---- names written by a device: what its puts and deletes replace (docs/format.md, "Heads") ----
+
+namespace {
+
+constexpr int64_t kForgedTime = 1700000000000LL;
+
+DeviceId forgedId(uint8_t n) {
+    DeviceId d{};
+    d[0] = n;
+    return d;
+}
+Change forgedPut(const std::string &path, const Recipe &r, VersionId base = {}) {
+    Change c;
+    c.kind = Change::Put;
+    c.path = path;
+    c.base = base;
+    c.recipe = r;
+    c.mtimeMs = kForgedTime;
+    return c;
+}
+Change forgedDelete(const std::string &path, VersionId base) {
+    Change c;
+    c.kind = Change::Delete;
+    c.path = path;
+    c.base = base;
+    return c;
+}
+VersionId versionOf(const State &s, const std::string &path) {
+    auto it = s.files.find(path);
+    return it == s.files.end() ? VersionId{} : it->second.version;
+}
+Recipe recipeOf(const State &s, const std::string &path) {
+    auto it = s.files.find(path);
+    return it == s.files.end() ? Recipe{} : it->second.recipe();
+}
+// Every batch of one computer, oldest first.
+std::vector<Batch> journalOf(ObjectStore &store, const DeviceId &dev) {
+    JournalReader reader(store);
+    auto got = reader.readAfter(dev, 0);
+    CHECK(got.ok());
+    return got.ok() ? got.value : std::vector<Batch>();
+}
+const Change *changeAt(const std::vector<Batch> &bs, const std::string &path, Change::Kind kind, size_t nth = 0) {
+    for (const Batch &b : bs)
+        for (const Change &c : b.changes)
+            if (c.path == path && c.kind == kind && nth-- == 0) return &c;
+    return nullptr;
+}
+std::vector<VersionId> idList(std::initializer_list<VersionId> l) { return std::vector<VersionId>(l); }
+size_t copiesIn(const State &s) {
+    size_t n = 0;
+    for (const auto &kv : s.files) n += kv.second.conflictCopy;
+    return n;
+}
+
+}  // namespace
+
+// Case 22: A and C hold X (V). A deletes (base V) without having read C's Y and its restore R of X. The delete does not name R.
+TEST(device_a_delete_does_not_beat_a_restore_it_did_not_see) {
+    Rig a("dev_d1");
+    MemStore mem;
+    writeFile(a.root / "f.txt", randomBytes(101, 800));
+    writeFile(a.root / "y.txt", randomBytes(102, 700));
+    Device da(mem, a.root, a.state, smallReserve());
+    CHECK(da.publish().ok());
+    const State s0 = stateOf(mem);
+    const VersionId v = versionOf(s0, "f.txt");
+    const DeviceId other = forgedId(0x77);
+    JournalWriter w(mem, other, "C");
+    w.observe(10);
+    CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "y.txt"), v)}, kForgedTime).ok());
+    CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "f.txt"), VersionId{other, 1, 0})}, kForgedTime).ok());
+    fs::remove(a.root / "f.txt");
+    CHECK(da.publish().ok());
+    const std::vector<Batch> mine = journalOf(mem, da.id());
+    const Change *d = changeAt(mine, "f.txt", Change::Delete);
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK(d->base == v);
+        CHECK(d->replaces.empty());
+    }
+    const State s = stateOf(mem);
+    CHECK(versionOf(s, "f.txt") == (VersionId{other, 2, 0}));
+}
+
+// Cases 18 and 18d: A takes V to S and A2 (shown). B, offline, made S' (S's bytes, base V; hidden) and now edits or deletes it.
+// The edit or delete does not name A2, whose bytes differ from S'.
+namespace {
+struct Case18 {
+    Rig rig;
+    MemStore mem;
+    Device dev;
+    VersionId s1;  // S', this computer's
+    DeviceId other = forgedId(0x77);
+    explicit Case18(const std::string &name) : rig(name), dev(mem, rig.root, rig.state, smallReserve()) {
+        writeFile(rig.root / "f.txt", randomBytes(201, 800));
+        writeFile(rig.root / "s.txt", randomBytes(202, 700));
+        writeFile(rig.root / "a2.txt", randomBytes(203, 650));
+        CHECK(dev.publish().ok());
+        const State s0 = stateOf(mem);
+        const VersionId v = versionOf(s0, "f.txt");
+        writeFile(rig.root / "f.txt", randomBytes(202, 700));  // S's bytes
+        CHECK(dev.publish().ok());
+        s1 = versionOf(stateOf(mem), "f.txt");
+        JournalWriter w(mem, other, "A");
+        w.observe(10);
+        CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "s.txt"), v)}, kForgedTime).ok());
+        CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "a2.txt"), VersionId{other, 1, 0})}, kForgedTime).ok());
+    }
+};
+}  // namespace
+
+TEST(device_an_edit_does_not_supersede_the_head_a_hidden_base_hides) {
+    Case18 c("dev_d2");
+    writeFile(c.rig.root / "f.txt", randomBytes(204, 900));
+    CHECK(c.dev.publish().ok());
+    const Change *e = changeAt(journalOf(c.mem, c.dev.id()), "f.txt", Change::Put, 2);
+    CHECK(e != nullptr);
+    if (e) {
+        CHECK(e->base == c.s1);
+        CHECK(e->replaces.empty());
+    }
+    const State s = stateOf(c.mem);
+    CHECK_EQ(copiesIn(s), size_t(1));  // A2 and the edit are both kept
+}
+
+TEST(device_a_delete_does_not_supersede_the_head_a_hidden_base_hides) {
+    Case18 c("dev_d2d");
+    fs::remove(c.rig.root / "f.txt");
+    CHECK(c.dev.publish().ok());
+    const Change *d = changeAt(journalOf(c.mem, c.dev.id()), "f.txt", Change::Delete);
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK(d->base == c.s1);
+        CHECK(d->replaces.empty());
+    }
+    const State s = stateOf(c.mem);
+    CHECK(versionOf(s, "f.txt") == (VersionId{c.other, 2, 0}));  // A2 stays: the file returns to this computer
+}
+
+// Case 16: V (shown) and T, a no-base copy of V's bytes from another computer (hidden). The delete names T, so the file is gone.
+TEST(device_a_delete_names_the_hidden_twin_it_read) {
+    Rig a("dev_d3");
+    MemStore mem;
+    writeFile(a.root / "f.txt", randomBytes(301, 800));
+    Device da(mem, a.root, a.state, smallReserve());
+    CHECK(da.publish().ok());
+    const State s0 = stateOf(mem);
+    const VersionId v = versionOf(s0, "f.txt");
+    const DeviceId other = forgedId(0x77);
+    JournalWriter w(mem, other, "B");
+    w.observe(10);
+    CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "f.txt"))}, kForgedTime).ok());
+    fs::remove(a.root / "f.txt");
+    CHECK(da.publish().ok());
+    const Change *d = changeAt(journalOf(mem, da.id()), "f.txt", Change::Delete);
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK(d->base == v);
+        CHECK(d->replaces == idList({VersionId{other, 1, 0}}));
+    }
+    CHECK(stateOf(mem).files.count("f.txt") == 0);
+}
+
+// A restore of a deleted path takes the earliest delete head as its base, and is still reported as added.
+TEST(device_a_restore_of_a_deleted_path_has_the_earliest_delete_as_base_and_reports_added) {
+    Rig a("dev_d4");
+    MemStore mem;
+    const Bytes x = randomBytes(401, 800);
+    writeFile(a.root / "f.txt", x);
+    Device da(mem, a.root, a.state, smallReserve());
+    std::vector<std::pair<std::string, Device::Note>> notes;
+    da.observer.published = [&](const std::string &path, Device::Note n) { notes.push_back({path, n}); };
+    CHECK(da.publish().ok());
+    const VersionId v = versionOf(stateOf(mem), "f.txt");
+    fs::remove(a.root / "f.txt");
+    CHECK(da.publish().ok());
+    const DeviceId other = forgedId(0x77);
+    JournalWriter w(mem, other, "B");
+    w.observe(10);
+    CHECK(w.append({forgedDelete("f.txt", v)}, kForgedTime).ok());  // a later delete of the same version
+    writeFile(a.root / "f.txt", x);
+    notes.clear();
+    CHECK(da.publish().ok());
+    const std::vector<Batch> mine = journalOf(mem, da.id());
+    const Change *c = changeAt(mine, "f.txt", Change::Put, 1);
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(c->base == (VersionId{da.id(), 2, 0}));  // this computer's delete, the lower key
+        CHECK(c->replaces.empty());
+    }
+    CHECK_EQ(notes.size(), size_t(1));
+    if (notes.size() == 1) {
+        CHECK(notes[0].first == "f.txt");
+        CHECK(notes[0].second == Device::Note::Added);
+    }
+    const State s = stateOf(mem);
+    CHECK(s.files.count("f.txt") == 1);
+    CHECK_EQ(copiesIn(s), size_t(0));
+    CHECK_EQ(s.files.size(), size_t(1));
+}
+
+// Three puts name four hidden twins each; with at most 5 ids to a batch, each goes in a batch of its own.
+TEST(device_splitter_counts_ids) {
+    Rig a("dev_d5");
+    MemStore mem;
+    for (int i = 1; i <= 3; ++i) writeFile(a.root / ("f" + std::to_string(i) + ".txt"), randomBytes(500 + uint64_t(i), 600));
+    Device::Options o = smallReserve();
+    o.maxReplacesPerBatch = 5;
+    Device da(mem, a.root, a.state, o);
+    CHECK(da.publish().ok());
+    const State s0 = stateOf(mem);
+    const DeviceId other = forgedId(0x77);
+    JournalWriter w(mem, other, "B");
+    w.observe(10);
+    for (int i = 1; i <= 3; ++i)
+        for (int j = 0; j < 4; ++j) {
+            const std::string f = "f" + std::to_string(i) + ".txt";
+            CHECK(w.append({forgedPut(f, recipeOf(s0, f))}, kForgedTime).ok());
+        }
+    for (int i = 1; i <= 3; ++i) writeFile(a.root / ("f" + std::to_string(i) + ".txt"), randomBytes(600 + uint64_t(i), 650));
+    auto r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.batchesWritten, 3);
+    const std::vector<Batch> mine = journalOf(mem, da.id());
+    CHECK_EQ(mine.size(), size_t(4));
+    size_t named = 0;
+    for (size_t i = 1; i < mine.size(); ++i) {
+        size_t ids = 0;
+        for (const Change &c : mine[i].changes) ids += c.replaces.size();
+        CHECK(ids <= 5);
+        named += ids;
+    }
+    CHECK_EQ(named, size_t(12));
+}
+
+// The edit of p names a conflict copy K (equal bytes to its base, a lower key); the user also edited K's file, a put at the
+// copy's name that sorts before p, so it is written first (one change to a batch). Names are chosen before that batch is
+// written: after it K would not be a head and p's edit would name nothing.
+TEST(device_names_are_chosen_before_the_first_batch_is_written) {
+    Rig a("dev_d6");
+    MemStore mem;
+    const Bytes b1 = randomBytes(701, 800);
+    writeFile(a.root / "z.txt", randomBytes(702, 500));
+    writeFile(a.root / "g.txt", randomBytes(703, 600));
+    writeFile(a.root / "h.txt", b1);
+    Device::Options o = smallReserve();
+    o.changesPerBatch = 1;
+    Device da(mem, a.root, a.state, o);
+    CHECK(da.publish().ok());
+    const State s0 = stateOf(mem);
+    // this computer's clock goes up, so its f.txt below has a higher key than the two forged puts
+    for (const char *n : {"k1.txt", "k2.txt"}) {
+        writeFile(a.root / n, randomBytes(706, 300));
+        CHECK(da.publish().ok());
+    }
+    writeFile(a.root / "f.txt", b1);  // this computer's f.txt: K's bytes, no base (nothing shows at f.txt yet)
+    CHECK(da.publish().ok());
+    const VersionId base{da.id(), journalOf(mem, da.id()).back().sequence, 0};
+    const DeviceId other = forgedId(0x77);
+    JournalWriter w(mem, other, "B");
+    w.observe(base.sequence - 3);  // one change to a batch: this computer's lamport equals its sequence; the forged puts sort below it, above z.txt's
+    CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "g.txt"))}, kForgedTime).ok());                              // S0, shown
+    CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "h.txt"), versionOf(s0, "z.txt"))}, kForgedTime).ok());      // K, a copy
+    writeFile(a.root / "f.txt", randomBytes(704, 900));  // an edit, left unpublished
+    CHECK(da.pull().ok());                                 // brings K's file, leaves the edited f.txt alone
+    std::string q;
+    const State s1 = stateOf(mem);
+    for (const auto &kv : s1.files)
+        if (kv.second.conflictCopy) q = kv.first;
+    CHECK(!q.empty());
+    CHECK(q < "f.txt");
+    CHECK(fs::exists(a.root / q));
+    const Bytes qBytes = randomBytes(705, 750);
+    writeFile(a.root / q, qBytes);  // the user's edit of the copy's file
+    // what names should be, from the drive as it is before this publish
+    DriveState before;
+    for (const DeviceId &d : [&] {
+             JournalReader r(mem);
+             return r.devices().value;
+         }())
+        for (Batch &bt : journalOf(mem, d)) before.addBatch(std::move(bt));
+    Change expect = forgedPut("f.txt", Recipe{}, base);
+    chooseNames(before, before.state(), expect);
+    CHECK_EQ(expect.replaces.size(), size_t(1));
+    auto r = da.publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.batchesWritten, 2);
+    const std::vector<Batch> mine = journalOf(mem, da.id());
+    const Change *p = changeAt(mine, "f.txt", Change::Put, 1);
+    CHECK(p != nullptr);
+    if (p) CHECK(p->replaces == expect.replaces);
+    const State s = stateOf(mem);
+    auto it = s.files.find(q);
+    CHECK(it != s.files.end());  // the copy's file survives, as a file of its own
+    if (it != s.files.end()) CHECK(!it->second.conflictCopy && it->second.size == qBytes.size());
+}
+
+// A computer with no entry for a file whose delete it never read puts it again: the put takes the delete as its base, and
+// the file returns on every computer (a limit, as before).
+TEST(device_a_stale_rescan_after_a_delete_still_brings_the_file_back) {
+    Rig a("dev_d7a"), b("dev_d7b"), b2("dev_d7c");
+    MemStore mem;
+    writeFile(a.root / "f.txt", randomBytes(801, 800));
+    Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
+    CHECK(da.publish().ok());
+    CHECK(db.pull().ok());
+    CHECK(fs::exists(b.root / "f.txt"));
+    fs::remove(a.root / "f.txt");
+    CHECK(da.publish().ok());
+    const VersionId del = [&] {
+        const Change *d = changeAt(journalOf(mem, da.id()), "f.txt", Change::Delete);
+        CHECK(d != nullptr);
+        return VersionId{da.id(), 2, 0};
+    }();
+    // b's disk still has the file; this computer's state is gone, so it is a new computer that rescans everything
+    Device stale(mem, b.root, b2.state, smallReserve());
+    CHECK(stale.publish().ok());
+    const Change *c = changeAt(journalOf(mem, stale.id()), "f.txt", Change::Put);
+    CHECK(c != nullptr);
+    if (c) CHECK(c->base == del);
+    CHECK(stateOf(mem).files.count("f.txt") == 1);
+}
