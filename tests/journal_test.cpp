@@ -547,8 +547,8 @@ TEST(journal_v3_round_trips_lists_on_a_put_and_a_delete) {
     CHECK_EQ(int(dec.value.changes[1].marks), 0xFF);
     CHECK(dec.value.changes[2].replaces.empty());  // a folder
     CHECK(encodeBatch(dec.value).value == enc.value);
-    // duplicates and a name of the batch's own are accepted as written
-    b.changes[0].replaces = {vid(1, 3), vid(1, 3)};
+    // a name of the batch's own is accepted as written
+    b.changes[0].replaces = {vid(1, 3), vid(1, 4)};
     CHECK(decodeBatch(encodeBatch(b).value, journalKey(b.device, b.sequence)).ok());
 }
 
@@ -591,11 +591,11 @@ TEST(journal_v2_batch_with_a_list_is_refused_at_encode) {
 
 TEST(journal_refuses_n_above_4096) {
     Change c = put("p", 1);
-    c.replaces.assign(4096, vid(2, 1));
+    for (uint64_t j = 1; j <= 4096; ++j) c.replaces.push_back(vid(2, j));
     Batch b = oneChange(c);
     CHECK(encodeBatch(b).ok());
     CHECK(decodeBatch(encodeBatch(b).value, journalKey(b.device, b.sequence)).ok());
-    b.changes[0].replaces.push_back(vid(2, 1));
+    b.changes[0].replaces.push_back(vid(2, 4097));
     CHECK(!encodeBatch(b).ok());
     // a reader refuses one that claims 4097, even with the bytes there
     Bytes x = encodeBatch(oneChange(c)).value;
@@ -644,6 +644,25 @@ TEST(journal_refuses_a_zero_id_in_a_list) {
     CHECK_EQ(decodeBatch(x, journalKey(dev(1), 1)).status.code, Status::Corrupt);
 }
 
+TEST(journal_refuses_the_same_id_twice_in_one_list) {
+    Change c = put("p", 1);
+    c.replaces = {vid(2, 1), vid(2, 2), vid(2, 1)};
+    CHECK(!encodeBatch(oneChange(c)).ok());  // a writer never writes one
+    c.replaces = {vid(2, 1), vid(2, 2)};
+    Bytes x = encodeBatch(oneChange(c)).value;
+    CHECK(decodeBatch(x, journalKey(dev(1), 1)).ok());
+    const size_t first = kFirstMarks + 3;
+    std::copy(x.begin() + long(first), x.begin() + long(first) + 28, x.begin() + long(first) + 28);  // the second id is the first again
+    auto r = decodeBatch(x, journalKey(dev(1), 1));
+    CHECK_EQ(r.status.code, Status::Corrupt);
+    CHECK(r.status.message.find("the same replaced version twice") != std::string::npos);
+    // the same id in two changes is fine
+    Batch b = oneChange(c);
+    b.changes.push_back(put("q", 1));
+    b.changes[1].replaces = c.replaces;
+    CHECK(decodeBatch(encodeBatch(b).value, journalKey(b.device, b.sequence)).ok());
+}
+
 TEST(journal_refuses_more_than_100000_ids_in_a_batch) {
     // 25 puts of 4000 ids is exactly 100,000; one more id is refused by writer and reader
     Batch b;
@@ -653,13 +672,13 @@ TEST(journal_refuses_more_than_100000_ids_in_a_batch) {
     b.lamport = 5;
     for (int i = 0; i < 25; ++i) {
         Change c = put("p" + std::to_string(i), 1);
-        c.replaces.assign(4000, vid(2, 1));
+        for (uint64_t j = 1; j <= 4000; ++j) c.replaces.push_back(vid(2, j));
         b.changes.push_back(c);
     }
     auto enc = encodeBatch(b);
     CHECK(enc.ok());
     CHECK(decodeBatch(enc.value, journalKey(b.device, b.sequence)).ok());
-    b.changes[24].replaces.push_back(vid(2, 1));
+    b.changes[24].replaces.push_back(vid(2, 4001));
     CHECK(!encodeBatch(b).ok());
     // the reader: a 26th put with an empty list and no pieces, then 28 bytes spliced in and its n set to 1
     Change z = put("z", 1);

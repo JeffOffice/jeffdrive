@@ -132,6 +132,12 @@ Status checkRecipe(const Recipe &r) {
     return Status::good();
 }
 
+// True if one id is in the list twice (a list is at most 4,096 long)
+bool hasRepeat(std::vector<VersionId> ids) {
+    std::sort(ids.begin(), ids.end());
+    return std::adjacent_find(ids.begin(), ids.end()) != ids.end();
+}
+
 }  // namespace
 
 std::string toHex(const DeviceId &d) {
@@ -260,6 +266,7 @@ Result<Bytes> encodeBatch(const Batch &b) {
         if (replacesInBatch > kMaxReplacesPerBatch) return fail("too many replaced versions in one batch");
         for (const VersionId &id : c.replaces)
             if (id.sequence == 0) return fail("a replaced version with no sequence");
+        if (hasRepeat(c.replaces)) return fail("the same replaced version twice in one change");
         o.push_back(uint8_t(c.kind));
         putStr(o, c.path);
         if (c.kind != Change::Folder) {
@@ -358,6 +365,7 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
                 if (!c.version(id)) return fail("bad replaced version");
                 if (id.sequence == 0) return fail("a replaced version with no sequence");
             }
+            if (hasRepeat(ch.replaces)) return fail("the same replaced version twice in one change");
         }
         if (ch.kind == Change::Put) {
             uint8_t flags;
