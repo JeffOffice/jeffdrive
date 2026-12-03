@@ -1,6 +1,9 @@
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <random>
 #include "check.h"
+#include "checkpoint.h"
 #include "journal.h"
 #include "memstore.h"
 
@@ -78,8 +81,30 @@ bool same(const Change &a, const Change &b) {
            a.recipe.pieces.size() == b.recipe.pieces.size() &&
            std::equal(a.recipe.pieces.begin(), a.recipe.pieces.end(), b.recipe.pieces.begin(),
                       [](const RecipePiece &x, const RecipePiece &y) { return x.fp == y.fp && x.length == y.length; }) &&
-           a.mtimeMs == b.mtimeMs && a.executable == b.executable;
+           a.mtimeMs == b.mtimeMs && a.executable == b.executable && a.marks == b.marks && a.replaces == b.replaces;
 }
+
+VersionId vid(uint8_t d, uint64_t seq, uint32_t idx = 0) {
+    VersionId v;
+    v.device = dev(d);
+    v.sequence = seq;
+    v.index = idx;
+    return v;
+}
+
+// The first change of a one-change batch, with `n` replaced versions: where its list starts and the bytes of the batch.
+Batch oneChange(Change c) {
+    Batch b;
+    b.device = dev(1);
+    b.deviceName = "A";
+    b.sequence = 1;
+    b.lamport = 5;
+    b.timeMs = 1700000000000LL;
+    b.changes = {std::move(c)};
+    return b;
+}
+// Offset of the marks byte of the first change in a version 3 batch of device name "A" and path "p".
+constexpr size_t kFirstMarks = 8 + 4 + 16 + 8 + 8 + 8 + 4 + 1 + 4 + 1 + (4 + 1) + 28;
 
 }  // namespace
 
@@ -497,4 +522,208 @@ TEST(journal_batch_names_its_packs_and_the_count_is_checked) {
     // the biggest allowed list is written and read
     b.packs.assign(kMaxAnnouncedPacks, Fingerprint{});
     CHECK(encodeBatch(b).ok());
+}
+
+// ---- version 3: marks and the replaces list on every put and delete ----
+
+TEST(journal_v3_round_trips_lists_on_a_put_and_a_delete) {
+    Batch b = sample();
+    b.changes[0].replaces = {vid(2, 7), vid(3, 1, 4), vid(2, 7, 1)};
+    b.changes[0].marks = 0x05;
+    b.changes[1].replaces = {vid(9, 9)};
+    b.changes[1].marks = 0xFF;
+    b.changes[3].replaces = {};
+    CHECK_EQ(b.version, uint32_t(3));
+    auto enc = encodeBatch(b);
+    CHECK(enc.ok());
+    auto dec = decodeBatch(enc.value, journalKey(b.device, b.sequence));
+    CHECK(dec.ok());
+    CHECK_EQ(dec.value.version, uint32_t(3));
+    CHECK_EQ(dec.value.changes.size(), b.changes.size());
+    for (size_t i = 0; i < dec.value.changes.size() && i < b.changes.size(); ++i) CHECK(same(dec.value.changes[i], b.changes[i]));
+    CHECK_EQ(dec.value.changes[0].replaces.size(), size_t(3));
+    CHECK_EQ(dec.value.changes[1].replaces.size(), size_t(1));
+    CHECK_EQ(int(dec.value.changes[0].marks), 0x05);
+    CHECK_EQ(int(dec.value.changes[1].marks), 0xFF);
+    CHECK(dec.value.changes[2].replaces.empty());  // a folder
+    CHECK(encodeBatch(dec.value).value == enc.value);
+    // duplicates and a name of the batch's own are accepted as written
+    b.changes[0].replaces = {vid(1, 3), vid(1, 3)};
+    CHECK(decodeBatch(encodeBatch(b).value, journalKey(b.device, b.sequence)).ok());
+}
+
+TEST(journal_v2_batch_reads_with_no_list_and_re_encodes_identically) {
+    Batch b = sample();
+    b.version = 2;
+    auto enc2 = encodeBatch(b);
+    CHECK(enc2.ok());
+    CHECK_EQ(int(enc2.value[8]), 2);
+    auto dec = decodeBatch(enc2.value, journalKey(b.device, b.sequence));
+    CHECK(dec.ok());
+    CHECK_EQ(dec.value.version, uint32_t(2));
+    for (const Change &c : dec.value.changes) {
+        CHECK_EQ(int(c.marks), 0);
+        CHECK(c.replaces.empty());
+    }
+    CHECK(encodeBatch(dec.value).value == enc2.value);
+    // version 3 of the same batch has 3 more bytes for each put and delete (3 of the 4 changes)
+    Batch b3 = sample();
+    CHECK_EQ(encodeBatch(b3).value.size(), enc2.value.size() + 3 * 3);
+}
+
+TEST(journal_v2_batch_with_a_list_is_refused_at_encode) {
+    Batch b = sample();
+    b.version = 2;
+    b.changes[0].replaces = {vid(2, 1)};
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.version = 2;
+    b.changes[1].marks = 1;
+    CHECK(!encodeBatch(b).ok());
+    // a folder carries no list in version 3 either
+    b = sample();
+    b.changes[2].marks = 1;
+    CHECK(!encodeBatch(b).ok());
+    b = sample();
+    b.changes[2].replaces = {vid(2, 1)};
+    CHECK(!encodeBatch(b).ok());
+}
+
+TEST(journal_refuses_n_above_4096) {
+    Change c = put("p", 1);
+    c.replaces.assign(4096, vid(2, 1));
+    Batch b = oneChange(c);
+    CHECK(encodeBatch(b).ok());
+    CHECK(decodeBatch(encodeBatch(b).value, journalKey(b.device, b.sequence)).ok());
+    b.changes[0].replaces.push_back(vid(2, 1));
+    CHECK(!encodeBatch(b).ok());
+    // a reader refuses one that claims 4097, even with the bytes there
+    Bytes x = encodeBatch(oneChange(c)).value;
+    const size_t after = kFirstMarks + 3 + 4096 * 28;
+    x.insert(x.begin() + long(after), 28, 0);
+    x[after] = 2;  // a plausible id: device byte 2, sequence 1
+    x[after + 16] = 1;
+    x[kFirstMarks + 1] = uint8_t(4097 & 0xFF);
+    x[kFirstMarks + 2] = uint8_t(4097 >> 8);
+    auto r = decodeBatch(x, journalKey(dev(1), 1));
+    CHECK_EQ(r.status.code, Status::Corrupt);
+    CHECK(r.status.message.find("too many replaced versions in one change") != std::string::npos);
+}
+
+TEST(journal_refuses_a_list_longer_than_the_batch) {
+    Change c = put("p", 1);
+    c.replaces = {vid(2, 1), vid(2, 2)};
+    Bytes ok = encodeBatch(oneChange(c)).value;
+    const std::string key = journalKey(dev(1), 1);
+    CHECK(decodeBatch(ok, key).ok());
+    for (uint16_t lie : {uint16_t(3), uint16_t(100), uint16_t(4096)}) {
+        Bytes x = ok;
+        x[kFirstMarks + 1] = uint8_t(lie & 0xFF);
+        x[kFirstMarks + 2] = uint8_t(lie >> 8);
+        gBiggestAlloc = 0;
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+        CHECK(gBiggestAlloc <= ok.size() * 4 + 1024);
+    }
+    // every cut of the object is refused, whether it ends inside the list or after it
+    for (size_t n = 0; n < ok.size(); ++n) CHECK_EQ(decodeBatch(Bytes(ok.begin(), ok.begin() + long(n)), key).status.code, Status::Corrupt);
+}
+
+TEST(journal_refuses_a_zero_id_in_a_list) {
+    Change c = put("p", 1);
+    c.replaces = {vid(2, 1), vid(2, 2)};
+    c.replaces[1].sequence = 0;
+    CHECK(!encodeBatch(oneChange(c)).ok());  // a writer never writes one
+    c.replaces[1].sequence = 2;
+    Bytes x = encodeBatch(oneChange(c)).value;
+    const size_t second = kFirstMarks + 3 + 28;
+    std::fill(x.begin() + long(second), x.begin() + long(second) + 28, uint8_t(0));  // the all-zero "none"
+    CHECK_EQ(decodeBatch(x, journalKey(dev(1), 1)).status.code, Status::Corrupt);
+    // an id with sequence 0 and other bytes is damaged too
+    x = encodeBatch(oneChange(c)).value;
+    std::fill(x.begin() + long(second) + 16, x.begin() + long(second) + 24, uint8_t(0));
+    CHECK_EQ(decodeBatch(x, journalKey(dev(1), 1)).status.code, Status::Corrupt);
+}
+
+TEST(journal_refuses_more_than_100000_ids_in_a_batch) {
+    // 25 puts of 4000 ids is exactly 100,000; one more id is refused by writer and reader
+    Batch b;
+    b.device = dev(1);
+    b.deviceName = "A";
+    b.sequence = 1;
+    b.lamport = 5;
+    for (int i = 0; i < 25; ++i) {
+        Change c = put("p" + std::to_string(i), 1);
+        c.replaces.assign(4000, vid(2, 1));
+        b.changes.push_back(c);
+    }
+    auto enc = encodeBatch(b);
+    CHECK(enc.ok());
+    CHECK(decodeBatch(enc.value, journalKey(b.device, b.sequence)).ok());
+    b.changes[24].replaces.push_back(vid(2, 1));
+    CHECK(!encodeBatch(b).ok());
+    // the reader: a 26th put with an empty list and no pieces, then 28 bytes spliced in and its n set to 1
+    Change z = put("z", 1);
+    z.recipe = Recipe{};
+    b.changes[24].replaces.pop_back();
+    b.changes.push_back(z);
+    Bytes y = encodeBatch(b).value;
+    CHECK(decodeBatch(y, journalKey(b.device, b.sequence)).ok());
+    const size_t start = y.size() - 4 - (1 + 5 + 28 + 1 + 2 + 8 + 8 + 1 + 4);  // where the 26th change starts
+    const size_t nAt = start + 1 + 5 + 28 + 1;
+    y.insert(y.begin() + long(nAt + 2), 28, 0);
+    y[nAt + 2] = 2;
+    y[nAt + 2 + 16] = 1;
+    y[nAt] = 1;
+    auto r = decodeBatch(y, journalKey(b.device, b.sequence));
+    CHECK_EQ(r.status.code, Status::Corrupt);
+    CHECK(r.status.message.find("too many replaced versions in one batch") != std::string::npos);
+}
+
+TEST(journal_marks_ff_re_encodes_exactly_and_a_checkpoint_with_it_agrees) {
+    Batch b = sample();
+    b.changes[0].marks = 0xFF;
+    b.changes[1].marks = 0x80;
+    b.changes[1].replaces = {vid(2, 2)};
+    const Bytes enc = encodeBatch(b).value;
+    Batch d = decodeBatch(enc, journalKey(b.device, b.sequence)).value;
+    CHECK_EQ(int(d.changes[0].marks), 0xFF);
+    CHECK_EQ(int(d.changes[1].marks), 0x80);
+    CHECK(encodeBatch(d).value == enc);
+    // inside a checkpoint: read back, the batch re-encodes to the same bytes (what verify compares)
+    Batch first = b;
+    first.sequence = 1;
+    Batch second = oneChange(put("q", 3));
+    second.sequence = 2;
+    second.changes[0].marks = 0x7E;
+    second.changes[0].replaces = {vid(1, 1), vid(1, 1, 1)};
+    CheckpointSource src;
+    src.device = b.device;
+    src.batches = {std::make_shared<const Batch>(first), std::make_shared<const Batch>(second)};
+    const std::string cpKey = checkpointKey(2, b.device);
+    auto cp = encodeCheckpoint({src}, cpKey, nullptr);
+    CHECK(cp.ok());
+    auto back = decodeCheckpoint(cp.value, cpKey, nullptr);
+    CHECK(back.ok());
+    CHECK_EQ(back.value.batches.size(), size_t(2));
+    if (back.value.batches.size() == 2) {
+        CHECK(encodeBatch(back.value.batches[0]).value == encodeBatch(first).value);
+        CHECK(encodeBatch(back.value.batches[1]).value == encodeBatch(second).value);
+        CHECK_EQ(int(back.value.batches[0].changes[0].marks), 0xFF);
+        CHECK_EQ(int(back.value.batches[1].changes[0].marks), 0x7E);
+    }
+}
+
+TEST(journal_a_flipped_byte_in_n_fails_closed) {
+    Change c = put("p", 1);
+    c.replaces = {vid(2, 1), vid(2, 2), vid(2, 3)};
+    const Bytes ok = encodeBatch(oneChange(c)).value;
+    const std::string key = journalKey(dev(1), 1);
+    CHECK(decodeBatch(ok, key).ok());
+    for (size_t at : {kFirstMarks + 1, kFirstMarks + 2})
+        for (int bit = 0; bit < 8; ++bit) {
+            Bytes x = ok;
+            x[at] ^= uint8_t(1 << bit);
+            auto r = decodeBatch(x, key);
+            CHECK_EQ(r.status.code, Status::Corrupt);
+        }
 }

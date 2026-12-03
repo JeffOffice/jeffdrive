@@ -233,7 +233,7 @@ bool parseJournalKey(const std::string &key, DeviceId &d, uint64_t &sequence) {
 Result<Bytes> encodeBatch(const Batch &b) {
     Result<Bytes> r;
     auto fail = [&](const std::string &m) { r.status = bad(m); return r; };
-    if (b.version != kJournalVersion) return fail("unknown journal version");
+    if (b.version < kMinJournalVersion || b.version > kJournalVersion) return fail("unknown journal version");
     if (!validDeviceName(b.deviceName)) return fail("bad device name");
     if (b.sequence == 0 || b.sequence > kMaxSequence || b.sequence > kMaxClock) return fail("bad sequence");
     if (b.lamport == 0 || b.lamport > kMaxClock) return fail("bad clock value");
@@ -248,13 +248,29 @@ Result<Bytes> encodeBatch(const Batch &b) {
     put64(o, uint64_t(b.timeMs));
     putStr(o, b.deviceName);
     put32(o, uint32_t(b.changes.size()));
+    size_t replacesInBatch = 0;
     for (const Change &c : b.changes) {
         if (!validPath(c.path)) return fail("bad path: " + c.path);
         if (c.kind != Change::Put && c.kind != Change::Delete && c.kind != Change::Folder) return fail("bad change kind");
         if (c.kind == Change::Folder && !c.base.none()) return fail("a folder has no base");
+        if (c.kind == Change::Folder && (c.marks != 0 || !c.replaces.empty())) return fail("a folder has no list of replaced versions");
+        if (b.version < 3 && (c.marks != 0 || !c.replaces.empty())) return fail("a version 2 batch has no list of replaced versions");
+        if (c.replaces.size() > kMaxReplaces) return fail("too many replaced versions in one change");
+        replacesInBatch += c.replaces.size();
+        if (replacesInBatch > kMaxReplacesPerBatch) return fail("too many replaced versions in one batch");
+        for (const VersionId &id : c.replaces)
+            if (id.sequence == 0) return fail("a replaced version with no sequence");
         o.push_back(uint8_t(c.kind));
         putStr(o, c.path);
-        if (c.kind != Change::Folder) putVersion(o, c.base);
+        if (c.kind != Change::Folder) {
+            putVersion(o, c.base);
+            if (b.version >= 3) {
+                o.push_back(c.marks);
+                o.push_back(uint8_t(c.replaces.size()));
+                o.push_back(uint8_t(c.replaces.size() >> 8));
+                for (const VersionId &id : c.replaces) putVersion(o, id);
+            }
+        }
         if (c.kind == Change::Put) {
             Status s = checkRecipe(c.recipe);
             if (!s.ok()) return fail(s.message);
@@ -307,7 +323,7 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
     Batch &b = r.value;
     uint32_t count;
     if (!c.u32(b.version)) return fail("truncated header");
-    if (b.version != kJournalVersion) return fail("unknown version");
+    if (b.version < kMinJournalVersion || b.version > kJournalVersion) return fail("unknown version");
     uint64_t time;
     if (!c.take(16, q)) return fail("truncated header");
     std::memcpy(b.device.data(), q, 16);
@@ -320,6 +336,7 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
     if (b.lamport == 0 || b.lamport > kMaxClock) return fail("bad clock value");
     if (b.sequence > kMaxClock) return fail("bad sequence");
     if (count > kMaxChangesPerBatch || count > c.left() / kSmallestChange) return fail("change count exceeds the object");
+    size_t replacesInBatch = 0;
     for (uint32_t i = 0; i < count; ++i) {
         Change ch;
         uint8_t kind;
@@ -328,6 +345,20 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
         if (!c.str(ch.path, kMaxPathBytes)) return fail("bad path length");
         if (!validPath(ch.path)) return fail("bad path");
         if (ch.kind != Change::Folder && !c.version(ch.base)) return fail("bad base");
+        if (ch.kind != Change::Folder && b.version >= 3) {
+            uint8_t lo, hi;
+            if (!c.u8(ch.marks) || !c.u8(lo) || !c.u8(hi)) return fail("truncated list of replaced versions");
+            const size_t n = size_t(lo) | size_t(hi) << 8;
+            if (n > kMaxReplaces) return fail("too many replaced versions in one change");
+            if (n > c.left() / 28) return fail("list of replaced versions exceeds the object");
+            replacesInBatch += n;
+            if (replacesInBatch > kMaxReplacesPerBatch) return fail("too many replaced versions in one batch");
+            ch.replaces.resize(n);
+            for (VersionId &id : ch.replaces) {
+                if (!c.version(id)) return fail("bad replaced version");
+                if (id.sequence == 0) return fail("a replaced version with no sequence");
+            }
+        }
         if (ch.kind == Change::Put) {
             uint8_t flags;
             uint32_t pieces;

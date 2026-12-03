@@ -1025,3 +1025,63 @@ TEST(a_checkpoint_that_claims_billions_of_changes_or_millions_of_batches_allocat
     CHECK_EQ(decodeCheckpoint(many, checkpointKey(1000000, dev), none).status.code, Status::Corrupt);
     CHECK(gBiggestAlloc <= many.size() / 4);
 }
+
+TEST(checkpoint_with_lists_round_trips_and_one_over_the_limit_is_not_written) {
+    auto fp = [](uint8_t n) { Fingerprint f{}; f.fill(n); return f; };
+    auto id = [](uint8_t d, uint64_t seq) { VersionId v; v.device = DeviceId{}; v.device[0] = d; v.sequence = seq; return v; };
+    auto source = [&](bool lists) {
+        CheckpointSource src;
+        src.device = DeviceId{};
+        src.device[0] = 1;
+        for (uint64_t seq = 1; seq <= 3; ++seq) {
+            Batch b;
+            b.device = src.device;
+            b.deviceName = "A";
+            b.sequence = seq;
+            b.lamport = seq;
+            Change c;
+            c.kind = Change::Put;
+            c.path = "f" + std::to_string(seq);
+            c.recipe.pieces.push_back({fp(uint8_t(seq)), 100});
+            c.recipe.size = 100;
+            if (lists) {
+                c.marks = uint8_t(0xF0 + seq);
+                for (uint64_t k = 1; k <= 200; ++k) c.replaces.push_back(id(2, k));
+            }
+            b.changes.push_back(c);
+            src.batches.push_back(std::make_shared<const Batch>(b));
+        }
+        return src;
+    };
+    const std::string key = checkpointKey(3, source(true).device);
+    auto with = encodeCheckpoint({source(true)}, key, nullptr);
+    auto without = encodeCheckpoint({source(false)}, key, nullptr);
+    CHECK(with.ok() && without.ok());
+    CHECK(with.value.size() > without.value.size() + 3 * 200 * 28 - 1);
+    auto back = decodeCheckpoint(with.value, key, nullptr);
+    CHECK(back.ok());
+    CHECK_EQ(back.value.batches.size(), size_t(3));
+    for (size_t i = 0; i < back.value.batches.size(); ++i) {
+        CHECK_EQ(back.value.batches[i].changes[0].replaces.size(), size_t(200));
+        CHECK_EQ(int(back.value.batches[i].changes[0].marks), 0xF0 + int(i) + 1);
+    }
+    // the smallest limit that takes the lists is refused with one byte less, and the lists need more room than none do
+    auto smallest = [&](bool lists) {
+        uint64_t lo = 1, hi = 1 << 20;
+        while (lo < hi) {
+            const uint64_t mid = (lo + hi) / 2;
+            bool tooLarge = false;
+            auto e = encodeCheckpoint({source(lists)}, key, nullptr, &tooLarge, mid);
+            if (e.ok()) hi = mid; else lo = mid + 1;
+        }
+        return lo;
+    };
+    const uint64_t need = smallest(true), needNone = smallest(false);
+    CHECK(need > needNone);
+    bool tooLarge = false;
+    CHECK(!encodeCheckpoint({source(true)}, key, nullptr, &tooLarge, need - 1).ok());
+    CHECK(tooLarge);
+    tooLarge = false;
+    CHECK(encodeCheckpoint({source(true)}, key, nullptr, &tooLarge, need).ok());
+    CHECK(!tooLarge);
+}

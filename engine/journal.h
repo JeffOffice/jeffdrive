@@ -45,10 +45,21 @@ struct Change {
     Recipe recipe;          // Put only
     int64_t mtimeMs = 0;    // Put only: modification time, ms since 1970 UTC
     bool executable = false;  // Put only
+    // Put and Delete only (version 3): the versions of this path that this change also replaces, because they hold
+    // the bytes of its base (docs/format.md, "Heads"). A version 2 batch has none.
+    std::vector<VersionId> replaces;
+    // Put and Delete only (version 3): informational, no rule reads it; kept as written and written back as read.
+    uint8_t marks = 0;
 };
 
 // 2: a batch ends with the names of the packs its writer finished since its previous batch.
-constexpr uint32_t kJournalVersion = 2;
+// 3: every put and delete carries a marks byte and a list of replaced versions after its base.
+constexpr uint32_t kJournalVersion = 3;
+// The oldest version a reader still reads (as marks 0 and no replaces).
+constexpr uint32_t kMinJournalVersion = 2;
+// At most this many replaced versions in one change, and in one batch, for a writer and for a reader.
+constexpr size_t kMaxReplaces = 4096;
+constexpr size_t kMaxReplacesPerBatch = 100000;
 // At most this many pack names in one batch; a writer with more to announce carries the rest in its next batch.
 constexpr size_t kMaxAnnouncedPacks = 1024;
 constexpr size_t kMaxPathBytes = 4096;

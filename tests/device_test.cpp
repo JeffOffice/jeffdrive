@@ -235,6 +235,66 @@ TEST(device_first_publish_lists_the_tree_and_restores_every_file) {
     CHECK(!fs::exists(rig.root / "snapshot"));
 }
 
+TEST(device_writes_version_3_batches_with_empty_lists) {
+    Rig rig("dev_v3");
+    writeFile(rig.root / "a.txt", randomBytes(31, 900));
+    writeFile(rig.root / "d/b.txt", randomBytes(32, 700));
+    MemStore mem;
+    Device dev(mem, rig.root, rig.state, smallReserve());
+    CHECK(dev.publish().ok());
+    writeFile(rig.root / "a.txt", randomBytes(33, 910));
+    fs::remove(rig.root / "d/b.txt");
+    CHECK(dev.publish().ok());
+    // every batch, from the first one, is version 3 on the wire, and no change names anything
+    size_t seen = 0;
+    for (uint64_t seq = 1; seq <= 2; ++seq) {
+        const std::string key = journalKey(dev.id(), seq);
+        CHECK(mem.objects.count(key) == 1);
+        if (!mem.objects.count(key)) continue;
+        CHECK_EQ(int(mem.objects[key][8]), 3);
+        auto b = decodeBatch(mem.objects[key], key);
+        CHECK(b.ok());
+        CHECK_EQ(b.value.version, uint32_t(3));
+        for (const Change &c : b.value.changes) {
+            CHECK(c.replaces.empty());
+            CHECK_EQ(int(c.marks), 0);
+            ++seen;
+        }
+    }
+    CHECK(seen >= 4);
+}
+
+TEST(device_fold_of_a_delete_with_a_list_creates_no_folder) {
+    Rig a("dev_fold_list_a"), b("dev_fold_list_b");
+    MemStore mem;
+    writeFile(a.root / "one.txt", randomBytes(41, 500));
+    Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
+    CHECK(da.publish().ok());
+    // another computer's journal: a delete with a list of replaced versions, at a path nothing ever held
+    DeviceId other{};
+    other[0] = 0x77;
+    JournalWriter w(mem, other, "Other");
+    w.observe(10);
+    Change d;
+    d.kind = Change::Delete;
+    d.path = "gone/deeper/f.txt";
+    d.replaces = {VersionId{other, 1, 5}, VersionId{da.id(), 1, 0}};
+    d.marks = 0x81;
+    CHECK(w.append({d}, 1700000000000LL).ok());
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK(g.value.damagedJournalKeys.empty());
+    CHECK(fs::exists(b.root / "one.txt"));
+    CHECK(!fs::exists(b.root / "gone"));
+    State s = stateOf(mem);
+    CHECK(s.folders.count("gone") == 0 && s.folders.count("gone/deeper") == 0);
+    CHECK_EQ(s.files.size(), size_t(1));
+    // and the next publish of the first computer reads the batch without trouble
+    writeFile(a.root / "two.txt", randomBytes(42, 300));
+    CHECK(da.sync().ok());
+    CHECK(!fs::exists(a.root / "gone"));
+}
+
 TEST(device_second_publish_with_nothing_changed_makes_no_request) {
     Rig rig("dev_second");
     buildTree(rig.root, 12, 200, 0);
