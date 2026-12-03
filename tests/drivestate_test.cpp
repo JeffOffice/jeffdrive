@@ -303,6 +303,28 @@ void checkEveryOrder(std::vector<Batch> bs, const std::function<void(const State
         check(build(v));
     } while (std::next_permutation(idx.begin(), idx.end()));
 }
+
+// Every order, one batch at a time with state() after each: the last state equals a one-shot build of that order, every
+// prefix state equals a fresh build of that prefix, and adding every batch a second time changes nothing. `check` sees
+// the last state of each order.
+void checkEveryOrderStepwise(std::vector<Batch> bs, const std::function<void(const State &)> &check) {
+    std::vector<size_t> idx(bs.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+    do {
+        std::vector<Batch> v;
+        DriveState step;
+        State last;
+        for (size_t i : idx) {
+            v.push_back(bs[i]);
+            CHECK(step.addBatch(bs[i]));
+            last = step.state();
+            CHECK(last == build(v));
+        }
+        for (size_t i : idx) CHECK(!step.addBatch(bs[i]));
+        CHECK(step.state() == last);
+        check(last);
+    } while (std::next_permutation(idx.begin(), idx.end()));
+}
 }  // namespace
 
 namespace {
@@ -1084,4 +1106,61 @@ SLOW_TEST(state_speed_200000_changes) {
     std::printf("  speed: %zu changes, 3 devices: %.2f s to put together (%zu files, %zu copies); about %.0f MB held\n",
                 changes, secs, s.files.size(), copies(s), double(st.approxBytes()) / 1e6);
     CHECK(s.files.size() > 1000);
+}
+
+// ---- order independence, one batch at a time (the state after every batch is the state of those batches) ----
+
+TEST(state_a_base_at_another_path_that_arrives_last_re_resolves_the_owner) {
+    // u0 and u1 at q (u1 edits u0). K, at q with u0's bytes, has as its base W at another path p. While W is unread K
+    // has no counted base and is a stale copy of u0. When W arrives K has a base, so q must be worked out again.
+    std::vector<Batch> bs = {batch(2, 1, 1, kT0, {put("p", 5)}),
+                             batch(1, 1, 2, kT0, {put("q", 1)}),
+                             batch(1, 2, 3, kT0, {put("q", 2, vid(1, 1))}),
+                             batch(3, 1, 4, kT0, {put("q", 1, vid(2, 1))}, "C")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "q"), 2));
+        CHECK(file(s, "p") == nullptr);
+    });
+}
+
+TEST(state_stepwise_helper_agrees_with_one_shot_builds) {
+    // the twin sequence
+    std::vector<Batch> twins = twinBatches();
+    twins.push_back(batch(2, 1, 5, kT0, {put("f.txt", 9, vid(3, 1))}, "B"));
+    checkEveryOrderStepwise(twins, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f.txt"), 9));
+    });
+    // seed 15903, with the keep of the copy and the edit of the name in one batch
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f.txt", 1)}),
+                             batch(1, 2, 2, kT0, {put("f.txt", 2, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {del("f.txt", vid(1, 2))}),
+                             batch(1, 4, 4, kT0, {put("f.txt", 3)}),
+                             batch(3, 1, 5, kT0, {put("f.txt", 4, vid(1, 4))}),
+                             batch(4, 1, 6, kT0, {put("f.txt", 1, vid(1, 4))})};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK(hasContent(file(s, "f.txt"), 4));
+        CHECK_EQ(copies(s), size_t(1));
+    });
+    std::string copyName;
+    for (auto &kv : build(bs).files)
+        if (kv.second.conflictCopy) copyName = kv.first;
+    bs.push_back(batch(2, 1, 7, kT0, {put(copyName, 1, vid(4, 1)), put("f.txt", 2, vid(3, 1))}));
+    checkEveryOrderStepwise(bs, [](const State &s) { CHECK(file(s, "f.txt") != nullptr); });
+}
+
+TEST(state_a_replayed_batch_changes_nothing) {
+    std::vector<Batch> bs = twinBatches();
+    bs.push_back(batch(2, 1, 5, kT0, {put("f.txt", 9, vid(3, 1))}, "B"));
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    const State once = ds.state();
+    const size_t bytes = ds.approxBytes();
+    for (const Batch &b : bs) CHECK(!ds.addBatch(b));
+    CHECK(ds.state() == once);
+    CHECK_EQ(ds.batchCount(), bs.size());
+    CHECK_EQ(ds.approxBytes(), bytes);
 }

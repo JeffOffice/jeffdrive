@@ -216,7 +216,10 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
         auto w = waiting_.find(idOf(v));
         if (w != waiting_.end()) {
             for (uint32_t waiter : w->second)
-                if (keyOf(v) < keyOf(waiter)) vers_[v].superseded = true;
+                if (keyOf(v) < keyOf(waiter)) {
+                    vers_[v].superseded = true;
+                    paths_[vers_[waiter].path].dirty = true;  // the waiter may be at another path: its base counts now
+                }
             waiting_.erase(w);
         }
         const Change &c = changeOf(v);
