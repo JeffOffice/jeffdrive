@@ -67,6 +67,13 @@ struct VersionRef {
     const Change &change() const { return batch->changes[changeIndex]; }
 };
 
+// A head of a path (a put or delete nothing counted supersedes) and how a put head shows in the state: as the file at its
+// path, as a conflict copy, or not at all (hidden: dropped as a repeat or a stale copy, or beaten by an equal-bytes head).
+struct HeadRef : VersionRef {
+    enum Show : uint8_t { Shown, Copy, Hidden };
+    Show show = Hidden;  // always Hidden for a delete
+};
+
 // The newest put and the newest put-or-delete of a path, in version order (folder records are not counted).
 struct PathTail {
     const std::string *path = nullptr;
@@ -78,6 +85,17 @@ struct PathTail {
 // The name a conflict copy of `path` gets for a batch of `deviceName` written at `timeMs` (docs/format.md,
 // "Conflict copies"); `number` is 1 for no number. False if no name fits the limits on a path.
 bool conflictNameFor(const std::string &path, const std::string &deviceName, int64_t timeMs, int number, std::string &out);
+
+class DriveState;
+
+// True if two recipes are the same bytes: equal size and equal pieces (fingerprint and length) in the same order.
+bool sameBytes(const Recipe &a, const Recipe &b);
+// True if `a` sorts before `b` by the key: (batch lamport, device id, sequence, index).
+bool versionBefore(const VersionRef &a, const VersionRef &b);
+// Fills in `c.base` and `c.replaces` for a put or delete the user made at `c.path` (never a keep or a folder), from
+// `drive` and `state` (= drive.state(), the state it resolves to): docs/format.md, "Heads". `c.base` is the base the
+// scan found, or none; `c.replaces` is overwritten.
+void chooseNames(DriveState &drive, const State &state, Change &c);
 
 class DriveState {
 public:
@@ -108,6 +126,11 @@ public:
     // counting those a conflict hides: same bytes as another head, or the bytes of one the path moved on from. More than one means a delete of the visible one brings another back.
     size_t liveHeads(const std::string &path) const;
 
+    // The heads of a path (puts and deletes that nothing counted supersedes), ascending by key; none for a path never
+    // mentioned. Folder records are not heads.
+    std::vector<HeadRef> heads(const std::string &path);
+    // Any put or delete (not a folder record) by id, if its batch has been added.
+    bool findVersion(const VersionId &v, VersionRef &out) const;
     // The path a version was put at or deleted at, if its batch has been added.
     bool pathOf(const VersionId &v, std::string &path) const;
     size_t batchCount() const { return batches_.size(); }

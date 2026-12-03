@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <random>
 #include "check.h"
@@ -1491,4 +1492,267 @@ TEST(state_same_bytes_means_size_and_pieces_not_size_alone) {
           batch(1, 2, 2, kT0, {putShaped("f", recipeShaped(7, {{9, 7}}), vid(1, 1))}),
           batch(2, 1, 3, kT0, {putShaped("f", Recipe{})}, "B")};
     checkEveryOrderStepwise(bs, [](const State &s) { CHECK_EQ(s.files.size(), size_t(1)); });
+}
+
+// ---- chooseNames: what a user's put or delete at a path names, from the state it was made in ----
+
+namespace {
+// What chooseNames makes of `c` in the state `bs` give.
+Change named(const std::vector<Batch> &bs, Change c) {
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    const State s = ds.state();
+    chooseNames(ds, s, c);
+    return c;
+}
+std::vector<VersionId> ids(std::initializer_list<VersionId> l) { return std::vector<VersionId>(l); }
+// Case 18: V, S (base V), A2 (base S) shown; S' is S's bytes and base V, hidden (a repeat of the superseded S).
+std::vector<Batch> case18() {
+    return {batch(1, 1, 1, kT0, {put("f", 1)}),
+            batch(1, 2, 2, kT0, {put("f", 2, vid(1, 1))}),
+            batch(1, 3, 3, kT0, {put("f", 3, vid(1, 2))}),
+            batch(2, 1, 4, kT0, {put("f", 2, vid(1, 1))}, "B")};
+}
+}  // namespace
+
+TEST(names_head_accessor_tells_shown_copy_and_hidden_apart) {
+    std::vector<Batch> bs = case18();
+    bs.push_back(batch(3, 1, 5, kT0, {put("f", 6, vid(1, 1))}, "C"));  // another edit of V: a copy
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    const State s = ds.state();
+    const std::vector<HeadRef> h = ds.heads("f");
+    CHECK_EQ(h.size(), size_t(3));
+    if (h.size() != 3) return;
+    CHECK(h[0].version == vid(1, 3) && h[0].show == HeadRef::Shown);
+    CHECK(h[1].version == vid(2, 1) && h[1].show == HeadRef::Hidden);
+    CHECK(h[2].version == vid(3, 1) && h[2].show == HeadRef::Copy);
+    CHECK(h[0].lamport == 3 && versionBefore(h[0], h[1]) && !versionBefore(h[1], h[0]));
+    VersionRef r;
+    CHECK(ds.findVersion(vid(1, 1), r) && r.kind == Change::Put && r.lamport == 1);
+    CHECK(!ds.findVersion(vid(9, 9), r));
+    CHECK(ds.heads("never").empty());
+}
+
+TEST(names_hidden_base_shown_head_with_other_bytes_not_named) {
+    const Change c = named(case18(), put("f", 9, vid(2, 1)));
+    CHECK(c.replaces.empty());
+    CHECK(c.base == vid(2, 1));
+}
+
+TEST(names_hidden_base_shown_head_with_other_bytes_not_named_by_a_delete) {
+    const Change c = named(case18(), del("f", vid(2, 1)));
+    CHECK(c.replaces.empty());
+    CHECK(c.base == vid(2, 1));
+}
+
+TEST(names_no_base_names_nothing_when_a_file_shows) {
+    // V shown, T a hidden twin of it: a put or delete with no base names neither.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 7)}), batch(2, 1, 2, kT0, {put("f", 7)}, "B")};
+    Change c = named(bs, put("f", 9));
+    CHECK(c.replaces.empty() && c.base.none());
+    c = named(bs, del("f"));
+    CHECK(c.replaces.empty() && c.base.none());
+}
+
+TEST(names_head_with_other_bytes_not_named) {
+    // Case 9: E and B's edit are both heads of V; the edit of B's line does not name E.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 3)}),
+                                   batch(1, 2, 2, kT0, {put("f", 1, vid(1, 1))}),
+                                   batch(2, 1, 3, kT0, {put("f", 2, vid(1, 1))}, "B")};
+    const Change c = named(bs, put("f", 9, vid(2, 1)));
+    CHECK(c.replaces.empty());
+}
+
+TEST(names_equal_bytes_shown_head_with_key_below_base_is_named) {
+    // Cases 7 and 8: A (shown, base P), T no base, D (base T) hidden behind A; an edit or restore on D's line names A.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                                   batch(1, 2, 2, kT0, {put("f", 7, vid(1, 1))}),
+                                   batch(3, 1, 3, kT0, {put("f", 7)}, "C"),
+                                   batch(2, 1, 4, kT0, {put("f", 7, vid(3, 1))}, "B")};
+    Change c = named(bs, put("f", 9, vid(2, 1)));
+    CHECK(c.replaces == ids({vid(1, 2)}));
+    c = named(bs, put("f", 7, vid(2, 1)));
+    CHECK(c.replaces == ids({vid(1, 2)}));
+    // A put also names a hidden head with the base's bytes whatever its key: here the base is A and D (key above) is hidden.
+    c = named(bs, put("f", 9, vid(1, 2)));
+    CHECK(c.replaces == ids({vid(2, 1)}));
+}
+
+TEST(names_equal_bytes_shown_head_with_key_above_base_not_named) {
+    // Case 21: V (X); A takes V to Y and back to X (A3, shown); B edits V into W. An edit based on V names neither.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                                   batch(1, 2, 2, kT0, {put("f", 2, vid(1, 1))}),
+                                   batch(1, 3, 3, kT0, {put("f", 1, vid(1, 2))}),
+                                   batch(2, 1, 4, kT0, {put("f", 5, vid(1, 1))}, "B")};
+    const Change c = named(bs, put("f", 9, vid(1, 1)));
+    CHECK(c.replaces.empty());
+}
+
+TEST(names_a_delete_never_names_the_shown_head) {
+    // Key above the base's (case 22): V (X); C takes it to Y and restores X (R, shown). A's delete has base V.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(3, 1, 2, kT0, {put("f", 2, vid(1, 1))}, "C"),
+                             batch(3, 2, 3, kT0, {put("f", 1, vid(3, 1))}, "C")};
+    Change c = named(bs, del("f", vid(1, 1)));
+    CHECK(c.replaces.empty());
+    // Key below the base's (M3): H (shown) and b (hidden twin, higher key) hold X. A delete of b leaves H alone; a put names it.
+    bs = {batch(1, 1, 1, kT0, {put("f", 1)}), batch(2, 1, 5, kT0, {put("f", 1)}, "B")};
+    c = named(bs, del("f", vid(2, 1)));
+    CHECK(c.replaces.empty());
+    c = named(bs, put("f", 9, vid(2, 1)));
+    CHECK(c.replaces == ids({vid(1, 1)}));
+}
+
+TEST(names_a_delete_names_a_hidden_equal_bytes_head) {
+    // Cases 2 and 16: V (shown) and a hidden twin T of its bytes: a delete based on V names T.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 7)}), batch(2, 1, 2, kT0, {put("f", 7)}, "B")};
+    const Change c = named(bs, del("f", vid(1, 1)));
+    CHECK(c.replaces == ids({vid(2, 1)}));
+    CHECK(c.base == vid(1, 1));
+}
+
+TEST(names_a_put_names_a_copy_head_with_equal_bytes_and_key_below_base) {
+    // X shown; Cp (bytes 7) a conflict copy; b (bytes 7, higher key) hidden behind Cp. An edit of b names Cp.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 3)}),
+                                   batch(2, 1, 2, kT0, {put("f", 7)}, "B"),
+                                   batch(3, 1, 5, kT0, {put("f", 7)}, "C")};
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    const State s = ds.state();
+    CHECK_EQ(copies(s), size_t(1));
+    Change c = put("f", 9, vid(3, 1));
+    chooseNames(ds, s, c);
+    CHECK(c.replaces == ids({vid(2, 1)}));
+    // ... but a delete based on b never names a copy.
+    c = del("f", vid(3, 1));
+    chooseNames(ds, s, c);
+    CHECK(c.replaces.empty());
+}
+
+namespace {
+// Two recipes with equal size and equal content hash (as the state's bucket index computes it) and different pieces: the
+// last two words of the one fingerprint are changed, the second chosen so that the hash comes out the same.
+std::pair<Recipe, Recipe> hashTwins() {
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    uint64_t inv = kPrime;  // the inverse of the prime modulo 2^64, by Newton's iteration
+    for (int i = 0; i < 6; ++i) inv *= 2 - kPrime * inv;
+    auto mix = [&](uint64_t h, uint64_t v) {
+        h = (h ^ v) * kPrime;
+        return h ^ (h >> 29);
+    };
+    auto unmix = [&](uint64_t t, uint64_t h) {  // the v with mix(h, v) == t
+        t = t ^ (t >> 29) ^ (t >> 58);
+        return h ^ (t * inv);
+    };
+    Recipe a = recipeShaped(30, {{1, 30}});
+    uint64_t w[4];
+    std::memcpy(w, a.pieces[0].fp.data(), 32);
+    uint64_t h = 1469598103934665603ULL ^ a.size;
+    uint64_t afterThree = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (i == 3) afterThree = mix(h, w[3]);
+        h = mix(h, w[i]);
+    }
+    Recipe b = a;
+    uint64_t v[4] = {w[0], w[1] ^ 0x5555, 0, 0};
+    uint64_t hb = 1469598103934665603ULL ^ b.size;
+    hb = mix(hb, v[0]);
+    hb = mix(hb, v[1]);
+    hb = mix(hb, w[2]);
+    v[2] = w[2];
+    v[3] = unmix(afterThree, hb);
+    std::memcpy(b.pieces[0].fp.data(), v, 32);
+    return {a, b};
+}
+}  // namespace
+
+TEST(names_same_is_bytes_not_size) {
+    const Recipe a = recipeShaped(30, {{1, 10}, {2, 20}});
+    const Recipe others[] = {recipeShaped(30, {{3, 10}, {2, 20}}),  // equal size, other pieces
+                             recipeShaped(30, {{2, 20}, {1, 10}}),  // the same pieces in another order
+                             recipeShaped(30, {{1, 30}}),           // equal size, one piece
+                             recipeShaped(0, {{1, 0}})};            // size 0 against size 0 with no pieces, below
+    for (int i = 0; i < 4; ++i) {
+        const Recipe base = i == 3 ? Recipe{} : a;
+        // h (low key, a head with the other recipe) and b (higher key, a head with `base`).
+        const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {putShaped("f", others[i])}),
+                                       batch(2, 1, 2, kT0, {putShaped("f", base)}, "B")};
+        Change c = named(bs, put("f", 9, vid(2, 1)));
+        CHECK(c.replaces.empty());
+        // The same recipe as b's, from another computer: it is the same bytes, and (as the lower key) is named.
+        const std::vector<Batch> twin = {batch(1, 1, 1, kT0, {putShaped("f", base)}),
+                                         batch(2, 1, 2, kT0, {putShaped("f", base)}, "B")};
+        c = named(twin, put("f", 9, vid(2, 1)));
+        CHECK(c.replaces == ids({vid(1, 1)}));
+    }
+    // Different pieces whose content hash is the same (the state's bucket index) are still different bytes.
+    const auto collide = hashTwins();
+    CHECK(!(collide.first.pieces[0].fp == collide.second.pieces[0].fp));
+    const std::vector<Batch> hc = {batch(1, 1, 1, kT0, {putShaped("f", collide.first)}),
+                                   batch(2, 1, 2, kT0, {putShaped("f", collide.second)}, "B")};
+    CHECK(named(hc, put("f", 9, vid(2, 1))).replaces.empty());
+    // Size 0 and no pieces on both sides is the same.
+    const std::vector<Batch> empty = {batch(1, 1, 1, kT0, {putShaped("f", Recipe{})}), batch(2, 1, 2, kT0, {putShaped("f", Recipe{})}, "B")};
+    CHECK(named(empty, put("f", 9, vid(2, 1))).replaces == ids({vid(1, 1)}));
+}
+
+TEST(names_base_not_in_s_names_nothing) {
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 7)}), batch(2, 1, 2, kT0, {put("f", 7)}, "B")};
+    Change c = named(bs, put("f", 7, vid(9, 9)));
+    CHECK(c.replaces.empty() && c.base == vid(9, 9));
+    c = named(bs, del("f", vid(9, 9)));
+    CHECK(c.replaces.empty() && c.base == vid(9, 9));
+}
+
+TEST(names_re_create_takes_the_earliest_delete_head_as_base) {
+    // P deleted by two computers (D1 key lamport 2, D2 lamport 5): both are delete heads, no file.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(2, 1, 5, kT0, {del("f", vid(1, 1))}, "B"),
+                             batch(1, 2, 2, kT0, {del("f", vid(1, 1))})};
+    Change c = named(bs, put("f", 1));
+    CHECK(c.base == vid(1, 2) && c.replaces.empty());
+    // A delete with no base is not a re-create.
+    c = named(bs, del("f"));
+    CHECK(c.base.none() && c.replaces.empty());
+    // A file shows: the base stays none.
+    bs.push_back(batch(3, 1, 9, kT0, {put("f", 4)}, "C"));
+    c = named(bs, put("f", 1));
+    CHECK(c.base.none() && c.replaces.empty());
+    // No delete head: nothing is taken, for a path never seen and for one holding only a folder record.
+    c = named({}, put("g", 1));
+    CHECK(c.base.none());
+    c = named({batch(1, 1, 1, kT0, {folder("h")})}, put("h", 1));
+    CHECK(c.base.none());
+}
+
+TEST(names_keep_shaped_change_names_nothing) {
+    // A put at p whose base is at another path (q): equal-bytes heads at p are left alone.
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("p", 1)}),
+                                   batch(2, 1, 2, kT0, {put("p", 1)}, "B"),
+                                   batch(3, 1, 3, kT0, {put("q", 1)}, "C")};
+    const Change c = named(bs, put("p", 1, vid(3, 1)));
+    CHECK(c.replaces.empty() && c.base == vid(3, 1));
+}
+
+TEST(names_cap_4097_hidden_twins_gives_the_4096_lowest_keys) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 7)})};
+    for (uint64_t i = 1; i <= 4097; ++i) bs.push_back(batch(3, i, 2, kT0, {put("f", 7)}, "C"));
+    const Change c = named(bs, put("f", 9, vid(1, 1)));
+    CHECK_EQ(c.replaces.size(), size_t(4096));
+    for (size_t i = 0; i < c.replaces.size(); ++i)
+        if (!(c.replaces[i] == vid(3, i + 1))) {
+            CHECK(c.replaces[i] == vid(3, i + 1));
+            break;
+        }
+}
+
+TEST(names_never_names_a_delete_head) {
+    // V (empty file) and a delete D with no base, both heads: a put or delete based on V names no delete (a delete has
+    // an empty recipe, which would equal V's).
+    const std::vector<Batch> bs = {batch(1, 1, 1, kT0, {putShaped("f", Recipe{})}), batch(2, 1, 2, kT0, {del("f")}, "B")};
+    Change c = named(bs, put("f", 9, vid(1, 1)));
+    CHECK(c.replaces.empty());
+    c = named(bs, del("f", vid(1, 1)));
+    CHECK(c.replaces.empty());
 }

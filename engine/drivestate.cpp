@@ -595,4 +595,84 @@ void DriveState::forEachPathTail(const std::function<void(const PathTail &)> &fn
 
 size_t DriveState::approxBytes() const { return bytes_; }
 
+static VersionRef refOf(const std::shared_ptr<const Batch> &batch, uint32_t index) {
+    VersionRef r;
+    const Change &c = batch->changes[index];
+    r.version.device = batch->device;
+    r.version.sequence = batch->sequence;
+    r.version.index = index;
+    r.kind = c.kind;
+    r.lamport = batch->lamport;
+    r.timeMs = batch->timeMs;
+    r.batch = batch;
+    r.changeIndex = index;
+    return r;
+}
+
+std::vector<HeadRef> DriveState::heads(const std::string &path) {
+    std::vector<HeadRef> out;
+    auto it = pathIndex_.find(path);
+    if (it == pathIndex_.end()) return out;
+    PathRec &p = paths_[it->second];
+    if (p.dirty) {
+        resolve(p);
+        p.dirty = false;
+    }
+    std::vector<uint32_t> hs;
+    for (uint32_t v : p.versions)
+        if (changeOf(v).kind != Change::Folder && !vers_[v].superseded) hs.push_back(v);
+    std::sort(hs.begin(), hs.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
+    for (uint32_t v : hs) {
+        HeadRef h;
+        static_cast<VersionRef &>(h) = refOf(batches_[vers_[v].batch], vers_[v].index);
+        if (int64_t(v) == p.main) h.show = HeadRef::Shown;
+        else if (std::find(p.copies.begin(), p.copies.end(), v) != p.copies.end()) h.show = HeadRef::Copy;
+        out.push_back(std::move(h));
+    }
+    return out;
+}
+
+bool DriveState::findVersion(const VersionId &id, VersionRef &out) const {
+    auto it = byId_.find(id);
+    if (it == byId_.end() || changeOf(it->second).kind == Change::Folder) return false;
+    out = refOf(batches_[vers_[it->second].batch], vers_[it->second].index);
+    return true;
+}
+
+bool sameBytes(const Recipe &a, const Recipe &b) { return sameRecipe(a, b); }
+
+bool versionBefore(const VersionRef &a, const VersionRef &b) {
+    if (a.lamport != b.lamport) return a.lamport < b.lamport;
+    if (a.version.device != b.version.device) return a.version.device < b.version.device;
+    if (a.version.sequence != b.version.sequence) return a.version.sequence < b.version.sequence;
+    return a.version.index < b.version.index;
+}
+
+void chooseNames(DriveState &drive, const State &state, Change &c) {
+    c.replaces.clear();
+    if (c.kind == Change::Folder) return;
+    const std::vector<HeadRef> heads = drive.heads(c.path);
+    if (c.base.none()) {
+        // A re-create or a restore: no file shows and the path has delete heads; the earliest delete is the base.
+        if (c.kind == Change::Put && !state.files.count(c.path))
+            for (const HeadRef &h : heads)  // ascending key
+                if (h.kind == Change::Delete) {
+                    c.base = h.version;
+                    break;
+                }
+        return;
+    }
+    VersionRef b;
+    if (!drive.findVersion(c.base, b) || b.kind != Change::Put) return;
+    std::string basePath;
+    if (!drive.pathOf(c.base, basePath) || basePath != c.path) return;
+    const Recipe &r = b.change().recipe;
+    for (const HeadRef &h : heads) {
+        if (h.kind != Change::Put || h.version == c.base || !sameBytes(h.change().recipe, r)) continue;
+        const bool hidden = h.show == HeadRef::Hidden;
+        if (c.kind == Change::Put ? (hidden || versionBefore(h, b)) : hidden) c.replaces.push_back(h.version);
+        if (c.replaces.size() == kMaxReplaces) break;
+    }
+}
+
 }  // namespace jd
