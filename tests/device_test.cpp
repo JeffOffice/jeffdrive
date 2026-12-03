@@ -1391,11 +1391,13 @@ size_t copiesIn(const State &s) {
 
 }  // namespace
 
-// Case 22: A and C hold X (V). A deletes (base V) without having read C's Y and its restore R of X. The delete does not name R.
+// Case 22: A and C hold X (V). C makes Y (base V) and then R, a restore of X (base Y). D deletes V (base V) without having read
+// Y or R, so its delete does not name R, and R stays the shown head on every computer.
 TEST(device_a_delete_does_not_beat_a_restore_it_did_not_see) {
-    Rig a("dev_d1");
+    Rig a("dev_d1"), b("dev_d1b");
     MemStore mem;
-    writeFile(a.root / "f.txt", randomBytes(101, 800));
+    const Bytes fBytes = randomBytes(101, 800);
+    writeFile(a.root / "f.txt", fBytes);
     writeFile(a.root / "y.txt", randomBytes(102, 700));
     Device da(mem, a.root, a.state, smallReserve());
     CHECK(da.publish().ok());
@@ -1406,17 +1408,17 @@ TEST(device_a_delete_does_not_beat_a_restore_it_did_not_see) {
     w.observe(10);
     CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "y.txt"), v)}, kForgedTime).ok());
     CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "f.txt"), VersionId{other, 1, 0})}, kForgedTime).ok());
-    fs::remove(a.root / "f.txt");
-    CHECK(da.publish().ok());
-    const std::vector<Batch> mine = journalOf(mem, da.id());
-    const Change *d = changeAt(mine, "f.txt", Change::Delete);
-    CHECK(d != nullptr);
-    if (d) {
-        CHECK(d->base == v);
-        CHECK(d->replaces.empty());
-    }
+    JournalWriter wd(mem, forgedId(0x88), "D");  // read V, never read C's batches
+    wd.observe(100);
+    CHECK(wd.append({forgedDelete("f.txt", v)}, kForgedTime).ok());
     const State s = stateOf(mem);
     CHECK(versionOf(s, "f.txt") == (VersionId{other, 2, 0}));
+    CHECK(da.pull().ok());
+    CHECK(fs::exists(a.root / "f.txt"));
+    Device db(mem, b.root, b.state, smallReserve());
+    CHECK(db.pull().ok());
+    CHECK(fs::exists(b.root / "f.txt"));
+    CHECK(readFile(b.root / "f.txt") == fBytes);
 }
 
 // Cases 18 and 18d: A takes V to S and A2 (shown). B, offline, made S' (S's bytes, base V; hidden) and now edits or deletes it.
