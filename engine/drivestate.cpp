@@ -193,8 +193,9 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
     const uint32_t first = uint32_t(vers_.size());
     for (uint32_t i = 0; i < b->changes.size(); ++i) {
         const Change &c = b->changes[i];
-        bytes_ += c.path.capacity() + c.recipe.pieces.capacity() * sizeof(RecipePiece);
-        batchBytes_ += c.path.capacity() + c.recipe.pieces.capacity() * sizeof(RecipePiece);
+        const size_t own = c.path.capacity() + c.recipe.pieces.capacity() * sizeof(RecipePiece) + c.replaces.capacity() * sizeof(VersionId);
+        bytes_ += own;
+        batchBytes_ += own;
         auto it = pathIndex_.find(c.path);
         if (it == pathIndex_.end()) {
             it = pathIndex_.emplace(c.path, uint32_t(paths_.size())).first;
@@ -209,28 +210,46 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
         vers_.push_back(Ver{batchIdx, i, it->second, false});
         byId_.emplace(idOf(uint32_t(vers_.size() - 1)), uint32_t(vers_.size() - 1));
     }
-    // Links are made after every version of the batch exists, so a base
-    // inside this same batch, or one that arrived earlier or later, all work.
+    // A reference from `owner` to `target` (its base, or one of its replaces) counts when the target has been read, sorts
+    // before the owner and, for a replace, is at the owner's path. When it starts to count the target is superseded and
+    // both paths are worked out again: the owner's path may hold a rule that asked about this base (a stale copy).
+    auto counts = [&](uint32_t target, uint32_t owner, bool replace) {
+        return keyOf(target) < keyOf(owner) && (!replace || vers_[target].path == vers_[owner].path);
+    };
+    auto supersede = [&](uint32_t target, uint32_t owner) {
+        vers_[target].superseded = true;
+        paths_[vers_[target].path].dirty = true;
+        paths_[vers_[owner].path].dirty = true;
+    };
+    // Links are made after every version of the batch exists, so a base (or a replaced version) inside this same batch,
+    // or one that arrived earlier or later, all work.
     for (uint32_t v = first; v < vers_.size(); ++v) {
         // someone was waiting for this version
         auto w = waiting_.find(idOf(v));
         if (w != waiting_.end()) {
-            for (uint32_t waiter : w->second)
-                if (keyOf(v) < keyOf(waiter)) {
-                    vers_[v].superseded = true;
-                    paths_[vers_[waiter].path].dirty = true;  // the waiter may be at another path: its base counts now
-                }
+            for (const Waiter &waiter : w->second)
+                if (counts(v, waiter.ver, waiter.replace)) supersede(v, waiter.ver);
             waiting_.erase(w);
         }
         const Change &c = changeOf(v);
-        if (c.kind == Change::Folder || c.base.none()) continue;
-        auto it = byId_.find(c.base);
-        if (it == byId_.end()) {
-            waiting_[c.base].push_back(v);
-            bytes_ += 100;
-        } else if (keyOf(it->second) < keyOf(v)) {
-            vers_[it->second].superseded = true;
-            paths_[vers_[it->second].path].dirty = true;  // the base may be at another path
+        if (c.kind == Change::Folder) continue;
+        if (!c.base.none()) {
+            auto it = byId_.find(c.base);
+            if (it == byId_.end()) {
+                waiting_[c.base].push_back({v, false});
+                bytes_ += 100;
+            } else if (counts(it->second, v, false)) {
+                supersede(it->second, v);
+            }
+        }
+        for (const VersionId &id : c.replaces) {
+            auto it = byId_.find(id);
+            if (it == byId_.end()) {
+                waiting_[id].push_back({v, true});
+                bytes_ += 100;
+            } else if (counts(it->second, v, true)) {
+                supersede(it->second, v);
+            }
         }
     }
     return true;
@@ -259,8 +278,8 @@ bool DriveState::repeatsSuperseded(const ContentIndex &superseded, uint32_t v) c
 }
 
 // True if `v` has no counted base and some superseded put at this path has its content: a stale copy of that
-// version, found again by a computer that knew nothing of the path's past. (Not asked while the path has a
-// delete head: a restore or a re-creation of a deleted file looks the same.)
+// version, found again by a computer that knew nothing of the path's past. (Not asked while the path has any
+// delete, superseded or not: a restore or a re-creation of a deleted file looks the same.)
 bool DriveState::isStaleCopy(const ContentIndex &superseded, uint32_t v) const {
     if (countedBase(v) >= 0) return false;
     const Recipe &r = changeOf(v).recipe;
@@ -299,19 +318,19 @@ void DriveState::resolve(PathRec &p) const {
     // put head the path is gone anyway.
     if (puts.empty()) return;
     // A head that only repeats content this path already had and moved on from tells the user nothing as a conflict
-    // copy, so it counts as superseded: the same edit made twice, or (when no delete head is there) a copy with no
+    // copy, so it counts as superseded: the same edit made twice, or (when no delete is at the path) a copy with no
     // base of a version the path moved on from. Never when that would drop every head (the file would be lost,
     // and a delete does not beat an edit).
     ContentIndex superseded;
-    bool deleteHead = false;
+    bool anyDelete = false;  // a path that has ever had a delete keeps the stale-copy rule off, whether or not it is superseded
     for (uint32_t u : p.versions) {
         const Change &cu = changeOf(u);
         if (vers_[u].superseded && cu.kind == Change::Put) superseded[contentHash(cu.recipe)].push_back(u);
-        if (!vers_[u].superseded && cu.kind == Change::Delete) deleteHead = true;
+        if (cu.kind == Change::Delete) anyDelete = true;
     }
     std::vector<uint32_t> live;
     for (uint32_t v : puts)
-        if (!repeatsSuperseded(superseded, v) && !(!deleteHead && isStaleCopy(superseded, v))) live.push_back(v);
+        if (!repeatsSuperseded(superseded, v) && !(!anyDelete && isStaleCopy(superseded, v))) live.push_back(v);
     if (!live.empty()) puts.swap(live);
     std::sort(puts.begin(), puts.end(), [&](uint32_t a, uint32_t b) { return keyOf(a) < keyOf(b); });
     // Of the heads with the same content only the earliest stays.

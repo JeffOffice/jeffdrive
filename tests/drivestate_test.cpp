@@ -1164,3 +1164,331 @@ TEST(state_a_replayed_batch_changes_nothing) {
     CHECK_EQ(ds.batchCount(), bs.size());
     CHECK_EQ(ds.approxBytes(), bytes);
 }
+
+// ---- the replaces list: a put or delete that also supersedes versions holding its base's bytes ----
+
+namespace {
+Change putR(const std::string &path, uint8_t content, VersionId base, std::vector<VersionId> replaces) {
+    Change c = put(path, content, base);
+    c.replaces = std::move(replaces);
+    return c;
+}
+// Recipes with a chosen size and pieces: equal size with other pieces, the same pieces in another order, size 0 with none.
+Recipe recipeShaped(uint64_t size, std::vector<std::pair<uint8_t, uint32_t>> pieces) {
+    Recipe r;
+    r.size = size;
+    for (const auto &p : pieces) {
+        Fingerprint f{};
+        f.fill(p.first);
+        r.pieces.push_back({f, p.second});
+    }
+    return r;
+}
+Change putShaped(const std::string &path, Recipe r, VersionId base = {}) {
+    Change c;
+    c.kind = Change::Put;
+    c.path = path;
+    c.base = base;
+    c.recipe = std::move(r);
+    c.mtimeMs = kT0;
+    return c;
+}
+VersionId idOfFile(const State &s, const std::string &path) {
+    const FileEntry *e = file(s, path);
+    return e ? e->version : VersionId{};
+}
+}  // namespace
+
+// Case 20086: P (1); A edits it to 7; T is a copy of 7 with no base; D (7) has base T and names A. One file, D.
+TEST(state_equal_bytes_heads_with_different_bases_named_leaves_one_file) {
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(1, 2, 2, kT0, {put("f", 7, vid(1, 1))}),
+                             batch(3, 1, 3, kT0, {put("f", 7)}, "C"),
+                             batch(2, 1, 4, kT0, {putR("f", 7, vid(3, 1), {vid(1, 2)})}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(idOfFile(s, "f") == vid(2, 1));
+    });
+    // without the name, the two equal-bytes heads are one file and the earlier of them is it
+    bs[3] = batch(2, 1, 4, kT0, {put("f", 7, vid(3, 1))}, "B");
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(idOfFile(s, "f") == vid(1, 2));
+    });
+}
+
+TEST(state_a_flag_only_change_that_names_the_twin_keeps_its_flag) {
+    // D has A's bytes with the executable flag set, from the twin T; it names A, so its flag is the file's
+    Change d = putR("f", 7, vid(3, 1), {vid(1, 2)});
+    d.executable = true;
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(1, 2, 2, kT0, {put("f", 7, vid(1, 1))}),
+                             batch(3, 1, 3, kT0, {put("f", 7)}, "C"),
+                             batch(2, 1, 4, kT0, {d}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(idOfFile(s, "f") == vid(2, 1));
+        CHECK(file(s, "f") && file(s, "f")->executable);
+    });
+    // not naming it, A's flag (the earlier head's) is the file's
+    bs[3].changes[0].replaces.clear();
+    checkEveryOrderStepwise(bs, [](const State &s) { CHECK(file(s, "f") && !file(s, "f")->executable); });
+}
+
+TEST(state_a_twin_named_by_the_edit_is_superseded) {
+    // V (7) from P; T is a copy of V's bytes with no base; E edits V and names T. A delete at the path (D0) turns the
+    // stale-copy rule off, so only the name keeps T from showing as a conflict copy.
+    for (bool withDelete : {false, true}) {
+        std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                                 batch(1, 2, 2, kT0, {put("f", 7, vid(1, 1))}),
+                                 batch(3, 1, 3, kT0, {put("f", 7)}, "C"),
+                                 batch(2, 1, 4, kT0, {putR("f", 9, vid(1, 2), {vid(3, 1)})}, "B")};
+        if (withDelete) bs.push_back(batch(5, 1, 1, kT0, {del("f")}, "E"));
+        checkEveryOrderStepwise(bs, [](const State &s) {
+            CHECK_EQ(s.files.size(), size_t(1));
+            CHECK(hasContent(file(s, "f"), 9));
+        });
+        DriveState ds;
+        for (const Batch &b : bs) ds.addBatch(b);
+        CHECK_EQ(ds.liveHeads("f"), size_t(1));
+    }
+    // and the same edit without the name leaves T a conflict copy (the stale-copy rule is off beside the delete)
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(1, 2, 2, kT0, {put("f", 7, vid(1, 1))}),
+                             batch(3, 1, 3, kT0, {put("f", 7)}, "C"),
+                             batch(2, 1, 4, kT0, {put("f", 9, vid(1, 2))}, "B"),
+                             batch(5, 1, 1, kT0, {del("f")}, "E")};
+    CHECK_EQ(copies(build(bs)), size_t(1));
+}
+
+TEST(state_a_stale_twin_with_a_lower_key_than_the_edit_is_dropped) {
+    // F1: V (1) edited to E1; T is a stale copy of V (no base); E2 edits E1 with a key above T's. No delete: T is dropped.
+    // (V has a base, P: a twin of a version with no base is dropped as the same edit made twice, delete or not.)
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 0)}),
+                             batch(1, 2, 2, kT0, {put("f", 1, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {put("f", 2, vid(1, 2))}),
+                             batch(3, 1, 4, kT0, {put("f", 1)}, "C"),
+                             batch(2, 1, 5, kT0, {put("f", 3, vid(1, 3))}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f"), 3));
+    });
+}
+
+TEST(state_the_same_with_a_delete_at_the_path_shows_the_twin_as_today) {
+    // With a delete at the path the stale-copy rule is off: T and E2 are both heads and the lower key (T) takes the name.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 0)}),
+                             batch(1, 2, 2, kT0, {put("f", 1, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {put("f", 2, vid(1, 2))}),
+                             batch(3, 1, 4, kT0, {put("f", 1)}, "C"),
+                             batch(2, 1, 5, kT0, {put("f", 3, vid(1, 3))}, "B"),
+                             batch(5, 1, 1, kT0, {del("f")}, "E")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f"), 1));
+    });
+}
+
+TEST(state_a_late_independent_same_bytes_file_is_dropped_as_today) {
+    // A and B create the same bytes with no base; E edits A's and names B's. T, a third computer's late scan of the same
+    // bytes, has no base and no delete is at the path: it is dropped, and the file is E.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(2, 1, 1, kT0, {put("f", 1)}, "B"),
+                             batch(1, 2, 2, kT0, {putR("f", 2, vid(1, 1), {vid(2, 1)})}),
+                             batch(3, 1, 5, kT0, {put("f", 1)}, "C")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f"), 2));
+    });
+}
+
+TEST(state_mutual_replaces_with_equal_lamport_leave_the_lower_device_superseded) {
+    // A (device 1) and B (device 2) have one clock value and name each other. Of the two entries only the higher key's
+    // counts: A's put is superseded, B's is the file.
+    std::vector<Batch> bs = {batch(1, 1, 5, kT0, {putR("f", 3, {}, {vid(2, 1)})}),
+                             batch(2, 1, 5, kT0, {putR("f", 4, {}, {vid(1, 1)})}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f"), 4));
+        CHECK(idOfFile(s, "f") == vid(2, 1));
+    });
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    CHECK_EQ(ds.liveHeads("f"), size_t(1));
+    // a put that names itself keeps its place
+    std::vector<Batch> self = {batch(1, 1, 5, kT0, {putR("f", 3, {}, {vid(1, 1, 0)})})};
+    checkEveryOrderStepwise(self, [](const State &s) { CHECK(hasContent(file(s, "f"), 3)); });
+}
+
+TEST(state_a_replace_to_a_higher_key_is_ignored) {
+    // A (lamport 2) names B (lamport 5): B is a later version, so the name counts for nothing; both stay heads
+    std::vector<Batch> bs = {batch(1, 1, 2, kT0, {putR("f", 3, {}, {vid(2, 1)})}),
+                             batch(2, 1, 5, kT0, {put("f", 4)}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f"), 3));
+    });
+    // the same clock value, the lower device naming the higher: the name counts for nothing
+    bs = {batch(1, 1, 5, kT0, {putR("f", 3, {}, {vid(2, 1)})}), batch(2, 1, 5, kT0, {put("f", 4)}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) { CHECK_EQ(s.files.size(), size_t(2)); });
+    // the same batch: the next change of it has the higher index
+    bs = {batch(1, 1, 5, kT0, {putR("f", 3, {}, {vid(1, 1, 1)}), put("f", 4)})};
+    checkEveryOrderStepwise(bs, [](const State &s) { CHECK_EQ(s.files.size(), size_t(2)); });
+}
+
+TEST(state_a_replace_naming_another_path_is_ignored) {
+    // F (at f) names G (at g), which has a lower key: g is not superseded, in whatever order they arrive
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("g", 3)}),
+                             batch(2, 1, 2, kT0, {putR("f", 3, {}, {vid(1, 1)})}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK(hasContent(file(s, "f"), 3));
+        CHECK(hasContent(file(s, "g"), 3));
+        CHECK_EQ(s.files.size(), size_t(2));
+    });
+    DriveState ds;
+    for (const Batch &b : bs) ds.addBatch(b);
+    CHECK_EQ(ds.liveHeads("g"), size_t(1));
+    // with the name read before its target
+    DriveState late;
+    late.addBatch(bs[1]);
+    CHECK_EQ(late.state().files.size(), size_t(1));
+    late.addBatch(bs[0]);
+    CHECK_EQ(late.state().files.size(), size_t(2));
+}
+
+TEST(state_a_replace_whose_target_arrives_later_counts) {
+    // The edit names a twin it can only name once it has read it. Read in this order, one batch at a time, with state()
+    // between: E, then T. A delete at the path keeps the stale-copy rule from hiding T on its own.
+    Batch p0 = batch(1, 1, 1, kT0, {put("f", 5)});
+    Batch v = batch(1, 2, 2, kT0, {put("f", 7, vid(1, 1))});
+    Batch t = batch(3, 1, 3, kT0, {put("f", 7)}, "C");
+    Batch e = batch(2, 1, 4, kT0, {putR("f", 9, vid(1, 2), {vid(3, 1)})}, "B");
+    Batch d0 = batch(5, 1, 1, kT0, {del("f")}, "E");
+    DriveState ds;
+    for (const Batch &b : {d0, p0, v, e}) ds.addBatch(b);
+    State early = ds.state();
+    CHECK_EQ(early.files.size(), size_t(1));  // T unread: E (9) is the only head
+    ds.addBatch(t);
+    State late = ds.state();
+    CHECK(late == build({d0, p0, v, e, t}));
+    CHECK_EQ(late.files.size(), size_t(1));  // T is read now, and E names it
+    CHECK(hasContent(file(late, "f"), 9));
+    CHECK_EQ(ds.liveHeads("f"), size_t(1));
+    // T read before E: T is a second head until E is read
+    DriveState ds2;
+    for (const Batch &b : {d0, p0, v, t}) ds2.addBatch(b);
+    CHECK_EQ(ds2.liveHeads("f"), size_t(2));
+    CHECK_EQ(copies(ds2.state()), size_t(0));  // V's line is a head with T's bytes: one file
+    ds2.addBatch(e);
+    CHECK(ds2.state() == late);
+    CHECK_EQ(ds2.liveHeads("f"), size_t(1));
+}
+
+TEST(state_a_path_that_ever_had_a_delete_keeps_r3_off) {
+    // V (1, from P) at f; a delete d of V; a re-create c (2) on d; T, a stale copy of V's bytes with no base. d is superseded by
+    // c, but a delete was at the path, so T is not dropped as a stale copy: it shows as a conflict copy, as at 84761f6.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 0)}),
+                             batch(1, 2, 2, kT0, {put("f", 1, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {del("f", vid(1, 2))}),
+                             batch(2, 1, 4, kT0, {put("f", 2, vid(1, 3))}, "B"),
+                             batch(3, 1, 5, kT0, {put("f", 1)}, "C")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f"), 2));
+    });
+    // the delete superseded by a replaces entry (a put with no base that names it) is a delete at the path just the same
+    bs[3] = batch(2, 1, 4, kT0, {putR("f", 2, {}, {vid(1, 3)})}, "B");
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+        CHECK(hasContent(file(s, "f"), 2));
+    });
+}
+
+TEST(state_a_re_create_with_a_delete_base_is_not_dropped_by_r2) {
+    // c1 (X, no base) is deleted by d2; A re-creates X on d2. B edited c1 to Y meanwhile. The re-create has the bytes of
+    // c1, a version that is superseded, but its base is d2 and not c1's none, so it is its own edit and stays a head.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 1)}),
+                             batch(2, 1, 2, kT0, {del("f", vid(1, 1))}, "B"),
+                             batch(3, 1, 3, kT0, {put("f", 1, vid(2, 1))}, "C"),
+                             batch(4, 1, 4, kT0, {put("f", 6, vid(1, 1))}, "D")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(2));
+        CHECK_EQ(copies(s), size_t(1));
+    });
+    // alone, the re-create is the file
+    bs.pop_back();
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(idOfFile(s, "f") == vid(3, 1));
+    });
+}
+
+TEST(state_a_list_of_4096_hidden_twins_leaves_one_head) {
+    std::vector<VersionId> twins;
+    std::vector<Batch> twinBatches;
+    for (uint64_t i = 1; i <= 4096; ++i) {
+        twinBatches.push_back(batch(3, i, 2, kT0, {put("f", 7)}, "C"));
+        twins.push_back(vid(3, i));
+    }
+    Batch v = batch(1, 1, 1, kT0, {put("f", 7)});
+    Batch e = batch(2, 1, 10, kT0, {putR("f", 9, vid(1, 1), twins)}, "B");
+    for (int order = 0; order < 2; ++order) {
+        DriveState ds;
+        if (order == 0) {
+            ds.addBatch(v);
+            for (const Batch &b : twinBatches) ds.addBatch(b);
+            ds.addBatch(e);
+        } else {
+            ds.addBatch(e);
+            for (const Batch &b : twinBatches) ds.addBatch(b);
+            ds.addBatch(v);
+        }
+        State s = ds.state();
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f"), 9));
+        CHECK_EQ(ds.liveHeads("f"), size_t(1));
+    }
+}
+
+TEST(state_a_replace_does_not_give_a_put_a_base) {
+    // V (1) is edited to 2, so V is superseded. T has no base and only names V (a replace, not a base): it is still a
+    // stale copy of V with no counted base, and no delete is at the path, so it is dropped.
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {put("f", 0)}),
+                             batch(1, 2, 2, kT0, {put("f", 1, vid(1, 1))}),
+                             batch(1, 3, 3, kT0, {put("f", 2, vid(1, 2))}),
+                             batch(3, 1, 4, kT0, {putR("f", 1, {}, {vid(1, 2)})}, "C")};
+    checkEveryOrderStepwise(bs, [](const State &s) {
+        CHECK_EQ(s.files.size(), size_t(1));
+        CHECK(hasContent(file(s, "f"), 2));
+    });
+}
+
+TEST(state_same_bytes_means_size_and_pieces_not_size_alone) {
+    // equal size, other pieces: not a twin of a superseded version; the same pieces in another order: not one either
+    const Recipe a = recipeShaped(30, {{1, 10}, {2, 20}});
+    const Recipe sameSizeOtherPieces = recipeShaped(30, {{3, 10}, {2, 20}});
+    const Recipe sameOtherOrder = recipeShaped(30, {{2, 20}, {1, 10}});
+    for (const Recipe &other : {sameSizeOtherPieces, sameOtherOrder}) {
+        std::vector<Batch> bs = {batch(1, 1, 1, kT0, {putShaped("f", a)}),
+                                 batch(1, 2, 2, kT0, {putShaped("f", recipeShaped(7, {{9, 7}}), vid(1, 1))}),
+                                 batch(2, 1, 3, kT0, {putShaped("f", other)}, "B")};
+        checkEveryOrderStepwise(bs, [](const State &s) {
+            CHECK_EQ(s.files.size(), size_t(2));
+            CHECK_EQ(copies(s), size_t(1));
+        });
+    }
+    // the same pieces are a twin: dropped
+    std::vector<Batch> bs = {batch(1, 1, 1, kT0, {putShaped("f", a)}),
+                             batch(1, 2, 2, kT0, {putShaped("f", recipeShaped(7, {{9, 7}}), vid(1, 1))}),
+                             batch(2, 1, 3, kT0, {putShaped("f", a)}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) { CHECK_EQ(s.files.size(), size_t(1)); });
+    // size 0 with no pieces
+    bs = {batch(1, 1, 1, kT0, {putShaped("f", Recipe{})}),
+          batch(1, 2, 2, kT0, {putShaped("f", recipeShaped(7, {{9, 7}}), vid(1, 1))}),
+          batch(2, 1, 3, kT0, {putShaped("f", Recipe{})}, "B")};
+    checkEveryOrderStepwise(bs, [](const State &s) { CHECK_EQ(s.files.size(), size_t(1)); });
+}

@@ -104,8 +104,8 @@ public:
     // Calls `fn` for every path with at least one put or delete (in no particular order), with its newest ones.
     void forEachPathTail(const std::function<void(const PathTail &)> &fn) const;
 
-    // How many puts of a path are not replaced by a later one (heads), counting those a conflict hides: same bytes as another head,
-    // or the bytes of one the path moved on from. More than one means a delete of the visible one brings another back.
+    // How many puts of a path are not replaced by a later one (heads, a later one's base or a version it names in its replaces),
+    // counting those a conflict hides: same bytes as another head, or the bytes of one the path moved on from. More than one means a delete of the visible one brings another back.
     size_t liveHeads(const std::string &path) const;
 
     // The path a version was put at or deleted at, if its batch has been added.
@@ -153,8 +153,12 @@ private:
     std::set<std::pair<DeviceId, uint64_t>> applied_;
     std::vector<Ver> vers_;
     std::unordered_map<VersionId, uint32_t, IdHash> byId_;
-    // versions whose base has not arrived yet, by the base they wait for
-    std::unordered_map<VersionId, std::vector<uint32_t>, IdHash> waiting_;
+    // versions whose base, or one of whose replaced versions, has not arrived yet, by the version they wait for
+    struct Waiter {
+        uint32_t ver;
+        bool replace;  // a replaces entry (it must also be at the owner's path), not a base
+    };
+    std::unordered_map<VersionId, std::vector<Waiter>, IdHash> waiting_;
     std::unordered_map<std::string, uint32_t> pathIndex_;
     std::vector<PathRec> paths_;
     uint64_t maxLamport_ = 0;

@@ -968,6 +968,66 @@ TEST(history_remove_newer_keeps_a_file_whose_path_has_more_than_one_live_version
     CHECK(!fs::exists(p.root(0) / "solo.txt"));
 }
 
+// Red line: a version that another version names in its replaces list is not live. Two computers make the same bytes at one
+// path (two live versions, one name), and the removal of newer files keeps it. A third computer's change that names the
+// other twin leaves one live version, and the file then goes like any other newer file. (Before: the list was ignored and the
+// path stayed with two live versions.)
+TEST(history_live_heads_count_replaced_twins) {
+    Pair p("hist_newer_replaced_twin");
+    put(p.root(0) / "c.txt", bytesOf(730, 3000));
+    p.sync(0);
+    p.both();
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    put(p.root(0) / "twin.txt", bytesOf(731, 1300));
+    put(p.root(1) / "twin.txt", bytesOf(731, 1300));
+    p.tick();
+    p.both();
+    {
+        History h(p.dev(1));
+        auto plan = h.diffAsOf(then, "", false, nullptr);
+        CHECK(plan.ok());
+        CHECK_EQ(plan.value.newerFiles, uint64_t(1));
+        CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(1));  // two live versions of the path
+    }
+    // the two twins, as the drive has them
+    DriveState ds;
+    JournalReader reader(p.mem);
+    for (const DeviceId &d : reader.devices().value)
+        for (Batch &b : reader.readAfter(d, 0).value) ds.addBatch(std::move(b));
+    CHECK_EQ(ds.liveHeads("twin.txt"), size_t(2));
+    std::vector<VersionRef> refs = ds.versionRefs("twin.txt");
+    CHECK_EQ(refs.size(), size_t(2));
+    if (refs.size() != 2) return;
+    // a third computer's journal: the same bytes again, based on the first twin and naming the second
+    DeviceId other{};
+    other[0] = 0x66;
+    JournalWriter w(p.mem, other, "Third");
+    w.observe(ds.maxLamport());
+    Change c = refs[0].change();
+    c.base = refs[0].version;
+    c.replaces = {refs[1].version};
+    CHECK(w.append({c}, p.now).ok());
+    DriveState after;
+    for (const DeviceId &d : reader.devices().value)
+        for (Batch &b : reader.readAfter(d, 0).value) after.addBatch(std::move(b));
+    CHECK_EQ(after.liveHeads("twin.txt"), size_t(1));
+    p.tick();
+    p.both();
+    History h(p.dev(1));
+    auto plan = h.diffAsOf(then, "", false, nullptr);
+    CHECK(plan.ok());
+    CHECK_EQ(plan.value.newerFiles, uint64_t(1));
+    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(0));
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore f = h.applyAsOf(then, "", ao);
+    CHECK_EQ(f.newerKept, uint64_t(0));
+    CHECK_EQ(f.movedToDeleted, uint64_t(1));
+    CHECK(!fs::exists(p.root(1) / "twin.txt"));
+}
+
 // Red line: a stop during the removals (a kill before or after one file goes, or a cancel between two) never loses a file; the
 // run again finishes; a file put back at a removed path in the meantime is not removed again; the resume works from both
 // parts (a cancel in the first part goes on into the removals).
