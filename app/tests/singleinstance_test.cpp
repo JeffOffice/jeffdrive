@@ -72,6 +72,42 @@ private Q_SLOTS:
         client.disconnectFromServer();   // (the first's event loop has not run since the connection)
         QTRY_COMPARE(shown.count(), 1);
     }
+    void aClientThatSendsJunkIsDroppedAndTheNextRequestStillWorks()
+    {
+        SingleInstance first(key("f"));
+        QVERIFY(first.start());
+        QSignalSpy shown(&first, &SingleInstance::showRequested);
+        QLocalSocket junk;
+        junk.connectToServer(key("f"));
+        QVERIFY(junk.waitForConnected(1000));
+        junk.write("hello\n");
+        QVERIFY(junk.waitForBytesWritten(1000));
+        QTRY_COMPARE(junk.state(), QLocalSocket::UnconnectedState);   // (the first closed it)
+        QLocalSocket longer;   // (more than 64 bytes is not the request, even with the word in it)
+        longer.connectToServer(key("f"));
+        QVERIFY(longer.waitForConnected(1000));
+        longer.write("show" + QByteArray(100, 'x'));
+        QVERIFY(longer.waitForBytesWritten(1000));
+        QTRY_COMPARE(longer.state(), QLocalSocket::UnconnectedState);
+        QCOMPARE(shown.count(), 0);
+        SingleInstance second(key("f"));
+        QVERIFY(!startOnAnotherThread(second));
+        QVERIFY(second.answered());
+        QCOMPARE(shown.count(), 1);
+    }
+    void aClientThatSaysNothingIsClosedAfterTheTimeout()
+    {
+        SingleInstance first(key("g"));
+        first.setConnectionTimeout(200);
+        QVERIFY(first.start());
+        QLocalSocket quiet;
+        quiet.connectToServer(key("g"));
+        QVERIFY(quiet.waitForConnected(1000));
+        QElapsedTimer clock;
+        clock.start();
+        QTRY_COMPARE_WITH_TIMEOUT(quiet.state(), QLocalSocket::UnconnectedState, 3000);
+        QVERIFY2(clock.elapsed() < 2000, qPrintable(QString::number(clock.elapsed())));
+    }
     void differentKeysDoNotMeet()
     {
         SingleInstance one(key("b1")), two(key("b2"));
