@@ -31,6 +31,13 @@ struct ConnectionSummary {
 ConnectionSummary summarize(const ConnectionInfo &info);
 
 // The last agreement of one drive's connections, written by the HTTP client's workers and read by the app.
+// Whether the TLS library libcurl reports (curl_version_info's ssl_version, e.g. "OpenSSL/3.5.9") is the OpenSSL this program is itself linked to
+// (`linked`, e.g. "3.5.9"): the same major, minor, and patch number, no more and no less. Only then is libcurl's SSL pointer read as an
+// OpenSSL object; with two copies, or another library, it is never touched and the connection says only that it is encrypted.
+bool sameOpenSsl(const std::string &curlSslVersion, const std::string &linked);
+// The OpenSSL this program runs with, as major.minor.patch (read at run time, not from the header); "" when not linked to one, or older than 3.0.
+std::string linkedOpenSslVersion();
+
 class ConnectionRecord {
 public:
     void set(const ConnectionInfo &info);

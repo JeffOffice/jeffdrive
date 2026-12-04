@@ -56,6 +56,20 @@ TEST(connection_quantum_claim_needs_tls_1_3_and_an_exact_hybrid_group) {
     CHECK(classifyGroup("secp256r1kyber") == GroupKind::Unknown);
 }
 
+TEST(connection_the_ssl_pointer_is_read_only_from_the_same_openssl_libcurl_uses) {
+    CHECK(sameOpenSsl("OpenSSL/3.5.9", "3.5.9"));
+    CHECK(sameOpenSsl("OpenSSL/3.5.9-dev", "3.5.9"));   // (a suffix after the third number is not a different release)
+    CHECK(!sameOpenSsl("OpenSSL/3.5.8", "3.5.9"));      // a differing patch level counts: two copies, however alike
+    CHECK(!sameOpenSsl("OpenSSL/3.5.90", "3.5.9"));     // (whole numbers, not a prefix)
+    CHECK(!sameOpenSsl("OpenSSL/3.4.9", "3.5.9"));
+    CHECK(!sameOpenSsl("OpenSSL/4.5.9", "3.5.9"));
+    CHECK(!sameOpenSsl("OpenSSL/3.5", "3.5.9"));        // (no patch level: not the same, as far as anyone can tell)
+    CHECK(!sameOpenSsl("OpenSSL/1.1.1w", "1.1.1"));     // (a patch letter is a difference too)
+    for (const char *other : {"Schannel", "LibreSSL/3.9.0", "BoringSSL", "", "OpenSSL", "OpenSSL/", "openssl/3.5.9", "mbedTLS/3.6.0", "SecureTransport"})
+        CHECK(!sameOpenSsl(other, "3.5.9"));
+    CHECK(!sameOpenSsl("OpenSSL/3.5.9", ""));           // (this program is not linked to OpenSSL, or it will not say)
+}
+
 TEST(connection_record_holds_the_last_agreement_and_none_before) {
     ConnectionRecord r;
     CHECK(!r.last().has_value());

@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#ifdef JD_TLS_OPENSSL
+#include <openssl/crypto.h>
+#endif
 
 namespace jd {
 
@@ -35,6 +38,36 @@ ConnectionSummary summarize(const ConnectionInfo &info) {
     else if (info.tlsVersion == "TLSv1.2") s.tlsVersion = "1.2";
     s.quantumProtected = s.tlsVersion == "1.3" && classifyGroup(info.group) == GroupKind::Hybrid;   // (TLS 1.2 has no hybrid exchange)
     return s;
+}
+
+bool sameOpenSsl(const std::string &curlSslVersion, const std::string &linked) {
+    static const std::string prefix = "OpenSSL/";
+    if (linked.empty() || curlSslVersion.compare(0, prefix.size(), prefix) != 0) return false;
+    size_t i = prefix.size();
+    std::string numbers;
+    for (int part = 0; part < 3; ++part) {
+        const size_t from = i;
+        while (i < curlSslVersion.size() && std::isdigit(static_cast<unsigned char>(curlSslVersion[i]))) ++i;
+        if (i == from) return false;
+        if (part) numbers += '.';
+        numbers += curlSslVersion.substr(from, i - from);
+        if (part < 2) {
+            if (i >= curlSslVersion.size() || curlSslVersion[i] != '.') return false;
+            ++i;
+        }
+    }
+    if (i < curlSslVersion.size() && curlSslVersion[i] != '-' && curlSslVersion[i] != ' ') return false;   // (not "3.5.9a", not "3.5.90")
+    return numbers == linked;
+}
+
+std::string linkedOpenSslVersion() {
+#ifdef JD_TLS_OPENSSL
+    const unsigned long n = OpenSSL_version_num();
+    if (n < 0x30000000UL) return std::string();
+    return std::to_string((n >> 28) & 0xF) + "." + std::to_string((n >> 20) & 0xFF) + "." + std::to_string((n >> 4) & 0xFFFF);
+#else
+    return std::string();
+#endif
 }
 
 void ConnectionRecord::set(const ConnectionInfo &info) {

@@ -214,12 +214,25 @@ ConnectionInfo connectionOf(CURL *c, bool https) {
 #endif
     }
 #else
+std::mutex gCaMutex;
+std::optional<std::string> gCaFile;
+
+// Whether libcurl's TLS is the OpenSSL this program is linked to (checked once): only then is its SSL pointer ours to read.
+bool libcurlUsesOurOpenSsl() {
+    static const bool same = [] {
+        const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+        return sameOpenSsl(v && v->ssl_version ? v->ssl_version : "", linkedOpenSslVersion());
+    }();
+    return same;
+}
+
     (void)c;
 #endif
     return info;
 }
 
 bool isHttps(const std::string &url) {
+    if (!libcurlUsesOurOpenSsl()) return info;   // (two copies of OpenSSL, or another library: the pointer is never read; "encrypted", all else not known)
     return url.size() >= 8 && std::equal(url.begin(), url.begin() + 8, "https://", [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
 }
 
