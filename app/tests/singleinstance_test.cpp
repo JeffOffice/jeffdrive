@@ -99,6 +99,60 @@ private Q_SLOTS:
         QVERIFY(second.answered());
         QCOMPARE(shown.count(), 1);
     }
+    void aRequestSentInTwoPartsIsStillHeard()
+    {
+        SingleInstance first(key("h"));
+        QVERIFY(first.start());
+        QSignalSpy shown(&first, &SingleInstance::showRequested);
+        QLocalSocket client;
+        client.connectToServer(key("h"));
+        QVERIFY(client.waitForConnected(1000));
+        client.write("sh");
+        client.flush();
+        client.waitForBytesWritten(1000);
+        QTest::qWait(100);   // (the first reads the first part before the rest is sent)
+        QCOMPARE(client.state(), QLocalSocket::ConnectedState);
+        QCOMPARE(shown.count(), 0);
+        client.write("ow\n");
+        client.flush();
+        client.waitForBytesWritten(1000);
+        QTRY_COMPARE(shown.count(), 1);
+        QTRY_VERIFY(client.bytesAvailable() > 0 || client.state() == QLocalSocket::UnconnectedState);
+        QVERIFY(client.readAll().contains("ok"));
+    }
+    void aFirstPartThatIsNotTheStartOfTheRequestEndsTheConnection()
+    {
+        SingleInstance first(key("i"));
+        QVERIFY(first.start());
+        QSignalSpy shown(&first, &SingleInstance::showRequested);
+        QLocalSocket client;
+        client.connectToServer(key("i"));
+        QVERIFY(client.waitForConnected(1000));
+        client.write("sh");
+        client.flush();
+        client.waitForBytesWritten(1000);
+        QTest::qWait(100);
+        client.write("xx\n");
+        client.flush();
+        client.waitForBytesWritten(1000);
+        QTRY_COMPARE(client.state(), QLocalSocket::UnconnectedState);
+        QCOMPARE(shown.count(), 0);
+    }
+    void aRequestWaitingWhenTheTimerFiresIsHeardFirst()
+    {
+        SingleInstance first(key("j"));
+        first.setConnectionTimeout(1);
+        QVERIFY(first.start());
+        QSignalSpy shown(&first, &SingleInstance::showRequested);
+        QLocalSocket client;
+        client.connectToServer(key("j"));
+        QVERIFY(client.waitForConnected(1000));
+        client.write("show\n");
+        client.flush();
+        client.waitForBytesWritten(1000);
+        QThread::msleep(50);   // (the first's loop is stalled until now: the timer is due as soon as it starts, with the request waiting)
+        QTRY_COMPARE(shown.count(), 1);
+    }
     void aClientThatSaysNothingIsClosedAfterTheTimeout()
     {
         SingleInstance first(key("g"));

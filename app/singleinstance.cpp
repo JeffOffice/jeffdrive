@@ -12,18 +12,28 @@ SingleInstance::SingleInstance(const QString &key, QObject *parent) : QObject(pa
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     connect(&m_server, &QLocalServer::newConnection, this, [this] {
         while (QLocalSocket *s = m_server.nextPendingConnection()) {
-            // The request may arrive on readyRead, or already be there (or come with the end of the connection): take it from either, once.
-            // Whatever else arrives (or more than a short request) ends the connection: the first copy keeps no socket for a client that
-            // sends junk, and a client that says nothing is closed by the timer.
+            // The request may arrive on readyRead, in more than one piece, or already be there (or come with the end of the connection):
+            // take it from any of them, once. The bytes read so far are kept for as long as they are the start of the request and short;
+            // anything else ends the connection: the first copy keeps no socket for a client that sends junk, and a client that says
+            // nothing (or never finishes) is closed by the timer.
             auto heard = [this, s] {
-                if (s->property("heard").toBool() || s->bytesAvailable() <= 0) return;
-                s->setProperty("heard", true);
-                const QByteArray got = s->readAll();
-                if (got.size() > 64 || !got.contains("show")) {
+                if (s->property("heard").toBool() || s->property("dropped").toBool()) return;
+                QByteArray got = s->property("got").toByteArray();
+                got += s->readAll();
+                if (got.isEmpty()) return;
+                static const QByteArray request("show");
+                const bool prefix = got.size() < request.size() ? request.startsWith(got) : got.startsWith(request);
+                if (got.size() > 64 || !prefix) {
+                    s->setProperty("dropped", true);
                     s->abort();
                     s->deleteLater();
                     return;
                 }
+                if (got.size() < request.size()) {
+                    s->setProperty("got", got);
+                    return;
+                }
+                s->setProperty("heard", true);
                 if (s->state() == QLocalSocket::ConnectedState) s->write("ok\n");   // (the second copy waits for this before it ends)
                 Q_EMIT showRequested();
             };
@@ -37,7 +47,14 @@ SingleInstance::SingleInstance(const QString &key, QObject *parent) : QObject(pa
             });
             QTimer *limit = new QTimer(s);   // (owned by the connection: it goes with it)
             limit->setSingleShot(true);
-            connect(limit, &QTimer::timeout, s, [s] {
+            connect(limit, &QTimer::timeout, s, [heard, s] {
+                // A request that is already waiting (the loop was busy) is heard before the connection is given up on.
+                const bool before = s->property("heard").toBool();
+                heard();
+                if (!before && s->property("heard").toBool() && s->state() == QLocalSocket::ConnectedState) {
+                    s->disconnectFromServer();
+                    return;
+                }
                 s->abort();
                 s->deleteLater();
             });
