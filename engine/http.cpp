@@ -3,11 +3,16 @@
 #include <cstdio>
 #include <curl/curl.h>
 #include <algorithm>
+#include <atomic>
+#include <optional>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <vector>
+#ifdef JD_TLS_OPENSSL
+#include <openssl/ssl.h>
+#endif
 
 namespace jd {
 
@@ -192,9 +197,59 @@ int onProgress(void *user, curl_off_t, curl_off_t dlnow, curl_off_t, curl_off_t 
     return 1;
 }
 
+std::atomic<bool> gTlsRefused{false};
+std::mutex gPrefMutex;
+std::optional<TlsPreferences> gPrefOverride;
+
+// The one place the TLS preferences are asked of the library. A preference is never an error: a refused option is ignored here,
+// and one that fails at connect time (see perform) is dropped for good.
+bool applyTlsPreferences(CURL *c) {
+    TlsPreferences p;
+    {
+        std::lock_guard<std::mutex> g(gPrefMutex);
+        if (gPrefOverride) p = *gPrefOverride;
+        else {
+            const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+            p = tlsPreferencesFor(v && v->ssl_version ? v->ssl_version : "");
+        }
+    }
+    if (gTlsRefused.load()) p = TlsPreferences();
+    bool asked = false;
+    curl_easy_setopt(c, CURLOPT_SSL_EC_CURVES, p.curves.empty() ? nullptr : p.curves.c_str());   // (nullptr: the library's own default)
+    curl_easy_setopt(c, CURLOPT_TLS13_CIPHERS, p.tls13Ciphers.empty() ? nullptr : p.tls13Ciphers.c_str());
+    asked = !p.curves.empty() || !p.tls13Ciphers.empty();
+    return asked;
+}
+
+// What the finished connection agreed, as far as the library says (empty fields: not known).
+ConnectionInfo connectionOf(CURL *c, bool https) {
+    ConnectionInfo info;
+    info.secure = https;
+    if (!https) return info;
+#ifdef JD_TLS_OPENSSL
+    curl_tlssessioninfo *session = nullptr;
+    if (curl_easy_getinfo(c, CURLINFO_TLS_SSL_PTR, &session) == CURLE_OK && session && session->backend == CURLSSLBACKEND_OPENSSL && session->internals) {
+        SSL *ssl = static_cast<SSL *>(session->internals);
+        if (const char *v = SSL_get_version(ssl)) info.tlsVersion = v;
+        if (const SSL_CIPHER *ci = SSL_get_current_cipher(ssl))
+            if (const char *n = SSL_CIPHER_get_name(ci)) info.cipher = n;
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+        if (const char *g = SSL_get0_group_name(ssl)) info.group = g;   // (older libraries cannot name it: "not known")
+#endif
+    }
+#else
+    (void)c;
+#endif
+    return info;
+}
+
+bool isHttps(const std::string &url) {
+    return url.size() >= 8 && std::equal(url.begin(), url.begin() + 8, "https://", [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+}
+
 class CurlClient : public HttpClient {
 public:
-    explicit CurlClient(std::shared_ptr<TransferLimits> limits) : limits_(std::move(limits)) {
+    CurlClient(std::shared_ptr<TransferLimits> limits, std::shared_ptr<ConnectionRecord> connection) : limits_(std::move(limits)), connection_(std::move(connection)) {
         static std::once_flag once;
         std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
     }
@@ -245,6 +300,7 @@ public:
         curl_easy_setopt(c, CURLOPT_NETRC, long(CURL_NETRC_IGNORED));
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+        const bool asked = applyTlsPreferences(c);
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(req.connectTimeoutSec));
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -279,6 +335,12 @@ public:
         double startS = steadySeconds();
         t.startS = startS;
         CURLcode rc = curl_easy_perform(c);
+        if (rc == CURLE_SSL_CIPHER && asked) {
+            // The library will not take what was preferred: never mind, and go without for good (nothing was sent yet).
+            gTlsRefused = true;
+            applyTlsPreferences(c);
+            rc = curl_easy_perform(c);
+        }
         // A kept connection the server has since closed fails at once, before any answer: that is not
         // the request's fault, so it is made again, once, on a new connection (a body from memory
         // can be sent again from its start).
@@ -309,6 +371,7 @@ public:
         long opened = 0;
         curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &opened);
         out.connections = uint32_t(opened);
+        if (rc == CURLE_OK && connection_) connection_->set(connectionOf(c, isHttps(req.url)));
         curl_slist_free_all(hs);
         // A handle that failed is not kept (its connection may be half dead); one that got an answer is,
         // with its open connection, for the next request of whoever asks next.
@@ -398,14 +461,24 @@ private:
         else curl_easy_cleanup(c);
     }
     std::shared_ptr<TransferLimits> limits_;
+    std::shared_ptr<ConnectionRecord> connection_;
     std::mutex m_;
     std::vector<CURL *> idle_;
 };
 
 }  // namespace
 
-std::unique_ptr<HttpClient> makeCurlClient(std::shared_ptr<TransferLimits> limits) {
-    return std::make_unique<CurlClient>(std::move(limits));
+void overrideTlsPreferences(const TlsPreferences *p) {
+    std::lock_guard<std::mutex> g(gPrefMutex);
+    if (p) gPrefOverride = *p;
+    else gPrefOverride.reset();
+    gTlsRefused = false;
+}
+
+bool tlsPreferencesRefused() { return gTlsRefused.load(); }
+
+std::unique_ptr<HttpClient> makeCurlClient(std::shared_ptr<TransferLimits> limits, std::shared_ptr<ConnectionRecord> connection) {
+    return std::make_unique<CurlClient>(std::move(limits), std::move(connection));
 }
 
 }  // namespace jd

@@ -219,6 +219,35 @@ TEST(http_client_never_follows_a_redirect) {
     CHECK_EQ(other.accepted.load(), 0);
 }
 
+TEST(http_client_goes_without_a_tls_preference_the_library_refuses) {
+    // A group no library knows: OpenSSL fails the connection at setup (CURLE_SSL_CIPHER). That must not show as a failure of its own.
+    const TlsPreferences bad{"NOT_A_GROUP", ""};
+    overrideTlsPreferences(&bad);
+    auto c = makeCurlClient();
+    LoopServer plain([](int fd, const std::string &) { sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"); });
+    HttpResult tls = c->perform(get("https://127.0.0.1:" + std::to_string(plain.port) + "/"));
+    const bool refused = tlsPreferencesRefused();
+    overrideTlsPreferences(nullptr);
+    CHECK(refused);                // (the library did refuse it, and the client went on without)
+    CHECK(tls.error == HttpError::TlsFailed);   // the answer is the one without any preference: the handshake with a plain server fails
+    CHECK(tls.tlsHandshake);
+    CHECK(!tlsPreferencesRefused());
+}
+
+TEST(http_client_tells_the_record_about_a_plain_connection_and_not_about_a_failed_one) {
+    auto record = std::make_shared<ConnectionRecord>();
+    auto c = makeCurlClient(nullptr, record);
+    LoopServer srv([](int fd, const std::string &) { sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"); });
+    CHECK(!record->last().has_value());
+    HttpResult https = c->perform(get("https://127.0.0.1:" + std::to_string(srv.port) + "/"));   // fails: nothing agreed
+    CHECK(https.error != HttpError::None);
+    CHECK(!record->last().has_value());
+    HttpResult ok = c->perform(get(srv.url()));
+    CHECK(ok.error == HttpError::None);
+    CHECK(record->last().has_value());
+    CHECK(!record->last()->secure);
+}
+
 TEST(http_client_failures_are_told_apart) {
     auto c = makeCurlClient();
     int closedPort;

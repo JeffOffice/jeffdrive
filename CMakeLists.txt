@@ -27,6 +27,7 @@ include(cmake/libcurl.cmake)
 
 add_library(driveengine STATIC
   engine/checkpoint.cpp
+  engine/connection.cpp
   engine/connectiontuner.cpp
   engine/cutter.cpp
   engine/crypto.cpp
@@ -66,6 +67,12 @@ else()
 endif()
 target_include_directories(driveengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine)
 target_link_libraries(driveengine PUBLIC drivesodium PRIVATE CURL::libcurl)
+if(NOT WIN32)
+  # (the same OpenSSL libcurl uses: the connection's agreed group and cipher are read from it)
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(driveengine PRIVATE OpenSSL::SSL)
+  target_compile_definitions(driveengine PRIVATE JD_TLS_OPENSSL)
+endif()
 if(MSVC)
   target_compile_options(driveengine PRIVATE /W4)
 else()
@@ -104,6 +111,7 @@ add_executable(drivetests
   tests/partupload_test.cpp
   tests/buckettest_test.cpp
   tests/http_test.cpp
+  tests/connection_test.cpp
   tests/sim_test.cpp
   tests/idle_test.cpp
   tests/startup_test.cpp
