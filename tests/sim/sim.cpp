@@ -955,7 +955,7 @@ struct Sim {
             FileFacts f = fileFacts(d.root / it->first);
             if (f.kind == FileFacts::Unknown) { ++it; continue; }  // never from the sim's own looks; kept for safety
             bool same = f.kind == FileFacts::File && f.size == it->second.size && f.mtimeMs == it->second.mtime &&
-                        f.executable == it->second.exec;
+                        (!hasExecutableFlag() || f.executable == it->second.exec);  // (no flag: the disk says nothing of it)
             // A change that keeps size and time (the quiet-edit step) is a different version all the same.
             if (same && keyOfBytes(readFile(d.root / it->first)) != it->second.key) same = false;
             if (same) { ++it; continue; }

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <filesystem>
 #include "check.h"
+#include "platform.h"
 #include "sim/sim.h"
 
 namespace {
@@ -23,4 +24,10 @@ void simulate(uint64_t seed, uint64_t steps, int devices, uint64_t checkEvery) {
 }  // namespace
 
 TEST(sim_three_devices_300_random_steps_end_the_same) { simulate(7, 300, 3, 150); }
+// A system with no executable flag (Windows): seed 7 on Linux with the flag switched off.
+TEST(sim_three_devices_300_random_steps_end_the_same_with_no_executable_flag) {
+    jd::setNoExecutableFlag(true);
+    simulate(7, 300, 3, 150);
+    jd::setNoExecutableFlag(false);
+}
 SLOW_TEST(sim_slow_four_devices_4000_random_steps_end_the_same) { simulate(11, 4000, 4, 1000); }
