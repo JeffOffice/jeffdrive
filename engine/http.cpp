@@ -141,14 +141,31 @@ size_t onBody(char *data, size_t size, size_t n, void *user) {
     return took == got ? got : 0;
 }
 
+ConnectionInfo connectionOf(CURL *c, bool https);
+
+// Where the headers go, and a look at the connection when each reply begins: a server that closes the connection after its reply
+// (HTTP/1.0 style, or "Connection: close") has no TLS session left to ask once the transfer is over.
+struct HeaderSink {
+    HttpResponse *response;
+    CURL *curl;
+    bool https;
+    ConnectionInfo seen;
+    bool haveSeen = false;
+};
+
 size_t onHeader(char *data, size_t size, size_t n, void *user) {
-    auto *r = static_cast<HttpResponse *>(user);
+    auto *sink = static_cast<HeaderSink *>(user);
+    HttpResponse *r = sink->response;
     size_t got = size * n;
     if (r->headers.size() >= 200 || got > 16384) return got;  // ignored, not stored
     std::string line(data, got);
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
     if (line.compare(0, 5, "HTTP/") == 0) {  // a new response (after 100-continue): start over
         r->headers.clear();
+        if (sink->https) {
+            ConnectionInfo now = connectionOf(sink->curl, true);
+            if (!now.tlsVersion.empty()) { sink->seen = std::move(now); sink->haveSeen = true; }
+        }
         return got;
     }
     size_t colon = line.find(':');
@@ -197,23 +214,6 @@ int onProgress(void *user, curl_off_t, curl_off_t dlnow, curl_off_t, curl_off_t 
     return 1;
 }
 
-// What the finished connection agreed, as far as the library says (empty fields: not known).
-ConnectionInfo connectionOf(CURL *c, bool https) {
-    ConnectionInfo info;
-    info.secure = https;
-    if (!https) return info;
-#ifdef JD_TLS_OPENSSL
-    curl_tlssessioninfo *session = nullptr;
-    if (curl_easy_getinfo(c, CURLINFO_TLS_SSL_PTR, &session) == CURLE_OK && session && session->backend == CURLSSLBACKEND_OPENSSL && session->internals) {
-        SSL *ssl = static_cast<SSL *>(session->internals);
-        if (const char *v = SSL_get_version(ssl)) info.tlsVersion = v;
-        if (const SSL_CIPHER *ci = SSL_get_current_cipher(ssl))
-            if (const char *n = SSL_CIPHER_get_name(ci)) info.cipher = n;
-#if OPENSSL_VERSION_NUMBER >= 0x30200000L
-        if (const char *g = SSL_get0_group_name(ssl)) info.group = g;   // (older libraries cannot name it: "not known")
-#endif
-    }
-#else
 std::mutex gCaMutex;
 std::optional<std::string> gCaFile;
 
@@ -226,13 +226,30 @@ bool libcurlUsesOurOpenSsl() {
     return same;
 }
 
+// What the finished connection agreed, as far as the library says (empty fields: not known).
+ConnectionInfo connectionOf(CURL *c, bool https) {
+    ConnectionInfo info;
+    info.secure = https;
+    if (!https) return info;
+#ifdef JD_TLS_OPENSSL
+    if (!libcurlUsesOurOpenSsl()) return info;   // (two copies of OpenSSL, or another library: the pointer is never read; "encrypted", all else not known)
+    curl_tlssessioninfo *session = nullptr;
+    if (curl_easy_getinfo(c, CURLINFO_TLS_SSL_PTR, &session) == CURLE_OK && session && session->backend == CURLSSLBACKEND_OPENSSL && session->internals) {
+        SSL *ssl = static_cast<SSL *>(session->internals);
+        if (const char *v = SSL_get_version(ssl)) info.tlsVersion = v;
+        if (const SSL_CIPHER *ci = SSL_get_current_cipher(ssl))
+            if (const char *n = SSL_CIPHER_get_name(ci)) info.cipher = n;
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+        if (const char *g = SSL_get0_group_name(ssl)) info.group = g;   // (older libraries cannot name it: "not known")
+#endif
+    }
+#else
     (void)c;
 #endif
     return info;
 }
 
 bool isHttps(const std::string &url) {
-    if (!libcurlUsesOurOpenSsl()) return info;   // (two copies of OpenSSL, or another library: the pointer is never read; "encrypted", all else not known)
     return url.size() >= 8 && std::equal(url.begin(), url.begin() + 8, "https://", [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
 }
 
@@ -289,6 +306,10 @@ public:
         curl_easy_setopt(c, CURLOPT_NETRC, long(CURL_NETRC_IGNORED));
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+        {
+            std::lock_guard<std::mutex> g(gCaMutex);
+            if (gCaFile) curl_easy_setopt(c, CURLOPT_CAINFO, gCaFile->c_str());   // (tests only)
+        }
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(req.connectTimeoutSec));
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -304,7 +325,8 @@ public:
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onBody);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &t);
         curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, onHeader);
-        curl_easy_setopt(c, CURLOPT_HEADERDATA, &out.response);
+        HeaderSink sink{&out.response, c, isHttps(req.url), {}, false};
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &sink);
         curl_easy_setopt(c, CURLOPT_USERAGENT, "JeffDrive");
         if (req.method == "HEAD") {
             curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
@@ -353,7 +375,11 @@ public:
         long opened = 0;
         curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &opened);
         out.connections = uint32_t(opened);
-        if (rc == CURLE_OK && connection_) connection_->set(connectionOf(c, isHttps(req.url)));
+        if (rc == CURLE_OK && connection_) {
+            ConnectionInfo info = connectionOf(c, isHttps(req.url));
+            if (info.secure && info.tlsVersion.empty() && sink.haveSeen) info = sink.seen;   // (the connection was closed after the reply: what was seen as it began)
+            connection_->set(info);
+        }
         curl_slist_free_all(hs);
         // A handle that failed is not kept (its connection may be half dead); one that got an answer is,
         // with its open connection, for the next request of whoever asks next.
@@ -449,6 +475,12 @@ private:
 };
 
 }  // namespace
+
+void overrideCaFile(const std::string *path) {
+    std::lock_guard<std::mutex> g(gCaMutex);
+    if (path) gCaFile = *path;
+    else gCaFile.reset();
+}
 
 std::unique_ptr<HttpClient> makeCurlClient(std::shared_ptr<TransferLimits> limits, std::shared_ptr<ConnectionRecord> connection) {
     return std::make_unique<CurlClient>(std::move(limits), std::move(connection));

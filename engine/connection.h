@@ -38,18 +38,19 @@ bool sameOpenSsl(const std::string &curlSslVersion, const std::string &linked);
 // The OpenSSL this program runs with, as major.minor.patch (read at run time, not from the header); "" when not linked to one, or older than 3.0.
 std::string linkedOpenSslVersion();
 
+// The last agreement of one drive's connections, written by the HTTP client's workers and read by the app.
 class ConnectionRecord {
 public:
     void set(const ConnectionInfo &info);
     std::optional<ConnectionInfo> last() const;
-private:
     // `f` is called (from the thread that set it, outside the lock) whenever the record changes; it must only hand the news on. Null: none.
     // When this returns, no call of the old function is still running.
     void setOnChange(std::function<void()> f);
+private:
     mutable std::mutex m_;
-    std::optional<ConnectionInfo> last_;
     std::mutex notify_;   // (held while the function runs, so it can be taken away safely)
     std::function<void()> onChange_;
+    std::optional<ConnectionInfo> last_;
 };
 
 }  // namespace jd

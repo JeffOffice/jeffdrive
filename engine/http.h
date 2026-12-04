@@ -121,8 +121,11 @@ void capBody(HttpResponse &r, uint64_t cap);
 // only this computer (127.0.0.1, ::1, localhost).
 bool isLoopbackHost(const std::string &host);
 
-// `connection`, when given, is told how each https connection is protected, as it answers.
+// Test seam: a file of certificate authorities to trust in place of the system's, so a test can talk to its own throwaway server with
+// the certificate check still on. Pass nullptr to go back. Production never sets it.
+void overrideCaFile(const std::string *path);
 
+// `connection`, when given, is told how each https connection is protected, as it answers.
 // The real client (libcurl). Always safe to create; the library starts up once. Safe to call from
 // several threads at once: each call uses its own libcurl handle, taken from a small store of idle
 // ones, so a worker that asks again finds its connection still open. `limits`, when given, holds the

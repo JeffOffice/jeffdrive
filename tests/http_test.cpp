@@ -2,6 +2,9 @@
 // loopback address: what the fake layers cannot show. No outside network.
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -9,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -529,5 +534,159 @@ TEST(http_client_stops_a_crawling_upload_before_the_body_is_all_sent) {
     CHECK(res.error == HttpError::Rescued);
     CHECK(res.rescue.kind == FlightKind::Put);
     CHECK(res.rescue.left >= (uint64_t(1) << 20));
+}
+namespace {
+
+// A program started for one test, always ended and reaped (only this child is ever signalled).
+class Child {
+public:
+    explicit Child(const std::vector<std::string> &argv) {
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            const int nul = ::open("/dev/null", O_RDWR);
+            if (nul >= 0) { ::dup2(nul, 0); ::dup2(nul, 1); ::dup2(nul, 2); }
+            std::vector<char *> a;
+            for (const std::string &s : argv) a.push_back(const_cast<char *>(s.c_str()));
+            a.push_back(nullptr);
+            ::execvp(a[0], a.data());
+            ::_exit(127);
+        }
+    }
+    Child(const Child &) = delete;
+    Child &operator=(const Child &) = delete;
+    ~Child() {
+        if (pid_ <= 0) return;
+        if (!done_) {
+            ::kill(pid_, SIGTERM);
+            for (int i = 0; i < 100 && !reap(WNOHANG); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (!done_) { ::kill(pid_, SIGKILL); reap(0); }
+        }
+    }
+    bool started() const { return pid_ > 0; }
+    bool running() { return pid_ > 0 && !reap(WNOHANG); }
+    int waitExit() { reap(0); return status_; }
+
+private:
+    bool reap(int flags) {
+        if (done_) return true;
+        int st = 0;
+        const pid_t r = ::waitpid(pid_, &st, flags);
+        if (r != pid_) return false;
+        done_ = true;
+        status_ = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+        return true;
+    }
+    pid_t pid_ = -1;
+    bool done_ = false;
+    int status_ = -1;
+};
+
+int freeLoopbackPort() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a);
+    socklen_t n = sizeof a;
+    getsockname(fd, reinterpret_cast<sockaddr *>(&a), &n);
+    const int port = ntohs(a.sin_port);
+    ::close(fd);
+    return port;
+}
+
+bool somethingListensOn(int port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(uint16_t(port));
+    const bool yes = ::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0;
+    ::close(fd);
+    return yes;
+}
+
+// `openssl version` says 3.5 or later (the first with the hybrid group), or "".
+std::string opensslProgramVersion() {
+    FILE *p = ::popen("openssl version 2>/dev/null", "r");
+    if (!p) return std::string();
+    char buf[256] = {0};
+    const bool got = fgets(buf, sizeof buf, p) != nullptr;
+    ::pclose(p);
+    return got ? std::string(buf) : std::string();
+}
+
+bool atLeast35(const std::string &v) {   // "3.5.9", or a line "OpenSSL 3.5.9 29 Sep ..."
+    int ma = 0, mi = 0;
+    const size_t at = v.find_first_of("0123456789");
+    if (at == std::string::npos || sscanf(v.c_str() + at, "%d.%d", &ma, &mi) != 2) return false;
+    return ma > 3 || (ma == 3 && mi >= 5);
+}
+
+// What one real handshake agreed with `openssl s_server` on this computer (verification on, against its own throwaway certificate).
+struct Handshake { bool ran = false; HttpResult result; std::optional<ConnectionInfo> info; };
+
+Handshake handshakeWith(const std::vector<std::string> &serverArgs, const std::filesystem::path &dir) {
+    Handshake h;
+    const std::string cert = (dir / "cert.pem").string(), key = (dir / "key.pem").string();
+    if (!std::filesystem::exists(cert)) {
+        Child gen({"openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                   "-keyout", key, "-out", cert});
+        if (gen.waitExit() != 0) return h;
+    }
+    const int port = freeLoopbackPort();
+    std::vector<std::string> argv{"openssl", "s_server", "-accept", "127.0.0.1:" + std::to_string(port), "-www", "-cert", cert, "-key", key};
+    argv.insert(argv.end(), serverArgs.begin(), serverArgs.end());
+    Child server(argv);
+    for (int i = 0; i < 250 && server.running() && !somethingListensOn(port); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (!server.running()) return h;
+    overrideCaFile(&cert);
+    auto record = std::make_shared<ConnectionRecord>();
+    auto c = makeCurlClient(nullptr, record);
+    h.result = c->perform(get("https://127.0.0.1:" + std::to_string(port) + "/"));
+    overrideCaFile(nullptr);
+    h.info = record->last();
+    h.ran = true;
+    return h;
+}
+
+// Real TLS, started as a program of its own: the one place the agreed version, group, and cipher are read from a real connection.
+void realHandshake(const char *test, const std::vector<std::string> &serverArgs, const char *version, const char *group, bool protectedAgainstQuantum) {
+    if (!atLeast35(opensslProgramVersion())) { jdtest::skip(test, "the openssl program is missing or older than 3.5"); return; }
+    if (!atLeast35(linkedOpenSslVersion())) { jdtest::skip(test, "this program is not linked to OpenSSL 3.5 or later"); return; }
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("jd-tls-" + std::to_string(::getpid()) + "-" + test);
+    std::filesystem::create_directories(dir);
+    const Handshake h = handshakeWith(serverArgs, dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    CHECK(h.ran);
+    if (!h.ran) return;
+    CHECK(h.result.error == HttpError::None);
+    CHECK(h.result.response.status == 200);
+    CHECK(h.info.has_value());
+    if (!h.info) return;
+    CHECK(h.info->secure);
+    CHECK_EQ(h.info->tlsVersion, std::string(version));
+    if (*group) {   // (a library spells a group its own way: "x25519" and "X25519" are one)
+        std::string got = h.info->group, want = group;
+        for (char &ch : got) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        for (char &ch : want) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        CHECK_EQ(got, want);
+    }
+    CHECK(!h.info->cipher.empty());
+    CHECK_EQ(summarize(*h.info).quantumProtected, protectedAgainstQuantum);
+}
+
+}  // namespace
+
+SLOW_TEST(http_client_reads_a_real_tls_1_3_handshake_with_the_hybrid_group) {
+    realHandshake("hybrid", {"-tls1_3", "-groups", "X25519MLKEM768"}, "TLSv1.3", "X25519MLKEM768", true);
+}
+
+SLOW_TEST(http_client_reads_a_real_tls_1_3_handshake_with_a_classic_group) {
+    realHandshake("classic", {"-tls1_3", "-groups", "X25519"}, "TLSv1.3", "X25519", false);
+}
+
+SLOW_TEST(http_client_reads_a_real_tls_1_2_handshake_and_claims_nothing_more) {
+    realHandshake("tls12", {"-tls1_2"}, "TLSv1.2", "", false);   // (the group a 1.2 connection names varies with the library)
 }
 #endif
