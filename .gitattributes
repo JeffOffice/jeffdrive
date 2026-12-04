@@ -1,0 +1,4 @@
+# The legal texts are shown in the app and shipped as they are: the same bytes on every system.
+LICENSE text eol=lf
+ADDITIONAL-TERMS.md text eol=lf
+resources/licenses/* text eol=lf
