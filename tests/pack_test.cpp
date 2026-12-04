@@ -28,7 +28,17 @@ std::atomic<size_t> gBiggestAlloc{0};  // read by the journal tests too
 // state a memory bound. Read by the state tests.
 std::atomic<size_t> gLiveBytes{0};
 std::atomic<size_t> gPeakBytes{0};
+// Live bytes and blocks by size class (class k holds blocks of 2^(k-1) < size <= 2^k), and the same as they stood when the
+// peak last rose: a failing memory bound can then say what the bytes were.
+constexpr int kClasses = 40;
+std::atomic<size_t> gLiveBy[kClasses], gLiveCount[kClasses];
+size_t gPeakBy[kClasses], gPeakCount[kClasses];
 namespace {
+int classOf(size_t n) {
+    int k = 0;
+    while (k + 1 < kClasses && (size_t(1) << k) < n) ++k;
+    return k;
+}
 size_t usable(void *p) {
 #if defined(_WIN32)
     return _msize(p);
@@ -42,15 +52,33 @@ void *counted(size_t n) {
     size_t seen = gBiggestAlloc.load(std::memory_order_relaxed);
     while (n > seen && !gBiggestAlloc.compare_exchange_weak(seen, n)) {}
     if (void *p = std::malloc(n ? n : 1)) {
-        size_t now = gLiveBytes.fetch_add(usable(p)) + usable(p);
+        const size_t got = usable(p);
+        const int k = classOf(got);
+        gLiveBy[k].fetch_add(got, std::memory_order_relaxed);
+        gLiveCount[k].fetch_add(1, std::memory_order_relaxed);
+        size_t now = gLiveBytes.fetch_add(got) + got;
         size_t peak = gPeakBytes.load(std::memory_order_relaxed);
-        while (now > peak && !gPeakBytes.compare_exchange_weak(peak, now)) {}
+        while (now > peak) {
+            if (gPeakBytes.compare_exchange_weak(peak, now)) {
+                for (int i = 0; i < kClasses; ++i) {  // a diagnostic: another thread may move a count meanwhile
+                    gPeakBy[i] = gLiveBy[i].load(std::memory_order_relaxed);
+                    gPeakCount[i] = gLiveCount[i].load(std::memory_order_relaxed);
+                }
+                break;
+            }
+        }
         return p;
     }
     throw std::bad_alloc();
 }
 void release(void *p) {
-    if (p) gLiveBytes.fetch_sub(usable(p));
+    if (p) {
+        const size_t got = usable(p);
+        const int k = classOf(got);
+        gLiveBy[k].fetch_sub(got, std::memory_order_relaxed);
+        gLiveCount[k].fetch_sub(1, std::memory_order_relaxed);
+        gLiveBytes.fetch_sub(got);
+    }
     std::free(p);
 }
 }  // namespace
@@ -60,6 +88,23 @@ size_t allocatorHeld(size_t n) {
     const size_t held = p ? usable(p) : 0;
     std::free(p);
     return held;
+}
+// The classes where the peak held more than `before` (a copy of the live table taken earlier by liveProfile): "2^k: +bytes in +blocks".
+std::vector<size_t> liveProfile() {
+    std::vector<size_t> v;
+    for (int i = 0; i < kClasses; ++i) v.push_back(gLiveBy[i].load());
+    for (int i = 0; i < kClasses; ++i) v.push_back(gLiveCount[i].load());
+    return v;
+}
+std::string peakProfileSince(const std::vector<size_t> &before) {
+    std::string out;
+    for (int i = 0; i < kClasses && before.size() == size_t(2 * kClasses); ++i) {
+        const long long by = (long long)gPeakBy[i] - (long long)before[size_t(i)];
+        const long long n = (long long)gPeakCount[i] - (long long)before[size_t(kClasses + i)];
+        if (by == 0 && n == 0) continue;
+        out += " [<=" + std::to_string(size_t(1) << i) + ": " + std::to_string(by) + " bytes in " + std::to_string(n) + " blocks]";
+    }
+    return out;
 }
 void *operator new(size_t n) { return counted(n); }
 void *operator new[](size_t n) { return counted(n); }

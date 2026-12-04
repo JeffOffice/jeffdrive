@@ -31,6 +31,8 @@ namespace fs = std::filesystem;
 // Bytes held by the test program's allocator (pack_test.cpp counts every allocation).
 extern std::atomic<size_t> gLiveBytes;
 extern std::atomic<size_t> gPeakBytes;
+std::vector<size_t> liveProfile();
+std::string peakProfileSince(const std::vector<size_t> &before);
 size_t allocatorHeld(size_t n);  // pack_test.cpp: bytes the allocator holds for a request of n
 
 namespace {
@@ -290,6 +292,7 @@ struct Pull {
     std::vector<Status> status;
     uint64_t peakHeld = 0, peakHeldBytes = 0;
     size_t liveDelta = 0;  // most bytes the test program's allocator held above where the pull began
+    std::string peakProfile;  // what those bytes were, by block size (a failure line shows it)
     bool same = false;
     std::vector<std::pair<size_t, size_t>> held;  // (places taken, places there were) as each reply took one, in order
     size_t entered = 0, released = 0;
@@ -412,11 +415,13 @@ Pull pullWith(Rig &rig, Run &run) {
     o.tuner = out.tuner;
     o.memoryBudget = run.budget;
     const size_t liveBefore = gLiveBytes.load();
+    const std::vector<size_t> profileBefore = liveProfile();
     gPeakBytes = liveBefore;
     out.status = fsr.restoreStream(rig.jobs(), hints, o, nullptr);
     run.secondFrom = out.held.size();
     if (!run.second.empty()) out.status = fsr.restoreStream(rig.jobs(run.second), {}, o, nullptr);
     out.liveDelta = gPeakBytes.load() > liveBefore ? gPeakBytes.load() - liveBefore : 0;
+    out.peakProfile = peakProfileSince(profileBefore);
     out.peakHeld = fsr.stats().peakHeld;
     out.peakHeldBytes = fsr.stats().peakHeldBytes;
     out.same = rig.same();
@@ -756,7 +761,7 @@ TEST(replies_held_in_bytes_never_pass_the_budget_through_a_grow_and_a_shrink) {
           << ", largest reply " << first.maxReply << ", allocator rounding " << std::setprecision(3) << rounding << ", engine counted "
           << p.peakHeldBytes << ", most held " << p.peakHeld << ", counts";
         for (size_t c : p.counts()) o << " " << c;
-        o << ")";
+        o << "); at the peak, above where the pull began:" << p.peakProfile;
         jdtest::fail(__FILE__, __LINE__, o.str());
     }
     // The places the engine gave (p.held: places taken as each reply took one, and the places there were at that moment, each
