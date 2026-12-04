@@ -1452,6 +1452,7 @@ const Change *changeAt(const std::vector<Batch> &bs, const std::string &path, Ch
             if (c.path == path && c.kind == kind && nth-- == 0) return &c;
     return nullptr;
 }
+const Change *changeAt(std::vector<Batch> &&, const std::string &, Change::Kind, size_t = 0) = delete;  // would point into a destroyed vector
 std::vector<VersionId> idList(std::initializer_list<VersionId> l) { return std::vector<VersionId>(l); }
 size_t copiesIn(const State &s) {
     size_t n = 0;
@@ -1522,7 +1523,8 @@ TEST(device_an_edit_does_not_supersede_the_head_a_hidden_base_hides) {
     Case18 c("dev_d2");
     writeFile(c.rig.root / "f.txt", randomBytes(204, 900));
     CHECK(c.dev.publish().ok());
-    const Change *e = changeAt(journalOf(c.mem, c.dev.id()), "f.txt", Change::Put, 2);
+    const std::vector<Batch> mine = journalOf(c.mem, c.dev.id());
+    const Change *e = changeAt(mine, "f.txt", Change::Put, 2);
     CHECK(e != nullptr);
     if (e) {
         CHECK(e->base == c.s1);
@@ -1536,7 +1538,8 @@ TEST(device_a_delete_does_not_supersede_the_head_a_hidden_base_hides) {
     Case18 c("dev_d2d");
     fs::remove(c.rig.root / "f.txt");
     CHECK(c.dev.publish().ok());
-    const Change *d = changeAt(journalOf(c.mem, c.dev.id()), "f.txt", Change::Delete);
+    const std::vector<Batch> mine = journalOf(c.mem, c.dev.id());
+    const Change *d = changeAt(mine, "f.txt", Change::Delete);
     CHECK(d != nullptr);
     if (d) {
         CHECK(d->base == c.s1);
@@ -1561,7 +1564,8 @@ TEST(device_a_delete_names_the_hidden_twin_it_read) {
     CHECK(w.append({forgedPut("f.txt", recipeOf(s0, "f.txt"))}, kForgedTime).ok());
     fs::remove(a.root / "f.txt");
     CHECK(da.publish().ok());
-    const Change *d = changeAt(journalOf(mem, da.id()), "f.txt", Change::Delete);
+    const std::vector<Batch> mine = journalOf(mem, da.id());
+    const Change *d = changeAt(mine, "f.txt", Change::Delete);
     CHECK(d != nullptr);
     if (d) {
         CHECK(d->base == v);
@@ -1717,14 +1721,16 @@ TEST(device_a_stale_rescan_after_a_delete_still_brings_the_file_back) {
     fs::remove(a.root / "f.txt");
     CHECK(da.publish().ok());
     const VersionId del = [&] {
-        const Change *d = changeAt(journalOf(mem, da.id()), "f.txt", Change::Delete);
+        const std::vector<Batch> mine = journalOf(mem, da.id());
+        const Change *d = changeAt(mine, "f.txt", Change::Delete);
         CHECK(d != nullptr);
         return VersionId{da.id(), 2, 0};
     }();
     // b's disk still has the file; this computer's state is gone, so it is a new computer that rescans everything
     Device stale(mem, b.root, b2.state, smallReserve());
     CHECK(stale.publish().ok());
-    const Change *c = changeAt(journalOf(mem, stale.id()), "f.txt", Change::Put);
+    const std::vector<Batch> staleJournal = journalOf(mem, stale.id());
+    const Change *c = changeAt(staleJournal, "f.txt", Change::Put);
     CHECK(c != nullptr);
     if (c) CHECK(c->base == del);
     CHECK(stateOf(mem).files.count("f.txt") == 1);
