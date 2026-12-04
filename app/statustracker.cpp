@@ -33,6 +33,11 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
             i.path = text(p.path);
             i.otherPath = text(p.otherPath);
             break;
+        case ProblemKind::NameClash:
+            i.kind = IssueKind::NameClash;
+            i.path = text(p.path);
+            i.otherPath = text(p.otherPath);
+            break;
         case ProblemKind::Other:
             // Only what names a file, or counts files, is one the engine could not read (for a reason it has no word for).
             if (!p.path.empty() || p.count > 0) {

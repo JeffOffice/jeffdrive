@@ -117,6 +117,26 @@ private Q_SLOTS:
         c.setStatus(s);
         QCOMPARE(cards(&page), 0);
     }
+    void aNameClashCardShowsBothNamesAsPlainTextAndGoesWithTheClash()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.resize(900, 700);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::NameClash, "<b>q.dat", 0, "<i>Q.dat")};
+        c.setStatus(s);
+        const auto cards = page.findChildren<QWidget *>("problemCard");
+        QCOMPARE(cards.size(), 1);
+        QLabel *sentence = cards[0]->findChild<QLabel *>("problemSentence");
+        QCOMPARE(sentence->text(), QString::fromUtf8("\u201c<b>q.dat\u201d was not synced, because \u201c<i>Q.dat\u201d is already in the same folder and this computer treats capital and small letters as the same."));
+        QCOMPARE(sentence->textFormat(), Qt::PlainText);
+        QCOMPARE(label(&page, "statusLine")->text(), QString("Up to date, except 1 file"));
+        s.issues.clear();
+        c.setStatus(s);
+        QCOMPARE(page.findChildren<QWidget *>("problemCard").size(), 0);
+    }
     void theActionsOfACardDoWhatTheySay()
     {
         SyncController c(fixedNow);

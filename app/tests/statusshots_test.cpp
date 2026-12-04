@@ -20,7 +20,7 @@ class StatusShotTests : public QObject {
     QString m_dir;
     int m_n = 0;
 
-    void shoot(const QString &name, SyncStatus s, bool recent = false, int height = 640)
+    void shoot(const QString &name, SyncStatus s, bool recent = false, int height = 640, int width = 900)
     {
         ++m_n;
         for (const int theme : {1, 2}) {
@@ -31,7 +31,7 @@ class StatusShotTests : public QObject {
             if (recent) setRecentOn(shown);
             c.setStatus(shown);
             jd::MainWindow w(&c, true);
-            w.resize(900, height);
+            w.resize(width, height);
             w.show();
             QVERIFY(QTest::qWaitForWindowExposed(&w));
             QVERIFY(w.grab().save(QStringLiteral("%1/%2-%3-%4.png").arg(m_dir).arg(m_n, 2, 10, QLatin1Char('0')).arg(name, theme == 1 ? "light" : "dark")));
@@ -157,6 +157,11 @@ private Q_SLOTS:
         for (int i = 0; i < 3; ++i)
             three.issues.push_back(issue(IssueKind::ConflictKept, QString("Budget %1 (changed on Laptop).xlsx").arg(i), 0, QString("Budget %1.xlsx").arg(i)));
         shoot("conflicts-three", three, false, 820);
+        // a name clash: the long sentence wraps (a narrow window, so that it does)
+        SyncStatus clash = make(S::UpToDate);
+        clash.lastChecked = fixedNow().addSecs(-30);
+        clash.issues = {issue(IssueKind::NameClash, "Reports/q.dat", 0, "Q.dat")};
+        shoot("name-clash", clash, false, 560, 560);
     }
 };
 

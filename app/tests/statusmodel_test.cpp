@@ -373,6 +373,37 @@ private Q_SLOTS:
         QVERIFY(rows[0].target.isEmpty());   // (the drive's folder)
         QVERIFY(!rows[0].needsYou);
     }
+    void aNameClashHasItsOwnRowThatNamesBothFiles()
+    {
+        auto rows = StatusModel::problemRows({issue(IssueKind::NameClash, "Sub/q.dat", 0, "Q.dat")}, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].kind, IssueKind::NameClash);
+        QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201cq.dat\u201d was not synced, because \u201cQ.dat\u201d is already in the same folder and this computer treats capital and small letters as the same."));
+        QCOMPARE(rows[0].advice, QString("Nothing has been lost. Rename one of the files on a computer that has both."));
+        QCOMPARE(rows[0].file, QString("Sub/q.dat"));
+        QVERIFY(!rows[0].needsYou);
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "a.dat", 3, "A.dat"), issue(IssueKind::NameClash, "b.dat", 3, "B.dat")}, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("3 files were not synced, because this computer cannot have two names in the same folder that differ only in capital letters."));
+        QCOMPARE(rows[0].count, qint64(3));
+        // names are plain text: markup, and a percent sign that looks like a place for the next name, are shown as they are
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "<b>x%2.txt", 0, "<B>X%1.txt")}, folder, en);
+        QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201c<b>x%2.txt\u201d was not synced, because \u201c<B>X%1.txt\u201d is already in the same folder and this computer treats capital and small letters as the same."));
+    }
+    void aNameClashCountsInTheUpToDateHeadlineAndGoesWhenTheListEmpties()
+    {
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::NameClash, "q.dat", 0, "Q.dat")};
+        StatusView v = view(s);
+        QCOMPARE(v.headline, QString("Up to date, except 1 file"));
+        QCOMPARE(v.problems.size(), size_t(1));
+        s.issues = {issue(IssueKind::NameClash, "q.dat", 4, "Q.dat"), issue(IssueKind::FileInUse, "Mail.db")};
+        QCOMPARE(view(s).headline, QString("Up to date, except 5 files"));
+        s.issues.clear();
+        v = view(s);
+        QCOMPARE(v.headline, QString("Everything is up to date"));
+        QVERIFY(v.problems.empty());
+    }
     void aRowSaysWhichFolderItShows()
     {
         // one file: its folder; many files, or none: the drive's folder

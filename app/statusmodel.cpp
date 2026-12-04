@@ -127,6 +127,11 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
                        : QCoreApplication::translate("jd::StatusModel", "JeffDrive will send them when the other program lets go of them.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
+    case IssueKind::NameClash:
+        r.sentence = QCoreApplication::translate("jd::StatusModel", "%1 files were not synced, because this computer cannot have two names in the same folder that differ only in capital letters.").arg(num);
+        r.advice = QCoreApplication::translate("jd::StatusModel", "Nothing has been lost. Rename one of the files on a computer that has both.");
+        r.actions = {button(RowAction::OpenFolder)};
+        break;   // (one file: the caller says its sentence, which names both files)
     case IssueKind::ConflictKept:
         break;   // (told by the caller: it names the files)
     }
@@ -208,7 +213,7 @@ QString StatusModel::busyLabel() { return QCoreApplication::translate("jd::Statu
 
 bool StatusModel::needsThePerson(IssueKind kind)
 {
-    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::ConflictKept;
+    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::ConflictKept && kind != IssueKind::NameClash;
 }
 
 QString StatusModel::whenText(const QDateTime &at, const QDateTime &now, const QLocale &locale)
@@ -226,8 +231,12 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         qint64 count = 0;
     };
     std::map<int, Group> groups;   // by kind, in the order the enum lists them: what needs the person first
-    std::vector<Issue> conflicts;
+    std::vector<Issue> conflicts, clashes;
     for (const Issue &i : issues) {
+        if (i.kind == IssueKind::NameClash) {
+            if (std::find(clashes.begin(), clashes.end(), i) == clashes.end()) clashes.push_back(i);
+            continue;
+        }
         if (i.kind == IssueKind::ConflictKept) {
             if (std::find(conflicts.begin(), conflicts.end(), i) == conflicts.end()) conflicts.push_back(i);
             continue;
@@ -244,6 +253,14 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         if (!g.paths.isEmpty()) r.file = n > 1 ? QCoreApplication::translate("jd::StatusModel", "%1 and %2 more").arg(g.paths.first(), locale.toString(n - 1)) : g.paths.first();
         else if (kind == IssueKind::FolderMissing) r.file = folder;
         if (n == 1 && g.paths.size() == 1 && !folder.isEmpty()) r.target = folder + QLatin1Char('/') + g.paths.first();
+        rows.push_back(std::move(r));
+    }
+    if (!clashes.empty()) {
+        const qint64 n = std::max<qint64>(qint64(clashes.size()), clashes.front().count);
+        ProblemRow r = rowFor(IssueKind::NameClash, n, locale);
+        if (n == 1) r.sentence = QCoreApplication::translate("jd::StatusModel", "“%1” was not synced, because “%2” is already in the same folder and this computer treats capital and small letters as the same.").arg(baseName(clashes.front().path), baseName(clashes.front().otherPath));
+        r.file = n > 1 ? QCoreApplication::translate("jd::StatusModel", "%1 and %2 more").arg(clashes.front().path, locale.toString(n - 1)) : clashes.front().path;
+        if (n == 1 && !folder.isEmpty()) r.target = folder + QLatin1Char('/') + clashes.front().path;
         rows.push_back(std::move(r));
     }
     if (conflicts.size() > 3) {   // (a card each up to three: more are one card with a count)
@@ -278,7 +295,7 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
     v.headline = forHeadline(st, needYou).headline(locale);
     qint64 waiting = 0;   // files that are not sent (or fetched) yet: in use, or not readable
     for (const ProblemRow &r : v.problems)
-        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::CouldNotRead) waiting += r.count;
+        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::CouldNotRead || r.kind == IssueKind::NameClash) waiting += r.count;
     if (st.setUp && st.state == State::UpToDate && waiting > 0) {   // (it is not "everything" while a file waits)
         const QString num = locale.toString(waiting);
         v.headline = waiting == 1 ? QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 file").arg(num)

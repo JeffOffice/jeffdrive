@@ -13,12 +13,12 @@ namespace jd {
 // app tells apart itself: a file the engine could not read for no reason it knows, and no more folder watches).
 enum class IssueKind {
     AccessDenied, StorageFull, BucketGone, FolderMissing, DiskFull, DamagedPiece, CouldNotRead, FileNoPermission, NameNotAllowed, Other,
-    TooManyFiles, FileInUse, FileLocked, ConflictKept
+    TooManyFiles, FileInUse, FileLocked, ConflictKept, NameClash
 };
 struct Issue {
     IssueKind kind = IssueKind::Other;
     QString path;            // relative to the drive's folder ("" when the issue is not about one file)
-    QString otherPath;       // ConflictKept: the other version
+    QString otherPath;       // ConflictKept: the other version; NameClash: the name this computer holds instead
     qint64 count = 0;        // files this issue stands for when the list names only some of them (0: not counted)
     bool operator==(const Issue &o) const { return kind == o.kind && path == o.path && otherPath == o.otherPath && count == o.count; }
 };
