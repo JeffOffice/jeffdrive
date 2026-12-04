@@ -8,6 +8,9 @@
 #include <random>
 #include <set>
 #include <thread>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "check.h"
 #include "device.h"
 #include "drivestate.h"
@@ -1108,15 +1111,23 @@ TEST(device_pull_goes_on_past_a_folder_it_may_not_write) {
     fs::create_directories(b.root / "ro");
     fs::permissions(b.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);  // this user may not add to it
     {
-        // Where taking the permission away does not stop this user (Windows keeps only a read-only attribute on a folder, which
-        // never stops a file being made in it; a user who is root is not stopped either), there is no unwritable folder to test.
+        // Where taking the permission away does not stop this user, there is no unwritable folder to test: Windows (it keeps only a
+        // read-only attribute on a folder, which never stops a file being made in it) and root. Anywhere else the permission must block
+        // the write, so a failure there is a failure, not a skip.
         std::ofstream probe(b.root / "ro" / "probe.tmp");
         const bool stopped = !probe.is_open();
         probe.close();
         std::error_code ec;
         fs::remove(b.root / "ro" / "probe.tmp", ec);
+#if defined(_WIN32)
+        const bool mustStop = false;
+#else
+        const bool mustStop = geteuid() != 0;
+#endif
+        if (mustStop) CHECK(stopped);
         if (!stopped) {
-            std::printf("  skipped: removing the write permission from a folder does not stop files being made in it here\n");
+            if (!mustStop) std::printf("  skipped: removing the write permission from a folder does not stop files being made in it here\n");
+            fs::permissions(b.root / "ro", fs::perms::owner_all, ec);   // (so the temporary folder can be removed)
             return;
         }
     }
