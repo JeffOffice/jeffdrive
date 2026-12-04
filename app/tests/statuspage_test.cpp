@@ -137,6 +137,24 @@ private Q_SLOTS:
         c.setStatus(s);
         QCOMPARE(page.findChildren<QWidget *>("problemCard").size(), 0);
     }
+    void aLookAlikeNameClashSentenceWrapsAtTheMinimumWidthWithoutClipping()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.resize(page.minimumSizeHint().width(), 700);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::NameClash, QString("re") + QChar(0x0301) + QString("sume") + QChar(0x0301) + QString(".doc"), 0, QString("r") + QChar(0x00e9) + QString("sum") + QChar(0x00e9) + QString(".doc"))};
+        c.setStatus(s);
+        const auto cards = page.findChildren<QWidget *>("problemCard");
+        QCOMPARE(cards.size(), 1);
+        QLabel *sentence = cards[0]->findChild<QLabel *>("problemSentence");
+        QVERIFY(sentence->text().startsWith("A second file named"));
+        QVERIFY(sentence->wordWrap());
+        QTRY_VERIFY(sentence->height() >= sentence->heightForWidth(sentence->width()));
+        QTRY_VERIFY(cards[0]->height() >= cards[0]->minimumSizeHint().height());
+    }
     void theActionsOfACardDoWhatTheySay()
     {
         SyncController c(fixedNow);

@@ -261,7 +261,10 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         const QString wanted = baseName(clashes.front().path), held = baseName(clashes.front().otherPath);
         if (n == 1 && wanted.compare(held, Qt::CaseInsensitive) == 0)
             r.sentence = QCoreApplication::translate("jd::StatusModel", "“%1” was not synced, because “%2” is already in the same folder and this computer treats capital and small letters as the same.").arg(wanted, held);
-        else if (n == 1)   // (the disk treats them as one for another reason than capitals)
+        else if (n == 1 && wanted.normalized(QString::NormalizationForm_C).compare(held.normalized(QString::NormalizationForm_C), Qt::CaseInsensitive) == 0) {   // (an accented letter stored two ways)
+            r.sentence = QCoreApplication::translate("jd::StatusModel", "A second file named “%1” was not synced. Its name looks the same as one already in the folder but is stored differently, and this computer treats the two as the same.").arg(wanted);
+            r.advice = QCoreApplication::translate("jd::StatusModel", "Nothing has been lost. Rename either file on a computer that has both.");
+        } else if (n == 1)   // (the disk treats them as one for another reason: a short name, say)
             r.sentence = QCoreApplication::translate("jd::StatusModel", "“%1” was not synced, because this computer treats its name as the same as “%2”, which is already in the same folder.").arg(wanted, held);
         r.file = n > 1 ? QCoreApplication::translate("jd::StatusModel", "%1 and %2 more").arg(clashes.front().path, locale.toString(n - 1)) : clashes.front().path;
         if (n == 1 && !folder.isEmpty()) {   // (the file that is on the disk, not the one that is not)

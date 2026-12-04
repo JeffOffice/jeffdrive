@@ -398,6 +398,26 @@ private Q_SLOTS:
         rows = StatusModel::problemRows({issue(IssueKind::NameClash, "<b>x%2.txt", 0, "<B>X%2.txt")}, folder, en);
         QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201c<b>x%2.txt\u201d was not synced, because \u201c<B>X%2.txt\u201d is already in the same folder and this computer treats capital and small letters as the same."));
     }
+    void aLookAlikeNameClashSaysTheNamesLookTheSameAndAnythingElseKeepsTheOldWords()
+    {
+        // one accented letter stored two ways: e + combining acute, then the single composed letter
+        const QString decomposed = QString("re") + QChar(0x0301) + QString("sume") + QChar(0x0301) + QString(".doc");
+        const QString composed = QString("r") + QChar(0x00e9) + QString("sum") + QChar(0x00e9) + QString(".doc");
+        QVERIFY(decomposed != composed);
+        auto rows = StatusModel::problemRows({issue(IssueKind::NameClash, "Sub/" + decomposed, 0, composed)}, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("A second file named \u201c") + decomposed + QString("\u201d was not synced. Its name looks the same as one already in the folder but is stored differently, and this computer treats the two as the same."));
+        QCOMPARE(rows[0].sentence.count(decomposed), 1);
+        QCOMPARE(rows[0].advice, QString("Nothing has been lost. Rename either file on a computer that has both."));
+        // a short name looks different: today's words and advice
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "PROGRA~1", 0, "Program Files")}, folder, en);
+        QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201cPROGRA~1\u201d was not synced, because this computer treats its name as the same as \u201cProgram Files\u201d, which is already in the same folder."));
+        QCOMPARE(rows[0].advice, QString("Nothing has been lost. Rename one of the files on a computer that has both."));
+        // capitals only: the owner's sentence
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "q.dat", 0, "Q.dat")}, folder, en);
+        QVERIFY(rows[0].sentence.contains("treats capital and small letters as the same."));
+        QCOMPARE(rows[0].advice, QString("Nothing has been lost. Rename one of the files on a computer that has both."));
+    }
     void aNameClashCountsInTheUpToDateHeadlineAndGoesWhenTheListEmpties()
     {
         SyncStatus s = make(S::UpToDate);

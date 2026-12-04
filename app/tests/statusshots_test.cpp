@@ -162,6 +162,9 @@ private Q_SLOTS:
         clash.lastChecked = fixedNow().addSecs(-30);
         clash.issues = {issue(IssueKind::NameClash, "Reports/q.dat", 0, "Q.dat")};
         shoot("name-clash", clash, false, 560, 560);
+        // a look-alike clash: one accented letter stored two ways
+        clash.issues = {issue(IssueKind::NameClash, QString("Reports/re") + QChar(0x0301) + QString("sume") + QChar(0x0301) + QString(".doc"), 0, QString("r") + QChar(0x00e9) + QString("sum") + QChar(0x00e9) + QString(".doc"))};
+        shoot("name-look-alike", clash, false, 560, 560);
     }
 };
 
