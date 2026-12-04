@@ -16,6 +16,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -62,6 +63,9 @@ private:
     static int64_t realMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 };
 
+// How long the runner waits for a changed file to be still, on its own (fast) clock.
+constexpr int64_t kSettleMs = 2000;
+
 // One computer of a drive that lives in a folder on disk, with its own state, run by a real runner.
 struct Comp {
     jd::SyncController controller;
@@ -93,7 +97,7 @@ struct Comp {
             w.stateFolder = std::filesystem::u8path(setup.stateFolder.toStdString());
             setup.runner.watcher = jd::makeScanningWatcher(w);
         }
-        setup.runner.settleMs = 2000;
+        setup.runner.settleMs = kSettleMs;
         setup.runner.backoffStartMs = 2000;
         setup.runner.backoffMaxMs = 10000;
         bridge = std::make_unique<jd::RunnerBridge>(&controller, std::move(setup));
@@ -130,11 +134,13 @@ inline void put(Comp &from, Comp &to, const QString &rel, const QByteArray &byte
     jdtest::writeFile(from.file(rel), bytes);
     QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), jdtest::kWait);
 }
-// Waits until the runner has counted no pass for a while: a pass counts itself when it ends, which can be after what it brought in is on disk.
+// Waits until the runner has nothing more to count: it is up to date (no pass running), and no pass has counted itself for several of
+// its own settle times (a pass counts itself when it ends, which can be after what it brought in is on disk).
 inline void quiet(Comp &c)
 {
-    QElapsedTimer still;
-    still.start();
+    const int still = int(std::max<int64_t>(100, 5 * kSettleMs / FastClock::kScale));   // (real milliseconds: the settle time on the fast clock, five times)
+    QElapsedTimer since;
+    since.start();
     auto passes = [&] {
         const jd::RunnerStatus st = c.runner()->status();
         return st.publishPasses + st.pullPasses;
@@ -142,11 +148,11 @@ inline void quiet(Comp &c)
     uint64_t last = passes();
     QTRY_VERIFY_WITH_TIMEOUT((QTest::qWait(10), [&] {
         const uint64_t now = passes();
-        if (now != last) {
+        if (now != last || c.runner()->status().state != jd::RunState::UpToDate) {
             last = now;
-            still.restart();
+            since.restart();
         }
-        return still.elapsed() > 400;
+        return since.elapsed() > still;
     }()), jdtest::kWait);
 }
 inline void gone(Comp &from, Comp &to, const QString &rel)
