@@ -746,6 +746,17 @@ void SyncRunner::pullOk(const PullSummary &s) {
         for (const Problem &q : blocked) all.push_back(q);
         leftOutProblems_ = std::move(blocked);
     }
+    std::vector<Problem> clashes;   // (what is not here because of a name clash; the list is the whole truth of this pull)
+    for (const NameClash &c : s.nameClashes) {
+        Problem p;
+        p.kind = ProblemKind::NameClash;
+        p.path = c.path;
+        p.otherPath = c.held;
+        p.message = "this computer's disk cannot hold this name next to " + c.held;
+        p.count = s.nameClashTotal;
+        clashes.push_back(std::move(p));
+    }
+    setProblems(ProblemKind::NameClash, std::move(clashes));
     std::vector<Problem> damaged;
     for (const PullSummary::Failure &f : s.failures) {
         if (damaged.size() >= kProblemListMax) break;

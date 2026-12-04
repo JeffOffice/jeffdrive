@@ -72,12 +72,22 @@ struct PublishSummary {
     uint64_t checkpointsTooLarge = 0;
 };
 
+// A drive path left alone because the disk holds, at that place, an entry spelled differently (Q.dat for q.dat on a disk that ignores letter case).
+struct NameClash {
+    std::string path;  // the drive path wanted (the folder's or file's own place, as the drive spells it)
+    std::string held;  // the name the disk holds there
+};
+constexpr size_t kNameClashListMax = 50;
+
 // What pull() did.
 struct PullSummary {
     uint64_t fetched = 0;
     uint64_t deleted = 0;
     uint64_t adopted = 0;  // disk already had the right bytes: only the record changed
     uint64_t waiting = 0;  // paths left alone because of a local change not published yet
+    // Paths skipped because of a name clash this pull found (the first kNameClashListMax by path), and how many there are in all.
+    std::vector<NameClash> nameClashes;
+    uint64_t nameClashTotal = 0;
     uint64_t leftOut = 0;  // the drive's files, and folders, not brought here because their names are on this computer's Leave Out list
     // Drive files that cannot be put here because a folder of that name holds only files on the Leave Out list (the first 100).
     std::vector<std::string> blockedByLeftOut;

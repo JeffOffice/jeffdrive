@@ -9,6 +9,7 @@
 #include <fstream>
 #include <unordered_set>
 #include "checkpoint.h"
+#include "nameclash.h"
 #include "platform.h"
 
 namespace jd {
@@ -2347,6 +2348,20 @@ Status Device::pullInner(PullSummary &sum) {
     auto leftOut = [&](const std::string &path) { return anyLeftOut && left->matchesPath(path); };
     std::set<std::string> keptFolders;  // folders a delete by another computer did not remove, because they hold left-out files
     std::set<std::string> waiting;  // paths left alone, counted once each
+    std::map<std::string, std::string> nameClashes;  // drive path -> the name the disk holds there, for paths left alone for that reason
+    // The disk holds, where the drive wants `rel`, an entry with another spelling of the name: asked of the disk, never of a table.
+    auto noteNameClash = [&](const std::string &rel) {
+        const fs::path dest = folder_ / fs::u8path(rel);
+        std::error_code ec;
+        std::vector<std::string> names;
+        for (fs::directory_iterator it(dest.parent_path(), ec), end; !ec && it != end; it.increment(ec)) names.push_back(it->path().filename().u8string());
+        if (ec) return;
+        const std::string held = clashingEntry(names, dest.filename().u8string(), [&](const std::string &e) {
+            std::error_code e2;
+            return fs::equivalent(dest.parent_path() / fs::u8path(e), dest, e2) && !e2;
+        });
+        if (!held.empty()) nameClashes[rel] = held;
+    };
     size_t sinceSave = 0;
     auto diskPath = [&](const std::string &rel) { return folder_ / fs::u8path(rel); };
     auto stopped = [&](const std::string &path) { return hooks.afterDiskChange && hooks.afterDiskChange(path); };
@@ -2368,6 +2383,12 @@ Status Device::pullInner(PullSummary &sum) {
     // except when a test stops the program as if it had been killed.
     auto finish = [&](Status st, bool killed) {
         sum.waiting = waiting.size();
+        sum.nameClashTotal = nameClashes.size();
+        sum.nameClashes.clear();
+        for (const auto &kv : nameClashes) {
+            if (sum.nameClashes.size() >= kNameClashListMax) break;
+            sum.nameClashes.push_back({kv.first, kv.second});
+        }
         if (!st.ok() && !killed && dirty_ && saveSnapshot().ok()) dirty_ = false;
         return st;
     };
@@ -2506,7 +2527,10 @@ Status Device::pullInner(PullSummary &sum) {
         for (const std::string &f : chain) {
             const FileFacts facts = fileFacts(diskPath(f));
             if (facts.kind == FileFacts::Folder) continue;
-            if (facts.kind != FileFacts::Missing) return false;
+            if (facts.kind != FileFacts::Missing) {
+                noteNameClash(f);   // (a clash only if the thing in the way is the same place under another spelling)
+                return false;
+            }
             std::error_code ec;
             if (!fs::create_directory(diskPath(f), ec) || ec) return false;
             snap_.dirs.insert(f);
@@ -2623,6 +2647,7 @@ Status Device::pullInner(PullSummary &sum) {
                                                      : unchangedOnDisk(w.dest, f, h->second, &sum.rechecked);
             if (!safe) {
                 waiting.insert(path);
+                noteNameClash(path);
                 fs::remove(w.tmp, ec);
                 continue;
             }
@@ -2817,6 +2842,7 @@ Status Device::pullInner(PullSummary &sum) {
         FileFacts f = fileFacts(dest);
         if (!safe(f)) {
             waiting.insert(path);
+            noteNameClash(path);
             // A folder of that name that holds only left-out files can never be emptied by this computer: say so.
             if (f.kind == FileFacts::Folder && anyLeftOut && sum.blockedByLeftOut.size() < 100 && holdsOnlyLeftOut(path, keptFolders))
                 sum.blockedByLeftOut.push_back(path);

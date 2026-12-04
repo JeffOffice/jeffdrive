@@ -1862,3 +1862,82 @@ TEST(device_a_stale_rescan_after_a_delete_still_brings_the_file_back) {
     if (c) CHECK(c->base == del);
     CHECK(stateOf(mem).files.count("f.txt") == 1);
 }
+
+// ---- a drive name that this computer's disk cannot hold beside another (a case pair on a disk that ignores letter case)
+
+// Something unexpected in the way (here a folder where the drive has a file) is left alone, and is not a name clash.
+TEST(device_a_file_in_the_way_of_a_drive_file_is_not_a_name_clash) {
+    Rig a("dev_nc_plain_a"), b("dev_nc_plain_b");
+    MemStore mem;
+    writeFile(a.root / "x", randomBytes(1, 300));
+    fs::last_write_time(a.root / "x", fs::file_time_type::clock::now() - std::chrono::hours(5));
+    Device da(mem, a.root, a.state, smallReserve());
+    CHECK(da.publish().ok());
+    writeFile(b.root / "x/inner.txt", randomBytes(2, 100));
+    Device db(mem, b.root, b.state, smallReserve());
+    auto r = db.pull();
+    CHECK(r.ok());
+    if (!r.ok()) return;
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK_EQ(r.value.nameClashTotal, uint64_t(0));
+    CHECK(r.value.nameClashes.empty());
+}
+
+TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_changes) {
+    Rig a("dev_nc_case_a"), b("dev_nc_case_b");
+    {   // only a disk that ignores letter case can show this
+        std::ofstream(a.scratch / "case-probe-a") << 'x';
+        std::error_code ec;
+        const bool folds = fs::exists(a.scratch / "CASE-PROBE-A", ec);
+        fs::remove(a.scratch / "case-probe-a", ec);
+        if (!folds) {
+            jdtest::skip("device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_changes", "this disk tells Q.dat and q.dat apart");
+            return;
+        }
+    }
+    MemStore mem;
+    const Bytes first = randomBytes(11, 500);
+    writeFile(a.root / "Q.dat", first);
+    fs::last_write_time(a.root / "Q.dat", fs::file_time_type::clock::now() - std::chrono::hours(5));
+    Device da(mem, a.root, a.state, smallReserve());
+    CHECK(da.publish().ok());
+    // A computer whose disk tells the two names apart puts a second file under the other spelling.
+    const State s0 = stateOf(mem);
+    JournalWriter w(mem, forgedId(0x77), "Unix");
+    w.observe(10);
+    CHECK(w.append({forgedPut("q.dat", recipeOf(s0, "Q.dat"))}, kForgedTime).ok());
+    Device db(mem, b.root, b.state, smallReserve());
+    for (int pass = 0; pass < 2; ++pass) {   // (every pull says it again)
+        auto r = db.pull();
+        CHECK(r.ok());
+        if (!r.ok()) return;
+        CHECK_EQ(r.value.waiting, uint64_t(1));
+        CHECK_EQ(r.value.nameClashTotal, uint64_t(1));
+        CHECK_EQ(r.value.nameClashes.size(), size_t(1));
+        if (r.value.nameClashes.size() == 1) {
+            CHECK(r.value.nameClashes[0].path == "q.dat");
+            CHECK(r.value.nameClashes[0].held == "Q.dat");
+        }
+    }
+    CHECK(readFile(b.root / "Q.dat") == first);
+    auto p = db.publish();   // nothing is published because of it
+    CHECK(p.ok());
+    if (p.ok()) {
+        CHECK_EQ(p.value.putsJournaled, uint64_t(0));
+        CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    }
+    CHECK_EQ(stateOf(mem).files.count("Q.dat"), size_t(1));
+    CHECK_EQ(stateOf(mem).files.count("q.dat"), size_t(1));
+    // The other spelling goes from the drive: the clash is gone.
+    const State s1 = stateOf(mem);
+    CHECK(w.append({forgedDelete("q.dat", versionOf(s1, "q.dat"))}, kForgedTime).ok());
+    auto r = db.pull();
+    CHECK(r.ok());
+    if (r.ok()) {
+        CHECK_EQ(r.value.nameClashTotal, uint64_t(0));
+        CHECK(r.value.nameClashes.empty());
+        CHECK_EQ(r.value.waiting, uint64_t(0));
+    }
+    CHECK(readFile(b.root / "Q.dat") == first);
+    CHECK_EQ(stateOf(mem).files.count("Q.dat"), size_t(1));
+}

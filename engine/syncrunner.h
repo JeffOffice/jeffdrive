@@ -47,6 +47,7 @@ enum class ProblemKind {
     StorageFull,          // the service says the account's storage is full (quota)
     FolderMissing,        // the drive's folder itself is gone (deleted, moved, unmounted): nothing is synced until it is back
     DamagedPiece,         // a piece or journal in the bucket failed its check
+    NameClash,            // the drive's file is not here: this disk holds another spelling of its name (path: wanted; otherPath: held; count: all such files)
     ConflictKept,         // both versions of a file were kept (information): path and otherPath
     Other,                // anything else; `message` is the engine's own
 };
