@@ -8,6 +8,7 @@
 
 #include <QList>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <QPointer>
 #include <QString>
@@ -43,6 +44,9 @@ public:
     // Where the page asks which drive this computer has (the settings only, never a secret). Nothing, or no drive: no Drives tab.
     // The last connection of the drive, for the Drives tab (null: none yet).
     void setConnectionSource(std::function<std::optional<ConnectionInfo>()> source);
+    // The same, from a record that may change while the page is shown: the row follows it (the news may come from any thread).
+    void setConnectionRecord(std::shared_ptr<ConnectionRecord> record);
+    ~SettingsPage() override;
     void setDriveSource(std::function<std::optional<DriveConfig>()> source);
     // The disconnect did not happen: the Drives tab says why and its button works again.
     void showDisconnectProblem(const QString &problem);
@@ -87,6 +91,7 @@ private:
     QWidget *m_proxyFields = nullptr;
     std::function<std::optional<DriveConfig>()> m_driveSource;
     std::function<std::optional<ConnectionInfo>()> m_connectionSource;
+    std::shared_ptr<ConnectionRecord> m_record;
     QPointer<DrivesTab> m_drives;
     QLineEdit *m_host = nullptr, *m_port = nullptr, *m_user = nullptr, *m_password = nullptr;
     QList<QLabel *> m_muted, m_danger;

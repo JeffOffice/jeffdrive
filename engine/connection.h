@@ -3,6 +3,7 @@
 // plain-words reading of it, and the place the last agreement is kept for the app.
 // Nothing here opens a connection, and nothing asks the TLS library for anything: JeffDrive only records what was agreed.
 
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -30,7 +31,6 @@ struct ConnectionSummary {
 };
 ConnectionSummary summarize(const ConnectionInfo &info);
 
-// The last agreement of one drive's connections, written by the HTTP client's workers and read by the app.
 // Whether the TLS library libcurl reports (curl_version_info's ssl_version, e.g. "OpenSSL/3.5.9") is the OpenSSL this program is itself linked to
 // (`linked`, e.g. "3.5.9"): the same major, minor, and patch number, no more and no less. Only then is libcurl's SSL pointer read as an
 // OpenSSL object; with two copies, or another library, it is never touched and the connection says only that it is encrypted.
@@ -43,8 +43,13 @@ public:
     void set(const ConnectionInfo &info);
     std::optional<ConnectionInfo> last() const;
 private:
+    // `f` is called (from the thread that set it, outside the lock) whenever the record changes; it must only hand the news on. Null: none.
+    // When this returns, no call of the old function is still running.
+    void setOnChange(std::function<void()> f);
     mutable std::mutex m_;
     std::optional<ConnectionInfo> last_;
+    std::mutex notify_;   // (held while the function runs, so it can be taken away safely)
+    std::function<void()> onChange_;
 };
 
 }  // namespace jd

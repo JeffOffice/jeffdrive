@@ -71,8 +71,20 @@ std::string linkedOpenSslVersion() {
 }
 
 void ConnectionRecord::set(const ConnectionInfo &info) {
-    std::lock_guard<std::mutex> g(m_);
-    last_ = info;
+    bool changed;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        changed = !last_ || last_->secure != info.secure || last_->tlsVersion != info.tlsVersion || last_->group != info.group || last_->cipher != info.cipher;
+        last_ = info;
+    }
+    if (!changed) return;
+    std::lock_guard<std::mutex> g(notify_);
+    if (onChange_) onChange_();
+}
+
+void ConnectionRecord::setOnChange(std::function<void()> f) {
+    std::lock_guard<std::mutex> g(notify_);
+    onChange_ = std::move(f);
 }
 
 std::optional<ConnectionInfo> ConnectionRecord::last() const {

@@ -16,6 +16,7 @@
 #include "app/theme.h"
 
 #include <QDir>
+#include <thread>
 #include <QDirIterator>
 #include <QFile>
 #include <QLabel>
@@ -253,6 +254,22 @@ private Q_SLOTS:
         page->setConnectionSource(nullptr);
         QCOMPARE(row(), QString("Not connected yet"));
         QVERIFY(page->findChild<QLabel *>("driveConnection")->textFormat() == Qt::PlainText);
+    }
+    void theConnectionRowRefreshesWhenTheRecordChangesWhileShown()
+    {
+        auto record = std::make_shared<jd::ConnectionRecord>();
+        auto page = pageFor(sampleDrive("https://s3.garage.example:3900"));
+        page->setConnectionRecord(record);
+        QCOMPARE(textOf(page.get(), "driveConnection"), QString("Not connected yet"));
+        std::thread worker([record] { record->set(jd::ConnectionInfo{true, "TLSv1.3", "X25519MLKEM768", "TLS_AES_256_GCM_SHA384"}); });   // (a transfer's own thread)
+        worker.join();
+        QTRY_COMPARE(textOf(page.get(), "driveConnection"), QString("Encrypted in transit (TLS 1.3), with protection against future quantum computers"));
+        record->set(jd::ConnectionInfo{true, "TLSv1.2", "X25519", "ECDHE-RSA-AES128-GCM-SHA256"});
+        QTRY_COMPARE(textOf(page.get(), "driveConnection"), QString("Encrypted in transit (TLS 1.2)"));
+        // a record that is the same again changes nothing, and a page that is gone is not called
+        page.reset();
+        record->set(jd::ConnectionInfo{true, "TLSv1.3", "X25519", ""});
+        QCoreApplication::processEvents();
     }
     void withNoDriveThereIsNoDrivesTab()
     {

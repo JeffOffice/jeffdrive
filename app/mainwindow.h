@@ -10,6 +10,7 @@
 
 #include <QPointer>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <QWidget>
 
@@ -51,6 +52,8 @@ public:
     void setDriveSource(std::function<std::optional<DriveConfig>()> source);
     // Where the Drives tab asks how the drive's last connection is protected (null: none yet).
     void setConnectionSource(std::function<std::optional<ConnectionInfo>()> source);
+    // The same, from a record the Drives tab follows while it is shown (null: none yet).
+    void setConnectionRecord(std::shared_ptr<ConnectionRecord> record);
     // The Disconnect that was asked for did not happen: the Drives tab says why.
     void showDisconnectProblem(const QString &problem);
     // Opens Version History on a file (its path as this computer has it; one outside the drive's folder is refused with a sentence).
@@ -83,6 +86,7 @@ private:
     QPointer<ExportPage> m_exportPage;
     std::function<std::optional<DriveConfig>()> m_driveSource;
     std::function<std::optional<ConnectionInfo>()> m_connectionSource;
+    std::shared_ptr<ConnectionRecord> m_connectionRecord;
     QPointer<SettingsPage> m_settingsPage;
     AppSettings *m_settings = nullptr;
     Autostart *m_autostart = nullptr;

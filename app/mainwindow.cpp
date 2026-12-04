@@ -119,7 +119,8 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             m_settingsPage = page;
             connect(page, &SettingsPage::openFolderRequested, this, &MainWindow::openFolderRequested);
             connect(page, &SettingsPage::disconnectRequested, this, &MainWindow::disconnectRequested);
-            page->setConnectionSource(m_connectionSource);
+            if (m_connectionRecord) page->setConnectionRecord(m_connectionRecord);
+            else page->setConnectionSource(m_connectionSource);
             page->setDriveSource(m_driveSource);
             return page;
         }
@@ -165,6 +166,12 @@ void MainWindow::setConnectionSource(std::function<std::optional<ConnectionInfo>
 {
     m_connectionSource = std::move(source);
     if (m_settingsPage) m_settingsPage->setConnectionSource(m_connectionSource);
+}
+
+void MainWindow::setConnectionRecord(std::shared_ptr<ConnectionRecord> record)
+{
+    m_connectionRecord = std::move(record);
+    if (m_settingsPage) m_settingsPage->setConnectionRecord(m_connectionRecord);
 }
 
 void MainWindow::showDisconnectProblem(const QString &problem)

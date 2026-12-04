@@ -106,6 +106,24 @@ void SettingsPage::setConnectionSource(std::function<std::optional<ConnectionInf
     if (m_drives) m_drives->setConnection(m_connectionSource ? m_connectionSource() : std::nullopt);
 }
 
+void SettingsPage::setConnectionRecord(std::shared_ptr<ConnectionRecord> record)
+{
+    if (m_record) m_record->setOnChange(nullptr);
+    m_record = std::move(record);
+    if (!m_record) {
+        setConnectionSource(nullptr);
+        return;
+    }
+    setConnectionSource([r = m_record] { return r->last(); });
+    // (queued: the record changes on a transfer's own thread, and the label belongs to this one)
+    m_record->setOnChange([this] { QMetaObject::invokeMethod(this, [this] { if (m_drives) m_drives->setConnection(m_connectionSource ? m_connectionSource() : std::nullopt); }, Qt::QueuedConnection); });
+}
+
+SettingsPage::~SettingsPage()
+{
+    if (m_record) m_record->setOnChange(nullptr);   // (returns when no call of it is still running)
+}
+
 void SettingsPage::setDriveSource(std::function<std::optional<DriveConfig>()> source)
 {
     m_driveSource = std::move(source);
