@@ -388,20 +388,32 @@ private Q_SLOTS:
     {
         FakeS3 fake;
         std::atomic<bool> cancelled{false};
-        fake.intercept = [&cancelled](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
-            if (r.url.find("/suffix") != std::string::npos) cancelled = true;
+        std::atomic<qint64> cancelledAt{-1};   // the clock, in ms, at the request that cancels
+        QElapsedTimer timer;
+        timer.start();
+        fake.intercept = [&cancelled, &cancelledAt, &timer](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            if (r.url.find("/suffix") != std::string::npos) {
+                qint64 none = -1;
+                cancelledAt.compare_exchange_strong(none, timer.elapsed());
+                cancelled = true;
+            }
             if (r.method == "DELETE" && r.url.find("/store") != std::string::npos) return reply(503, errorXml("SlowDown"));   // retried, with pauses
             return std::nullopt;
         };
         jd::BucketHooks hooks = hooksFor(fake);
         hooks.s3.sleep = nullptr;          // the real pauses ...
-        hooks.s3.baseDelayMs = 10000;      // ... and a long first one
-        std::atomic<bool> stop{false};
-        QElapsedTimer timer;
-        timer.start();
+        // ... and so long that a pause that is not cut short is minutes, whatever the machine: the run's own pauses are held to
+        // 100 to 500 ms by the engine, so only the sweep's (which a cancel shortens to 200 ms at most) can be this long
+        hooks.s3.baseDelayMs = 600000;
+        hooks.s3.maxDelayMs = 600000;
         const BucketOutcome o = BucketCheck::run(requestFor(), hooks, {}, cancelled);
+        const qint64 total = timer.elapsed();
         QVERIFY(o.cancelled);
-        QVERIFY2(timer.elapsed() < 6000, qPrintable(QString::number(timer.elapsed())));
+        QVERIFY(cancelledAt.load() >= 0);
+        // The pauses cut short add up to about a second (6 of 200 ms); one left whole is 150 s or more. The bound sits between,
+        // far from both, so a slow or busy machine does not decide it.
+        const qint64 afterCancel = total - cancelledAt.load();
+        QVERIFY2(afterCancel < 60000, qPrintable(QString::number(afterCancel)));
     }
     void theEnginesNamesThatTheProgressAndTheSweepReadAreStillWhatTheyExpect()
     {
