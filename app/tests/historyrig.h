@@ -11,6 +11,7 @@
 #include "teststore.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QTemporaryDir>
 #include <QTest>
@@ -128,6 +129,25 @@ inline void put(Comp &from, Comp &to, const QString &rel, const QByteArray &byte
 {
     jdtest::writeFile(from.file(rel), bytes);
     QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), jdtest::kWait);
+}
+// Waits until the runner has counted no pass for a while: a pass counts itself when it ends, which can be after what it brought in is on disk.
+inline void quiet(Comp &c)
+{
+    QElapsedTimer still;
+    still.start();
+    auto passes = [&] {
+        const jd::RunnerStatus st = c.runner()->status();
+        return st.publishPasses + st.pullPasses;
+    };
+    uint64_t last = passes();
+    QTRY_VERIFY_WITH_TIMEOUT((QTest::qWait(10), [&] {
+        const uint64_t now = passes();
+        if (now != last) {
+            last = now;
+            still.restart();
+        }
+        return still.elapsed() > 400;
+    }()), jdtest::kWait);
 }
 inline void gone(Comp &from, Comp &to, const QString &rel)
 {

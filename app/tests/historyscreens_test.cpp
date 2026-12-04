@@ -259,6 +259,7 @@ private Q_SLOTS:
     {
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
         put(a, b, "doc.txt", randomBytes(100, 1));
+        quiet(a);   // (a pass of this computer that ends after the list is read is a change the model would report)
         HistoryModel m(a.runner(), opts(10));
         VersionHistoryPage page;
         page.setModel(&m);
@@ -270,6 +271,7 @@ private Q_SLOTS:
         put(b, a, "doc.txt", randomBytes(200, 2));
         QTRY_VERIFY_WITH_TIMEOUT(page.outOfDateShown(), kWait);
         QCOMPARE(page.findChild<QLabel *>("outOfDateText")->text(), m.outOfDateText());
+        quiet(a);   // (the pass that brought the file in counts itself a moment later, and would put the notice back after the refresh)
         QTest::mouseClick(buttonNamed(page, "refresh"), Qt::LeftButton);
         QTRY_COMPARE_WITH_TIMEOUT(rows(t), 2, kWait);
         QVERIFY(!page.outOfDateShown());
@@ -520,14 +522,16 @@ private Q_SLOTS:
 
     void versionHistoryOpensOnAFileInsideTheDriveFolderOnly()
     {
+        QTemporaryDir home;   // (a path that is absolute on every system, and a real one)
+        QVERIFY(home.isValid());
         jd::SyncController c;
-        c.setFolder("/home/alex/JeffDrive");
+        c.setFolder(home.filePath("alex/JeffDrive"));
         jd::MainWindow w(&c, true);
-        w.showVersionHistory("/home/alex/JeffDrive/Finance/Budget 2027.xlsx");
+        w.showVersionHistory(home.filePath("alex/JeffDrive/Finance/Budget 2027.xlsx"));
         auto *page = w.findChild<VersionHistoryPage *>();
         QVERIFY(page);
         QCOMPARE(page->file(), QString("Finance/Budget 2027.xlsx"));
-        w.showVersionHistory("/home/alex/Other/secret.txt");
+        w.showVersionHistory(home.filePath("alex/Other/secret.txt"));
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);   // (the page it replaced)
         page = w.findChild<VersionHistoryPage *>();
         QVERIFY(page->file().isEmpty());
