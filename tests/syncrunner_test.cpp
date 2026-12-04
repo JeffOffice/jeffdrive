@@ -1664,6 +1664,57 @@ TEST(runner_asks_may_i_sync_now_at_most_once_a_second_and_not_on_every_turn) {
     a->runner->stop();
 }
 
+TEST(runner_counts_the_changes_it_publishes_and_applies_and_a_quiet_pass_adds_none) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_changes_a");
+    auto b = makeComputer("Bravo", bucket, "runner_changes_b");
+    writeFile(a->folder / "one.txt", body(21, 1500));
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
+    const uint64_t a0 = a->st().changesSeen, b0 = b->st().changesSeen;
+    CHECK(a0 >= 1);  // the first publish
+    CHECK(b0 >= 1);  // the first pull
+    // Polls that find nothing are passes, and change nothing.
+    const uint64_t polls0 = b->st().pollPasses;
+    for (int i = 0; i < 5; ++i) {
+        CHECK(a->clock->advance(30000));
+        CHECK(b->clock->advance(30000));
+    }
+    CHECK(b->st().pollPasses > polls0);
+    CHECK_EQ(a->st().changesSeen, a0);
+    CHECK_EQ(b->st().changesSeen, b0);
+    // A publish moves the publisher's, and the pull on the other computer moves that one's.
+    writeFile(a->folder / "two.txt", body(22, 1500));
+    a->manual->push("two.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    const uint64_t a1 = a->st().changesSeen;
+    CHECK(a1 > a0);
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
+    const uint64_t b1 = b->st().changesSeen;
+    CHECK(b1 > b0);
+    // A delete is a change on both sides.
+    std::error_code ec;
+    std::filesystem::remove(a->folder / "two.txt", ec);
+    a->manual->push("two.txt");
+    CHECK(a->clock->advance(3000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().changesSeen > a1);
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
+    CHECK(b->st().changesSeen > b1);
+    // A restart does not take it back.
+    const uint64_t a2 = a->st().changesSeen;
+    a->runner->stop();
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->st().changesSeen >= a2);
+    a->runner->stop();
+    b->runner->stop();
+}
+
 // ---- restores run through the runner's own thread (history.h)
 
 TEST(runner_a_restore_runs_between_passes_and_syncing_goes_on) {
