@@ -1317,7 +1317,12 @@ private Q_SLOTS:
         QCOMPARE(c.problem, QString("That is your home folder. Choose a folder inside it, or make a new one."));
         c = problem(r.homeDir() + "/");
         QVERIFY(!c.ok);
-        for (const QString &sys : {"/", "/usr", "/usr/local/jeffdrive", "/etc", "/bin", "/var", "/proc", "/boot", "/home", "/System", "/Library/x", "/Users"}) {
+#ifdef Q_OS_WIN
+        const QStringList systemFolders{"C:/", "C:/Windows", "C:/Windows/System32/x", "C:/Program Files", "C:/Users"};   // (the rule for the other systems' folders is tested above, with names that need no disk)
+#else
+        const QStringList systemFolders{"/", "/usr", "/usr/local/jeffdrive", "/etc", "/bin", "/var", "/proc", "/boot", "/home", "/System", "/Library/x", "/Users"};
+#endif
+        for (const QString &sys : systemFolders) {
             c = problem(sys);
             QVERIFY2(!c.ok, qPrintable(sys));
             QCOMPARE(c.problem, QString("That is a folder your computer needs for itself. Choose a folder of your own."));
@@ -1807,10 +1812,14 @@ private Q_SLOTS:
         auto m = r.make();
         STEP(toRecoveryKey(*m));
         QDir().mkpath(r.homeDir() + "/JeffDrive/sub");
-        QVERIFY(QFile::link(r.homeDir() + "/JeffDrive", r.homeDir() + "/shortcut"));
+        QString why;
+        const bool linked = jdtest::makeLink(r.homeDir() + "/JeffDrive", r.homeDir() + "/shortcut", &why);
+        if (!linked) qWarning("no symbolic link here, so the row through one is not tried: %s", qPrintable(why));
         const QString sentence = "That folder is where your drive's files are kept, and they are copied to your storage. Save the recovery key somewhere else.";
         // the folder not chosen yet is the default one
-        for (const QString &path : {r.homeDir() + "/JeffDrive/key.txt", r.homeDir() + "/JeffDrive/sub/key.txt", r.homeDir() + "/shortcut/key.txt"}) {
+        QStringList inside{r.homeDir() + "/JeffDrive/key.txt", r.homeDir() + "/JeffDrive/sub/key.txt"};
+        if (linked) inside << r.homeDir() + "/shortcut/key.txt";
+        for (const QString &path : inside) {
             QCOMPARE(m->saveRecoveryKeyTo(path), jd::SaveResult::InsideDriveFolder);
             QCOMPARE(m->problem(), sentence);
             QVERIFY(!QFileInfo::exists(path));
@@ -2022,13 +2031,20 @@ private Q_SLOTS:
         const QString homeSentence = "That is your home folder. Choose a folder inside it, or make a new one.";
         const QString systemSentence = "That is a folder your computer needs for itself. Choose a folder of your own.";
         const QString otherSentence = "That folder belongs to another JeffDrive drive on this computer, or is inside or around it. Choose a folder apart from it.";
-        QVERIFY(QFile::link(home, home + "/toHome"));
-        QVERIFY(QFile::link("/usr", home + "/toUsr"));
-        QVERIFY(QFile::link(home + "/Work/JeffDrive", home + "/toOther"));
-        QVERIFY(QFile::link(r.stateDir(), home + "/toState"));
-        QVERIFY(QFile::link(home + "/Safe", home + "/toSafe"));
-        QVERIFY(QFile::link(QFileInfo(home).absolutePath(), home + "/toParent"));
-        QVERIFY(QFile::link("/nonexistent-jeffdrive-target", home + "/dangling"));
+        QString why;
+        if (!jdtest::makeLink(home, home + "/toHome", &why)) QSKIP(qPrintable("this system will not make a symbolic link here: " + why));
+#ifdef Q_OS_WIN
+        const QString systemFolder = qEnvironmentVariable("SystemRoot").replace('\\', '/');   // (always there, and refused)
+        QVERIFY(!systemFolder.isEmpty());
+#else
+        const QString systemFolder = "/usr";
+#endif
+        QVERIFY(jdtest::makeLink(systemFolder, home + "/toUsr"));
+        QVERIFY(jdtest::makeLink(home + "/Work/JeffDrive", home + "/toOther"));
+        QVERIFY(jdtest::makeLink(r.stateDir(), home + "/toState"));
+        QVERIFY(jdtest::makeLink(home + "/Safe", home + "/toSafe"));
+        QVERIFY(jdtest::makeLink(QFileInfo(home).absolutePath(), home + "/toParent"));
+        QVERIFY(jdtest::makeLink("/nonexistent-jeffdrive-target", home + "/dangling"));
         QCOMPARE(check(home + "/toHome").problem, homeSentence);
         QCOMPARE(check(home + "/toUsr").problem, systemSentence);
         QCOMPARE(check(home + "/toUsr/new/deeper").problem, systemSentence);
@@ -2046,7 +2062,7 @@ private Q_SLOTS:
         QCOMPARE(check(home + "/toParent").problem, holds);
         // the home folder itself may be a link
         SetupRig r2;
-        QVERIFY(QFile::link(r2.homeDir(), r2.dir.filePath("homeLink")));
+        QVERIFY(jdtest::makeLink(r2.homeDir(), r2.dir.filePath("homeLink")));
         auto s2 = r2.services();
         s2.homeFolder = r2.dir.filePath("homeLink");
         SetupModel viaLink(s2);

@@ -405,8 +405,11 @@ private Q_SLOTS:
         QCOMPARE(StatusModel::folderToShow(drive, drive + "/../elsewhere/x.txt"), drive);
         QCOMPARE(StatusModel::folderToShow(drive, drive + "/Trip/../../x.txt"), drive);
         QVERIFY(QDir().mkpath(dir.filePath("outside")));
-        QVERIFY(QFile::link(dir.filePath("outside"), drive + "/Link"));   // (a link that leaves the folder)
-        QCOMPARE(StatusModel::folderToShow(drive, drive + "/Link/x.txt"), drive);
+        QString why;
+        if (jdtest::makeLink(dir.filePath("outside"), drive + "/Link", &why))   // (a link that leaves the folder)
+            QCOMPARE(StatusModel::folderToShow(drive, drive + "/Link/x.txt"), drive);
+        else
+            qWarning("no symbolic link here, so the row through one is not tried: %s", qPrintable(why));
         QCOMPARE(StatusModel::folderToShow(QString(), drive + "/a.txt"), QString());
     }
 
