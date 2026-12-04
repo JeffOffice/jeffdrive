@@ -386,6 +386,14 @@ private Q_SLOTS:
         QCOMPARE(rows.size(), size_t(1));
         QCOMPARE(rows[0].sentence, QString("3 files were not synced, because this computer cannot have two names in the same folder that differ only in capital letters."));
         QCOMPARE(rows[0].count, qint64(3));
+        // the row's folder button lands on the file that is on the disk
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "Sub/q.dat", 0, "Q.dat")}, folder, en);
+        QCOMPARE(rows[0].target, folder + "/Sub/Q.dat");
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "q.dat", 0, "Q.dat")}, folder, en);
+        QCOMPARE(rows[0].target, folder + "/Q.dat");
+        // names that differ in more than capitals (accents written two ways, a short name) do not get the sentence about capitals
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "Report.docx", 0, "REPORT~1.DOC")}, folder, en);
+        QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201cReport.docx\u201d was not synced, because this computer treats its name as the same as \u201cREPORT~1.DOC\u201d, which is already in the same folder."));
         // names are plain text: markup, and a percent sign that looks like a place for the next name, are shown as they are
         rows = StatusModel::problemRows({issue(IssueKind::NameClash, "<b>x%2.txt", 0, "<B>X%1.txt")}, folder, en);
         QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201c<b>x%2.txt\u201d was not synced, because \u201c<B>X%1.txt\u201d is already in the same folder and this computer treats capital and small letters as the same."));

@@ -258,9 +258,17 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
     if (!clashes.empty()) {
         const qint64 n = std::max<qint64>(qint64(clashes.size()), clashes.front().count);
         ProblemRow r = rowFor(IssueKind::NameClash, n, locale);
-        if (n == 1) r.sentence = QCoreApplication::translate("jd::StatusModel", "“%1” was not synced, because “%2” is already in the same folder and this computer treats capital and small letters as the same.").arg(baseName(clashes.front().path), baseName(clashes.front().otherPath));
+        const QString wanted = baseName(clashes.front().path), held = baseName(clashes.front().otherPath);
+        if (n == 1 && wanted.compare(held, Qt::CaseInsensitive) == 0)
+            r.sentence = QCoreApplication::translate("jd::StatusModel", "“%1” was not synced, because “%2” is already in the same folder and this computer treats capital and small letters as the same.").arg(wanted, held);
+        else if (n == 1)   // (the disk treats them as one for another reason than capitals)
+            r.sentence = QCoreApplication::translate("jd::StatusModel", "“%1” was not synced, because this computer treats its name as the same as “%2”, which is already in the same folder.").arg(wanted, held);
         r.file = n > 1 ? QCoreApplication::translate("jd::StatusModel", "%1 and %2 more").arg(clashes.front().path, locale.toString(n - 1)) : clashes.front().path;
-        if (n == 1 && !folder.isEmpty()) r.target = folder + QLatin1Char('/') + clashes.front().path;
+        if (n == 1 && !folder.isEmpty()) {   // (the file that is on the disk, not the one that is not)
+            const QString wantedPath = clashes.front().path;
+            const int slash = wantedPath.lastIndexOf(QLatin1Char('/'));
+            r.target = folder + QLatin1Char('/') + wantedPath.left(slash + 1) + clashes.front().otherPath;
+        }
         rows.push_back(std::move(r));
     }
     if (conflicts.size() > 3) {   // (a card each up to three: more are one card with a count)
