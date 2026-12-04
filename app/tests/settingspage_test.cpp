@@ -449,6 +449,19 @@ private Q_SLOTS:
         QVERIFY(!shown(*m_page, label(*m_page, "leaveOutProblem")));
         QVERIFY(!find<QPushButton>(*m_page, "leaveOutRemove")->isEnabled());   // (nothing chosen)
     }
+    void theLeaveOutEntryHasACaseNoteThatFitsAtTheMinimumWidth()
+    {
+        m_page->showTab("leaveout");
+        QLabel *n = label(*m_page, "leaveOutNoteCase");
+        QVERIFY(n);
+        QCOMPARE(n->text(), QString::fromUtf8("Capital and small letters must match. For example, \xE2\x80\x9C*.tmp\xE2\x80\x9D does not leave out \xE2\x80\x9CNOTES.TMP\xE2\x80\x9D."));
+        QVERIFY(shown(*m_page, n));
+        m_page->resize(m_page->minimumSizeHint().width(), 520);
+        QTRY_VERIFY(n->width() > 0);
+        QTRY_VERIFY(n->height() >= n->heightForWidth(n->width()));
+        QVERIFY(n->wordWrap());
+        QVERIFY(n->geometry().right() <= m_page->width());
+    }
     void aNameAddedJoinsTheListAndIsKept()
     {
         addName("  *.bak ");

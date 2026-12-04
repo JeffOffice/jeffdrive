@@ -418,6 +418,7 @@ QWidget *SettingsPage::buildLeaveOut()
     row->addWidget(m_leaveField, 1);
     row->addWidget(m_leaveAdd);
     cv->addLayout(row);
+    cv->addWidget(note(say("Capital and small letters must match. For example, “*.tmp” does not leave out “NOTES.TMP”."), c, "leaveOutNoteCase"));
     m_leaveProblem = note(QString(), c, "leaveOutProblem", true);
     m_leaveProblem->setWordWrap(true);
     m_leaveProblem->hide();
