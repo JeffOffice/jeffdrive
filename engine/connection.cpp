@@ -41,16 +41,6 @@ ConnectionSummary summarize(const ConnectionInfo &info) {
     return s;
 }
 
-TlsPreferences tlsPreferencesFor(const std::string &sslVersion) {
-    TlsPreferences p;
-    // Only OpenSSL itself is asked: other libraries either take no such option or name their ciphers differently. The hybrid
-    // key exchange group is not listed here: OpenSSL 3.5 and later offer it first by themselves, and a list we wrote could
-    // narrow what a library offers (or, naming a group an older one lacks, stop the connection).
-    if (sslVersion.compare(0, 8, "OpenSSL/") == 0)
-        p.tls13Ciphers = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
-    return p;
-}
-
 void ConnectionRecord::set(const ConnectionInfo &info) {
     std::lock_guard<std::mutex> g(m_);
     last_ = info;

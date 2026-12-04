@@ -1,7 +1,7 @@
 #pragma once
 // How the connection to the storage service is protected: what was agreed (TLS version, key exchange group, cipher), the
-// plain-words reading of it, the preferences the client asks for, and the place the last agreement is kept for the app.
-// Nothing here opens a connection. A preference is only ever a preference: no answer from the library is an error.
+// plain-words reading of it, and the place the last agreement is kept for the app.
+// Nothing here opens a connection, and nothing asks the TLS library for anything: JeffDrive only records what was agreed.
 
 #include <mutex>
 #include <optional>
@@ -28,14 +28,6 @@ struct ConnectionSummary {
     bool quantumProtected = false;  // only when the group is known to be hybrid
 };
 ConnectionSummary summarize(const ConnectionInfo &info);
-
-// What to ask of the TLS library, given the name it reports (curl_version_info's ssl_version, e.g. "OpenSSL/3.5.9").
-// Empty means "leave the library's own default alone".
-struct TlsPreferences {
-    std::string curves;        // key exchange groups, colon separated
-    std::string tls13Ciphers;  // TLS 1.3 cipher suites, colon separated
-};
-TlsPreferences tlsPreferencesFor(const std::string &sslVersion);
 
 // The last agreement of one drive's connections, written by the HTTP client's workers and read by the app.
 class ConnectionRecord {

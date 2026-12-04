@@ -197,30 +197,6 @@ int onProgress(void *user, curl_off_t, curl_off_t dlnow, curl_off_t, curl_off_t 
     return 1;
 }
 
-std::atomic<bool> gTlsRefused{false};
-std::mutex gPrefMutex;
-std::optional<TlsPreferences> gPrefOverride;
-
-// The one place the TLS preferences are asked of the library. A preference is never an error: a refused option is ignored here,
-// and one that fails at connect time (see perform) is dropped for good.
-bool applyTlsPreferences(CURL *c) {
-    TlsPreferences p;
-    {
-        std::lock_guard<std::mutex> g(gPrefMutex);
-        if (gPrefOverride) p = *gPrefOverride;
-        else {
-            const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
-            p = tlsPreferencesFor(v && v->ssl_version ? v->ssl_version : "");
-        }
-    }
-    if (gTlsRefused.load()) p = TlsPreferences();
-    bool asked = false;
-    curl_easy_setopt(c, CURLOPT_SSL_EC_CURVES, p.curves.empty() ? nullptr : p.curves.c_str());   // (nullptr: the library's own default)
-    curl_easy_setopt(c, CURLOPT_TLS13_CIPHERS, p.tls13Ciphers.empty() ? nullptr : p.tls13Ciphers.c_str());
-    asked = !p.curves.empty() || !p.tls13Ciphers.empty();
-    return asked;
-}
-
 // What the finished connection agreed, as far as the library says (empty fields: not known).
 ConnectionInfo connectionOf(CURL *c, bool https) {
     ConnectionInfo info;
@@ -300,7 +276,6 @@ public:
         curl_easy_setopt(c, CURLOPT_NETRC, long(CURL_NETRC_IGNORED));
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
-        const bool asked = applyTlsPreferences(c);
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, long(req.connectTimeoutSec));
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -335,12 +310,6 @@ public:
         double startS = steadySeconds();
         t.startS = startS;
         CURLcode rc = curl_easy_perform(c);
-        if (rc == CURLE_SSL_CIPHER && asked) {
-            // The library will not take what was preferred: never mind, and go without for good (nothing was sent yet).
-            gTlsRefused = true;
-            applyTlsPreferences(c);
-            rc = curl_easy_perform(c);
-        }
         // A kept connection the server has since closed fails at once, before any answer: that is not
         // the request's fault, so it is made again, once, on a new connection (a body from memory
         // can be sent again from its start).
@@ -467,15 +436,6 @@ private:
 };
 
 }  // namespace
-
-void overrideTlsPreferences(const TlsPreferences *p) {
-    std::lock_guard<std::mutex> g(gPrefMutex);
-    if (p) gPrefOverride = *p;
-    else gPrefOverride.reset();
-    gTlsRefused = false;
-}
-
-bool tlsPreferencesRefused() { return gTlsRefused.load(); }
 
 std::unique_ptr<HttpClient> makeCurlClient(std::shared_ptr<TransferLimits> limits, std::shared_ptr<ConnectionRecord> connection) {
     return std::make_unique<CurlClient>(std::move(limits), std::move(connection));

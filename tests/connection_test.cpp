@@ -43,24 +43,6 @@ TEST(connection_summary_says_only_what_is_known) {
     CHECK(!summarize(ConnectionInfo{false, "TLSv1.3", "X25519MLKEM768", ""}).quantumProtected);   // (a plain connection is never called protected)
 }
 
-TEST(connection_preferences_are_asked_only_of_a_library_that_can_answer) {
-    const TlsPreferences modern = tlsPreferencesFor("OpenSSL/3.5.9");
-    CHECK(modern.curves.empty());   // (this version already offers the hybrid group first: nothing to narrow)
-    CHECK(modern.tls13Ciphers.find("TLS_AES_256_GCM_SHA384") == 0);
-    CHECK(modern.tls13Ciphers.find("TLS_CHACHA20_POLY1305_SHA256") != std::string::npos);
-    CHECK(modern.tls13Ciphers.find("TLS_AES_128_GCM_SHA256") != std::string::npos);   // (kept last, so a service that wants it still connects)
-    // the same list for every OpenSSL, old or new; never a curve list (an unknown group is a hard failure there)
-    for (const char *v : {"OpenSSL/3.0.13", "OpenSSL/1.1.1w", "OpenSSL/3.6.0", "OpenSSL/4.0.0"}) {
-        CHECK(tlsPreferencesFor(v).curves.empty());
-        CHECK(!tlsPreferencesFor(v).tls13Ciphers.empty());
-    }
-    // a library that does not take these options is left alone
-    for (const char *v : {"Schannel", "", "SecureTransport", "mbedTLS/3.6.0", "LibreSSL/3.9.0", "BoringSSL"}) {
-        CHECK(tlsPreferencesFor(v).curves.empty());
-        CHECK(tlsPreferencesFor(v).tls13Ciphers.empty());
-    }
-}
-
 TEST(connection_record_holds_the_last_agreement_and_none_before) {
     ConnectionRecord r;
     CHECK(!r.last().has_value());

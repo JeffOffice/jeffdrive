@@ -122,11 +122,6 @@ void capBody(HttpResponse &r, uint64_t cap);
 bool isLoopbackHost(const std::string &host);
 
 // `connection`, when given, is told how each https connection is protected, as it answers.
-// Test seam for the TLS preferences (see connection.h): replaces what the library would be asked for, so a test can ask for what
-// the library refuses. Pass nullptr to go back. tlsPreferencesRefused() says whether a preference was refused by the library
-// (the client then went on without any, for good).
-void overrideTlsPreferences(const TlsPreferences *p);
-bool tlsPreferencesRefused();
 
 // The real client (libcurl). Always safe to create; the library starts up once. Safe to call from
 // several threads at once: each call uses its own libcurl handle, taken from a small store of idle
