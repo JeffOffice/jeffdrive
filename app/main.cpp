@@ -10,6 +10,7 @@
 #include "app/theme.h"
 
 #include <QApplication>
+#include <QMessageBox>
 #include <QSettings>
 #include <QSystemTrayIcon>
 #include <QTimer>
@@ -32,7 +33,15 @@ int main(int argc, char *argv[])
     jd::setUpLook();
 
     jd::SingleInstance instance(jd::SingleInstance::defaultKey());
-    if (!instance.start()) return 0;   // another JeffDrive is running and was asked to show its window
+    switch (instance.run()) {
+    case jd::SingleInstance::BecameFirst: break;
+    case jd::SingleInstance::HandedOff: return 0;   // another JeffDrive is running and was asked to show its window
+    case jd::SingleInstance::FirstNotAnswering: {
+        QMessageBox box(QMessageBox::Warning, QStringLiteral("JeffDrive"), jd::SingleInstance::notRespondingText(), QMessageBox::Ok);
+        box.exec();
+        return 1;   // (it does not start anyway: two copies would fight over the same drive)
+    }
+    }
 
     jp::applyUiTheme(jp::Settings::get().value(QStringLiteral("ui/theme"), 0).toInt());   // (the key is AppSettings's theme)
     jp::followSystemTheme();

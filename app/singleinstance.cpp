@@ -70,7 +70,14 @@ QString SingleInstance::defaultKey()
     return QStringLiteral("jeffdrive-") + QString::fromLatin1(id);
 }
 
-bool SingleInstance::start()
+QString SingleInstance::notRespondingText()
+{
+    return tr("JeffDrive is already running but is not responding. Close it or restart your computer, and then start JeffDrive again.");
+}
+
+bool SingleInstance::start() { return run() == BecameFirst; }
+
+SingleInstance::Outcome SingleInstance::run()
 {
     QLocalSocket probe;
     probe.connectToServer(m_name);
@@ -81,10 +88,10 @@ bool SingleInstance::start()
         m_answered = probe.waitForReadyRead(m_answerWait) && probe.readAll().contains("ok");
         probe.disconnectFromServer();
         if (probe.state() != QLocalSocket::UnconnectedState) probe.waitForDisconnected(200);
-        return false;
+        return m_answered ? HandedOff : FirstNotAnswering;
     }
     QLocalServer::removeServer(m_name);   // (a socket file left by a program that crashed)
-    return m_server.listen(m_name);
+    return m_server.listen(m_name) ? BecameFirst : FirstNotAnswering;   // (a name that is still held, but takes no connection, is a first copy that is stuck)
 }
 
 } // namespace jd

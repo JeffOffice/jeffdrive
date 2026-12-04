@@ -16,6 +16,12 @@ public:
     // one answered; it has been asked to show its window. A second copy waits at most about 4 s (connect, write, answer, disconnect), and
     // only when the first is hung; normally it takes milliseconds.
     bool start();
+    // What start() decided: this copy is the first; the first copy answered (and was asked to show its window); or a first copy holds the
+    // name but did not answer in time (it may be hung), and the program tells the person, then ends.
+    enum Outcome { BecameFirst, HandedOff, FirstNotAnswering };
+    Outcome run();
+    // The sentence shown for FirstNotAnswering.
+    static QString notRespondingText();
     static QString defaultKey();
     // After start() returned false: true when the first copy said it heard the request. False when it did not answer in time (it may be
     // hung); this copy still ends then.

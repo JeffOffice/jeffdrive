@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QSignalSpy>
@@ -34,6 +35,20 @@ class SingleInstanceTests : public QObject {
         return first;
     }
 
+    static SingleInstance::Outcome runOnAnotherThread(SingleInstance &s)
+    {
+        std::atomic<bool> done(false);
+        SingleInstance::Outcome out = SingleInstance::BecameFirst;
+        QThread *t = QThread::create([&] { out = s.run(); done = true; });
+        t->start();
+        QElapsedTimer clock;
+        clock.start();
+        while (!done && clock.elapsed() < 20000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        t->wait();
+        delete t;
+        return out;
+    }
+
 private Q_SLOTS:
     void theSecondStartAsksTheFirstToShowItsWindowAndEnds()
     {
@@ -60,6 +75,38 @@ private Q_SLOTS:
         QVERIFY(!startOnAnotherThread(second));
         QVERIFY(!second.answered());
         QVERIFY2(clock.elapsed() < 5000, qPrintable(QString::number(clock.elapsed())));
+    }
+    void aFirstCopyThatNeverAnswersIsReportedAsNotAnswering()
+    {
+        QLocalServer silent;   // (it accepts the connection and never answers)
+        QVERIFY(silent.listen(key("na")));
+        SingleInstance second(key("na"));
+        second.setAnswerWait(300);
+        QCOMPARE(runOnAnotherThread(second), SingleInstance::FirstNotAnswering);
+        QVERIFY(!second.answered());
+    }
+    void aFirstCopyThatAnswersIsReportedAsHandedOff()
+    {
+        SingleInstance first(key("ho"));
+        QCOMPARE(first.run(), SingleInstance::BecameFirst);
+        SingleInstance second(key("ho"));
+        QCOMPARE(runOnAnotherThread(second), SingleInstance::HandedOff);
+    }
+    void aNameLeftByACrashedCopyIsTakenOver()
+    {
+        // (On Unix a crashed copy leaves its socket file: nothing accepts on it. On Windows a pipe goes with its owner, so there is only the
+        // closed server.)
+        QLocalServer crashed;
+        QVERIFY(crashed.listen(key("st")));
+        const QString path = crashed.fullServerName();
+        crashed.close();
+#ifndef Q_OS_WIN
+        QFile leftover(path);
+        QVERIFY(leftover.open(QIODevice::WriteOnly));
+        leftover.close();
+#endif
+        SingleInstance first(key("st"));
+        QCOMPARE(first.run(), SingleInstance::BecameFirst);
     }
     void aRequestThatArrivedAndWasClosedBeforeTheFirstLookedIsStillHeard()
     {
@@ -180,6 +227,11 @@ private Q_SLOTS:
         }
         SingleInstance again(key("c"));
         QVERIFY(again.start());
+    }
+    void theNotRespondingMessageIsTheApprovedSentence()
+    {
+        QCOMPARE(SingleInstance::notRespondingText(),
+                 QStringLiteral("JeffDrive is already running but is not responding. Close it or restart your computer, and then start JeffDrive again."));
     }
     void theKeyIsOnePerUser()
     {
