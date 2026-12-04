@@ -1107,6 +1107,19 @@ TEST(device_pull_goes_on_past_a_folder_it_may_not_write) {
     CHECK(da.publish().ok());
     fs::create_directories(b.root / "ro");
     fs::permissions(b.root / "ro", fs::perms::owner_read | fs::perms::owner_exec);  // this user may not add to it
+    {
+        // Where taking the permission away does not stop this user (Windows keeps only a read-only attribute on a folder, which
+        // never stops a file being made in it; a user who is root is not stopped either), there is no unwritable folder to test.
+        std::ofstream probe(b.root / "ro" / "probe.tmp");
+        const bool stopped = !probe.is_open();
+        probe.close();
+        std::error_code ec;
+        fs::remove(b.root / "ro" / "probe.tmp", ec);
+        if (!stopped) {
+            std::printf("  skipped: removing the write permission from a folder does not stop files being made in it here\n");
+            return;
+        }
+    }
     Device db(mem, b.root, b.state, smallReserve());
     auto g = db.pull();
     CHECK(g.ok());
