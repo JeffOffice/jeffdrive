@@ -357,6 +357,91 @@ bool rotAllLostSelfCheck() {
     return true;
 }
 
+// Spec S5: why a file shown at the previous settle (version `shown`, at `path`) is gone now. Returns 1 a plan step deleted it (or a
+// folder above it), 2 a plan step renamed or moved it (or a folder above), 3 a restore went to a moment before it existed (`restored`
+// says so), 4 a delete journaled since names the shown version as its base or among its replaces, 5 someone renamed, edited, or
+// deleted a conflict copy of it that held a newer version built on the shown one, 0 nothing explains it. For 5, `changes` (every put
+// and delete journaled since the previous settle, with its path) must hold one at ANOTHER path whose base is a version at `path`
+// (`chain`: each version at `path` with its base) that is not `shown` but whose base links lead back to `shown`.
+int vanishReason(const std::string &path, const VersionId &shown, const std::vector<std::string> &deleted, const std::vector<std::string> &renamed,
+                 const std::function<bool()> &restored, const std::vector<std::pair<std::string, Change>> &changes,
+                 const std::map<VersionId, VersionId> &chain) {
+    for (const std::string &g : deleted)
+        if (path == g || under(path, g)) return 1;
+    for (const std::string &g : renamed)
+        if (path == g || under(path, g)) return 2;
+    if (restored()) return 3;
+    for (const auto &dl : changes) {
+        const Change &c = dl.second;
+        if (c.kind != Change::Delete || dl.first != path) continue;
+        if (c.base == shown || std::find(c.replaces.begin(), c.replaces.end(), shown) != c.replaces.end()) return 4;
+    }
+    for (const auto &dl : changes) {
+        const Change &c = dl.second;
+        if (dl.first == path || (c.kind != Change::Put && c.kind != Change::Delete)) continue;
+        if (c.base.none() || c.base == shown || !chain.count(c.base)) continue;
+        VersionId cur = c.base;
+        for (size_t hops = 0; hops <= chain.size(); ++hops) {
+            auto it = chain.find(cur);
+            if (it == chain.end() || it->second.none()) break;
+            cur = it->second;
+            if (cur == shown) return 5;
+        }
+    }
+    return 0;
+}
+
+// Run at the start of every seed: hand-built situations for vanishReason. Returns the first case it gets wrong, or null.
+const char *vanishSelfCheck() {
+    auto ver = [](uint8_t dev, uint64_t seq) {
+        VersionId v;
+        v.device[0] = dev;
+        v.sequence = seq;
+        return v;
+    };
+    const std::string P = "d/file.bin", Copy = "d/file (changed on Machine-C).bin", Moved = "d/other.dat", Else = "d/unrelated.txt";
+    const VersionId v1 = ver(1, 1), V = ver(1, 2), E = ver(3, 3), W = ver(2, 3), other = ver(4, 9);
+    auto put = [](const std::string &path, const VersionId &base) {
+        Change c;
+        c.kind = Change::Put;
+        c.base = base;
+        return std::make_pair(path, c);
+    };
+    auto del = [](const std::string &path, const VersionId &base) {
+        Change c;
+        c.kind = Change::Delete;
+        c.base = base;
+        return std::make_pair(path, c);
+    };
+    const std::vector<std::string> none;
+    const std::function<bool()> notRestored = [] { return false; };
+    auto reason = [&](const std::vector<std::pair<std::string, Change>> &changes, const std::map<VersionId, VersionId> &chain) {
+        return vanishReason(P, V, none, none, notRestored, changes, chain);
+    };
+    // V built on v1; E built on V (the newer version a copy held).
+    const std::map<VersionId, VersionId> straight = {{v1, VersionId{}}, {V, v1}, {E, V}};
+    // The shape of seeds 20329 and 20338: the copy holding E is deleted and moved on; both are journaled at other paths with base E.
+    if (reason({del(Copy, E), put(Moved, E)}, straight) != 5) return "a copy holding a newer version built on the shown one, renamed, is not explained";
+    if (reason({put(Moved, E)}, straight) != 5) return "a copy holding a newer version, edited and renamed, is not explained";
+    if (reason({del(Copy, E)}, straight) != 5) return "a copy holding a newer version, deleted, is not explained";
+    // (i) no journaled change at all
+    if (reason({}, straight) != 0) return "a file that went away with no journaled change is explained";
+    // (ii) an action on an unrelated file: a base that is not a version at the path, or one whose chain does not reach the shown one
+    if (reason({del(Else, other), put(Else, other)}, straight) != 0) return "an unrelated delete or put explains a vanish";
+    if (reason({del(Copy, v1), put(Moved, v1)}, straight) != 0) return "a change based on an ANCESTOR of the shown version explains a vanish";
+    if (reason({put(Moved, V)}, straight) != 0) return "a put at another path based on the shown version itself explains a vanish";
+    if (reason({put(Moved, VersionId{})}, straight) != 0) return "a put with no base explains a vanish";
+    // (iii) two heads, neither built on the other (V shown, W a conflict copy): the owner of W renames or deletes it
+    const std::map<VersionId, VersionId> twoHeads = {{v1, VersionId{}}, {V, v1}, {W, v1}};
+    if (reason({del(Copy, W), put(Moved, W)}, twoHeads) != 0) return "renaming a conflict copy that is no descendant of the shown version explains a vanish";
+    if (reason({del(Copy, W)}, twoHeads) != 0) return "deleting a conflict copy that is no descendant of the shown version explains a vanish";
+    // the older reasons still work
+    if (vanishReason(P, V, {P}, none, notRestored, {}, straight) != 1 || vanishReason(P, V, none, {"d"}, notRestored, {}, straight) != 2 ||
+        vanishReason(P, V, none, none, [] { return true; }, {}, straight) != 3 || reason({del(P, V)}, straight) != 4)
+        return "one of the first four reasons is wrong";
+    return nullptr;
+}
+
 struct Entry {  // a version the user made that is not published yet
     uint64_t size = 0;
     int64_t mtime = 0;
@@ -513,7 +598,9 @@ struct Sim {
     bool skipped(const char *check) const { return opt.skip.count(check) != 0; }
 
     // ---- "no vanishing path" (spec S5): what the plan did since the previous settle, and what that settle showed.
-    std::vector<std::string> goneSinceSettle;       // paths a plan step deleted, renamed, or moved (everything under each goes too)
+    std::vector<std::string> goneSinceSettle;       // paths a plan step deleted (everything under each goes too)
+    std::vector<std::string> renamedSinceSettle;    // paths a plan step renamed or moved (everything under each goes too)
+    uint64_t nVanish[6] = {0, 0, 0, 0, 0, 0};       // vanishes each reason explained (index = reason)
     std::vector<int64_t> restoredSinceSettle;       // moments the drive was restored to, with newer files taken out
     bool vanishHave = false;                        // a previous settle was seen
     std::map<std::string, VersionId> vanishShown;   // file at its own path (no conflict copy) -> the put shown, at the previous settle
@@ -652,7 +739,7 @@ struct Sim {
     }
     // The tree at `from` moved to `to`: its ledger entries move with it.
     void ledgerMove(Dev &d, const std::string &from, const std::string &to) {
-        goneSinceSettle.push_back(from);  // a plan step renamed or moved this path (and all under it)
+        renamedSinceSettle.push_back(from);  // a plan step renamed or moved this path (and all under it)
         ledgerErase(d, to);
         std::map<std::string, Entry> moved;
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
@@ -2184,7 +2271,7 @@ struct Sim {
         if (skipped("vanish")) return;
         DriveState ds;
         std::map<DeviceId, uint64_t> seq;
-        std::vector<std::pair<std::string, Change>> deletes;  // journaled since the previous settle
+        std::vector<std::pair<std::string, Change>> deletes;  // every put and delete journaled since the previous settle
         {
             JournalReader reader(truth, cr());
             auto ds0 = reader.devices();
@@ -2198,7 +2285,7 @@ struct Sim {
                 for (Batch &b : got.value) {
                     if (b.sequence > had)
                         for (const Change &c : b.changes)
-                            if (c.kind == Change::Delete) deletes.push_back({c.path, c});
+                            if (c.kind == Change::Delete || c.kind == Change::Put) deletes.push_back({c.path, c});
                     ds.addBatch(std::move(b));
                 }
             }
@@ -2211,29 +2298,27 @@ struct Sim {
             std::map<int64_t, State> asOf;
             for (const auto &kv : vanishShown) {
                 if (now.files.count(kv.first)) continue;
-                std::string why;
-                for (const std::string &g : goneSinceSettle)
-                    if (kv.first == g || under(kv.first, g)) { why = "plan"; break; }
-                if (why.empty())
+                std::map<VersionId, VersionId> chain;
+                for (const VersionRef &r : ds.versionRefs(kv.first))
+                    if (r.kind != Change::Folder) chain[r.version] = r.change().base;
+                const int why = vanishReason(kv.first, kv.second, goneSinceSettle, renamedSinceSettle, [&] {
                     for (int64_t m : restoredSinceSettle) {
                         auto it = asOf.find(m);
                         if (it == asOf.end()) it = asOf.emplace(m, ds.stateAsOf(m)).first;
-                        if (!it->second.files.count(kv.first)) { why = "restore"; break; }
+                        if (!it->second.files.count(kv.first)) return true;
                     }
-                if (why.empty())
-                    for (const auto &dl : deletes) {
-                        if (dl.first != kv.first) continue;
-                        const Change &c = dl.second;
-                        if (c.base == kv.second || std::find(c.replaces.begin(), c.replaces.end(), kv.second) != c.replaces.end()) { why = "delete"; break; }
-                    }
-                if (why.empty())
-                    fail("vanish", kv.first, "a file shown at the previous settle is gone, and no plan step, restore, or delete of the shown version accounts for it");
+                    return false;
+                }, deletes, chain);
+                ++nVanish[why];
+                if (!why)
+                    fail("vanish", kv.first, "a file shown at the previous settle is gone, and no plan step, restore, delete of the shown version, or newer conflict copy built on it accounts for it");
             }
         }
         vanishHave = true;
         vanishShown = std::move(shown);
         vanishSeq = std::move(seq);
         goneSinceSettle.clear();
+        renamedSinceSettle.clear();
         restoredSinceSettle.clear();
     }
     uint64_t syncClean(Dev &d) {
@@ -2596,6 +2681,11 @@ RunResult run(const Options &options) {
         res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for which damaged pieces block a restore check does not tell a repairable piece from a lost one";
         return res;
     }
+    if (const char *bad = vanishSelfCheck()) {
+        res.ok = false;
+        res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for why a shown file may vanish is wrong: " + bad;
+        return res;
+    }
     const bool durable = durableCalls();
     setDurableCalls(options.durable);
     Options o = options;
@@ -2630,7 +2720,7 @@ RunResult run(const Options &options) {
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
-        << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
+        << " secrecy checks, vanishes explained r1..r5 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
     gDet.active = false;
