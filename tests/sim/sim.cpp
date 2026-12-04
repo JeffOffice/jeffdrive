@@ -332,6 +332,31 @@ struct Fail {
     unsigned devices;
 };
 
+// True when every damaged piece is one the sim has destroyed for good (no pack reads it, no computer holds it): only then may a restore
+// be fully verified while the damage stays. A piece that a check can still repair keeps blocking full verification.
+bool rotAllLost(const std::set<std::pair<std::string, Fingerprint>> &rotted, const std::set<Fingerprint> &lost) {
+    for (const auto &r : rotted)
+        if (!lost.count(r.second)) return false;
+    return true;
+}
+
+// Run at the start of every seed: the rule above must tell a repairable piece from a lost one.
+bool rotAllLostSelfCheck() {
+    Fingerprint a{}, b{};
+    a[0] = 1;
+    b[0] = 2;
+    std::set<std::pair<std::string, Fingerprint>> rotted;
+    std::set<Fingerprint> lost;
+    if (!rotAllLost(rotted, lost)) return false;  // no damage
+    rotted.insert({"p", a});
+    if (rotAllLost(rotted, lost)) return false;  // damage that nothing has given up on
+    lost.insert(a);
+    if (!rotAllLost(rotted, lost)) return false;  // only a lost piece
+    rotted.insert({"q", b});
+    if (rotAllLost(rotted, lost)) return false;  // a lost piece and one that can still be repaired
+    return true;
+}
+
 struct Entry {  // a version the user made that is not published yet
     uint64_t size = 0;
     int64_t mtime = 0;
@@ -388,7 +413,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0;
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0;
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
     // name standing in the roster), each other computer's next undisturbed poll without a search must know it.
@@ -1343,11 +1368,24 @@ struct Sim {
         }
         // A rotted piece may still be in the bucket until a check heals it: a computer may then be unable to rebuild a
         // file, for a reason that has nothing to do with the restore. The history check below does not depend on that.
-        const bool sound = lightConverge() && rotted.empty();
+        // A piece the sim has destroyed for good (in `lost`) stays rotted forever and is not a reason to skip: only a restore of what
+        // needed it is set aside; damage that a check can still repair blocks full verification as before.
+        const bool repairable = !rotAllLost(rotted, lost);
+        const bool converged = lightConverge();
+        const bool needsLost = converged && kind != 2 && lostBy(ver);
+        if (converged && kind == 2 && !lost.empty()) {
+            // A whole day: a file that needed a lost piece is set aside, every other file is checked.
+            const State then = ds.stateAsOf(moment);
+            for (const auto &kv : then.files)
+                for (const RecipePiece &p : kv.second.recipe().pieces)
+                    if (lost.count(p.fp)) { if (expect.erase(kv.first)) ++nRestoreAsideFiles; break; }
+        }
+        const bool sound = converged && !repairable && !needsLost;
         if (!sound) {
             const VersionKeys later = versionKeys();
             for (const auto &v : before)
                 if (!later.count(v)) fail("restore", v.first, "a version that existed before a restore is missing afterward");
+            if (!repairable && (needsLost || !converged)) ++nRestoreAside;
             return;
         }  // a file of the drive needs a piece lost for good: the folders may differ for that reason
         for (const auto &e : expect) {
@@ -2482,6 +2520,11 @@ struct Sim {
 
 RunResult run(const Options &options) {
     RunResult res;
+    if (!rotAllLostSelfCheck()) {
+        res.ok = false;
+        res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for which damaged pieces block a restore check does not tell a repairable piece from a lost one";
+        return res;
+    }
     const bool durable = durableCalls();
     setDurableCalls(options.durable);
     Options o = options;
@@ -2515,7 +2558,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer; " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
