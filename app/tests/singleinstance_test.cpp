@@ -8,9 +8,9 @@
 #include <QLocalSocket>
 #include <QSignalSpy>
 #include <QTest>
+#include <QThread>
 
 #include <atomic>
-#include <thread>
 
 using jd::SingleInstance;
 
@@ -24,11 +24,13 @@ class SingleInstanceTests : public QObject {
     {
         std::atomic<bool> done(false);
         bool first = true;
-        std::thread t([&] { first = s.start(); done = true; });
+        QThread *t = QThread::create([&] { first = s.start(); done = true; });
+        t->start();
         QElapsedTimer clock;
         clock.start();
         while (!done && clock.elapsed() < 20000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-        t.join();
+        t->wait();
+        delete t;
         return first;
     }
 
