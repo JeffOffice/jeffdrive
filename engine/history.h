@@ -164,6 +164,7 @@ struct RestoreOutcome {
     std::string detail;    // the engine's own words, for the log
     uint64_t bytes = 0;
     PathFault fault = PathFault::None;
+    bool driveFolder = false;   // InTheWay: the folder is in the drive (files this computer cannot see are under it), not on this disk
     bool operator==(const RestoreOutcome &o) const { return result == o.result && path == o.path && keptAs == o.keptAs; }
 };
 

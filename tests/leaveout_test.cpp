@@ -844,6 +844,127 @@ TEST(leaveout_restore_to_a_day_skips_left_out_files_both_ways_and_counts_them) {
     CHECK(p.inDrive(0, "new.tmp"));
 }
 
+// ---- a restore and a drive folder this computer cannot see
+
+// B leaves out *.gz. The drive has a folder d0 whose only file is x.tar.gz; B's disk shows nothing at d0. d0 was a file at `then`.
+struct HiddenFolder {
+    Pair p;
+    int64_t then = 0;
+    explicit HiddenFolder(const std::string &name, bool filesB = false) : p(name, {}, filesB ? std::vector<std::string>() : std::vector<std::string>{"*.gz"}) {
+        put(p.root(0) / "d0", bytesOf(140, 3000));
+        put(p.root(0) / "keep.txt", bytesOf(141, 3000));
+        p.both();
+        p.tick(1000);
+        then = p.now;
+        p.tick(60000);
+        fs::remove(p.root(0) / "d0");
+        put(p.root(0) / (filesB ? "d0/y.txt" : "d0/x.tar.gz"), bytesOf(143, 2500));
+        put(p.root(0) / "keep.txt", bytesOf(142, 3100));
+        p.both();
+    }
+};
+
+TEST(leaveout_a_restore_to_a_day_does_not_place_a_file_at_a_drive_folder_it_cannot_see) {
+    HiddenFolder f("lo_hidden1");
+    Pair &p = f.p;
+    CHECK(!fs::exists(p.root(1) / "d0"));   // B leaves the folder's only file out: nothing of it on B's disk
+    History h(p.dev(1));
+    FolderRestore r = h.applyAsOf(f.then, "", ApplyOptions());
+    CHECK(r.status.ok());
+    CHECK_EQ(r.restored, uint64_t(1));      // keep.txt only
+    CHECK_EQ(r.otherFailures, uint64_t(1));
+    CHECK_EQ(r.failures.size(), size_t(1));
+    if (r.failures.size() == 1) {
+        CHECK(r.failures[0].result == RestoreResult::InTheWay);
+        CHECK(r.failures[0].path == "d0");
+        CHECK(r.failures[0].driveFolder);
+    }
+    CHECK(!fs::exists(p.root(1) / "d0"));
+    CHECK(slurp(p.root(1) / "keep.txt") == bytesOf(141, 3000));
+    // Nothing ends up under another name on either computer.
+    p.both();
+    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"d0/x.tar.gz", "keep.txt"}));
+    CHECK(filesUnder(p.root(1)) == std::set<std::string>({"keep.txt"}));
+    CHECK_EQ(p.dev(1).knownDriveState().files.size(), size_t(2));
+}
+
+TEST(leaveout_a_single_file_restore_is_in_the_way_of_a_drive_folder_it_cannot_see) {
+    HiddenFolder f("lo_hidden2");
+    Pair &p = f.p;
+    History h(p.dev(1));
+    auto v = h.versions("d0", 0, 100);
+    CHECK(v.ok());
+    for (const auto &it : v.value.items) {
+        if (it.isDelete) continue;
+        RestoreOutcome o = h.restoreVersion("d0", it.id);
+        CHECK(o.result == RestoreResult::InTheWay);
+        CHECK(o.driveFolder);
+        RestoreOutcome o2 = h.restoreVersion("d0", it.id, "d0");
+        CHECK(o2.result == RestoreResult::InTheWay);
+        break;
+    }
+    RestoreOutcome o3 = h.restoreDeleted("d0");
+    CHECK(o3.result == RestoreResult::InTheWay);
+    CHECK(!fs::exists(p.root(1) / "d0"));
+    CHECK_EQ(p.journaledBy(1, Change::Put), size_t(0));
+}
+
+TEST(leaveout_a_drive_folder_with_no_live_file_does_not_block_a_restore) {
+    Pair p("lo_hidden3", {}, {"*.gz"});
+    put(p.root(0) / "d0", bytesOf(150, 3000));
+    p.both();
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    fs::remove(p.root(0) / "d0");
+    fs::create_directories(p.root(0) / "d0");   // an empty folder of the drive
+    p.both();
+    CHECK(p.dev(1).knownDriveState().folders.count("d0") != 0);
+    CHECK(p.dev(1).knownDriveState().files.count("d0") == 0);
+    std::error_code ec;
+    fs::remove_all(p.root(1) / "d0", ec);       // and nothing of it on B's disk
+    History h(p.dev(1));
+    FolderRestore r = h.applyAsOf(then, "", ApplyOptions());
+    CHECK(r.status.ok());
+    CHECK_EQ(r.restored, uint64_t(1));
+    CHECK_EQ(r.otherFailures, uint64_t(0));
+    CHECK(slurp(p.root(1) / "d0") == bytesOf(150, 3000));
+}
+
+TEST(leaveout_a_drive_folder_of_files_this_computer_syncs_is_in_the_way_as_before) {
+    HiddenFolder f("lo_hidden4", true);
+    Pair &p = f.p;
+    CHECK(fs::is_directory(p.root(1) / "d0"));   // B syncs y.txt: its disk has the folder
+    History h(p.dev(1));
+    FolderRestore r = h.applyAsOf(f.then, "", ApplyOptions());
+    CHECK(r.status.ok());
+    CHECK_EQ(r.restored, uint64_t(1));
+    CHECK_EQ(r.otherFailures, uint64_t(1));
+    CHECK_EQ(r.failures.size(), size_t(1));
+    if (r.failures.size() == 1) {
+        CHECK(r.failures[0].result == RestoreResult::InTheWay);
+        CHECK(!r.failures[0].driveFolder);       // the folder is on this disk: the ordinary wording
+    }
+    CHECK(slurp(p.root(1) / "d0/y.txt") == bytesOf(143, 2500));
+}
+
+TEST(leaveout_a_restore_with_remove_newer_deletes_nothing_it_cannot_see_under_a_drive_folder) {
+    HiddenFolder f("lo_hidden5");
+    Pair &p = f.p;
+    History h(p.dev(1));
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore r = h.applyAsOf(f.then, "", ao);
+    CHECK(r.status.ok());
+    CHECK_EQ(r.restored, uint64_t(1));
+    CHECK_EQ(r.otherFailures, uint64_t(1));
+    CHECK(!fs::exists(p.root(1) / "d0"));
+    p.both();
+    CHECK_EQ(p.journaledBy(1, Change::Delete), size_t(0));
+    CHECK(slurp(p.root(0) / "d0/x.tar.gz") == bytesOf(143, 2500));
+    CHECK(p.dev(1).knownDriveState().files.count("d0/x.tar.gz") != 0);
+}
+
 // ---- export ignores the list: it exports the drive
 
 TEST(leaveout_export_writes_every_file_of_the_drive_whatever_the_list_says) {

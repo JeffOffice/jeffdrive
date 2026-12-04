@@ -431,6 +431,13 @@ void History::tally(FolderRestore &f, const RestoreOutcome &o) const {
     if (o.result != RestoreResult::Restored && o.result != RestoreResult::AlreadyThere && f.failures.size() < 1000) f.failures.push_back(o);
 }
 
+// The drive's known state has a live file under the folder `path` (at any depth).
+static bool driveFolderHoldsFile(const State &s, const std::string &path) {
+    const std::string from = path + "/";
+    auto it = s.files.lower_bound(from);
+    return it != s.files.end() && it->first.compare(0, from.size(), from) == 0;
+}
+
 void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control) {
     out.assign(wants.size(), RestoreOutcome());
     for (size_t i = 0; i < wants.size(); ++i) {
@@ -487,6 +494,14 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             if (here.kind == FileFacts::Folder || here.kind == FileFacts::Link || here.kind == FileFacts::Other || here.kind == FileFacts::Unknown) {
                 o.result = RestoreResult::InTheWay;
                 o.detail = "something other than a file is at that name";
+                continue;
+            }
+            // A folder of the drive with a live file under it is in the way as much as one on this disk: this computer may
+            // not see it (it leaves those files out), and a file put at the name would lose to it and come back under another name.
+            if (driveFolderHoldsFile(d_.currentState(), w.target)) {
+                o.result = RestoreResult::InTheWay;
+                o.driveFolder = true;
+                o.detail = "a folder of the drive is at that name, with files this computer does not have";
                 continue;
             }
             if (here.kind == FileFacts::File && here.size == c.recipe.size && (!hasExecutableFlag() || here.executable == c.executable)) {
