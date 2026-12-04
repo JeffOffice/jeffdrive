@@ -66,7 +66,7 @@ SingleInstance::SingleInstance(const QString &key, QObject *parent) : QObject(pa
 QString SingleInstance::defaultKey()
 {
     // one per user: the home folder tells users apart on a shared computer
-    const QByteArray id = QCryptographicHash::hash(QDir::homePath().toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
+    const QByteArray id = QCryptographicHash::hash(QDir::homePath().toUtf8(), QCryptographicHash::Sha256).toHex().left(12);
     return QStringLiteral("jeffdrive-") + QString::fromLatin1(id);
 }
 
