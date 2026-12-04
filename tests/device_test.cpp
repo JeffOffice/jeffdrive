@@ -1907,6 +1907,7 @@ TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_change
     w.observe(10);
     CHECK(w.append({forgedPut("q.dat", recipeOf(s0, "Q.dat"))}, kForgedTime).ok());
     Device db(mem, b.root, b.state, smallReserve());
+    std::string clashed, held;
     for (int pass = 0; pass < 2; ++pass) {   // (every pull says it again)
         auto r = db.pull();
         CHECK(r.ok());
@@ -1914,12 +1915,14 @@ TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_change
         CHECK_EQ(r.value.waiting, uint64_t(1));
         CHECK_EQ(r.value.nameClashTotal, uint64_t(1));
         CHECK_EQ(r.value.nameClashes.size(), size_t(1));
-        if (r.value.nameClashes.size() == 1) {
-            CHECK(r.value.nameClashes[0].path == "q.dat");
-            CHECK(r.value.nameClashes[0].held == "Q.dat");
+        if (r.value.nameClashes.size() == 1) {   // (whichever of the two was written first holds the place)
+            const NameClash &c = r.value.nameClashes[0];
+            CHECK((c.path == "q.dat" && c.held == "Q.dat") || (c.path == "Q.dat" && c.held == "q.dat"));
+            clashed = c.path;
+            held = c.held;
         }
     }
-    CHECK(readFile(b.root / "Q.dat") == first);
+    CHECK(!clashed.empty() && readFile(b.root / held) == first);
     auto p = db.publish();   // nothing is published because of it
     CHECK(p.ok());
     if (p.ok()) {
@@ -1930,7 +1933,7 @@ TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_change
     CHECK_EQ(stateOf(mem).files.count("q.dat"), size_t(1));
     // The other spelling goes from the drive: the clash is gone.
     const State s1 = stateOf(mem);
-    CHECK(w.append({forgedDelete("q.dat", versionOf(s1, "q.dat"))}, kForgedTime).ok());
+    CHECK(w.append({forgedDelete(clashed, versionOf(s1, clashed))}, kForgedTime).ok());
     auto r = db.pull();
     CHECK(r.ok());
     if (r.ok()) {
@@ -1938,6 +1941,42 @@ TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_change
         CHECK(r.value.nameClashes.empty());
         CHECK_EQ(r.value.waiting, uint64_t(0));
     }
-    CHECK(readFile(b.root / "Q.dat") == first);
-    CHECK_EQ(stateOf(mem).files.count("Q.dat"), size_t(1));
+    CHECK(readFile(b.root / held) == first);
+    CHECK_EQ(stateOf(mem).files.count(held), size_t(1));
+}
+
+// Two folders of the drive whose names differ only in letter case: the second one's files are one clash, at the folder.
+TEST(device_a_folder_name_that_differs_only_in_case_is_one_clash_at_the_folder) {
+    Rig a("dev_nc_dir_a"), b("dev_nc_dir_b");
+    {
+        std::ofstream(a.scratch / "case-probe-a") << 'x';
+        std::error_code ec;
+        const bool folds = fs::exists(a.scratch / "CASE-PROBE-A", ec);
+        fs::remove(a.scratch / "case-probe-a", ec);
+        if (!folds) {
+            jdtest::skip("device_a_folder_name_that_differs_only_in_case_is_one_clash_at_the_folder", "this disk tells Docs and docs apart");
+            return;
+        }
+    }
+    MemStore mem;
+    writeFile(a.root / "Docs/a.txt", randomBytes(21, 400));
+    writeFile(a.root / "Docs/b.txt", randomBytes(22, 400));
+    fs::last_write_time(a.root / "Docs/a.txt", fs::file_time_type::clock::now() - std::chrono::hours(5));
+    fs::last_write_time(a.root / "Docs/b.txt", fs::file_time_type::clock::now() - std::chrono::hours(5));
+    Device da(mem, a.root, a.state, smallReserve());
+    CHECK(da.publish().ok());
+    const State s0 = stateOf(mem);
+    JournalWriter w(mem, forgedId(0x77), "Unix");
+    w.observe(10);
+    CHECK(w.append({forgedPut("docs/a.txt", recipeOf(s0, "Docs/a.txt")), forgedPut("docs/b.txt", recipeOf(s0, "Docs/b.txt"))}, kForgedTime).ok());
+    Device db(mem, b.root, b.state, smallReserve());
+    auto r = db.pull();
+    CHECK(r.ok());
+    if (!r.ok()) return;
+    CHECK_EQ(r.value.nameClashTotal, uint64_t(1));   // one folder, not one per file
+    if (r.value.nameClashes.size() == 1) {
+        const NameClash &c = r.value.nameClashes[0];
+        CHECK((c.path == "docs" && c.held == "Docs") || (c.path == "Docs" && c.held == "docs"));
+    }
+    CHECK_EQ(stateOf(mem).files.size(), size_t(4));
 }

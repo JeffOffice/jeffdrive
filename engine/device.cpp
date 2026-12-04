@@ -2348,20 +2348,25 @@ Status Device::pullInner(PullSummary &sum) {
     auto leftOut = [&](const std::string &path) { return anyLeftOut && left->matchesPath(path); };
     std::set<std::string> keptFolders;  // folders a delete by another computer did not remove, because they hold left-out files
     std::set<std::string> waiting;  // paths left alone, counted once each
-    std::map<std::string, std::string> nameClashes;  // drive path -> the name the disk holds there, for paths left alone for that reason
-    // The disk holds, where the drive wants `rel`, an entry with another spelling of the name: asked of the disk, never of a table.
-    auto noteNameClash = [&](const std::string &rel) {
-        const fs::path dest = folder_ / fs::u8path(rel);
-        std::error_code ec;
-        std::vector<std::string> names;
-        for (fs::directory_iterator it(dest.parent_path(), ec), end; !ec && it != end; it.increment(ec)) names.push_back(it->path().filename().u8string());
-        if (ec) return;
-        const std::string held = clashingEntry(names, dest.filename().u8string(), [&](const std::string &e) {
-            std::error_code e2;
-            return fs::equivalent(dest.parent_path() / fs::u8path(e), dest, e2) && !e2;
-        });
-        if (!held.empty()) nameClashes[rel] = held;
-    };
+    // The drive paths this disk holds under another spelling (asked of the disk, never of a table); a folder is listed once a pull.
+    NameClashFinder clashes(
+        [&](const std::string &folder, std::vector<std::string> &names) {
+            std::error_code ec;
+            for (fs::directory_iterator it(folder.empty() ? folder_ : folder_ / fs::u8path(folder), ec), end; !ec && it != end; it.increment(ec))
+                names.push_back(it->path().filename().u8string());
+            return !ec;
+        },
+        [&](const std::string &rel) {
+            std::error_code ec;
+            return fs::exists(fs::symlink_status(folder_ / fs::u8path(rel), ec)) && !ec;
+        },
+        [&](const std::string &folder, const std::string &entry, const std::string &rel) {
+            std::error_code ec;
+            const bool same = fs::equivalent((folder.empty() ? folder_ : folder_ / fs::u8path(folder)) / fs::u8path(entry), folder_ / fs::u8path(rel), ec);
+            return same && !ec;
+        },
+        kNameClashListMax);
+    auto noteNameClash = [&](const std::string &rel) { clashes.note(rel); };
     size_t sinceSave = 0;
     auto diskPath = [&](const std::string &rel) { return folder_ / fs::u8path(rel); };
     auto stopped = [&](const std::string &path) { return hooks.afterDiskChange && hooks.afterDiskChange(path); };
@@ -2383,12 +2388,9 @@ Status Device::pullInner(PullSummary &sum) {
     // except when a test stops the program as if it had been killed.
     auto finish = [&](Status st, bool killed) {
         sum.waiting = waiting.size();
-        sum.nameClashTotal = nameClashes.size();
+        sum.nameClashTotal = clashes.total();
         sum.nameClashes.clear();
-        for (const auto &kv : nameClashes) {
-            if (sum.nameClashes.size() >= kNameClashListMax) break;
-            sum.nameClashes.push_back({kv.first, kv.second});
-        }
+        for (const auto &kv : clashes.detail()) sum.nameClashes.push_back({kv.first, kv.second});
         if (!st.ok() && !killed && dirty_ && saveSnapshot().ok()) dirty_ = false;
         return st;
     };
@@ -2647,8 +2649,8 @@ Status Device::pullInner(PullSummary &sum) {
                                                      : unchangedOnDisk(w.dest, f, h->second, &sum.rechecked);
             if (!safe) {
                 waiting.insert(path);
-                noteNameClash(path);
                 fs::remove(w.tmp, ec);
+                noteNameClash(path);
                 continue;
             }
             if (hooks.afterLastCheck) hooks.afterLastCheck(path);
