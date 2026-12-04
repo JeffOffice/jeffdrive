@@ -11,11 +11,22 @@ SingleInstance::SingleInstance(const QString &key, QObject *parent) : QObject(pa
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     connect(&m_server, &QLocalServer::newConnection, this, [this] {
         while (QLocalSocket *s = m_server.nextPendingConnection()) {
-            connect(s, &QLocalSocket::readyRead, this, [this, s] {
-                if (s->readAll().contains("show")) Q_EMIT showRequested();
-                s->disconnectFromServer();
+            // The request may arrive on readyRead, or already be there (or come with the end of the connection): take it from either, once.
+            auto heard = [this, s] {
+                if (!s->property("heard").toBool() && s->bytesAvailable() > 0 && s->readAll().contains("show")) {
+                    s->setProperty("heard", true);
+                    if (s->state() == QLocalSocket::ConnectedState) s->write("ok\n");   // (the second copy waits for this before it ends)
+                    Q_EMIT showRequested();
+                }
+            };
+            connect(s, &QLocalSocket::readyRead, this, [heard, s] {
+                heard();
+                if (s->property("heard").toBool()) s->disconnectFromServer();   // (it ends the connection once the answer is written)
             });
-            connect(s, &QLocalSocket::disconnected, s, &QObject::deleteLater);
+            connect(s, &QLocalSocket::disconnected, this, [heard, s] {
+                heard();
+                s->deleteLater();
+            });
         }
     });
 }
@@ -34,7 +45,10 @@ bool SingleInstance::start()
     if (probe.waitForConnected(1000)) {
         probe.write("show\n");
         probe.waitForBytesWritten(1000);
+        // Closing now could drop the bytes still in the pipe (on Windows the write is asynchronous): wait for the first copy's "ok".
+        m_answered = probe.waitForReadyRead(m_answerWait) && probe.readAll().contains("ok");
         probe.disconnectFromServer();
+        if (probe.state() != QLocalSocket::UnconnectedState) probe.waitForDisconnected(200);
         return false;
     }
     QLocalServer::removeServer(m_name);   // (a socket file left by a program that crashed)

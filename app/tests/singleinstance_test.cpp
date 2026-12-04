@@ -3,14 +3,34 @@
 #include "singleinstance.h"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QSignalSpy>
 #include <QTest>
+
+#include <atomic>
+#include <thread>
 
 using jd::SingleInstance;
 
 class SingleInstanceTests : public QObject {
     Q_OBJECT
     static QString key(const char *what) { return QStringLiteral("jeffdrive-test-%1-%2").arg(QCoreApplication::applicationPid()).arg(QLatin1String(what)); }
+
+    // start() of a second copy waits for the first's answer, so (as in two programs) it runs on its own thread while this one keeps the
+    // first copy's event loop going.
+    static bool startOnAnotherThread(SingleInstance &s)
+    {
+        std::atomic<bool> done(false);
+        bool first = true;
+        std::thread t([&] { first = s.start(); done = true; });
+        QElapsedTimer clock;
+        clock.start();
+        while (!done && clock.elapsed() < 20000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        t.join();
+        return first;
+    }
 
 private Q_SLOTS:
     void theSecondStartAsksTheFirstToShowItsWindowAndEnds()
@@ -19,11 +39,38 @@ private Q_SLOTS:
         QVERIFY(first.start());
         QSignalSpy shown(&first, &SingleInstance::showRequested);
         SingleInstance second(key("a"));
-        QVERIFY(!second.start());
-        QTRY_COMPARE(shown.count(), 1);
+        QVERIFY(!startOnAnotherThread(second));
+        QVERIFY(second.answered());   // (it ended only once the first said it heard)
+        QCOMPARE(shown.count(), 1);
         SingleInstance third(key("a"));
-        QVERIFY(!third.start());
-        QTRY_COMPARE(shown.count(), 2);
+        QVERIFY(!startOnAnotherThread(third));
+        QVERIFY(third.answered());
+        QCOMPARE(shown.count(), 2);
+    }
+    void aFirstCopyThatNeverAnswersMakesTheSecondEndWithinTheBound()
+    {
+        QLocalServer silent;   // (a hung first copy: it takes the connection and says nothing)
+        QVERIFY(silent.listen(key("d")));
+        SingleInstance second(key("d"));
+        second.setAnswerWait(300);
+        QElapsedTimer clock;
+        clock.start();
+        QVERIFY(!startOnAnotherThread(second));
+        QVERIFY(!second.answered());
+        QVERIFY2(clock.elapsed() < 5000, qPrintable(QString::number(clock.elapsed())));
+    }
+    void aRequestThatArrivedAndWasClosedBeforeTheFirstLookedIsStillHeard()
+    {
+        SingleInstance first(key("e"));
+        QVERIFY(first.start());
+        QSignalSpy shown(&first, &SingleInstance::showRequested);
+        QLocalSocket client;
+        client.connectToServer(key("e"));
+        QVERIFY(client.waitForConnected(1000));
+        client.write("show\n");
+        QVERIFY(client.waitForBytesWritten(1000));
+        client.disconnectFromServer();   // (the first's event loop has not run since the connection)
+        QTRY_COMPARE(shown.count(), 1);
     }
     void differentKeysDoNotMeet()
     {
