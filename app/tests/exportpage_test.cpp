@@ -345,7 +345,8 @@ private Q_SLOTS:
         click(page, "exportButton");
         QTRY_COMPARE_WITH_TIMEOUT(page.step(), ExportPage::Step::Running, kWait);
         QTRY_VERIFY_WITH_TIMEOUT(label(page, "exportHeadline")->text().contains("of 12 files exported"), kWait);
-        QVERIFY(label(page, "exportCurrent")->text().startsWith("Exporting: "));
+        // (the headline already says "0 of 12" when the total arrives, before the first file is named)
+        QTRY_VERIFY_WITH_TIMEOUT(label(page, "exportCurrent")->text().startsWith("Exporting: "), kWait);
         QVERIFY(label(page, "exportCurrent")->text().contains(".bin"));
         click(page, "cancelExport");
         QTRY_COMPARE_WITH_TIMEOUT(page.step(), ExportPage::Step::Finished, kWait);
