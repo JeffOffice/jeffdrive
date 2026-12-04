@@ -752,6 +752,104 @@ TEST(device_its_own_damaged_batch_is_not_written_over) {
     CHECK(mem.objects[journalKey(id, 2)] == (Bytes{9, 9}));
 }
 
+// The History pages list what the device's in-memory drive holds, so its generation must move with every change to it,
+// even when no file here is written (the pull skips it, never had it, or only a folder record came), and not otherwise.
+TEST(device_generation_moves_when_a_pull_skips_a_file_with_an_unpublished_edit) {
+    Rig a("dev_gen_wait_a"), b("dev_gen_wait_b");
+    MemStore mem;
+    writeFile(a.root / "f.txt", randomBytes(1, 400));
+    Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
+    CHECK(da.publish().ok());
+    CHECK(db.pull().ok());
+    const Bytes mine = randomBytes(9, 300);
+    writeFile(b.root / "f.txt", mine);  // changed here, not published
+    writeFile(a.root / "f.txt", randomBytes(2, 500));
+    CHECK(da.publish().ok());
+    const uint64_t g0 = db.driveGeneration();
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK_EQ(g.value.waiting, uint64_t(1));
+    CHECK_EQ(g.value.fetched, uint64_t(0));
+    CHECK(readFile(b.root / "f.txt") == mine);
+    CHECK(db.driveGeneration() > g0);
+    // Nothing new: nothing moves, for a pull or a poll.
+    const uint64_t g1 = db.driveGeneration();
+    CHECK(db.pull().ok());
+    CHECK(db.poll().ok());
+    CHECK_EQ(db.driveGeneration(), g1);
+}
+
+TEST(device_generation_moves_when_another_computer_deletes_a_file_this_one_never_had) {
+    Rig a("dev_gen_gone_a"), b("dev_gen_gone_b");
+    MemStore mem;
+    writeFile(a.root / "keep.txt", randomBytes(1, 300));
+    Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
+    CHECK(da.publish().ok());
+    CHECK(db.pull().ok());
+    writeFile(a.root / "short.txt", randomBytes(2, 300));
+    CHECK(da.publish().ok());
+    fs::remove(a.root / "short.txt");
+    CHECK(da.publish().ok());
+    const uint64_t g0 = db.driveGeneration();
+    CHECK(db.pull().ok());
+    CHECK(!fs::exists(b.root / "short.txt"));
+    CHECK(db.driveGeneration() > g0);
+    const uint64_t g1 = db.driveGeneration();
+    CHECK(db.poll().ok());
+    CHECK_EQ(db.driveGeneration(), g1);
+}
+
+TEST(device_generation_moves_for_a_batch_with_only_a_folder_record) {
+    Rig a("dev_gen_folder_a"), b("dev_gen_folder_b");
+    MemStore mem;
+    writeFile(a.root / "keep.txt", randomBytes(1, 300));
+    Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
+    CHECK(da.publish().ok());
+    CHECK(db.pull().ok());
+    fs::create_directories(a.root / "only/a/folder");
+    auto p = da.publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    const uint64_t g0 = db.driveGeneration();
+    CHECK(db.pull().ok());
+    CHECK(fs::is_directory(b.root / "only/a/folder"));
+    CHECK(db.driveGeneration() > g0);
+    // The publisher's own batch moves its own, too.
+    CHECK(da.driveGeneration() > 0);
+    const uint64_t a0 = da.driveGeneration();
+    fs::create_directories(a.root / "another");
+    CHECK(da.publish().ok());
+    CHECK(da.driveGeneration() > a0);
+}
+
+TEST(device_generation_moves_when_damage_is_repaired_and_when_the_drive_is_read_again) {
+    Rig a("dev_gen_repair_a"), b("dev_gen_repair_b");
+    MemStore mem;
+    Device da(mem, a.root, a.state, smallReserve());
+    for (int i = 1; i <= 3; ++i) {
+        writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i), 300));
+        CHECK(da.publish().ok());
+    }
+    const std::string key2 = journalKey(da.id(), 2);
+    const Bytes good = mem.objects[key2];
+    mem.objects[key2] = Bytes{1, 2, 3, 4};
+    Device db(mem, b.root, b.state, smallReserve());
+    CHECK(db.pull().ok());
+    CHECK(!fs::exists(b.root / "f2"));
+    const uint64_t g0 = db.driveGeneration();
+    CHECK(db.pull().ok());  // still damaged: nothing new
+    CHECK_EQ(db.driveGeneration(), g0);
+    mem.objects[key2] = good;
+    auto g = db.pull();
+    CHECK(g.ok());
+    CHECK(fs::exists(b.root / "f2") && fs::exists(b.root / "f3"));
+    const uint64_t g1 = db.driveGeneration();
+    CHECK(g1 > g0);
+    // A check of the drive reads every journal again, into a new drive state.
+    CHECK(db.verify().ok());
+    CHECK(db.driveGeneration() > g1);
+}
+
 namespace {
 FreeSpace fakeSpace(uint64_t available, uint64_t total) {
     FreeSpace f;

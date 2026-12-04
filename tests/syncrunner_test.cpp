@@ -1664,7 +1664,7 @@ TEST(runner_asks_may_i_sync_now_at_most_once_a_second_and_not_on_every_turn) {
     a->runner->stop();
 }
 
-TEST(runner_counts_the_changes_it_publishes_and_applies_and_a_quiet_pass_adds_none) {
+TEST(runner_drive_generation_moves_with_publishes_and_pulls_and_a_quiet_pass_adds_none) {
     MemStore bucket;
     auto a = makeComputer("Alpha", bucket, "runner_changes_a");
     auto b = makeComputer("Bravo", bucket, "runner_changes_b");
@@ -1672,7 +1672,7 @@ TEST(runner_counts_the_changes_it_publishes_and_applies_and_a_quiet_pass_adds_no
     CHECK(startAndSettle(*a));
     CHECK(startAndSettle(*b));
     CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
-    const uint64_t a0 = a->st().changesSeen, b0 = b->st().changesSeen;
+    const uint64_t a0 = a->st().driveGeneration, b0 = b->st().driveGeneration;
     CHECK(a0 >= 1);  // the first publish
     CHECK(b0 >= 1);  // the first pull
     // Polls that find nothing are passes, and change nothing.
@@ -1682,18 +1682,18 @@ TEST(runner_counts_the_changes_it_publishes_and_applies_and_a_quiet_pass_adds_no
         CHECK(b->clock->advance(30000));
     }
     CHECK(b->st().pollPasses > polls0);
-    CHECK_EQ(a->st().changesSeen, a0);
-    CHECK_EQ(b->st().changesSeen, b0);
+    CHECK_EQ(a->st().driveGeneration, a0);
+    CHECK_EQ(b->st().driveGeneration, b0);
     // A publish moves the publisher's, and the pull on the other computer moves that one's.
     writeFile(a->folder / "two.txt", body(22, 1500));
     a->manual->push("two.txt");
     CHECK(a->clock->advance(3000));
     CHECK(a->clock->awaitIdle());
-    const uint64_t a1 = a->st().changesSeen;
+    const uint64_t a1 = a->st().driveGeneration;
     CHECK(a1 > a0);
     CHECK(b->clock->advance(30000));
     CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
-    const uint64_t b1 = b->st().changesSeen;
+    const uint64_t b1 = b->st().driveGeneration;
     CHECK(b1 > b0);
     // A delete is a change on both sides.
     std::error_code ec;
@@ -1701,16 +1701,16 @@ TEST(runner_counts_the_changes_it_publishes_and_applies_and_a_quiet_pass_adds_no
     a->manual->push("two.txt");
     CHECK(a->clock->advance(3000));
     CHECK(a->clock->awaitIdle());
-    CHECK(a->st().changesSeen > a1);
+    CHECK(a->st().driveGeneration > a1);
     CHECK(b->clock->advance(30000));
     CHECK(untilTrue([&] { return imageOf(b->folder) == imageOf(a->folder); }, 5000));
-    CHECK(b->st().changesSeen > b1);
+    CHECK(b->st().driveGeneration > b1);
     // A restart does not take it back.
-    const uint64_t a2 = a->st().changesSeen;
+    const uint64_t a2 = a->st().driveGeneration;
     a->runner->stop();
     a->runner->start();
     CHECK(a->clock->awaitIdle());
-    CHECK(a->st().changesSeen >= a2);
+    CHECK(a->st().driveGeneration >= a2);
     a->runner->stop();
     b->runner->stop();
 }

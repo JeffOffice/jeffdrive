@@ -888,8 +888,7 @@ void Device::loadCache() {
                     }
                 }
                 noteAnnounced(b);
-                drive_->addBatch(std::move(b));
-                stateStale_ = true;
+                addToDrive(std::move(b));
             }
             expected = sg.last + 1;
             ++cacheSegments_[d];
@@ -1091,7 +1090,7 @@ void Device::tryCheckpoint() {
                         if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
                 }
             }
-            if (drive_->addBatch(std::move(b))) stateStale_ = true;
+            addToDrive(std::move(b));
         }
         for (const auto &p : cp.value.positions)
             if (p.first != id_) ++devicesFound_;
@@ -1278,8 +1277,7 @@ Status Device::open() {
     dirty_ = false;
     damaged_.clear();
     keepCandidates_.clear();
-    drive_.reset(new DriveState);
-    stateStale_ = true;
+    resetDrive();
     pollFound_ = false;
     rosterNext_ = 1;
     rosterHasSelf_ = false;
@@ -1519,7 +1517,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
                                 if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
                         }
                     }
-                    if (drive_->addBatch(std::move(b))) stateStale_ = true;
+                    addToDrive(std::move(b));
                 }
                 if (!got.ok()) {
                     if (damagedKey.empty()) return got.status;  // the store failed
@@ -1549,6 +1547,24 @@ std::vector<std::string> Device::damagedKeys() const {
     std::vector<std::string> keys;
     for (const auto &kv : damaged_) keys.push_back(kv.second);
     return keys;
+}
+
+// The only ways the in-memory drive state changes (drive_ and stateStale_ are touched nowhere else), so that the
+// generation the History page watches cannot miss one.
+bool Device::addToDrive(Batch b) {
+    const bool added = drive_->addBatch(std::move(b));
+    if (added) markDriveChanged();
+    return added;
+}
+
+void Device::resetDrive() {
+    drive_.reset(new DriveState);
+    markDriveChanged();
+}
+
+void Device::markDriveChanged() {
+    stateStale_ = true;
+    driveGeneration_.fetch_add(1);
 }
 
 const State &Device::currentState() {
@@ -2213,9 +2229,8 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (pf != putFacts.end()) stamp(snap_.files[c.path], pf->second.first, pf->second.second);
         }
         dirty_ = true;
-        drive_->addBatch(w.value);
+        addToDrive(w.value);
         readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
-        stateStale_ = true;
         if (hooks.stopBeforeCacheWrite && hooks.stopBeforeCacheWrite()) {
             killed_ = true;
             return io("stopped before the cache write (test)");

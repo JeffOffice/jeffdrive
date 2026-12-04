@@ -73,7 +73,7 @@ struct Comp {
     std::unique_ptr<jd::RunnerBridge> bridge;
     QString folder;
 
-    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true) : folder(root + "/" + name + "/folder")
+    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true, int64_t settleMs = 2000) : folder(root + "/" + name + "/folder")
     {
         QDir().mkpath(folder);
         jd::DriveConfig cfg;
@@ -90,7 +90,7 @@ struct Comp {
         setup.stateFolder = root + "/" + name + "/state";
         setup.computerName = name;
         setup.runner.clock = std::make_shared<FastClock>();
-        setup.runner.settleMs = 2000;
+        setup.runner.settleMs = settleMs;
         setup.runner.backoffStartMs = 2000;
         setup.runner.backoffMaxMs = 10000;
         bridge = std::make_unique<jd::RunnerBridge>(&controller, std::move(setup));
@@ -829,6 +829,29 @@ private Q_SLOTS:
         QVERIFY(!m.outOfDate());   // what the pass just ended brought in is in the list: no second notice
         put(b, a, "doc.txt", data(300, 3));
         QTRY_VERIFY_WITH_TIMEOUT(m.outOfDate(), kWait);   // and a change after the refresh is still told
+    }
+
+    void anotherComputersVersionThatIsSkippedHereStillMarksTheListOutOfDate()
+    {
+        // A has an edit of doc.txt that is not published (its runner waits a long time for a file to be still), so the pull
+        // of B's new version writes nothing here: no file changes, but the drive's history gains a version.
+        Comp b(root(), "Laptop", bucket());
+        Comp a(root(), "Desk", bucket(), true, 3600 * 1000);
+        put(b, a, "doc.txt", data(100, 1));
+        writeFile(a.file("doc.txt"), data(150, 9));
+        HistoryModel m(a.runner(), opts());
+        m.openVersions("doc.txt");
+        loaded(m, 1);
+        QThread::msleep(250);
+        QCoreApplication::processEvents();
+        QVERIFY(!m.outOfDate());
+        writeFile(b.file("doc.txt"), data(200, 2));
+        QTRY_VERIFY_WITH_TIMEOUT(m.outOfDate(), kWait);
+        QVERIFY(a.has("doc.txt", data(150, 9)));   // the edit here was not touched
+        QCOMPARE(m.versions().size(), size_t(1));
+        m.openVersions("doc.txt");
+        loaded(m, 2);
+        QVERIFY(!m.outOfDate());
     }
 
 private:

@@ -334,6 +334,9 @@ public:
     }
     // The state of the drive as of the batches this computer has read (empty before the first open). For tests.
     State knownDriveState() { return drive_ ? currentState() : State(); }
+    // Moves up whenever the drive's history (what History lists) may have changed: a batch added, the state re-read.
+    // A poll or pass that reads nothing new leaves it alone. Safe to read from any thread.
+    uint64_t driveGeneration() const { return driveGeneration_.load(); }
     const OpenReport &openReport() const { return openReport_; }
     const DeviceId &id() const { return id_; }
     // What this computer's snapshot says about a path next to what is on disk now, and which branch of trusted() decides
@@ -573,7 +576,11 @@ private:
     std::set<std::string> pendingSet_;
     PollSchedule schedule_{0};
     State state_cache_;
-    bool stateStale_ = true;
+    bool stateStale_ = true;  // only markDriveChanged() sets it
+    std::atomic<uint64_t> driveGeneration_{0};
+    bool addToDrive(Batch b);  // the one way a batch enters drive_
+    void resetDrive();         // the one way drive_ is replaced
+    void markDriveChanged();
     uint64_t tmpCounter_ = 0;
     OpenReport openReport_;
     uint64_t checkpointKnownTotal_ = 0;   // the total of the newest checkpoint this computer loaded, wrote, or saw listed

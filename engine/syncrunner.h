@@ -96,9 +96,9 @@ struct RunnerStatus {
     int64_t retryAtMs = 0;      // when the next try is made after a failure (0: none)
     // Counters, for tests and the log.
     uint64_t publishPasses = 0, pullPasses = 0, pollPasses = 0;
-    // Changes to what the drive's history lists that this computer published or applied, one per file; a pass that
-    // changes nothing does not move it, and a restart does not reset it.
-    uint64_t changesSeen = 0;
+    // Moves up whenever what the drive's history lists may have changed (the device's driveGeneration()); a pass that
+    // reads nothing new does not move it, and a restart does not reset it.
+    uint64_t driveGeneration = 0;
 };
 
 // The clock the runner sleeps by. The real one is the default; a test gives its own so that an hour passes in
@@ -243,7 +243,6 @@ private:
     void waitUntil(int64_t deadline);
     bool heldByApp();
     void bump(uint64_t RunnerStatus::*counter);
-    void bumpChanges(uint64_t n);
 
     std::unique_ptr<Device> device_;
     RunnerOptions opt_;

@@ -100,14 +100,12 @@ SyncRunner::SyncRunner(std::unique_ptr<Device> device, RunnerOptions options)
         watcher_ = makeFolderWatcher(w);
     }
     device_->observer.published = [this](const std::string &path, Device::Note n) {
-        bumpChanges(1);
         note(path, n == Device::Note::Added ? RecentChange::Added : n == Device::Note::Changed ? RecentChange::Changed : RecentChange::Deleted,
              true, std::string(), clock_->nowMs());
         sampleProgress(false);
     };
     device_->observer.applied = [this](const std::string &path, Device::Note n, const std::string &by, const std::string &copyOf,
                                        uint64_t size, int64_t mtimeMs) {
-        bumpChanges(1);
         const int64_t now = clock_->nowMs();
         note(path, n == Device::Note::Added ? RecentChange::Added : n == Device::Note::Changed ? RecentChange::Changed : RecentChange::Deleted,
              false, by, now);
@@ -309,6 +307,7 @@ void SyncRunner::clearNotices() {
 RunnerStatus SyncRunner::status() const {
     std::lock_guard<std::mutex> lock(m_);
     RunnerStatus s = st_;
+    s.driveGeneration = device_->driveGeneration();
     s.state = computeState();
     if (inPass_) {
         const Device::Progress &p = device_->progress();
@@ -516,11 +515,6 @@ void SyncRunner::clearConnection() {
 void SyncRunner::bump(uint64_t RunnerStatus::*counter) {
     std::lock_guard<std::mutex> lock(m_);
     ++(st_.*counter);
-}
-
-void SyncRunner::bumpChanges(uint64_t n) {
-    std::lock_guard<std::mutex> lock(m_);
-    st_.changesSeen += n;
 }
 
 void SyncRunner::failed(const Status &st, int64_t now) {
@@ -819,8 +813,6 @@ void SyncRunner::doPull(int64_t now) {
     ownWrites_.clear();
     Result<PullSummary> r = device_->pull();
     endPass();
-    // A version of the same bytes from another computer is adopted without a file written: no callback, but the list has a new row.
-    bumpChanges(r.value.adopted);
     bump(&RunnerStatus::pullPasses);
     // What the pull wrote is in the watcher's queue now: take it in, and drop the echo.
     serviceWatcher(clock_->nowMs());
@@ -890,7 +882,6 @@ void SyncRunner::fullSync(int64_t now) {
     ownWrites_.clear();
     Result<PullSummary> b = device_->pull();
     endPass();
-    bumpChanges(b.value.adopted);
     bump(&RunnerStatus::pullPasses);
     serviceWatcher(clock_->nowMs());
     absorb(watcher_->take(), clock_->nowMs());

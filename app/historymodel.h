@@ -262,7 +262,7 @@ private:
 
     bool m_outOfDate = false;
     bool m_haveBaseline = false;
-    uint64_t m_baseChanges = 0;
+    uint64_t m_baseGeneration = 0;
     HistoryProblem m_problem;
 };
 

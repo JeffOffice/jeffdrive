@@ -348,7 +348,7 @@ void HistoryModel::markBaseline()
 {
     if (m_runner) {
         const RunnerStatus st = m_runner->status();
-        m_baseChanges = st.changesSeen;
+        m_baseGeneration = st.driveGeneration;
     }
     m_haveBaseline = true;
     if (m_outOfDate) {
@@ -362,7 +362,7 @@ void HistoryModel::checkDrive()
 {
     if (!m_runner || !m_haveBaseline || m_outOfDate) return;
     const RunnerStatus st = m_runner->status();
-    if (st.changesSeen != m_baseChanges) {
+    if (st.driveGeneration != m_baseGeneration) {
         m_outOfDate = true;
         Q_EMIT outOfDateChanged();
     }
