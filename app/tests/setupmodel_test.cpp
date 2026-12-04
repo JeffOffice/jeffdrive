@@ -1814,6 +1814,9 @@ private Q_SLOTS:
         QDir().mkpath(r.homeDir() + "/JeffDrive/sub");
         QString why;
         const bool linked = jdtest::makeLink(r.homeDir() + "/JeffDrive", r.homeDir() + "/shortcut", &why);
+#ifndef Q_OS_WIN
+        QVERIFY2(linked, qPrintable(why));   // (only Windows may refuse the link; here the row must run)
+#endif
         if (!linked) qWarning("no symbolic link here, so the row through one is not tried: %s", qPrintable(why));
         const QString sentence = "That folder is where your drive's files are kept, and they are copied to your storage. Save the recovery key somewhere else.";
         // the folder not chosen yet is the default one
@@ -2032,7 +2035,12 @@ private Q_SLOTS:
         const QString systemSentence = "That is a folder your computer needs for itself. Choose a folder of your own.";
         const QString otherSentence = "That folder belongs to another JeffDrive drive on this computer, or is inside or around it. Choose a folder apart from it.";
         QString why;
-        if (!jdtest::makeLink(home, home + "/toHome", &why)) QSKIP(qPrintable("this system will not make a symbolic link here: " + why));
+        const bool linkMade = jdtest::makeLink(home, home + "/toHome", &why);
+#ifdef Q_OS_WIN
+        if (!linkMade) QSKIP(qPrintable("this system will not make a symbolic link here: " + why));
+#else
+        QVERIFY2(linkMade, qPrintable(why));   // (only Windows may refuse the link; here the rows must run)
+#endif
 #ifdef Q_OS_WIN
         const QString systemFolder = qEnvironmentVariable("SystemRoot").replace('\\', '/');   // (always there, and refused)
         QVERIFY(!systemFolder.isEmpty());
