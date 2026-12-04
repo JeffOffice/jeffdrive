@@ -3,10 +3,14 @@
 // test needs a system's own behavior, it runs on every system that has one (Windows included, where it is the only test of
 // the Windows code that CI can run).
 #include <chrono>
+#include <atomic>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include "check.h"
 #include "platform.h"
+
+extern std::atomic<size_t> gLiveBytes;  // pack_test.cpp: the bytes the allocator holds now
 
 using namespace jd;
 namespace fs = std::filesystem;
@@ -190,6 +194,30 @@ TEST(platform_streams_read_write_seek_and_append_as_fstream_does) {
     IFile in(p, std::ios::binary);
     in.seekg(0, std::ios::end);
     CHECK_EQ(int64_t(in.tellg()), int64_t(0));
+}
+
+// A stream not yet opened holds no file buffer: some libraries (libc++) give every file buffer its own 4 KB when it is made,
+// and a restore makes one stream for each file it will write, hundreds of thousands at a time.
+TEST(platform_a_stream_not_yet_opened_holds_nothing_but_itself) {
+    const size_t n = 200;
+    std::vector<std::unique_ptr<FileStream>> many;
+    many.reserve(n);
+    const size_t before = gLiveBytes.load();
+    for (size_t i = 0; i < n; ++i) many.push_back(std::make_unique<FileStream>());
+    const size_t held = gLiveBytes.load() - before;
+    CHECK(held <= n * (sizeof(FileStream) + 32));
+    // and one that is closed behaves as one that was never opened
+    CHECK(!many[0]->is_open());
+    CHECK(many[0]->good());
+    many[0]->close();
+    CHECK(many[0]->fail());
+    const fs::path d = platDir("plat_lazy");
+    many[1]->open(d / "x.bin", std::ios::out | std::ios::binary | std::ios::trunc);
+    CHECK(many[1]->is_open());
+    many[1]->write("ab", 2);
+    many[1]->close();
+    CHECK(!many[1]->is_open());
+    CHECK_EQ(readText(d / "x.bin"), std::string("ab"));
 }
 
 TEST(platform_replace_and_move_say_what_they_did) {

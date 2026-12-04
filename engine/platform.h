@@ -146,25 +146,29 @@ bool makeHardLink(const std::filesystem::path &existing, const std::filesystem::
 std::unique_ptr<std::filebuf> openFileBuf(const std::filesystem::path &path, std::ios::openmode mode);
 class FileStream : public std::iostream {
 public:
-    // (Like std::fstream, it always has a buffer, closed until a file is opened; so a closed stream keeps its state.)
-    FileStream() : std::iostream(nullptr), buf_(new std::filebuf) { rdbuf(buf_.get()); }
+    // (Like std::fstream, it always has a buffer, closed until a file is opened; so a closed stream keeps its state. The
+    // closed one is a bare stream buffer: a file buffer made here would, in some libraries, take 4 KB the moment it exists,
+    // and a restore holds one stream for each file it will write.)
+    FileStream() : std::iostream(nullptr) { rdbuf(&none_); }
     FileStream(const std::filesystem::path &path, std::ios::openmode mode) : FileStream() { open(path, mode); }
     FileStream(const FileStream &) = delete;
     FileStream &operator=(const FileStream &) = delete;
-    ~FileStream() override { buf_->close(); }
-    bool is_open() const { return buf_->is_open(); }
+    ~FileStream() override { if (buf_) buf_->close(); }
+    bool is_open() const { return buf_ && buf_->is_open(); }
     void open(const std::filesystem::path &path, std::ios::openmode mode) {
-        if (buf_->is_open()) { setstate(std::ios::failbit); return; }
+        if (is_open()) { setstate(std::ios::failbit); return; }
         std::unique_ptr<std::filebuf> b = openFileBuf(path, mode);
         if (!b) { setstate(std::ios::failbit); return; }
         buf_ = std::move(b);
         rdbuf(buf_.get());  // clears the state, as a successful fstream::open does
     }
     void close() {
-        if (!buf_->is_open() || !buf_->close()) setstate(std::ios::failbit);
+        if (!is_open() || !buf_->close()) setstate(std::ios::failbit);
     }
 
 private:
+    struct NoFile : std::streambuf {};
+    NoFile none_;
     std::unique_ptr<std::filebuf> buf_;
 };
 // The three forms the engine uses, as std::ifstream, std::ofstream, and std::fstream are.
