@@ -395,8 +395,8 @@ private Q_SLOTS:
         rows = StatusModel::problemRows({issue(IssueKind::NameClash, "Report.docx", 0, "REPORT~1.DOC")}, folder, en);
         QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201cReport.docx\u201d was not synced, because this computer treats its name as the same as \u201cREPORT~1.DOC\u201d, which is already in the same folder."));
         // names are plain text: markup, and a percent sign that looks like a place for the next name, are shown as they are
-        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "<b>x%2.txt", 0, "<B>X%1.txt")}, folder, en);
-        QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201c<b>x%2.txt\u201d was not synced, because \u201c<B>X%1.txt\u201d is already in the same folder and this computer treats capital and small letters as the same."));
+        rows = StatusModel::problemRows({issue(IssueKind::NameClash, "<b>x%2.txt", 0, "<B>X%2.txt")}, folder, en);
+        QCOMPARE(rows[0].sentence, QString::fromUtf8("\u201c<b>x%2.txt\u201d was not synced, because \u201c<B>X%2.txt\u201d is already in the same folder and this computer treats capital and small letters as the same."));
     }
     void aNameClashCountsInTheUpToDateHeadlineAndGoesWhenTheListEmpties()
     {
