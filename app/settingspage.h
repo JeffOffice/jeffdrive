@@ -3,6 +3,7 @@
 // AppSettings, which saves it and applies it); there is no Save button. Only tabs that have something on them are in the bar: a later
 // tab joins it with addTab().
 
+#include "connection.h"
 #include "driveconfig.h"
 
 #include <QList>
@@ -40,6 +41,8 @@ public:
     // Shows what the settings and the disk say now (the page does this each time it is shown).
     void refresh();
     // Where the page asks which drive this computer has (the settings only, never a secret). Nothing, or no drive: no Drives tab.
+    // The last connection of the drive, for the Drives tab (null: none yet).
+    void setConnectionSource(std::function<std::optional<ConnectionInfo>()> source);
     void setDriveSource(std::function<std::optional<DriveConfig>()> source);
     // The disconnect did not happen: the Drives tab says why and its button works again.
     void showDisconnectProblem(const QString &problem);
@@ -83,6 +86,7 @@ private:
     QLabel *m_autostartProblem = nullptr, *m_speedProblem = nullptr, *m_proxyProblem = nullptr;
     QWidget *m_proxyFields = nullptr;
     std::function<std::optional<DriveConfig>()> m_driveSource;
+    std::function<std::optional<ConnectionInfo>()> m_connectionSource;
     QPointer<DrivesTab> m_drives;
     QLineEdit *m_host = nullptr, *m_port = nullptr, *m_user = nullptr, *m_password = nullptr;
     QList<QLabel *> m_muted, m_danger;

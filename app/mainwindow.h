@@ -4,6 +4,7 @@
 // tray; with no tray there is nowhere to hide to, so it is minimized and
 // Quit is in the sidebar.
 
+#include "connection.h"
 #include "driveconfig.h"
 #include "synccontroller.h"
 
@@ -48,6 +49,8 @@ public:
     void setSettings(AppSettings *settings, Autostart *autostart);
     // Where the Settings page asks which drive this computer has (settings only; see SettingsPage::setDriveSource). Null: no Drives tab.
     void setDriveSource(std::function<std::optional<DriveConfig>()> source);
+    // Where the Drives tab asks how the drive's last connection is protected (null: none yet).
+    void setConnectionSource(std::function<std::optional<ConnectionInfo>()> source);
     // The Disconnect that was asked for did not happen: the Drives tab says why.
     void showDisconnectProblem(const QString &problem);
     // Opens Version History on a file (its path as this computer has it; one outside the drive's folder is refused with a sentence).
@@ -79,6 +82,7 @@ private:
     QPointer<ExportModel> m_export;
     QPointer<ExportPage> m_exportPage;
     std::function<std::optional<DriveConfig>()> m_driveSource;
+    std::function<std::optional<ConnectionInfo>()> m_connectionSource;
     QPointer<SettingsPage> m_settingsPage;
     AppSettings *m_settings = nullptr;
     Autostart *m_autostart = nullptr;

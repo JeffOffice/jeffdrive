@@ -49,6 +49,7 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
         if (!driveIsPlaced(c)) return std::nullopt;
         return c;
     });
+    m_window.setConnectionSource([this]() -> std::optional<ConnectionInfo> { return m_connection ? m_connection->last() : std::nullopt; });
     connect(&m_window, &MainWindow::disconnectRequested, this, &AppShell::disconnectDrive);
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
@@ -218,6 +219,8 @@ void AppShell::settle(int generation, DriveConfig config, StoreTuning tuning)
         Q_EMIT startSettled();
         return;
     }
+    m_connection = std::make_shared<ConnectionRecord>();
+    tuning.connection = m_connection;
     begin(*done, tuning);
     Q_EMIT startSettled();
 }

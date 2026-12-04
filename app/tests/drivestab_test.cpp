@@ -3,6 +3,7 @@
 #include "appsettings.h"
 #include "appshell.h"
 #include "driveconfig.h"
+#include "connection.h"
 #include "drivestab.h"
 #include "mainwindow.h"
 #include "secretstore.h"
@@ -222,6 +223,36 @@ private Q_SLOTS:
         QCOMPARE(textOf(page.get(), "driveService"), QString("s3.garage.example"));
         QVERIFY(textOf(page.get(), "driveEncryption").startsWith("Off"));
         QVERIFY(page->findChild<QLabel *>("drivePrefix") && !page->findChild<QLabel *>("drivePrefix")->isVisibleTo(page.get()));
+    }
+    void theConnectionRowSaysHowTheLastConnectionIsProtected()
+    {
+        using jd::ConnectionInfo;
+        std::optional<ConnectionInfo> now;
+        auto page = pageFor(sampleDrive("https://s3.garage.example:3900"));
+        page->setConnectionSource([&now] { return now; });
+        page->refresh();
+        auto row = [&] { return textOf(page.get(), "driveConnection"); };
+        QCOMPARE(textOf(page.get(), "driveConnectionLabel"), QString("Connection"));
+        QCOMPARE(row(), QString("Not connected yet"));   // (nothing has been agreed: nothing is claimed)
+        now = ConnectionInfo{true, "TLSv1.3", "X25519MLKEM768", "TLS_AES_256_GCM_SHA384"};
+        page->refresh();
+        QCOMPARE(row(), QString("Encrypted in transit (TLS 1.3), with protection against future quantum computers"));
+        now = ConnectionInfo{true, "TLSv1.3", "X25519", "TLS_AES_128_GCM_SHA256"};
+        page->refresh();
+        QCOMPARE(row(), QString("Encrypted in transit (TLS 1.3)"));
+        now = ConnectionInfo{true, "TLSv1.2", "", ""};
+        page->refresh();
+        QCOMPARE(row(), QString("Encrypted in transit (TLS 1.2)"));
+        now = ConnectionInfo{true, "", "", ""};   // (a library that says nothing)
+        page->refresh();
+        QCOMPARE(row(), QString("Encrypted in transit"));
+        now = ConnectionInfo{false, "", "", ""};
+        page->refresh();
+        QCOMPARE(row(), QString("Not encrypted in transit"));
+        // no source at all (a drive that has not started): the same "not yet"
+        page->setConnectionSource(nullptr);
+        QCOMPARE(row(), QString("Not connected yet"));
+        QVERIFY(page->findChild<QLabel *>("driveConnection")->textFormat() == Qt::PlainText);
     }
     void withNoDriveThereIsNoDrivesTab()
     {

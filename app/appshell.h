@@ -96,6 +96,7 @@ private:
     void finishDisconnect(const QStringList &keysLeft);
     SyncController m_controller;
     std::unique_ptr<RunnerBridge> m_bridge;
+    std::shared_ptr<ConnectionRecord> m_connection;   // how the drive's last connection is protected (a new one for each start)
     std::unique_ptr<HistoryModel> m_history;
     std::unique_ptr<ExportModel> m_export;   // (after the history model, which it asks: gone first)   // (after the bridge: gone first, because it uses the runner)
     ConflictNotice m_conflicts;

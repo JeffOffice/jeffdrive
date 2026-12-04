@@ -24,7 +24,7 @@ std::unique_ptr<ObjectStore> makeStore(const DriveConfig &config, QString *error
     options.proxyUrl = tuning.proxyUrl;   // (the engine reads no proxy variable of its own)
     if (!tuning.proxyUser.empty()) options.proxyUser = std::make_shared<const SecretText>(tuning.proxyUser);
     if (!tuning.proxyPassword.empty()) options.proxyPassword = std::make_shared<const SecretText>(tuning.proxyPassword);
-    auto opened = S3Store::open(std::move(s), makeCurlClient(tuning.limits), std::move(options));
+    auto opened = S3Store::open(std::move(s), makeCurlClient(tuning.limits, tuning.connection), std::move(options));
     if (!opened.ok()) {
         if (error) *error = QString::fromStdString(opened.status.message);
         return nullptr;

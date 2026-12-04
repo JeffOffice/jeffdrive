@@ -72,6 +72,9 @@ DrivesTab::DrivesTab(const DriveConfig &drive, QWidget *parent) : QWidget(parent
     row(4, "This computer's name", "driveComputerLabel", m_computer);
     m_encryption = plainLabel(QString(), card, "driveEncryption");
     row(5, "Encryption", "driveEncryptionLabel", m_encryption);
+    m_connection = plainLabel(QString(), card, "driveConnection");
+    row(6, "Connection", "driveConnectionLabel", m_connection);
+    setConnection(std::nullopt);
     v->addWidget(card);
 
     // The one button that cannot be taken back: alone, on the left, in red.
@@ -119,6 +122,23 @@ void DrivesTab::setDrive(const DriveConfig &drive)
     m_prefixLabel->setVisible(!prefix.isEmpty());
     m_computer->setText(drive.computerName.isEmpty() ? say("This computer") : drive.computerName);
     m_encryption->setText(drive.encrypted ? say("On. Files are encrypted on this computer before they are sent.") : say("Off. Files are sent as they are."));
+}
+
+QString DrivesTab::connectionSentence(const std::optional<ConnectionInfo> &last)
+{
+    if (!last) return say("Not connected yet");
+    const ConnectionSummary s = summarize(*last);
+    if (!s.encrypted) return say("Not encrypted in transit");
+    const QString version = QString::fromStdString(s.tlsVersion);
+    if (s.quantumProtected)
+        return version.isEmpty() ? say("Encrypted in transit, with protection against future quantum computers")
+                                 : say("Encrypted in transit (TLS %1), with protection against future quantum computers").arg(version);
+    return version.isEmpty() ? say("Encrypted in transit") : say("Encrypted in transit (TLS %1)").arg(version);
+}
+
+void DrivesTab::setConnection(const std::optional<ConnectionInfo> &last)
+{
+    m_connection->setText(connectionSentence(last));
 }
 
 void DrivesTab::askToDisconnect()

@@ -100,6 +100,12 @@ void SettingsPage::showTab(const QString &key)
     if (i >= 0) m_tabs->setCurrentIndex(i);
 }
 
+void SettingsPage::setConnectionSource(std::function<std::optional<ConnectionInfo>()> source)
+{
+    m_connectionSource = std::move(source);
+    if (m_drives) m_drives->setConnection(m_connectionSource ? m_connectionSource() : std::nullopt);
+}
+
 void SettingsPage::setDriveSource(std::function<std::optional<DriveConfig>()> source)
 {
     m_driveSource = std::move(source);
@@ -120,10 +126,12 @@ void SettingsPage::updateDrives()
     }
     if (m_drives) {
         m_drives->setDrive(*drive);
+        m_drives->setConnection(m_connectionSource ? m_connectionSource() : std::nullopt);
         return;
     }
     auto *tab = new DrivesTab(*drive);
     m_drives = tab;
+    tab->setConnection(m_connectionSource ? m_connectionSource() : std::nullopt);
     connect(tab, &DrivesTab::openFolderRequested, this, &SettingsPage::openFolderRequested);
     connect(tab, &DrivesTab::disconnectConfirmed, this, &SettingsPage::disconnectRequested);
     addTab(QStringLiteral("drives"), say("Drives"), scrolling(tab));
