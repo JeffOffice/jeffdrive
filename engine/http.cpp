@@ -217,6 +217,7 @@ int onProgress(void *user, curl_off_t, curl_off_t dlnow, curl_off_t, curl_off_t 
 std::mutex gCaMutex;
 std::optional<std::string> gCaFile;
 
+#ifdef JD_TLS_OPENSSL
 // Whether libcurl's TLS is the OpenSSL this program is linked to (checked once): only then is its SSL pointer ours to read.
 bool libcurlUsesOurOpenSsl() {
     static const bool same = [] {
@@ -225,6 +226,7 @@ bool libcurlUsesOurOpenSsl() {
     }();
     return same;
 }
+#endif
 
 // What the finished connection agreed, as far as the library says (empty fields: not known).
 ConnectionInfo connectionOf(CURL *c, bool https) {

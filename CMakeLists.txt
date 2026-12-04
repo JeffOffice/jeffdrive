@@ -68,7 +68,9 @@ endif()
 target_include_directories(driveengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine)
 target_link_libraries(driveengine PUBLIC drivesodium PRIVATE CURL::libcurl)
 if(NOT WIN32)
-  # (the same OpenSSL libcurl uses: the connection's agreed group and cipher are read from it)
+  # (the same OpenSSL libcurl uses: the connection's agreed group and cipher are read from it. libcurl's own find_package reads the same
+  # cache variables (OPENSSL_ROOT_DIR and the like, as the macOS CI job sets them), so both find one copy; and the engine checks the two
+  # versions agree at run time before it reads anything. Windows uses Schannel: no OpenSSL is looked for, linked, or included there.)
   find_package(OpenSSL REQUIRED)
   target_link_libraries(driveengine PRIVATE OpenSSL::SSL)
   target_compile_definitions(driveengine PRIVATE JD_TLS_OPENSSL)
