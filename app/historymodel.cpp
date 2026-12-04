@@ -963,6 +963,7 @@ Started HistoryModel::previewDay(const QDateTime &moment, const QString &folder)
     m_previewToken = token;
     m_previewing = true;
     Q_EMIT busyChanged();
+    markBaseline();
     const int64_t ms = moment.toMSecsSinceEpoch();
     const std::string f = folder.toStdString();
     submit<PreviewR>(

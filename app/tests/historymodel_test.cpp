@@ -854,6 +854,24 @@ private Q_SLOTS:
         QVERIFY(!m.outOfDate());
     }
 
+    void restoreToADayOpenedFirstTakesItsOwnBaseline()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        put(a, b, "doc.txt", data(100, 1));
+        QThread::msleep(40);
+        const qint64 then = QDateTime::currentMSecsSinceEpoch();
+        QThread::msleep(40);
+        put(a, b, "doc.txt", data(200, 2));
+        HistoryModel m(a.runner(), opts());
+        QVERIFY(preview(m, then).valid);
+        QVERIFY(!m.outOfDate());
+        QThread::msleep(250);
+        QCoreApplication::processEvents();
+        QVERIFY(!m.outOfDate());
+        put(b, a, "other.txt", data(300, 3));
+        QTRY_VERIFY_WITH_TIMEOUT(m.outOfDate(), kWait);
+    }
+
 private:
     // Four files on A that B has, a moment, then one changed, one deleted, one added (all published). Returns the moment (ms).
     qint64 twoDays(Comp &a, Comp &b)
