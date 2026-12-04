@@ -134,27 +134,6 @@ inline void put(Comp &from, Comp &to, const QString &rel, const QByteArray &byte
     jdtest::writeFile(from.file(rel), bytes);
     QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), jdtest::kWait);
 }
-// Waits until the runner has nothing more to count: it is up to date (no pass running), and no pass has counted itself for several of
-// its own settle times (a pass counts itself when it ends, which can be after what it brought in is on disk).
-inline void quiet(Comp &c)
-{
-    const int still = int(std::max<int64_t>(100, 5 * kSettleMs / FastClock::kScale));   // (real milliseconds: the settle time on the fast clock, five times)
-    QElapsedTimer since;
-    since.start();
-    auto passes = [&] {
-        const jd::RunnerStatus st = c.runner()->status();
-        return st.publishPasses + st.pullPasses;
-    };
-    uint64_t last = passes();
-    QTRY_VERIFY_WITH_TIMEOUT((QTest::qWait(10), [&] {
-        const uint64_t now = passes();
-        if (now != last || c.runner()->status().state != jd::RunState::UpToDate) {
-            last = now;
-            since.restart();
-        }
-        return since.elapsed() > still;
-    }()), jdtest::kWait);
-}
 inline void gone(Comp &from, Comp &to, const QString &rel)
 {
     QVERIFY(QFile::remove(from.file(rel)));

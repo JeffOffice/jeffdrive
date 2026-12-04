@@ -765,7 +765,6 @@ private Q_SLOTS:
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
         put(a, b, "doc.txt", data(100, 1));
         put(a, b, "doc.txt", data(200, 2));
-        quiet(a);
         HistoryModel m(a.runner(), opts());
         m.openVersions("doc.txt");
         loaded(m, 2);
@@ -785,6 +784,53 @@ private Q_SLOTS:
         QCOMPARE(changed.count(), 2);
     }
 
+    void aPassThatChangesNothingDoesNotMarkTheListOutOfDate()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        put(a, b, "doc.txt", data(100, 1));
+        HistoryModel m(a.runner(), opts());
+        m.openVersions("doc.txt");
+        loaded(m, 1);
+        const uint64_t passes = a.runner()->status().publishPasses;
+        jdtest::writeFile(a.file("doc.txt"), data(100, 1));   // saved again with the same bytes: a pass runs, nothing changes
+        QTRY_VERIFY_WITH_TIMEOUT(a.runner()->status().publishPasses > passes, kWait);
+        QThread::msleep(250);
+        QCoreApplication::processEvents();
+        QVERIFY(!m.outOfDate());
+    }
+
+    void thisComputersOwnNewEditMarksTheOpenListOutOfDate()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        put(a, b, "doc.txt", data(100, 1));
+        HistoryModel m(a.runner(), opts());
+        m.openVersions("doc.txt");
+        loaded(m, 1);
+        QVERIFY(!m.outOfDate());
+        put(a, b, "doc.txt", data(200, 2));
+        QTRY_VERIFY_WITH_TIMEOUT(m.outOfDate(), kWait);
+        QCOMPARE(m.versions().size(), size_t(1));
+    }
+
+    void refreshingClearsTheNoticeAndTakesANewBaseline()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        put(a, b, "doc.txt", data(100, 1));
+        HistoryModel m(a.runner(), opts());
+        m.openVersions("doc.txt");
+        loaded(m, 1);
+        put(b, a, "doc.txt", data(200, 2));
+        QTRY_VERIFY_WITH_TIMEOUT(m.outOfDate(), kWait);
+        m.openVersions("doc.txt");
+        loaded(m, 2);
+        QVERIFY(!m.outOfDate());
+        QThread::msleep(250);
+        QCoreApplication::processEvents();
+        QVERIFY(!m.outOfDate());   // what the pass just ended brought in is in the list: no second notice
+        put(b, a, "doc.txt", data(300, 3));
+        QTRY_VERIFY_WITH_TIMEOUT(m.outOfDate(), kWait);   // and a change after the refresh is still told
+    }
+
 private:
     // Four files on A that B has, a moment, then one changed, one deleted, one added (all published). Returns the moment (ms).
     qint64 twoDays(Comp &a, Comp &b)
@@ -797,15 +843,6 @@ private:
         gone(a, b, "d1/f1.bin");
         put(a, b, "d0/new.bin", data(500, 99));
         return then;
-    }
-    static void quiet(Comp &c)
-    {
-        for (int i = 0; i < 100; ++i) {
-            const jd::RunnerStatus s1 = c.runner()->status();
-            QThread::msleep(250);
-            const jd::RunnerStatus s2 = c.runner()->status();
-            if (s1.publishPasses == s2.publishPasses && s1.pullPasses == s2.pullPasses && s2.state == jd::RunState::UpToDate) return;
-        }
     }
     jd::DayPreview preview(HistoryModel &m, qint64 then)
     {
