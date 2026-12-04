@@ -70,7 +70,9 @@ private Q_SLOTS:
         client.connectToServer(key("e"));
         QVERIFY(client.waitForConnected(1000));
         client.write("show\n");
-        QVERIFY(client.waitForBytesWritten(1000));
+        // (Not asserted: on Windows a local socket's wait can report false when the write finished at once, or when the pipe is already
+        // taken; what matters is that the request is heard, below.)
+        client.waitForBytesWritten(1000);
         client.disconnectFromServer();   // (the first's event loop has not run since the connection)
         QTRY_COMPARE(shown.count(), 1);
     }
@@ -83,13 +85,13 @@ private Q_SLOTS:
         junk.connectToServer(key("f"));
         QVERIFY(junk.waitForConnected(1000));
         junk.write("hello\n");
-        QVERIFY(junk.waitForBytesWritten(1000));
+        junk.waitForBytesWritten(1000);   // (not asserted: the first may close the pipe as soon as it reads the junk)
         QTRY_COMPARE(junk.state(), QLocalSocket::UnconnectedState);   // (the first closed it)
         QLocalSocket longer;   // (more than 64 bytes is not the request, even with the word in it)
         longer.connectToServer(key("f"));
         QVERIFY(longer.waitForConnected(1000));
         longer.write("show" + QByteArray(100, 'x'));
-        QVERIFY(longer.waitForBytesWritten(1000));
+        longer.waitForBytesWritten(1000);
         QTRY_COMPARE(longer.state(), QLocalSocket::UnconnectedState);
         QCOMPARE(shown.count(), 0);
         SingleInstance second(key("f"));
