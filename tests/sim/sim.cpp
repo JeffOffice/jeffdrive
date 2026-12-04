@@ -376,12 +376,13 @@ bool isCopyNameOf(const std::string &path, const std::string &other) {
 // Spec S5: why a file shown at the previous settle (version `shown`, at `path`) is gone now. Returns 1 a plan step deleted it (or a
 // folder above it), 2 a plan step renamed or moved it (or a folder above), 3 a restore went to a moment before it existed (`restored`
 // says so), 4 a delete journaled since names the shown version as its base or among its replaces, 5 someone renamed, edited, or
-// deleted a conflict copy of it that held a newer version built on the shown one, 6 (temporary) the same kind of change at a conflict-copy name of the path with base exactly the shown version, 0 nothing explains it. For 5, `changes` (every put
+// deleted a conflict copy of it that held a newer version built on the shown one, 7 a folder took the name and the shown version itself is showing at a conflict-copy name of the path (`folderNow`, `copiesNow`: every conflict copy now with its version), 6 (temporary) the same kind of change at a conflict-copy name of the path with base exactly the shown version, 0 nothing explains it. For 5, `changes` (every put
 // and delete journaled since the previous settle, with its path) must hold one at ANOTHER path whose base is a version at `path`
 // (`chain`: each version at `path` with its base) that is not `shown` but whose base links lead back to `shown`.
 int vanishReason(const std::string &path, const VersionId &shown, const std::vector<std::string> &deleted, const std::vector<std::string> &renamed,
                  const std::function<bool()> &restored, const std::vector<std::pair<std::string, Change>> &changes,
-                 const std::map<VersionId, VersionId> &chain) {
+                 const std::map<VersionId, VersionId> &chain, bool folderNow = false,
+                 const std::vector<std::pair<std::string, VersionId>> &copiesNow = {}) {
     for (const std::string &g : deleted)
         if (path == g || under(path, g)) return 1;
     for (const std::string &g : renamed)
@@ -404,6 +405,10 @@ int vanishReason(const std::string &path, const VersionId &shown, const std::vec
             if (cur == shown) return 5;
         }
     }
+    // A folder took the file's name (correct behavior: a name cannot be both): the file's version is kept as a conflict copy.
+    if (folderNow)
+        for (const auto &cp : copiesNow)
+            if (cp.second == shown && isCopyNameOf(path, cp.first)) return 7;
     // TEMPORARY: accepts the stale-view weakness (conflict-spec.md Part 2). Remove when a computer that cannot read part of history holds back.
     // A put or delete at a conflict-copy name of the path, based on exactly the shown version (a delete may also name it among its replaces).
     for (const auto &dl : changes) {
@@ -468,6 +473,16 @@ const char *vanishSelfCheck() {
     if (reason({del("d/unrelated (changed on Machine-C).bin", V)}, straight) != 0) return "a conflict-copy name of another file explains a vanish";
     if (reason({put(Copy, other)}, straight) != 0) return "a put at a conflict-copy name based on an unrelated version explains a vanish";
     if (reason({put(Copy, v1)}, straight) != 0) return "a put at a conflict-copy name based on an ancestor explains a vanish";
+    // reason 7: a folder at the name, the shown version at a conflict-copy name
+    const std::vector<std::pair<std::string, VersionId>> copyV = {{Copy, V}};
+    auto reason7 = [&](bool folder, const std::vector<std::pair<std::string, VersionId>> &copies) {
+        return vanishReason(P, V, none, none, notRestored, {}, straight, folder, copies);
+    };
+    if (reason7(true, copyV) != 7) return "a folder at the name with the shown version at a conflict-copy name is not explained";
+    if (reason7(true, {}) != 0) return "a folder at the name, the shown version showing nowhere, explains a vanish";
+    if (reason7(false, copyV) != 0) return "the shown version at a conflict-copy name, with no folder at the name, explains a vanish";
+    if (reason7(true, {{Copy, E}}) != 0) return "a folder at the name with a different version at the conflict-copy name explains a vanish";
+    if (reason7(true, {{Moved, V}}) != 0) return "a folder at the name with the shown version at an ordinary name explains a vanish";
     {  // a put's replaces list does not count
         auto p = put(Copy, other);
         p.second.replaces.push_back(V);
@@ -643,7 +658,7 @@ struct Sim {
     // ---- "no vanishing path" (spec S5): what the plan did since the previous settle, and what that settle showed.
     std::vector<std::string> goneSinceSettle;       // paths a plan step deleted (everything under each goes too)
     std::vector<std::string> renamedSinceSettle;    // paths a plan step renamed or moved (everything under each goes too)
-    uint64_t nVanish[7] = {0, 0, 0, 0, 0, 0, 0};       // vanishes each reason explained (index = reason)
+    uint64_t nVanish[8] = {0, 0, 0, 0, 0, 0, 0, 0};       // vanishes each reason explained (index = reason)
     std::vector<int64_t> restoredSinceSettle;       // moments the drive was restored to, with newer files taken out
     bool vanishHave = false;                        // a previous settle was seen
     std::map<std::string, VersionId> vanishShown;   // file at its own path (no conflict copy) -> the put shown, at the previous settle
@@ -2337,6 +2352,9 @@ struct Sim {
         std::map<std::string, VersionId> shown;
         for (const auto &kv : now.files)
             if (!kv.second.conflictCopy) shown[kv.first] = kv.second.version;
+        std::vector<std::pair<std::string, VersionId>> copiesNow;
+        for (const auto &kv : now.files)
+            if (kv.second.conflictCopy) copiesNow.push_back({kv.first, kv.second.version});
         if (vanishHave) {
             std::map<int64_t, State> asOf;
             for (const auto &kv : vanishShown) {
@@ -2351,7 +2369,7 @@ struct Sim {
                         if (!it->second.files.count(kv.first)) return true;
                     }
                     return false;
-                }, deletes, chain);
+                }, deletes, chain, now.folders.count(kv.first) > 0, copiesNow);
                 ++nVanish[why];
                 if (!why)
                     fail("vanish", kv.first, "a file shown at the previous settle is gone, and no plan step, restore, delete of the shown version, or newer conflict copy built on it accounts for it");
@@ -2763,7 +2781,7 @@ RunResult run(const Options &options) {
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
-        << " secrecy checks, vanishes explained r1..r6 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
+        << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     setFactsFault(nullptr);
     gDet.active = false;
