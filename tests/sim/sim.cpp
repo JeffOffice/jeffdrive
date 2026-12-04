@@ -793,6 +793,14 @@ struct Sim {
         // (Q.dat and q.dat, which a list leaves out together).
         poolDirs = {"", nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3/s0"), nm("node_modules")};
         leaves = {"a.txt", "b.txt", "c", "d.dat", "e.bin", "f.txt", "g", "h.dat", ".hid", "i.tar.gz", "j.tmp", "Thumbs.db", "Q.dat", "q.dat"};
+        // A disk that folds case holds Q.dat and q.dat as one file: the sim would write one name, and the drive hear the other.
+        bool folds = opt.foldsCase == Options::FoldsCase::Yes;
+        if (opt.foldsCase == Options::FoldsCase::Auto) {
+            std::ofstream(opt.dir / "case-probe-a") << 'x';
+            folds = fs::exists(opt.dir / "CASE-PROBE-A", ec);
+            fs::remove(opt.dir / "case-probe-a", ec);
+        }
+        if (folds) leaves.pop_back();
         for (std::string &l : leaves) l = nm(l);
         folderNames = {nm("d0"), nm("d1"), nm("d2"), nm("d2/s0"), nm("d3"), nm("d3/s0"), nm("node_modules")};
         for (const auto &v : {poolDirs, leaves, folderNames})
@@ -3090,6 +3098,8 @@ RunResult run(const Options &options) {
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
+    res.names = sim.leaves;
+    res.names.insert(res.names.end(), sim.folderNames.begin(), sim.folderNames.end());
     setFactsFault(nullptr);
     gDet.active = false;
     gCrypto = nullptr;

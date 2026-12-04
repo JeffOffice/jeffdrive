@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <set>
+#include <vector>
 #include <string>
 
 namespace jdsim {
@@ -73,6 +74,10 @@ struct Options {
     //   flip       one bit changes in a sealed journal batch (put back at the next check) or in
     //              a sealed pack's index (handled like rot)
     std::set<std::string> off;
+    // The disk folds case, so q.dat and Q.dat are one file (Windows, macOS). Auto: asked of the disk. On such a disk the pool
+    // holds no pair of names that differ only in case, because the sim would write one name and the drive hear the other.
+    enum class FoldsCase { Auto, No, Yes };
+    FoldsCase foldsCase = FoldsCase::Auto;
 };
 
 struct RunResult {
@@ -80,6 +85,7 @@ struct RunResult {
     std::string report;   // on failure: the seed, step, check, path, and the last steps
     std::string summary;  // one line of what the run did
     uint64_t steps = 0;
+    std::vector<std::string> names;  // every name in the pool of file and folder names
 };
 
 RunResult run(const Options &options);
