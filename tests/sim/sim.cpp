@@ -293,6 +293,11 @@ std::map<std::string, Facts> scan(const fs::path &root) {
     }
     return out;
 }
+std::vector<std::string> diskFiles(const fs::path &root) {
+    std::vector<std::string> out;
+    for (const auto &kv : scan(root)) out.push_back(kv.first);
+    return out;
+}
 
 bool isTempName(const std::string &rel) {
     size_t slash = rel.rfind('/');
@@ -439,6 +444,29 @@ int vanishReason(const std::string &path, const VersionId &shown, const std::vec
 void notePlanned(std::vector<std::string> &excused, const LeaveOutList &left, const std::string &path) {
     if (!left.empty() && left.matchesPath(path)) return;
     excused.push_back(path);
+}
+
+// `disk` are the paths on a computer's disk. True when at least one of them, at any depth under the folder `path`, is a name `left`
+// (that computer's Leave Out list) leaves out. Such a folder stays on that disk, and the drive's file at the same name waits
+// (docs/design.md). A folder of files the computer syncs, and a name with nothing under it, are not this.
+bool folderHoldsLeftOutFile(const std::vector<std::string> &disk, const LeaveOutList &left, const std::string &path) {
+    if (left.empty()) return false;
+    for (const std::string &f : disk)
+        if (under(f, path) && left.matchesPath(f)) return true;
+    return false;
+}
+
+// Run at the start of every seed: hand-built situations for folderHoldsLeftOutFile. Returns the first case it gets wrong, or null.
+const char *holdsLeftOutSelfCheck() {
+    const LeaveOutList gz({"*.gz"}), none;
+    const std::vector<std::string> disk = {"d/a.gz", "d/b.txt", "e/c.txt", "f/sub/x.gz", "g.gz"};
+    if (!folderHoldsLeftOutFile(disk, gz, "d")) return "a folder holding a left-out file does not excuse the computer";
+    if (!folderHoldsLeftOutFile(disk, gz, "f")) return "a folder holding a left-out file at a deeper level does not excuse the computer";
+    if (folderHoldsLeftOutFile(disk, gz, "e")) return "a folder with no left-out file excuses the computer";
+    if (folderHoldsLeftOutFile(disk, gz, "h")) return "a name with no folder excuses the computer";
+    if (folderHoldsLeftOutFile(disk, gz, "g.gz")) return "a left-out file, not a folder, excuses the computer";
+    if (folderHoldsLeftOutFile(disk, none, "d")) return "a computer with an empty Leave Out list is excused";
+    return nullptr;
 }
 
 // Run at the start of every seed: hand-built situations for vanishReason. Returns the first case it gets wrong, or null.
@@ -1726,12 +1754,7 @@ struct Sim {
             for (auto &dp : devs) {
                 if (isLeft(*dp, e.first)) continue;   // that computer leaves the name out: it neither got the restored file nor lost its own
                 const FileFacts f = fileFacts(dp->root / e.first);
-                if (f.kind == FileFacts::Folder) {   // a folder that holds the computer's own left-out files stays, and the drive's file waits
-                    bool holds = false;
-                    for (const auto &kv : scan(dp->root))
-                        if (under(kv.first, e.first) && isLeft(*dp, kv.first)) holds = true;
-                    if (holds) continue;
-                }
+                if (f.kind == FileFacts::Folder && folderHoldsLeftOutFile(diskFiles(dp->root), dp->left, e.first)) continue;   // a folder that holds the computer's own left-out files stays, and the drive's file waits
                 if (f.kind != FileFacts::File) {
                     std::string hist;
                     {
@@ -2220,8 +2243,10 @@ struct Sim {
         if (!before || !after) return;
         if (!deleted.empty())
             for (auto &dp : devs)
-                if (!isLeft(*dp, deleted) && fileFacts(dp->root / deleted).kind != FileFacts::File)   // (a computer that leaves the name out never held the drive's file)
+                if (!isLeft(*dp, deleted) && fileFacts(dp->root / deleted).kind != FileFacts::File) {   // (a computer that leaves the name out never held the drive's file)
+                    if (fileFacts(dp->root / deleted).kind == FileFacts::Folder && folderHoldsLeftOutFile(diskFiles(dp->root), dp->left, deleted)) continue;   // its folder of left-out files stays, and the drive's file waits
                     fail("planted", deleted, "a file was deleted by a planted batch on " + dp->name, 1u << dp->idx);
+                }
         checkSame();
         checkState();
     }
@@ -3017,6 +3042,11 @@ RunResult run(const Options &options) {
     if (!rotAllLostSelfCheck()) {
         res.ok = false;
         res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for which damaged pieces block a restore check does not tell a repairable piece from a lost one";
+        return res;
+    }
+    if (const char *bad = holdsLeftOutSelfCheck()) {
+        res.ok = false;
+        res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for a folder of left-out files on a computer's disk is wrong: " + bad;
         return res;
     }
     if (const char *bad = vanishSelfCheck()) {
