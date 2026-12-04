@@ -18,13 +18,9 @@ std::string lower(const std::string &s) {
 GroupKind classifyGroup(const std::string &name) {
     const std::string n = lower(name);
     if (n.empty()) return GroupKind::Unknown;
-    // A hybrid names both halves: a classic curve first, then the post-quantum method (ML-KEM, or Kyber, its draft name) with its size.
-    for (const char *classic : {"x25519", "secp256r1", "secp384r1"}) {
-        const std::string c = classic;
-        if (n.compare(0, c.size(), c) != 0) continue;
-        const std::string rest = n.substr(c.size());
-        if (rest.compare(0, 5, "mlkem") == 0 || rest.compare(0, 5, "kyber") == 0) return GroupKind::Hybrid;
-    }
+    // Only names known to be a classic exchange paired with ML-KEM (or Kyber, its draft name), whole and exact: a new or odd name claims nothing.
+    for (const char *hybrid : {"x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024", "x25519kyber768draft00"})
+        if (n == hybrid) return GroupKind::Hybrid;
     for (const char *known : {"x25519", "x448", "secp256r1", "secp384r1", "secp521r1", "prime256v1", "p-256", "p-384", "p-521", "ffdhe2048", "ffdhe3072", "ffdhe4096",
                               "ffdhe6144", "ffdhe8192"})
         if (n == known) return GroupKind::Classical;
@@ -37,7 +33,7 @@ ConnectionSummary summarize(const ConnectionInfo &info) {
     if (!info.secure) return s;
     if (info.tlsVersion == "TLSv1.3") s.tlsVersion = "1.3";
     else if (info.tlsVersion == "TLSv1.2") s.tlsVersion = "1.2";
-    s.quantumProtected = classifyGroup(info.group) == GroupKind::Hybrid;
+    s.quantumProtected = s.tlsVersion == "1.3" && classifyGroup(info.group) == GroupKind::Hybrid;   // (TLS 1.2 has no hybrid exchange)
     return s;
 }
 

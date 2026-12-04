@@ -43,6 +43,19 @@ TEST(connection_summary_says_only_what_is_known) {
     CHECK(!summarize(ConnectionInfo{false, "TLSv1.3", "X25519MLKEM768", ""}).quantumProtected);   // (a plain connection is never called protected)
 }
 
+TEST(connection_quantum_claim_needs_tls_1_3_and_an_exact_hybrid_group) {
+    // TLS 1.2 cannot carry a hybrid exchange: a record that says so is wrong, and nothing is claimed from it
+    CHECK(!summarize(ConnectionInfo{true, "TLSv1.2", "X25519MLKEM768", "ECDHE-RSA-AES128-GCM-SHA256"}).quantumProtected);
+    CHECK(!summarize(ConnectionInfo{true, "", "X25519MLKEM768", "TLS_AES_256_GCM_SHA384"}).quantumProtected);   // (version not known)
+    CHECK(!summarize(ConnectionInfo{true, "TLSv1.3", "x25519mlkemANYTHING", "TLS_AES_256_GCM_SHA384"}).quantumProtected);
+    CHECK(!summarize(ConnectionInfo{true, "TLSv1.3", "X25519MLKEM768 ", ""}).quantumProtected);   // (the whole name, nothing around it)
+    CHECK(!summarize(ConnectionInfo{true, "TLSv1.3", "secp256r1kyber", ""}).quantumProtected);
+    for (const char *g : {"X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "X25519Kyber768Draft00", "x25519mlkem768", "SECP384R1MLKEM1024"})
+        CHECK(summarize(ConnectionInfo{true, "TLSv1.3", g, "TLS_AES_256_GCM_SHA384"}).quantumProtected);
+    CHECK(classifyGroup("x25519mlkemANYTHING") == GroupKind::Unknown);
+    CHECK(classifyGroup("secp256r1kyber") == GroupKind::Unknown);
+}
+
 TEST(connection_record_holds_the_last_agreement_and_none_before) {
     ConnectionRecord r;
     CHECK(!r.last().has_value());

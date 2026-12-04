@@ -18,6 +18,7 @@ struct ConnectionInfo {
 };
 
 // Hybrid groups pair a classic exchange with a post-quantum one (ML-KEM, or its draft name Kyber): an eavesdropper must break both.
+// Only the exact names in a short list count (compared without regard to case).
 enum class GroupKind { Unknown, Classical, Hybrid };
 GroupKind classifyGroup(const std::string &name);
 
@@ -25,7 +26,7 @@ GroupKind classifyGroup(const std::string &name);
 struct ConnectionSummary {
     bool encrypted = false;
     std::string tlsVersion;         // "1.3", "1.2", or "" when not known
-    bool quantumProtected = false;  // only when the group is known to be hybrid
+    bool quantumProtected = false;  // only with TLS 1.3 and a group known to be hybrid
 };
 ConnectionSummary summarize(const ConnectionInfo &info);
 
