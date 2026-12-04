@@ -512,6 +512,13 @@ struct Sim {
     }
     bool skipped(const char *check) const { return opt.skip.count(check) != 0; }
 
+    // ---- "no vanishing path" (spec S5): what the plan did since the previous settle, and what that settle showed.
+    std::vector<std::string> goneSinceSettle;       // paths a plan step deleted, renamed, or moved (everything under each goes too)
+    std::vector<int64_t> restoredSinceSettle;       // moments the drive was restored to, with newer files taken out
+    bool vanishHave = false;                        // a previous settle was seen
+    std::map<std::string, VersionId> vanishShown;   // file at its own path (no conflict copy) -> the put shown, at the previous settle
+    std::map<DeviceId, uint64_t> vanishSeq;         // batches of each journal read by the previous settle
+
     // ---- setup
     // On an encrypted drive every name is long enough to be looked for in the bucket.
     std::string nm(const std::string &path) const {
@@ -635,6 +642,7 @@ struct Sim {
 
     // ---- the ledger: what the user made that is not published yet
     void ledgerErase(Dev &d, const std::string &path) {
+        goneSinceSettle.push_back(path);  // a plan step took this path (and all under it) away
         d.ledger.erase(path);
         for (auto it = d.ledger.begin(); it != d.ledger.end();) it = under(it->first, path) ? d.ledger.erase(it) : std::next(it);
     }
@@ -644,6 +652,7 @@ struct Sim {
     }
     // The tree at `from` moved to `to`: its ledger entries move with it.
     void ledgerMove(Dev &d, const std::string &from, const std::string &to) {
+        goneSinceSettle.push_back(from);  // a plan step renamed or moved this path (and all under it)
         ledgerErase(d, to);
         std::map<std::string, Entry> moved;
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
@@ -1234,6 +1243,7 @@ struct Sim {
             }
         }
         const int64_t keep = moment;
+        if (removeNewer) restoredSinceSettle.push_back(moment);
         auto first = [&]() {
             const bool interrupted = interrupt != 0;
             RestoreControl rc;
@@ -2164,6 +2174,67 @@ struct Sim {
             for (auto &dp : devs) changed += syncClean(*dp);
             quiet = changed ? 0 : quiet + 1;
         }
+        checkVanish();
+    }
+    // Spec S5. A file shown at its own path at the previous settle and gone now is allowed only if a plan step since then
+    // deleted it, renamed or moved it (or a folder above it), restored the drive to a moment before it existed, or a delete
+    // journaled since names the then-shown put as its base or among its replaces. Conflict copies are not in the list.
+    void checkVanish() {
+        Scope prof("checkVanish");
+        if (skipped("vanish")) return;
+        DriveState ds;
+        std::map<DeviceId, uint64_t> seq;
+        std::vector<std::pair<std::string, Change>> deletes;  // journaled since the previous settle
+        {
+            JournalReader reader(truth, cr());
+            auto ds0 = reader.devices();
+            if (!ds0.ok()) return;
+            for (const DeviceId &id : ds0.value) {
+                if (junkIds.count(id)) continue;
+                auto got = reader.readAfter(id, 0);
+                if (!got.ok()) return;  // a flipped batch is still in the bucket: the next settle looks again, from this one's list
+                const uint64_t had = vanishSeq.count(id) ? vanishSeq[id] : 0;
+                seq[id] = got.value.size();
+                for (Batch &b : got.value) {
+                    if (b.sequence > had)
+                        for (const Change &c : b.changes)
+                            if (c.kind == Change::Delete) deletes.push_back({c.path, c});
+                    ds.addBatch(std::move(b));
+                }
+            }
+        }
+        State now = ds.state();
+        std::map<std::string, VersionId> shown;
+        for (const auto &kv : now.files)
+            if (!kv.second.conflictCopy) shown[kv.first] = kv.second.version;
+        if (vanishHave) {
+            std::map<int64_t, State> asOf;
+            for (const auto &kv : vanishShown) {
+                if (now.files.count(kv.first)) continue;
+                std::string why;
+                for (const std::string &g : goneSinceSettle)
+                    if (kv.first == g || under(kv.first, g)) { why = "plan"; break; }
+                if (why.empty())
+                    for (int64_t m : restoredSinceSettle) {
+                        auto it = asOf.find(m);
+                        if (it == asOf.end()) it = asOf.emplace(m, ds.stateAsOf(m)).first;
+                        if (!it->second.files.count(kv.first)) { why = "restore"; break; }
+                    }
+                if (why.empty())
+                    for (const auto &dl : deletes) {
+                        if (dl.first != kv.first) continue;
+                        const Change &c = dl.second;
+                        if (c.base == kv.second || std::find(c.replaces.begin(), c.replaces.end(), kv.second) != c.replaces.end()) { why = "delete"; break; }
+                    }
+                if (why.empty())
+                    fail("vanish", kv.first, "a file shown at the previous settle is gone, and no plan step, restore, or delete of the shown version accounts for it");
+            }
+        }
+        vanishHave = true;
+        vanishShown = std::move(shown);
+        vanishSeq = std::move(seq);
+        goneSinceSettle.clear();
+        restoredSinceSettle.clear();
     }
     uint64_t syncClean(Dev &d) {
         Scope prof("syncClean");
