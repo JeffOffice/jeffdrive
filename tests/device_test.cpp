@@ -1863,6 +1863,20 @@ TEST(device_a_stale_rescan_after_a_delete_still_brings_the_file_back) {
     CHECK(stateOf(mem).files.count("f.txt") == 1);
 }
 
+// Whether this disk treats Q.dat and q.dat as one name. Windows and macOS disks do: the test fails there if the probe says otherwise,
+// so the clash tests cannot be skipped without anyone seeing. One plain line says which happened (the CI log shows it).
+static bool foldsCaseHere(const fs::path &dir, const char *label) {
+    std::error_code ec;
+    std::ofstream(dir / "case-probe-a") << 'x';
+    const bool folds = fs::exists(dir / "CASE-PROBE-A", ec);
+    fs::remove(dir / "case-probe-a", ec);
+#if defined(_WIN32) || defined(__APPLE__)
+    CHECK(folds);
+#endif
+    std::printf("%s: %s\n", label, folds ? "RAN (disk folds case)" : "SKIPPED (disk keeps case)");
+    return folds;
+}
+
 // ---- a drive name that this computer's disk cannot hold beside another (a case pair on a disk that ignores letter case)
 
 // Something unexpected in the way (here a folder where the drive has a file) is left alone, and is not a name clash.
@@ -1885,16 +1899,7 @@ TEST(device_a_file_in_the_way_of_a_drive_file_is_not_a_name_clash) {
 
 TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_changes) {
     Rig a("dev_nc_case_a"), b("dev_nc_case_b");
-    {   // only a disk that ignores letter case can show this
-        std::ofstream(a.scratch / "case-probe-a") << 'x';
-        std::error_code ec;
-        const bool folds = fs::exists(a.scratch / "CASE-PROBE-A", ec);
-        fs::remove(a.scratch / "case-probe-a", ec);
-        if (!folds) {
-            jdtest::skip("device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_changes", "this disk tells Q.dat and q.dat apart");
-            return;
-        }
-    }
+    if (!foldsCaseHere(a.scratch, "name-clash end-to-end")) return;
     MemStore mem;
     const Bytes first = randomBytes(11, 500);
     writeFile(a.root / "Q.dat", first);
@@ -1948,16 +1953,7 @@ TEST(device_a_name_that_differs_only_in_case_is_reported_and_nothing_else_change
 // Two folders of the drive whose names differ only in letter case: the second one's files are one clash, at the folder.
 TEST(device_a_folder_name_that_differs_only_in_case_is_one_clash_at_the_folder) {
     Rig a("dev_nc_dir_a"), b("dev_nc_dir_b");
-    {
-        std::ofstream(a.scratch / "case-probe-a") << 'x';
-        std::error_code ec;
-        const bool folds = fs::exists(a.scratch / "CASE-PROBE-A", ec);
-        fs::remove(a.scratch / "case-probe-a", ec);
-        if (!folds) {
-            jdtest::skip("device_a_folder_name_that_differs_only_in_case_is_one_clash_at_the_folder", "this disk tells Docs and docs apart");
-            return;
-        }
-    }
+    if (!foldsCaseHere(a.scratch, "name-clash folder")) return;
     MemStore mem;
     writeFile(a.root / "Docs/a.txt", randomBytes(21, 400));
     writeFile(a.root / "Docs/b.txt", randomBytes(22, 400));

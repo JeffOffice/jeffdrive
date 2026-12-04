@@ -200,6 +200,7 @@ jobs:
           (cd build && $EXE $SLOW) > logs/drivetests.log 2>&1 || code=$?
           echo "$code" > logs/drivetests.code
           grep -E "^(FAIL|CRASH|  in test)" logs/drivetests.log | head -n 60 || true
+          grep "^name-clash " logs/drivetests.log || true
           # (A simulation failure prints its explanation on the lines after "FAILED seed=": what was noted, what is on disk, the trust decision, the history, and the last steps.)
           grep -A 70 "^FAILED seed=" logs/drivetests.log | head -n 150 || true
           echo "tests started: $(grep -c '^START ' logs/drivetests.log || true)"
