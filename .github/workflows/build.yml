@@ -225,6 +225,8 @@ jobs:
           (cd build && $EXE) > logs/apptests.log 2>&1 || code=$?
           echo "$code" > logs/apptests.code
           grep -E "^(FAIL|XPASS|SKIP|CLASS FAILED)" logs/apptests.log | tail -n 30 || true
+          # (Each failure with the lines QtTest prints after it: Actual, Expected, and Loc.)
+          grep -a -A 4 "^FAIL!" logs/apptests.log | head -n 120 || true
           # (When it did not end well, the last lines of the log in the job log itself: the artifact is only downloaded by hand.)
           if [ "$code" != 0 ]; then echo "---- last lines of apptests.log"; tail -n 40 logs/apptests.log; wc -l logs/apptests.log; fi
           echo "jeffdriveapptests exit $code"
