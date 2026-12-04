@@ -381,7 +381,7 @@ bool isCopyNameOf(const std::string &path, const std::string &other) {
 // Spec S5: why a file shown at the previous settle (version `shown`, at `path`) is gone now. Returns 1 a plan step deleted it (or a
 // folder above it), 2 a plan step renamed or moved it (or a folder above), 3 a restore went to a moment before it existed (`restored`
 // says so), 4 a delete journaled since names the shown version as its base or among its replaces, 5 someone renamed, edited, or
-// deleted a conflict copy of it that held a newer version built on the shown one, 7 a folder took the name and the shown version itself is showing at a conflict-copy name of the path (`folderNow`, `copiesNow`: every conflict copy now with its version), 6 (temporary) the same kind of change at a conflict-copy name of the path with base exactly the shown version, 0 nothing explains it. For 5, `changes` (every put
+// deleted a conflict copy of it that held a newer version built on the shown one, 7 a folder took the name and the shown version, or one built on it, is showing at a conflict-copy name of the path (`folderNow`, `copiesNow`: every conflict copy now with its version), 6 (temporary) the same kind of change at a conflict-copy name of the path with base exactly the shown version, 0 nothing explains it. For 5, `changes` (every put
 // and delete journaled since the previous settle, with its path) must hold one at ANOTHER path whose base is a version at `path`
 // (`chain`: each version at `path` with its base) that is not `shown` but whose base links lead back to `shown`.
 int vanishReason(const std::string &path, const VersionId &shown, const std::vector<std::string> &deleted, const std::vector<std::string> &renamed,
@@ -411,9 +411,19 @@ int vanishReason(const std::string &path, const VersionId &shown, const std::vec
         }
     }
     // A folder took the file's name (correct behavior: a name cannot be both): the file's version is kept as a conflict copy.
+    // The copy may hold a newer version built on the shown one (another computer edited the file in place in the same window).
     if (folderNow)
-        for (const auto &cp : copiesNow)
-            if (cp.second == shown && isCopyNameOf(path, cp.first)) return 7;
+        for (const auto &cp : copiesNow) {
+            if (!isCopyNameOf(path, cp.first)) continue;
+            if (cp.second == shown) return 7;
+            VersionId cur = cp.second;
+            for (size_t hops = 0; hops <= chain.size(); ++hops) {
+                auto it = chain.find(cur);
+                if (it == chain.end() || it->second.none()) break;
+                cur = it->second;
+                if (cur == shown) return 7;
+            }
+        }
     // TEMPORARY: accepts the stale-view weakness (conflict-spec.md Part 2). Remove when a computer that cannot read part of history holds back.
     // A put or delete at a conflict-copy name of the path, based on exactly the shown version (a delete may also name it among its replaces).
     for (const auto &dl : changes) {
@@ -440,7 +450,7 @@ const char *vanishSelfCheck() {
         return v;
     };
     const std::string P = "d/file.bin", Copy = "d/file (changed on Machine-C).bin", Moved = "d/other.dat", Else = "d/unrelated.txt";
-    const VersionId v1 = ver(1, 1), V = ver(1, 2), E = ver(3, 3), W = ver(2, 3), other = ver(4, 9);
+    const VersionId v1 = ver(1, 1), V = ver(1, 2), E = ver(3, 3), W = ver(2, 3), G = ver(3, 4), other = ver(4, 9);
     auto put = [](const std::string &path, const VersionId &base) {
         Change c;
         c.kind = Change::Put;
@@ -459,7 +469,7 @@ const char *vanishSelfCheck() {
         return vanishReason(P, V, none, none, notRestored, changes, chain);
     };
     // V built on v1; E built on V (the newer version a copy held).
-    const std::map<VersionId, VersionId> straight = {{v1, VersionId{}}, {V, v1}, {E, V}};
+    const std::map<VersionId, VersionId> straight = {{v1, VersionId{}}, {V, v1}, {E, V}, {G, E}, {W, v1}};
     // The shape of seeds 20329 and 20338: the copy holding E is deleted and moved on; both are journaled at other paths with base E.
     if (reason({del(Copy, E), put(Moved, E)}, straight) != 5) return "a copy holding a newer version built on the shown one, renamed, is not explained";
     if (reason({put(Moved, E)}, straight) != 5) return "a copy holding a newer version, edited and renamed, is not explained";
@@ -493,7 +503,12 @@ const char *vanishSelfCheck() {
     if (reason7(true, copyV) != 7) return "a folder at the name with the shown version at a conflict-copy name is not explained";
     if (reason7(true, {}) != 0) return "a folder at the name, the shown version showing nowhere, explains a vanish";
     if (reason7(false, copyV) != 0) return "the shown version at a conflict-copy name, with no folder at the name, explains a vanish";
-    if (reason7(true, {{Copy, E}}) != 0) return "a folder at the name with a different version at the conflict-copy name explains a vanish";
+    if (reason7(true, {{Copy, E}}) != 7) return "a folder at the name with a child of the shown version at the conflict-copy name is not explained";
+    if (reason7(true, {{Copy, G}}) != 7) return "a folder at the name with a grandchild of the shown version at the conflict-copy name is not explained";
+    if (reason7(true, {{Copy, other}}) != 0) return "a folder at the name with an unrelated version at the conflict-copy name explains a vanish";
+    if (reason7(true, {{Copy, W}}) != 0) return "a folder at the name with a version built on a sibling of the shown one explains a vanish";
+    if (reason7(false, {{Copy, E}}) != 0) return "a descendant of the shown version at a conflict-copy name, with no folder at the name, explains a vanish";
+    if (reason7(true, {{Moved, E}}) != 0) return "a folder at the name with a descendant at an ordinary name explains a vanish";
     if (reason7(true, {{Moved, V}}) != 0) return "a folder at the name with the shown version at an ordinary name explains a vanish";
     {  // a put's replaces list does not count
         auto p = put(Copy, other);
