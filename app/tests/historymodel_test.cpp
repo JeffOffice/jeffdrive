@@ -211,6 +211,13 @@ private Q_SLOTS:
         QCOMPARE(say(R::NameNotAllowed), QString("“Budget 2027.xlsx” has a name this drive does not allow, so it was not restored."));
         QCOMPARE(say(R::OutsideFolder), QString("“Budget 2027.xlsx” would land outside the JeffDrive folder, so it was not restored."));
         QCOMPARE(say(R::InTheWay), QString("Something is in the way of “Budget 2027.xlsx”: a file where a folder must go, or a folder where the file goes. Move it and try again."));
+        {
+            jd::RestoreOutcome o;   // the folder is in the drive, with files this computer leaves out: nothing to move here
+            o.result = R::InTheWay;
+            o.path = "Budget 2027.xlsx";
+            o.driveFolder = true;
+            QCOMPARE(HistoryModel::outcomeSentence(o), QString("The drive has a folder named “Budget 2027.xlsx” that holds files this computer leaves out, so the file was not restored."));
+        }
         QCOMPARE(say(R::Failed, "", "the disk said no"), QString("“Budget 2027.xlsx” could not be restored: the disk said no"));
         QCOMPARE(say(R::Failed), QString("“Budget 2027.xlsx” could not be restored."));
         QCOMPARE(say(R::LeftOut), QString("This name is on this computer's Leave Out list. Remove it from the list in Settings to restore the file here."));

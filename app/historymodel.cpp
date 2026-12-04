@@ -310,6 +310,7 @@ QString HistoryModel::outcomeSentence(const RestoreOutcome &o)
     }
     case RestoreResult::OutsideFolder: return tr("%1 would land outside the JeffDrive folder, so it was not restored.").arg(name);
     case RestoreResult::InTheWay:
+        if (o.driveFolder) return tr("The drive has a folder named %1 that holds files this computer leaves out, so the file was not restored.").arg(name);
         return tr("Something is in the way of %1: a file where a folder must go, or a folder where the file goes. Move it and try again.").arg(name);
     case RestoreResult::Failed:
         if (o.detail.empty()) return tr("%1 could not be restored.").arg(name);
