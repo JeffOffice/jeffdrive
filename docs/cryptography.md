@@ -4,15 +4,15 @@ This page says what protects your files, what protects the connection to your st
 
 ## The short version
 
-- Your files are encrypted on your computer before they leave it, with methods that a future quantum computer is not expected to break.
-- The connection to the storage service is also encrypted. JeffDrive prefers the strongest protection the service offers, and settles for less when the service offers no more.
-- Release signatures will move to a post-quantum scheme when the tools for it are mature. There is no date for that.
+- When encryption is on for the drive, your files are encrypted on your computer before they leave it, with methods that a future quantum computer is not expected to break.
+- The connection to the storage service is also encrypted. JeffDrive sets no preference of its own for how: your system's TLS library and the storage service agree on it, and the Drives tab shows what they agreed.
+- Releases are not yet signed with a post-quantum scheme. We plan to adopt one when the tools are mature.
 
 ## What protects your files
 
-**Encryption** turns readable data into bytes that look random, which only someone with the key can turn back. JeffDrive does this before anything is uploaded. The details are in [the design](design.md#encryption). In short:
+**Encryption** turns readable data into bytes that look random, which only someone with the key can turn back. On a drive with encryption turned on, JeffDrive does this before anything is uploaded. The details are in [the design](design.md#encryption). In short:
 
-- Setup makes one random **drive key**. Every piece of every file, and every entry in the drive's journal (the log of what changed), is encrypted with it.
+- Setup makes one random **drive key**. On an encrypted drive, every piece of every file, and every entry in the drive's journal (the log of what changed), is encrypted with it.
 - The method is XChaCha20-Poly1305. It uses a 256-bit key (a number with 256 binary digits, so there are 2^256 possible keys). It also detects any change to the data, so a damaged or tampered piece is noticed and refused instead of being used.
 - The drive key is stored in the bucket, locked twice: once by your passphrase and once by your recovery key. Turning a passphrase into a lock uses Argon2id, a method that is slow and uses a lot of memory on purpose, so that guessing passphrases by machine is expensive.
 - Fingerprints (the short names that identify pieces) are made with SHA-256, a hash. A **hash** turns any data into a fixed-size code, and cannot be run backward. On an encrypted drive, a piece's name is also mixed with the drive key, so the storage company cannot check whether you hold a file it already knows.
@@ -24,30 +24,28 @@ The keys that open the bucket are kept in your computer's own password store, ne
 
 ## What protects the connection
 
-Files are already encrypted before they are sent. The connection is encrypted as well, so that no one on the way can read the requests, see which pieces you fetch, or change what is sent.
+On an encrypted drive, files are already encrypted before they are sent. The connection is encrypted as well, so that no one on the way can read the requests, see which pieces you fetch, or change what is sent.
 
 The connection uses **TLS** (Transport Layer Security), the same method used by websites. At the start of a connection, the two sides agree on a shared secret. This step is called the **key exchange**. Today's usual key exchange could be broken by a future quantum computer. An attacker could record encrypted traffic now and break it later. This is called "harvest now, decrypt later".
 
-The answer is a **hybrid** key exchange. It combines a classic exchange with a post-quantum one (ML-KEM, a method designed to resist quantum computers). To read the traffic, an attacker has to break both. The group that does this is named X25519MLKEM768. It is the one that current encryption libraries offer first, when they have it.
+The answer is a **hybrid** key exchange. It combines a classic exchange with a post-quantum one (ML-KEM, a method designed to resist quantum computers). To read the traffic, an attacker has to break both. The group that does this is named X25519MLKEM768.
 
-JeffDrive also prefers the strongest ciphers (the methods that encrypt the data during the connection): AES-256-GCM or ChaCha20-Poly1305. The weaker AES-128-GCM is kept as a last choice.
+### What JeffDrive does and does not decide
 
-### "Prefer, not require"
+JeffDrive sets no preference. It does not ask for a particular key exchange or cipher, and it does not require one. The system's TLS library offers the hybrid key exchange by default from OpenSSL 3.5 on, and the storage service chooses from what is offered. Many services do not support a hybrid exchange yet; for those, the connection works the way it always has, with the best protection the service agrees to. No setting makes a connection fail that would work without it.
 
-JeffDrive prefers these. It never requires them. Many storage services do not offer a hybrid exchange yet, and some pick a 128-bit cipher. For those, JeffDrive connects the way it always has, with the best protection the service offers. No setting makes a connection fail that would work without it.
-
-What can be offered also depends on the encryption library on your computer. Where the library cannot offer a hybrid exchange, or does not say what was agreed, JeffDrive leaves its defaults alone and does not claim more than it knows.
+On Windows, the system's own TLS library decides, and JeffDrive cannot read what it agreed. There the row shows only that the connection is encrypted. It never claims more than JeffDrive could read from the library.
 
 ### Where you can see it
 
-The Drives tab in Settings has a **Connection** row. It describes the most recent connection to your storage service, for example "Encrypted in transit (TLS 1.3), with protection against future quantum computers". It names the protection only when the encryption library reported it. Until the first connection after the program starts, it says "Not connected yet".
+The Drives tab in Settings has a **Connection** row. It describes the most recent connection to your storage service, for example "Encrypted in transit (TLS 1.3), with protection against future quantum computers". It names the protection only when the encryption library reported it, and only when the connection used TLS 1.3 with a known hybrid group. Until the first connection after the program starts, it says "Not connected yet".
 
 ## What is not protected
 
 - **A drive with encryption turned off.** Files are sent as they are. Only the connection protects them, and that is protected against quantum computers only when the service agrees to a hybrid exchange.
 - **Share links.** A share link uploads a readable copy of one file. That copy is not encrypted.
 - **Files on your computer.** JeffDrive does not encrypt the folder on your disk. Use your system's disk encryption for that.
-- **What the storage company can see.** How much you store, roughly how many pieces, when you sync, and from which internet address. Encryption does not hide those.
+- **What the storage company can see.** How much you store, roughly how many pieces, how many computers share the drive, when you sync, and from which internet address. Encryption does not hide those.
 - **A lost or weak passphrase.** If both the passphrase and the recovery key are lost, nobody can recover the files. A short passphrase can be guessed, however strong the method.
 - **A computer that has been taken over.** A program running on your computer under your account can read whatever you can read.
-- **Signatures on releases.** A signature is the check that a download really came from us. A conventional signature could be forged by a future quantum computer. Signatures on JeffDrive releases will move to a post-quantum scheme when the tools for it are mature. There is no date for that.
+- **Signatures on releases.** A signature is the check that a download really came from us. A conventional signature could be forged by a future quantum computer. Releases are not yet signed with a post-quantum scheme. We plan to adopt one when the tools are mature.
