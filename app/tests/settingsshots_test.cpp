@@ -69,6 +69,7 @@ class SettingsShotTests : public QObject {
                 c.encrypted = true;
                 return std::optional<jd::DriveConfig>(c);
             });
+            w.setConnectionSource([] { return std::optional<jd::ConnectionInfo>(jd::ConnectionInfo{true, "TLSv1.3", "X25519MLKEM768", "TLS_AES_256_GCM_SHA384"}); });
             w.showPage("settings");
             auto *page = w.findChild<jd::SettingsPage *>();
             QVERIFY(page);
@@ -103,6 +104,11 @@ private Q_SLOTS:
             a.setEnabled(true);
             s.setConflictNotice(true);
         });
+    }
+    void drivesTabWithItsConnection()
+    {
+        arrange2 = [](jd::SettingsPage &) {};
+        eachTheme("drives", "drives", [](AppSettings &, jd::Autostart &) {});
     }
     void syncingTabWithLimitsAndAManualProxy()
     {
