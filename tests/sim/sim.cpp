@@ -424,6 +424,13 @@ int vanishReason(const std::string &path, const VersionId &shown, const std::vec
     return 0;
 }
 
+// A plan step took `path` away on a computer whose Leave Out list is `left`. The drive hears of it only if the computer
+// looks at the name: a left-out name is not noticed going, so its removal excuses no vanish from the drive.
+void notePlanned(std::vector<std::string> &excused, const LeaveOutList &left, const std::string &path) {
+    if (!left.empty() && left.matchesPath(path)) return;
+    excused.push_back(path);
+}
+
 // Run at the start of every seed: hand-built situations for vanishReason. Returns the first case it gets wrong, or null.
 const char *vanishSelfCheck() {
     auto ver = [](uint8_t dev, uint64_t seq) {
@@ -502,6 +509,13 @@ const char *vanishSelfCheck() {
     if (vanishReason(P, V, {P}, none, notRestored, {}, straight) != 1 || vanishReason(P, V, none, {"d"}, notRestored, {}, straight) != 2 ||
         vanishReason(P, V, none, none, [] { return true; }, {}, straight) != 3 || reason({del(P, V)}, straight) != 4)
         return "one of the first four reasons is wrong";
+    {  // a name this computer leaves out is not a deletion the drive hears of
+        const LeaveOutList left({"*.dat"});
+        std::vector<std::string> gone;
+        notePlanned(gone, left, "d/file.dat");
+        notePlanned(gone, left, "d/file.bin");
+        if (gone != std::vector<std::string>{"d/file.bin"}) return "a plan step's removal of a left-out name is counted as a deletion the drive could hear of";
+    }
     return nullptr;
 }
 
@@ -824,7 +838,7 @@ struct Sim {
 
     // ---- the ledger: what the user made that is not published yet
     void ledgerErase(Dev &d, const std::string &path) {
-        goneSinceSettle.push_back(path);  // a plan step took this path (and all under it) away
+        notePlanned(goneSinceSettle, d.left, path);  // a plan step took this path (and all under it) away
         d.ledger.erase(path);
         for (auto it = d.ledger.begin(); it != d.ledger.end();) it = under(it->first, path) ? d.ledger.erase(it) : std::next(it);
     }
@@ -834,7 +848,7 @@ struct Sim {
     }
     // The tree at `from` moved to `to`: its ledger entries move with it.
     void ledgerMove(Dev &d, const std::string &from, const std::string &to) {
-        renamedSinceSettle.push_back(from);  // a plan step renamed or moved this path (and all under it)
+        notePlanned(renamedSinceSettle, d.left, from);  // a plan step renamed or moved this path (and all under it)
         ledgerErase(d, to);
         std::map<std::string, Entry> moved;
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
