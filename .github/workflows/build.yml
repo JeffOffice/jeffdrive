@@ -190,7 +190,6 @@ jobs:
         if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/drivetests', 'build/drivetests.exe') != '') }}
         shell: bash
         timeout-minutes: 40
-        continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
         run: |
           mkdir -p logs
           SLOW=""; if [ "$RUNNER_OS" = "Linux" ]; then SLOW="--slow"; fi
@@ -213,7 +212,6 @@ jobs:
         if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/app/jeffdriveapptests', 'build/jeffdriveapptests.exe', 'build/app/jeffdriveapptests.exe') != '') }}
         shell: bash
         timeout-minutes: 20
-        continue-on-error: ${{ runner.os != 'Linux' }}  # until the first green run; then remove
         run: |
           mkdir -p logs
           code=0
