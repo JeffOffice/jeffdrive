@@ -1939,6 +1939,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             }
             const FileFacts facts = fileFacts(entry);
             if (facts.kind == FileFacts::Folder) {
+                if (observer.walked) observer.walked(childRel, facts);
                 ++children;
                 dirs.insert(childRel);
                 pending.push_back(childRel);
@@ -1963,6 +1964,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 seenOther.insert(childRel);  // held back by the caller: not looked at, not gone
                 continue;
             }
+            if (observer.walked) observer.walked(childRel, facts);
             ++sum.filesScanned;
             seenFiles.insert(childRel);
             auto known = snap_.files.find(childRel);
@@ -2094,6 +2096,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (!dirs.count(f) && !isBlocked(f)) goneFolders.push_back(f);
     for (const std::string &f : leaves)
         if (!snap_.folders.count(f)) newLeaves.push_back(f);
+    if (observer.walked) {
+        const FileFacts none;  // kind Missing
+        for (const std::string &f : goneFiles) observer.walked(f, none);
+        for (const std::string &f : goneFolders) observer.walked(f, none);
+    }
     // Only now is the drive read again: a round with nothing to say makes no request.
     if (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty())
         if (Status s = refresh(true, false, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it (no roster: this runs beside uploads)

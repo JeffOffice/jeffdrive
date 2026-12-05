@@ -51,6 +51,7 @@ public:
         setRoot();
         interrupt_ = false;
         known_.clear();
+        told_.clear();
         held_.clear();
         heldDue_ = INT64_MAX;
         Scan s;
@@ -87,15 +88,39 @@ public:
         // A file held back was in no signature, so its removal would show nowhere: say it here (it may have come from a pull).
         for (const auto &kv : held_)
             if (!s.held.count(kv.first) && !s.known.count(kv.first)) changes_.add(kv.first, false);
+        // What a publish walk saw since the last scan: anything the disk shows differently now changed after the walk.
+        for (const auto &kv : told_) {
+            if (s.held.count(kv.first)) continue;  // changed lately: its own report comes when it has settled
+            auto k = s.known.find(kv.first);
+            const bool same = k == s.known.end() ? kv.second.kind == FileFacts::Missing : sameThing(k->second, kv.second);
+            if (!same) changes_.add(kv.first, false);
+        }
+        told_.clear();
         before_ = std::move(s.sigs);
         known_ = std::move(s.known);
         held_ = std::move(s.held);
         heldDue_ = INT64_MAX;
         for (const auto &kv : held_) heldDue_ = std::min(heldDue_, kv.second.lookMs + opt_.settleMs);
     }
+    void seen(const std::string &path, const FileFacts &f) override {
+        if (!rel_.empty() && (path == rel_ || (path.size() > rel_.size() && path.compare(0, rel_.size(), rel_) == 0 && path[rel_.size()] == '/')))
+            return;
+        Entry cur;
+        cur.kind = f.kind;
+        cur.size = f.size;
+        cur.mtimeMs = f.mtimeMs;
+        auto k = known_.find(path);
+        const bool same = k == known_.end() ? cur.kind == FileFacts::Missing : sameThing(k->second, cur);
+        if (same) {
+            if (!told_.empty()) told_.erase(path);  // the walk and the last scan agree: nothing to remember
+        } else {
+            told_[path] = cur;
+        }
+    }
     void adopt(const std::vector<std::string> &paths, int64_t nowMs) override {
         if (!armed_) return;  // the first scan has not begun: what is there now is the baseline
         for (const std::string &path : paths) {
+            told_.erase(path);  // a pull has put its own version there since the walk
             if (known_.count(path) || held_.count(path)) continue;  // a scan has seen it (or will report it as changed)
             const FileFacts f = fileFacts(root_ / fs::u8path(path));
             if (f.kind != FileFacts::File) continue;
@@ -129,6 +154,10 @@ private:
         int64_t mtimeMs = 0;
         bool operator==(const Entry &o) const { return kind == o.kind && size == o.size && mtimeMs == o.mtimeMs; }
     };
+    // The same file (size and time) or the same kind of thing; a folder's own time changes with what is in it.
+    static bool sameThing(const Entry &a, const Entry &b) {
+        return a.kind == b.kind && (a.kind != FileFacts::File || (a.size == b.size && a.mtimeMs == b.mtimeMs));
+    }
     struct Held {
         Entry entry;
         int64_t lookMs = 0;  // when it was last seen with exactly this size and time
@@ -261,6 +290,7 @@ private:
     Sigs before_;
     std::map<std::string, Entry> known_;  // each entry as last reported
     std::map<std::string, Held> held_;    // changed files not yet at rest
+    std::map<std::string, Entry> told_;   // what a publish walk saw where the last scan saw something else (see seen())
     ChangeSet changes_;
     Waker waker_;
     std::atomic<bool> interrupt_{false};

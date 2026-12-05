@@ -403,6 +403,10 @@ public:
     struct Observer {
         // publish(): a file's change is in a journal batch written to the bucket.
         std::function<void(const std::string &path, Note kind)> published;
+        // publish(): what the walk of the folder found at `path` when it looked (kind Missing: the drive's copy has no file or
+        // folder there now). Called for every file and folder the walk reads, before it decides anything about it; not for the
+        // names left out. Even a pass that fails or is paused reports what it saw.
+        std::function<void(const std::string &path, const FileFacts &facts)> walked;
         // pull(): a file was put in place (Added or Changed) or removed from the folder (Deleted).
         // `byComputer` is the name of the computer that wrote the version ("" for a delete: a delete carries no
         // name); `copyOf` is the path this file is a conflict copy of ("" if it is not a copy). `size` and

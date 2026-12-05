@@ -327,6 +327,33 @@ struct StatusLog {
     }
 };
 
+// The scanning watcher, with something done right after it takes its first look (a file made between that look and the first sync).
+class StartHookWatcher : public FolderWatcher {
+public:
+    StartHookWatcher(std::unique_ptr<FolderWatcher> inner, std::function<void()> after) : in_(std::move(inner)), after_(std::move(after)) {}
+    bool start() override {
+        const bool ok = in_->start();
+        if (after_) after_();
+        return ok;
+    }
+    void stop() override { in_->stop(); }
+    void service(int64_t nowMs) override { in_->service(nowMs); }
+    WatchChanges take() override { return in_->take(); }
+    bool pending() const override { return in_->pending(); }
+    int64_t nextServiceMs() const override { return in_->nextServiceMs(); }
+    void wait(int64_t timeoutMs) override { in_->wait(timeoutMs); }
+    void wake() override { in_->wake(); }
+    bool scanning() const override { return in_->scanning(); }
+    bool ranOutOfWatches() const override { return in_->ranOutOfWatches(); }
+    bool rootLost() const override { return in_->rootLost(); }
+    void adopt(const std::vector<std::string> &paths, int64_t nowMs) override { in_->adopt(paths, nowMs); }
+    void seen(const std::string &path, const FileFacts &facts) override { in_->seen(path, facts); }
+
+private:
+    std::unique_ptr<FolderWatcher> in_;
+    std::function<void()> after_;
+};
+
 struct Computer {
     std::string name;
     fs::path folder, state;
@@ -361,6 +388,7 @@ struct MakeOptions {
     std::function<void()> badNameStep;
     std::function<bool()> maySyncNow;
     std::vector<std::string> leaveOut;   // the Leave Out list the device starts with
+    std::function<void()> afterWatcherStart;   // the real or scanning watcher (not the hand-fed one): run right after the watcher's first look, before the first sync
 };
 
 std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket, const std::string &testName, MakeOptions mo = {}) {
@@ -395,8 +423,10 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
         ro.watcher = std::move(w);
     } else if (mo.scanningWatcher) {
         ro.watcher = makeScanningWatcher(wo);
+        if (mo.afterWatcherStart) ro.watcher = std::make_unique<StartHookWatcher>(std::move(ro.watcher), mo.afterWatcherStart);
     } else {
         ro.watcher = makeFolderWatcher(wo);
+        if (mo.afterWatcherStart) ro.watcher = std::make_unique<StartHookWatcher>(std::move(ro.watcher), mo.afterWatcherStart);
     }
     StatusLog *log = &c->log;
     ro.onStatus = [log](const RunnerStatus &s) { log->add(s); };
@@ -861,6 +891,135 @@ TEST(runner_with_the_scanning_watcher_a_pulled_file_removed_before_any_scan_is_p
     CHECK(a->st().state == RunState::UpToDate);
     a->runner->stop();
     b->runner->stop();
+}
+
+// The scanning watcher takes its picture of the folder when it starts; the first sync then publishes what is there. A file made in
+// between is published but is in no picture of the watcher's, so its removal before the first scan was never seen (found on macOS).
+TEST(runner_with_the_scanning_watcher_a_file_made_before_the_first_sync_and_removed_before_the_first_scan_is_published_as_deleted) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    mo.scanningWatcher = true;
+    Computer *ap = nullptr;
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(70, 2000)); };
+    auto a = makeComputer("Alpha", bucket, "runner_race_gone_a", mo);
+    ap = a.get();
+    auto b = makeComputer("Bravo", bucket, "runner_race_gone_b");
+    CHECK(startAndSettle(*a));
+    CHECK(a->device->knownDriveState().files.count("race.txt") == 1);
+    CHECK(startAndSettle(*b));
+    CHECK(fs::exists(b->folder / "race.txt"));
+    std::error_code ec;
+    fs::remove(a->folder / "race.txt", ec);
+    CHECK(!ec);
+    CHECK(a->clock->advance(30000));  // the first scan
+    CHECK(a->clock->advance(5000));
+    CHECK(b->clock->advance(30000));  // B's poll finds the deletion
+    CHECK(untilTrue([&] { return !fs::exists(b->folder / "race.txt"); }, 5000));
+    CHECK(a->device->knownDriveState().files.count("race.txt") == 0);
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// The system's own watcher has no such gap: its watches are set at start(), so a file made before the first sync is queued as an event and
+// its removal is a second one.
+TEST(runner_with_the_system_watcher_a_file_made_before_the_first_sync_and_removed_at_once_is_published_as_deleted) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    Computer *ap = nullptr;
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(75, 2000)); };
+    auto a = makeComputer("Alpha", bucket, "runner_race_native_a", mo);
+    ap = a.get();
+    auto b = makeComputer("Bravo", bucket, "runner_race_native_b");
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    CHECK(fs::exists(b->folder / "race.txt"));
+    fs::remove(a->folder / "race.txt");
+    CHECK(a->clock->advance(5000));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return !fs::exists(b->folder / "race.txt"); }, 5000));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// The same hole for a file that was there: changed after the watcher's look (the sync publishes that), then put back exactly as the
+// watcher saw it, which the scan alone takes for no change.
+TEST(runner_with_the_scanning_watcher_a_file_changed_before_the_first_sync_and_put_back_is_published_again) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    mo.scanningWatcher = true;
+    Computer *ap = nullptr;
+    int64_t firstTime = 0;
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "doc.txt", body(72, 3000)); };
+    auto a = makeComputer("Alpha", bucket, "runner_race_back_a", mo);
+    ap = a.get();
+    auto b = makeComputer("Bravo", bucket, "runner_race_back_b");
+    writeFile(a->folder / "doc.txt", body(71, 3000));
+    firstTime = fileFacts(a->folder / "doc.txt").mtimeMs;
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    CHECK(readFile(b->folder / "doc.txt") == body(72, 3000));
+    writeFile(a->folder / "doc.txt", body(71, 3000));
+    setModifiedTime(a->folder / "doc.txt", firstTime);  // as the watcher first saw it
+    CHECK(a->clock->advance(30000));
+    CHECK(a->clock->advance(5000));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return readFile(b->folder / "doc.txt") == body(71, 3000); }, 5000));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// Every publish pass reads the whole folder, not only the first: a file made after the last scan and published by a later full sync
+// (here a changed Leave Out list asks for one) is as unknown to the watcher.
+TEST(runner_with_the_scanning_watcher_a_file_published_by_a_later_full_sync_and_removed_before_the_scan_is_published_as_deleted) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    mo.scanningWatcher = true;
+    auto a = makeComputer("Alpha", bucket, "runner_late_gone_a", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_late_gone_b");
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    CHECK(a->clock->advance(30000));  // a scan: the watcher's picture is fresh
+    writeFile(a->folder / "late.txt", body(73, 1500));
+    a->runner->setLeaveOut({"*.zzz"});  // a full sync, which publishes it
+    CHECK(untilTrue([&] { return a->device->knownDriveState().files.count("late.txt") == 1; }));
+    CHECK(a->clock->awaitIdle());
+    std::error_code ec;
+    fs::remove(a->folder / "late.txt", ec);
+    CHECK(!ec);
+    CHECK(a->clock->advance(30000));  // the next scan
+    CHECK(a->clock->advance(5000));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return !fs::exists(b->folder / "late.txt"); }, 5000));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// A name on the Leave Out list is not read by the sync, so the watcher is never told of it: nothing about it is published.
+TEST(runner_with_the_scanning_watcher_a_left_out_file_made_before_the_first_sync_is_never_published) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    mo.scanningWatcher = true;
+    mo.leaveOut = {"*.tmp"};
+    Computer *ap = nullptr;
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "x.tmp", body(74, 900)); };
+    auto a = makeComputer("Alpha", bucket, "runner_race_leftout", mo);
+    ap = a.get();
+    CHECK(startAndSettle(*a));
+    CHECK(a->device->knownDriveState().files.count("x.tmp") == 0);
+    const uint64_t passes = a->st().publishPasses;
+    const int puts = bucketPuts(*a);
+    fs::remove(a->folder / "x.tmp");
+    CHECK(a->clock->advance(30000));
+    CHECK(a->clock->advance(5000));
+    CHECK_EQ(a->st().publishPasses, passes);
+    CHECK_EQ(bucketPuts(*a), puts);
+    CHECK(a->st().state == RunState::UpToDate);
+    a->runner->stop();
 }
 
 TEST(runner_a_quiet_hour_with_the_scanning_watcher_wakes_for_polls_and_scans) {

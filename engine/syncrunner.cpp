@@ -104,6 +104,9 @@ SyncRunner::SyncRunner(std::unique_ptr<Device> device, RunnerOptions options)
              true, std::string(), clock_->nowMs());
         sampleProgress(false);
     };
+    // A publish pass reads the whole folder; the watcher is told what it found, so that a file made since the watcher's
+    // last look, published here, is also what the watcher compares the disk with next.
+    device_->observer.walked = [this](const std::string &path, const FileFacts &facts) { watcher_->seen(path, facts); };
     device_->observer.applied = [this](const std::string &path, Device::Note n, const std::string &by, const std::string &copyOf,
                                        uint64_t size, int64_t mtimeMs) {
         const int64_t now = clock_->nowMs();
@@ -836,7 +839,7 @@ void SyncRunner::doPoll(int64_t now) {
 void SyncRunner::adoptPulled() {
     std::vector<std::string> paths;
     for (const auto &kv : ownWrites_)
-        if (!kv.second.deleted && !kv.second.dirOnly) paths.push_back(kv.first);
+        if (!kv.second.dirOnly) paths.push_back(kv.first);  // (a delete too: the walk's picture of it is out of date)
     if (!paths.empty()) watcher_->adopt(paths, clock_->nowMs());
 }
 

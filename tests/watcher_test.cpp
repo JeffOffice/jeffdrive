@@ -165,6 +165,91 @@ TEST(watcher_scanning_waits_for_its_period) {
     CHECK_EQ(w->nextServiceMs(), int64_t(91000));
 }
 
+// A scanning watcher's picture of the folder is from its own last look. A publish pass reads the whole folder, so it publishes a file
+// that was made after that look; the watcher is told what the pass saw, or the file's removal before the next scan shows nowhere
+// (found on macOS: a file made between the watcher's start and the first sync, removed again at once, stayed on the drive).
+TEST(watcher_scanning_reports_a_file_made_after_its_look_that_a_publish_walk_saw_and_that_is_then_removed) {
+    const fs::path root = watchDir("w_scan_told_gone");
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    put(root / "made.txt", "x");
+    put(root / "sub" / "deep.txt", "y");
+    w->seen("made.txt", fileFacts(root / "made.txt"));
+    w->seen("sub", fileFacts(root / "sub"));
+    w->seen("sub/deep.txt", fileFacts(root / "sub" / "deep.txt"));
+    fs::remove_all(root / "sub");
+    fs::remove(root / "made.txt");
+    w->service(1000);
+    WatchChanges c = w->take();
+    CHECK(c.covers("made.txt"));
+    CHECK(c.covers("sub/deep.txt"));
+    CHECK(c.covers("sub"));
+    // Said once: the walk's picture is dropped with the scan.
+    w->service(2000);
+    CHECK(!w->pending());
+}
+
+TEST(watcher_scanning_reports_a_file_the_walk_saw_changed_and_that_was_then_put_back) {
+    const fs::path root = watchDir("w_scan_told_back");
+    put(root / "doc.txt", "aaaa");
+    const int64_t first = fileFacts(root / "doc.txt").mtimeMs;
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    put(root / "doc.txt", "bbbb");
+    setModifiedTime(root / "doc.txt", first + 5000);  // the walk read it so
+    w->seen("doc.txt", fileFacts(root / "doc.txt"));
+    put(root / "doc.txt", "aaaa");
+    setModifiedTime(root / "doc.txt", first);  // and it is as the watcher first saw it again
+    w->service(1000);
+    CHECK(w->take().covers("doc.txt"));
+}
+
+TEST(watcher_scanning_says_nothing_extra_when_the_walk_and_the_scan_agree) {
+    const fs::path root = watchDir("w_scan_told_same");
+    put(root / "old.txt", "o");
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    w->seen("old.txt", fileFacts(root / "old.txt"));       // as the watcher saw it
+    w->seen("state/x", fileFacts(root / "state" / "x"));   // (not there, not known: the same)
+    w->service(1000);
+    CHECK(!w->pending());
+    // A file made and kept: the scan reports it as it always did, and the walk's word adds nothing.
+    put(root / "kept.txt", "k");
+    w->seen("kept.txt", fileFacts(root / "kept.txt"));
+    w->service(2000);
+    WatchChanges c = w->take();
+    CHECK(c.covers("kept.txt"));
+    CHECK_EQ(c.paths.size(), size_t(1));
+    w->service(3000);
+    CHECK(!w->pending());
+}
+
+TEST(watcher_scanning_reports_a_file_the_walk_found_gone_that_is_back) {
+    const fs::path root = watchDir("w_scan_told_back_again");
+    put(root / "f.txt", "f");
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    w->seen("f.txt", FileFacts());  // the walk found no file there (and the drive has one: it was deleted)
+    w->service(1000);
+    CHECK(w->take().covers("f.txt"));
+}
+
 #ifdef __linux__
 TEST(watcher_new_folder_race_files_made_before_the_watch) {
     const fs::path root = watchDir("w_race");

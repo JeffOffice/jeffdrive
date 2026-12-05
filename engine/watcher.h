@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "platform.h"
 
 namespace jd {
 
@@ -101,6 +102,13 @@ public:
     // given. A scanning watcher only knows what it has looked at, so a file made and removed between two scans would show
     // nowhere: it keeps these in sight until they are at rest. The native kinds see every change already and ignore this.
     virtual void adopt(const std::vector<std::string> &paths, int64_t nowMs) { (void)paths; (void)nowMs; }
+    // What a full read of the folder (a publish pass walks all of it) found at `path`, at the moment it looked: kind Missing
+    // for a file or folder the drive has and the disk had not. A scanning watcher's picture of the folder is from its own
+    // last look; a file made, or changed, between that look and the walk is published by the walk and is in no picture of
+    // the watcher's, so a delete (or an undo) of it before the next scan would show nowhere. The watcher keeps what the walk
+    // saw and reports, at its next scan, whatever is now different from that. Called from the thread that serves the watcher,
+    // for each name the walk reads (not for the names it leaves out). The native kinds see every change already and ignore this.
+    virtual void seen(const std::string &path, const FileFacts &facts) { (void)path; (void)facts; }
 };
 
 // The scanning kind, on every system.
