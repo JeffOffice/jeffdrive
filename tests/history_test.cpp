@@ -558,7 +558,9 @@ TEST(history_restore_replaces_bytes_without_a_copy_while_their_pieces_are_in_the
     CHECK_EQ(copiesOf(r.p.root(1), r.v2, "f.txt"), size_t(0));
 }
 
-TEST(history_restore_keeps_bytes_when_the_bucket_cannot_be_asked_about_their_pack) {
+// When the bucket cannot be asked, nothing is known: the file's restore fails (it can be run again), and nothing on disk changes,
+// least of all a copy of bytes that history may well hold already (a copy would be published as a new file everywhere).
+TEST(history_restore_changes_nothing_when_the_bucket_cannot_be_asked_about_their_pack) {
     SafeRig r("hist_safe_cannot_tell");
     History h(r.p.dev(1));
     put(r.p.root(1) / "f.txt", r.v1);
@@ -566,9 +568,38 @@ TEST(history_restore_keeps_bytes_when_the_bucket_cannot_be_asked_about_their_pac
     r.p.flaky.downKey = *r.packs1.begin();     // the pack is there, but the check cannot reach it
     auto o = h.restoreVersion("f.txt", r.v[0].id);
     r.p.flaky.downKey.clear();
-    CHECK(o.result == RestoreResult::Restored);
-    CHECK(!o.keptAs.empty());
-    CHECK(slurp(r.p.root(1) / o.keptAs) == r.v1);
+    CHECK(o.result == RestoreResult::Failed);
+    CHECK(o.detail == "the bucket could not be searched for the pieces");
+    CHECK(o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+    CHECK_EQ(copiesOf(r.p.root(1), r.v1, "f.txt"), size_t(0));
+    CHECK_EQ(copiesOf(r.p.root(1), r.v2, "f.txt"), size_t(0));
+    CHECK(leftovers(r.p.root(1)).empty());
+    auto again = h.restoreVersion("f.txt", r.v[0].id);    // the connection is back
+    CHECK(again.result == RestoreResult::Restored && again.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v2);
+    CHECK_EQ(copiesOf(r.p.root(1), r.v1, "f.txt"), size_t(0));
+    CHECK(leftovers(r.p.root(1)).empty());
+}
+
+// The same for a file that is the synced version, unchanged (the shortcut that does not read the file).
+TEST(history_restore_changes_nothing_for_an_unchanged_synced_file_when_the_bucket_cannot_be_asked) {
+    SafeRig r("hist_safe_unchanged_cannot_tell");
+    History h(r.p.dev(1));
+    CHECK(!r.packs2.empty());
+    r.p.flaky.downKey = *r.packs2.begin();
+    auto o = h.restoreVersion("f.txt", r.v[1].id);
+    r.p.flaky.downKey.clear();
+    CHECK(o.result == RestoreResult::Failed);
+    CHECK(o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v2);
+    CHECK_EQ(copiesOf(r.p.root(1), r.v2, "f.txt"), size_t(0));
+    CHECK(leftovers(r.p.root(1)).empty());
+    auto again = h.restoreVersion("f.txt", r.v[1].id);
+    CHECK(again.result == RestoreResult::Restored && again.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+    CHECK_EQ(copiesOf(r.p.root(1), r.v2, "f.txt"), size_t(0));
+    CHECK(leftovers(r.p.root(1)).empty());
 }
 
 // A file that is the synced version, unchanged, is no safer than any other bytes: its pieces must be in the bucket.
@@ -1097,6 +1128,32 @@ TEST(history_remove_newer_keeps_an_unchanged_file_whose_pack_is_gone) {
     CHECK(f.status.ok());
     CHECK(fs::exists(r.p.root(1) / "newdir/n2.bin"));
     CHECK(f.newerKept >= 1);
+}
+
+// A newer file whose pack cannot be asked about (no connection) stays untouched, and is not counted as moved; run again with the
+// connection back, it goes like the others.
+TEST(history_remove_newer_leaves_a_file_alone_when_the_bucket_cannot_be_asked) {
+    NewerRig r("hist_newer_cannot_tell");
+    const std::set<std::string> down = packsHolding(r.p, "newdir/n2.bin");
+    CHECK(!down.empty());
+    r.p.flaky.downKey = *down.begin();
+    History h(r.p.dev(1));
+    auto plan = h.diffAsOf(r.then, "", false, [&](const DiffItem &it) {
+        if (it.kind == DiffItem::Newer && it.path == "newdir/n2.bin") CHECK(it.unsaved);
+        return true;
+    });
+    CHECK(plan.ok());
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    r.p.flaky.downKey.clear();
+    CHECK(f.status.ok());
+    CHECK(f.newerKept >= 1);
+    CHECK(slurp(r.p.root(1) / "newdir/n2.bin") == r.newer["newdir/n2.bin"]);
+    CHECK(leftovers(r.p.root(1)).empty());
+    for (const auto &kv : r.newer) CHECK_EQ(copiesOf(r.p.root(1), kv.second, kv.first), size_t(0));
+    FolderRestore g = h.applyAsOf(r.then, "", r.options());
+    CHECK(g.status.ok());
+    CHECK_EQ(g.newerKept, uint64_t(0));
+    CHECK(!fs::exists(r.p.root(1) / "newdir/n2.bin"));
 }
 
 // Red line: scope is one folder: nothing outside it is touched, and the scope folder, emptied, goes if it did not exist then.

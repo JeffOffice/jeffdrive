@@ -225,9 +225,10 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
 // some put version of the path has the same content and every piece of it is still in the bucket (checkPieces says Yes for
 // it). That holds for the version this computer last synced as well, which is one of the path's versions: a restore asks the
 // same question about a file unchanged since the sync (with the snapshot's recipe, so the file is not read again). A version
-// whose pieces are gone, or whose packs could not be asked about, is no safe copy: the bytes are kept like unpublished ones.
-// `c` keeps the answers for the whole restore: each pack is asked about once, and the bucket's pack list read once.
-bool History::bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c) {
+// whose pieces are gone is no safe copy: the bytes are kept like unpublished ones. When no version is a safe copy but the bucket
+// could not be asked about some (no connection, say), nothing is known: the caller must change nothing and try again later,
+// since a copy made now might be one the drive already holds. `c` keeps the answers for the whole restore: each pack is asked about once, and the bucket's pack list read once.
+History::Safety History::bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c) {
     struct Forced {
         HistoryOptions &o;
         bool search, exists;
@@ -237,14 +238,16 @@ bool History::bytesAreSafeInHistory(const Recipe &bytes, const std::vector<Versi
         }
         ~Forced() { o.searchPacks = search; o.packsExist = exists; }
     } forced(options_);
+    bool couldNotAsk = false;
     for (const VersionRef &v : versions) {
         if (v.kind != Change::Put || !sameContent(bytes, v.change().recipe)) continue;
         Availability av;
         uint64_t missing = 0;
         checkPieces(v, c, av, missing);
-        if (av == Availability::Yes) return true;
+        if (av == Availability::Yes) return Safety::Safe;
+        if (av == Availability::Unknown) couldNotAsk = true;
     }
-    return false;
+    return couldNotAsk ? Safety::CannotTell : Safety::NotSafe;
 }
 
 Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit) {
@@ -690,17 +693,25 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         // Is what is there safe in the bucket? The snapshot's version unchanged since the look, or bytes that
         // a version of this path already has.
         const FileFacts now = fileFacts(q);
-        bool safe = false;
+        Safety safety = Safety::NotSafe;
         if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && (!linked || sameIdentity(now, before))) {
             auto e = d_.snap_.files.find(w.target);
             const bool unchanged = e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before);
             // Unchanged since the sync is no proof that the bucket still holds that version: its pieces are asked about too.
-            if (unchanged) safe = bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(w.target), safeCheck);
+            if (unchanged) safety = bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(w.target), safeCheck);
             else {
                 Result<Recipe> cut = cutRecipe(q, d_.crypto());
-                if (cut.ok()) safe = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(w.target), safeCheck);
+                if (cut.ok()) safety = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(w.target), safeCheck);
             }
         }
+        if (safety == Safety::CannotTell) {  // the bucket could not be asked: the file stays as it is, with no copy, and the restore can be run again
+            fs::remove(q, ec);
+            fs::remove(stage, ec);
+            o.result = RestoreResult::Failed;
+            o.detail = "the bucket could not be searched for the pieces";
+            return o;
+        }
+        const bool safe = safety == Safety::Safe;
         if (!safe) {
             // Unpublished bytes: they stay, beside the name, and the next publish records them as a file of their own.
             // A stopped attempt may have made the copy already: then that one is the kept copy, and no second is made.
@@ -882,8 +893,10 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     auto e = d_.snap_.files.find(path);
     // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
     if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) {
-        if (bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(path), safeCheck)) return NewerFate::Safe;
-        why = "the drive no longer holds all the pieces of this version";
+        const Safety s = bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(path), safeCheck);
+        if (s == Safety::Safe) return NewerFate::Safe;
+        why = s == Safety::CannotTell ? "the drive could not be asked whether it holds all the pieces of this version, try again"
+                                      : "the drive no longer holds all the pieces of this version";
         return NewerFate::Keep;
     }
     // Without a record of it here, taking it out would journal nothing: the next pull would bring it back. It stays.
@@ -891,8 +904,10 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     why = "it has changes that are not saved to the drive yet";
     if (!full) return NewerFate::Keep;
     Result<Recipe> cut = cutRecipe(dest, d_.crypto());
-    if (cut.ok() && bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(path), safeCheck))
-        return NewerFate::Safe;
+    if (!cut.ok()) return NewerFate::Keep;
+    const Safety s = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(path), safeCheck);
+    if (s == Safety::Safe) return NewerFate::Safe;
+    if (s == Safety::CannotTell) why = "the drive could not be asked whether it holds these bytes, try again";
     return NewerFate::Keep;
 }
 

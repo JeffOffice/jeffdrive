@@ -263,7 +263,10 @@ private:
     void tally(FolderRestore &f, const RestoreOutcome &o) const;
     // Fetches and places `wants` in order; `out` gets one outcome each (Cancelled for those not reached).
     void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control);
-    bool bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c);
+    // Safe: a version with these bytes has all its pieces in the bucket. NotSafe: none has. CannotTell: none is known to, and the
+    // bucket could not be asked about at least one.
+    enum class Safety { Safe, NotSafe, CannotTell };
+    Safety bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c);
     RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp, Check &safeCheck);
     std::string findKeptCopy(const std::filesystem::path &dest, const std::string &target, const std::filesystem::path &like);
     // What is at a path that did not exist at the moment, as far as removing it goes: nothing there, safe to take out (its bytes
