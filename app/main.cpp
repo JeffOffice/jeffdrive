@@ -4,6 +4,7 @@
 #include "look.h"
 #include "secretstore.h"
 #include "singleinstance.h"
+#include "updatecheck.h"
 
 #include "app/settings.h"
 #include "core/appinfo.h"
@@ -81,6 +82,7 @@ int main(int argc, char *argv[])
     const int quitAfter = qEnvironmentVariable("JD_QUIT_AFTER_MS").toInt(&ok);
     if (ok) QTimer::singleShot(quitAfter, &shell, &jd::AppShell::quit);
 
+    if (demo.isEmpty()) jd::startUpdateChecks(shell.window());   // (the check waits a moment, and is quiet unless a new version is out)
     if (!background && !shell.needsSetup()) shell.window()->show();   // (with no drive, the setup window is what shows)
     return app.exec();
 }

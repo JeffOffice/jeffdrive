@@ -39,6 +39,7 @@ add_library(jdapp STATIC
   syncstatus.cpp
   trayicons.cpp
   traymenu.cpp
+  updatecheck.cpp
   app.qrc)
 target_include_directories(jdapp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # The engine has a function named emit(), which Qt's keyword macros would break; the app writes Q_EMIT and Q_SIGNALS.
@@ -78,6 +79,7 @@ add_executable(jeffdriveapptests
   tests/settingspage_test.cpp
   tests/drivestab_test.cpp
   tests/aboutpage_test.cpp
+  tests/updater_test.cpp
   tests/synccontroller_test.cpp
   tests/driveconfig_test.cpp
   tests/runnerbridge_test.cpp

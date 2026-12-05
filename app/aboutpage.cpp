@@ -1,10 +1,15 @@
 #include "aboutpage.h"
 
 #include "pagekit.h"
+#include "updatecheck.h"
 
 #include "app/icons.h"
+#include "app/plaintext.h"
+#include "app/settings.h"
+#include "app/updater.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QEvent>
 #include <QFile>
@@ -148,6 +153,30 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
     m_muted << sys;
     lines->addWidget(ver);
     lines->addWidget(sys);
+    // Updates: the JeffOffice check, with its own words and its own settings (the automatic check, and the Beta channel).
+    auto *updates = new QHBoxLayout;
+    updates->setSpacing(10);
+    auto *check = new QPushButton(QCoreApplication::translate("AboutPageText", "Check for Updates"), card);
+    check->setObjectName(QStringLiteral("aboutCheckUpdates"));
+    check->setCursor(Qt::PointingHandCursor);
+    connect(check, &QPushButton::clicked, this, [this] { checkForUpdatesNow(window()); });
+    m_autoUpdates = new QCheckBox(QCoreApplication::translate("AboutPageText", "Check for updates automatically"), card);
+    m_autoUpdates->setObjectName(QStringLiteral("aboutAutoUpdates"));
+    connect(m_autoUpdates, &QCheckBox::toggled, this, [](bool on) { jp::Settings::get().setValue(QStringLiteral("updates/auto"), on); });
+    updates->addWidget(check);
+    updates->addWidget(m_autoUpdates);
+    updates->addStretch(1);
+    m_betaUpdates = new QCheckBox(QCoreApplication::translate("Dialogs", "Get beta versions (early builds for testing)"), card);
+    m_betaUpdates->setObjectName(QStringLiteral("aboutBetaUpdates"));
+    const QString betaAbout = QCoreApplication::translate("Dialogs", "Beta versions arrive before the regular ones and may have rough edges. "
+                                                                    "Leave this off to get only the regular versions.");
+    m_betaUpdates->setToolTip(jp::plainToolTip(betaAbout));
+    m_betaUpdates->setAccessibleDescription(betaAbout);
+    connect(m_betaUpdates, &QCheckBox::toggled, this, [](bool on) { jp::Updater::setBetaChannel(on); });
+    lines->addSpacing(6);
+    lines->addLayout(updates);
+    lines->addWidget(m_betaUpdates);
+    showUpdateSettings();
     cl->addLayout(lines, 1);
     auto *copy = new QPushButton(tr("Copy"), card);
     copy->setObjectName(QStringLiteral("aboutCopy"));
@@ -281,9 +310,18 @@ void AboutPage::recolor()
     for (QTableView *t : findChildren<QTableView *>()) styleTable(t);
 }
 
+void AboutPage::showUpdateSettings()
+{
+    jp::Settings::get().sync();   // a choice made meanwhile counts
+    const QSignalBlocker a(m_autoUpdates), b(m_betaUpdates);
+    m_autoUpdates->setChecked(jp::Updater::checksOnStartup());
+    m_betaUpdates->setChecked(jp::Updater::betaChannel());
+}
+
 void AboutPage::showEvent(QShowEvent *e)
 {
     QWidget::showEvent(e);
+    showUpdateSettings();
     recolor();
 }
 

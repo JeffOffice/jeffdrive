@@ -9,7 +9,7 @@
 #                      output of `git archive`); then nothing is downloaded.
 #   (empty)            the commit below is fetched from GitHub with git, which
 #                      checks the commit's SHA, into the build folder.
-# Needs Qt 6 Core, Gui, Widgets, and Svg; the caller has found them.
+# Needs Qt 6 Core, Gui, Widgets, Svg, and Network; the caller has found them.
 include(FetchContent)
 
 set(JD_JEFFOFFICE_SHA 6c5cd3871e07de557a63133787b0428964d36690)
@@ -47,10 +47,14 @@ add_library(jdlook STATIC
   ${JD_JO}/libs/shell/app/filescreenparts.cpp
   ${JD_JO}/libs/shell/app/i18n.cpp
   ${JD_JO}/libs/shell/app/icons.cpp
+  ${JD_JO}/libs/shell/app/netspy.cpp
   ${JD_JO}/libs/shell/app/settings.cpp
   ${JD_JO}/libs/shell/app/shutdown.cpp
   ${JD_JO}/libs/shell/app/theme.cpp
   ${JD_JO}/libs/shell/app/uistyle.cpp
+  # the update check, as JeffOffice has it (its one dependency on the JeffOffice windows is answered by cmake/appwindow_seam.cpp):
+  ${JD_JO}/libs/shell/app/updater.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/appwindow_seam.cpp
   # icons.cpp draws shape icons (shapeIcon), which pulls in the shape tables:
   ${JD_JO}/libs/draw/render/shapes.cpp
   ${JD_JO}/libs/draw/core/presetgeom.cpp
@@ -60,7 +64,7 @@ target_include_directories(jdlook PUBLIC
 # (the headers name JO_COMMON_EXPORT; on Windows a static library needs the
 # same value on both sides)
 target_compile_definitions(jdlook PUBLIC JO_COMMON_BUILD)
-target_link_libraries(jdlook PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg)
+target_link_libraries(jdlook PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Network)
 set_target_properties(jdlook PROPERTIES AUTOMOC ON)
 # (third-party code: no warnings of ours)
 if(NOT MSVC)

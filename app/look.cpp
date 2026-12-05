@@ -22,7 +22,7 @@ void setUpLook()
     info.badge = QStringLiteral("J");
     info.highlight = QColor(0x2F, 0x6B, 0xC8);       // a gray selection would not show: the family's blue
     info.link = QColor(0x7F, 0xB2, 0xFF);
-    info.online = false;                              // no updates and no statistics yet
+    info.online = false;                              // no statistics (the update check is app/updatecheck.cpp)
     jp::setAppInfo(info);
     QCoreApplication::setApplicationName(info.name);
     QCoreApplication::setOrganizationName(info.organization);

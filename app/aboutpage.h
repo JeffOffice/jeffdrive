@@ -1,6 +1,7 @@
 #pragma once
 // The About page of the main window: the version (with a Copy button for support requests), the license text, and the list of the
-// open-source parts the program is built from, each with its own license text. The list is resources/licenses/manifest.json, the one
+// open-source parts the program is built from, each with its own license text. It also holds the update check (the button and its two
+// settings). The list is resources/licenses/manifest.json, the one
 // source for the page; the texts it names are in the same folder, embedded in the program. Every text here is shown as plain text.
 
 #include <QList>
@@ -8,6 +9,7 @@
 #include <QStringList>
 #include <QWidget>
 
+class QCheckBox;
 class QPlainTextEdit;
 class QTableView;
 
@@ -48,6 +50,9 @@ protected:
 
 private:
     void recolor();
+    void showUpdateSettings();
+    QCheckBox *m_autoUpdates = nullptr;
+    QCheckBox *m_betaUpdates = nullptr;
     QList<QWidget *> m_muted;
     bool m_recoloring = false;
 };
