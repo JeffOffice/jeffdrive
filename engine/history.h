@@ -267,6 +267,10 @@ private:
     // bucket could not be asked about at least one.
     enum class Safety { Safe, NotSafe, CannotTell };
     Safety bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c);
+    // The versions that may hold the bytes of the file this computer has recorded at `path`: the path's own, the version the entry
+    // names (a conflict copy's is a version of the path it is a copy of, and it is not in its own path's list), and the versions of
+    // that path.
+    std::vector<VersionRef> versionsForEntry(const std::string &path, const Device::Entry &e);
     RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp, Check &safeCheck);
     std::string findKeptCopy(const std::filesystem::path &dest, const std::string &target, const std::filesystem::path &like);
     // What is at a path that did not exist at the moment, as far as removing it goes: nothing there, safe to take out (its bytes

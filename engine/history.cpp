@@ -250,6 +250,29 @@ History::Safety History::bytesAreSafeInHistory(const Recipe &bytes, const std::v
     return couldNotAsk ? Safety::CannotTell : Safety::NotSafe;
 }
 
+std::vector<VersionRef> History::versionsForEntry(const std::string &path, const Device::Entry &e) {
+    std::vector<VersionRef> out = d_.drive_->versionRefs(path);
+    VersionRef own;
+    if (!e.version.none() && d_.drive_->findVersion(e.version, own) && own.kind == Change::Put) {
+        bool listed = false;
+        for (const VersionRef &v : out) listed = listed || v.version == own.version;
+        if (!listed) out.push_back(own);
+    }
+    std::string origin;
+    if (e.conflictCopy) {
+        const State &now = d_.currentState();
+        auto cur = now.files.find(path);
+        if (cur != now.files.end() && cur->second.conflictCopy) origin = cur->second.conflictOf;
+    }
+    if (!origin.empty() && origin != path)
+        for (const VersionRef &v : d_.drive_->versionRefs(origin)) {
+            bool listed = false;
+            for (const VersionRef &w : out) listed = listed || w.version == v.version;
+            if (!listed) out.push_back(v);
+        }
+    return out;
+}
+
 Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit) {
     Result<VersionPage> r;
     if (r.status = ensureOpen(); !r.status.ok()) return r;
@@ -698,10 +721,10 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
             auto e = d_.snap_.files.find(w.target);
             const bool unchanged = e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before);
             // Unchanged since the sync is no proof that the bucket still holds that version: its pieces are asked about too.
-            if (unchanged) safety = bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(w.target), safeCheck);
+            if (unchanged) safety = bytesAreSafeInHistory(e->second.recipe, versionsForEntry(w.target, e->second), safeCheck);
             else {
                 Result<Recipe> cut = cutRecipe(q, d_.crypto());
-                if (cut.ok()) safety = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(w.target), safeCheck);
+                if (cut.ok()) safety = bytesAreSafeInHistory(cut.value, e != d_.snap_.files.end() ? versionsForEntry(w.target, e->second) : d_.drive_->versionRefs(w.target), safeCheck);
             }
         }
         if (safety == Safety::CannotTell) {  // the bucket could not be asked: the file stays as it is, with no copy, and the restore can be run again
@@ -893,7 +916,7 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     auto e = d_.snap_.files.find(path);
     // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
     if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) {
-        const Safety s = bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(path), safeCheck);
+        const Safety s = bytesAreSafeInHistory(e->second.recipe, versionsForEntry(path, e->second), safeCheck);
         if (s == Safety::Safe) return NewerFate::Safe;
         why = s == Safety::CannotTell ? "the drive could not be asked whether it holds all the pieces of this version, try again"
                                       : "the drive no longer holds all the pieces of this version";
@@ -905,7 +928,7 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     if (!full) return NewerFate::Keep;
     Result<Recipe> cut = cutRecipe(dest, d_.crypto());
     if (!cut.ok()) return NewerFate::Keep;
-    const Safety s = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(path), safeCheck);
+    const Safety s = bytesAreSafeInHistory(cut.value, versionsForEntry(path, e->second), safeCheck);
     if (s == Safety::Safe) return NewerFate::Safe;
     if (s == Safety::CannotTell) why = "the drive could not be asked whether it holds these bytes, try again";
     return NewerFate::Keep;

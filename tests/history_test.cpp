@@ -204,6 +204,39 @@ struct SafeRig {
     }
 };
 
+// f.txt with a conflict copy on computer B: both computers changed it before either heard of the other. B holds the copy
+// untouched since the sync. The copy's bytes are a version of f.txt, and the copy's own name has no version list of its own.
+struct CopyRig {
+    Pair p;
+    Bytes c0, a, b;
+    std::string copy;
+    VersionId first;                   // f.txt's first version
+    std::set<std::string> packsCopy, packsFirst;
+    explicit CopyRig(const std::string &name) : p(name) {
+        c0 = bytesOf(910, 9000);
+        a = bytesOf(911, 9100);
+        b = bytesOf(912, 9200);
+        put(p.root(0) / "f.txt", c0);
+        p.both();
+        packsFirst = packsHolding(p, "f.txt");
+        p.tick();
+        put(p.root(0) / "f.txt", a);
+        put(p.root(1) / "f.txt", b);
+        p.sync(0);
+        p.tick();
+        p.both();
+        for (auto it = fs::directory_iterator(p.root(1)); it != fs::directory_iterator(); ++it)
+            if (it->path().filename().string().find("(changed on") != std::string::npos) copy = it->path().filename().string();
+        CHECK(!copy.empty());
+        History h(p.dev(1));
+        auto v = allVersions(h, "f.txt");
+        if (!v.empty()) first = v.back().id;
+        packsCopy = packsHolding(p, copy);
+        for (const std::string &k : packsFirst) packsCopy.erase(k);   // (the packs only the copy's bytes are in)
+    }
+    Bytes copyBytes() const { return slurp(p.root(1) / copy); }
+};
+
 }  // namespace
 
 // ---- H1: versions of one path
@@ -620,6 +653,64 @@ TEST(history_restore_replaces_an_unchanged_synced_file_without_a_copy_while_its_
     auto o = h.restoreVersion("f.txt", r.v[1].id);
     CHECK(o.result == RestoreResult::Restored && o.keptAs.empty());
     CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+}
+
+// A conflict copy has no version list of its own: the bytes it holds are a version of the path it is a copy of. Left as synced, it is
+// as safe as any synced file while that version's pieces are in the bucket.
+TEST(history_restore_replaces_an_unchanged_conflict_copy_without_a_copy_while_its_pieces_are_there) {
+    CopyRig r("hist_safe_copy_present");
+    const Bytes mine = r.copyBytes();
+    CHECK(mine == r.a || mine == r.b);
+    History h(r.p.dev(1));
+    auto o = h.restoreVersion("f.txt", r.first, r.copy);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / r.copy) == r.c0);
+    CHECK_EQ(copiesOf(r.p.root(1), mine, r.copy), size_t(0));
+    CHECK(leftovers(r.p.root(1)).empty());
+}
+
+TEST(history_restore_keeps_an_unchanged_conflict_copy_when_its_pack_is_gone) {
+    CopyRig r("hist_safe_copy_gone");
+    const Bytes mine = r.copyBytes();
+    CHECK(!r.packsCopy.empty());
+    dropPacks(r.p, r.packsCopy);
+    History h(r.p.dev(1));
+    auto o = h.restoreVersion("f.txt", r.first, r.copy);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(slurp(r.p.root(1) / r.copy) == r.c0);
+    CHECK(!o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / o.keptAs) == mine);
+}
+
+TEST(history_restore_changes_nothing_for_an_unchanged_conflict_copy_when_the_bucket_cannot_be_asked) {
+    CopyRig r("hist_safe_copy_cannot_tell");
+    const Bytes mine = r.copyBytes();
+    History h(r.p.dev(1));
+    CHECK(!r.packsCopy.empty());
+    r.p.flaky.downKey = *r.packsCopy.begin();
+    auto o = h.restoreVersion("f.txt", r.first, r.copy);
+    r.p.flaky.downKey.clear();
+    CHECK(o.result == RestoreResult::Failed);
+    CHECK(o.keptAs.empty());
+    CHECK(r.copyBytes() == mine);
+    CHECK(leftovers(r.p.root(1)).empty());
+    auto again = h.restoreVersion("f.txt", r.first, r.copy);
+    CHECK(again.result == RestoreResult::Restored && again.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / r.copy) == r.c0);
+}
+
+// Bytes written again into a conflict copy equal a version of the path it is a copy of: they are in history, with no copy made.
+TEST(history_restore_replaces_changed_conflict_copy_bytes_that_the_original_has_as_a_version) {
+    CopyRig r("hist_safe_copy_changed");
+    const Bytes other = r.copyBytes() == r.a ? r.b : r.a;
+    r.p.tick();
+    put(r.p.root(1) / r.copy, other);
+    History h(r.p.dev(1));
+    auto o = h.restoreVersion("f.txt", r.first, r.copy);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / r.copy) == r.c0);
 }
 
 // A computer that began from a checkpoint knows the version it syncs as a version of the path (the checkpoint holds whole batches).
