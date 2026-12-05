@@ -921,8 +921,9 @@ TEST(runner_with_the_scanning_watcher_a_file_made_before_the_first_sync_and_remo
     b->runner->stop();
 }
 
-// The system's own watcher has no such gap: its watches are set at start(), so a file made before the first sync is queued as an event and
-// its removal is a second one.
+// The system's own watcher: on Linux its watches are set at start(), so a file made before the first sync is queued as an event and its
+// removal is a second one; elsewhere it is the scanning watcher, which reports the removal at its next scan. A scan period and the settle
+// time pass on A's clock, so the removal is published either way.
 TEST(runner_with_the_system_watcher_a_file_made_before_the_first_sync_and_removed_at_once_is_published_as_deleted) {
     MemStore bucket;
     MakeOptions mo;
@@ -936,6 +937,7 @@ TEST(runner_with_the_system_watcher_a_file_made_before_the_first_sync_and_remove
     CHECK(startAndSettle(*b));
     CHECK(fs::exists(b->folder / "race.txt"));
     fs::remove(a->folder / "race.txt");
+    CHECK(a->clock->advance(30000));  // a scan, where the system watcher is the scanning one
     CHECK(a->clock->advance(5000));
     CHECK(b->clock->advance(30000));
     CHECK(untilTrue([&] { return !fs::exists(b->folder / "race.txt"); }, 5000));
