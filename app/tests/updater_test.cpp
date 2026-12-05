@@ -290,12 +290,23 @@ private Q_SLOTS:
             Dialogs dialogs;
             jp::Updater u(m_window.get());
             u.check(false);
-            QTRY_COMPARE(gh.requests().size(), 1);
-            // The first check is over when another can start (a check is refused while one is running).
-            const int before = gh.requests().size();
-            QTRY_VERIFY_WITH_TIMEOUT((u.check(false), gh.requests().size() > before), 8000);
+            QTRY_VERIFY(!gh.requests().isEmpty());
+            // The first check is over when another is accepted (a check is refused while one is running). The request count says nothing
+            // about that: a hang-up is asked again by the network layer (4 requests for the one check). Accepting starts a check, and a
+            // QTRY condition is evaluated more than once, so the answer is kept (a second look would be refused by the check just begun).
+            bool over = false;
+            auto firstCheckOver = [&u, &over] {
+                if (!over) {
+                    const int calls = jp::Updater::checkCalls();
+                    u.check(false);
+                    over = jp::Updater::checkCalls() > calls;
+                }
+                return over;
+            };
+            QTRY_VERIFY_WITH_TIMEOUT(firstCheckOver(), 8000);
             QVERIFY(!checked());
             QVERIFY(dialogs.seen().isEmpty());
+            // (The check that ended the wait is still running; the updater, declared after the server, is destroyed first and stops it.)
         }
     }
     void aFailedReplyOnTheButtonIsAPoliteMessage()
