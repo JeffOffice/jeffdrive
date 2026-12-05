@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -64,6 +65,8 @@ private Q_SLOTS:
         QCOMPARE(valueOf(text, "Name"), QString("JeffDrive"));
         QCOMPARE(valueOf(text, "Terminal"), QString("false"));
         QVERIFY(!text.contains('\r'));
+        // a program that is gone is skipped by the session: TryExec names the same path (a plain string value, so nothing is quoted)
+        QCOMPARE(valueOf(text, "TryExec"), program);
         // the program is started by its whole path, as one word, with the argument that keeps the window shut
         QCOMPARE(jd::desktopExecWords(valueOf(text, "Exec")), QStringList({program, "--background"}));
         const QString validator = QStandardPaths::findExecutable("desktop-file-validate");
@@ -116,11 +119,130 @@ private Q_SLOTS:
         QVERIFY(!error.isEmpty());
         QVERIFY(!a->enabled());
     }
+    void tryExecNamesTheSameProgramEscapedAsAFileValue()
+    {
+        for (const QString &p : QStringList({"/opt/Jeff Drive/jeffdrive", "/tmp/back\\slash/jd", "/opt/jeffdrive/bin/jeffdrive"})) {
+            const QByteArray entry = jd::desktopEntryText(p).toUtf8();
+            const QString exec = valueOf(entry, "Exec");
+            QCOMPARE(jd::desktopExecWords(exec).first(), p);
+            QString expect = p;
+            expect.replace("\\", "\\\\");
+            QCOMPARE(valueOf(entry, "TryExec"), expect);
+        }
+    }
+    void anAppImageIsRecordedByItsOwnFile()
+    {
+        QTemporaryDir tmp;
+        const QString image = tmp.filePath("My Apps/JeffDrive-1.0-x86_64.AppImage");
+        QVERIFY(QDir().mkpath(QFileInfo(image).path()));
+        QFile f(image);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        const QString inside = "/tmp/.mount_JeffDrXYZ/usr/bin/jeffdrive";   // (what Qt reports from inside the mount)
+        QProcessEnvironment env;
+        env.insert("APPIMAGE", image);
+        QCOMPARE(jd::autostartProgram(inside, env), image);
+        env.insert("APPIMAGE", tmp.filePath("gone.AppImage"));   // named but not there: not trusted
+        QCOMPARE(jd::autostartProgram(inside, env), inside);
+        env.insert("APPIMAGE", QString());
+        QCOMPARE(jd::autostartProgram(inside, env), inside);
+        QCOMPARE(jd::autostartProgram(inside, QProcessEnvironment()), inside);
+    }
+    void aPackageLinkIsFollowedToTheInstalledProgram()
+    {
+        QTemporaryDir tmp;
+        const QString real = tmp.filePath("opt/jeffdrive/bin/jeffdrive");
+        QVERIFY(QDir().mkpath(QFileInfo(real).path()));
+        QFile f(real);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        QVERIFY(QDir().mkpath(tmp.filePath("usr/bin")));
+        QVERIFY(QFile::link(real, tmp.filePath("usr/bin/jeffdrive")));
+        const QString want = QFileInfo(real).canonicalFilePath();   // (the temporary folder may itself be reached through a link)
+        QCOMPARE(jd::autostartProgram(tmp.filePath("usr/bin/jeffdrive"), QProcessEnvironment()), want);
+        QCOMPARE(jd::autostartProgram(real, QProcessEnvironment()), want);
+        QCOMPARE(jd::autostartProgram("/not/there/jeffdrive", QProcessEnvironment()), QString("/not/there/jeffdrive"));   // (nothing to follow)
+    }
+    void aSnapGetsNoEntryOfTheHome()
+    {
+        QProcessEnvironment env;
+        env.insert("SNAP", "/snap/jeffdrive/12");
+        QVERIFY(jd::autostartProgram("/snap/jeffdrive/12/bin/jeffdrive", env).isEmpty());
+        env.insert("APPIMAGE", "/bin/sh");   // (a snap is a snap whatever else is set)
+        QVERIFY(jd::autostartProgram("/snap/jeffdrive/12/bin/jeffdrive", env).isEmpty());
+        env.insert("SNAP", QString());   // (empty counts as not set)
+        QVERIFY(!jd::autostartProgram("/opt/jd/jeffdrive", env).isEmpty());
+        QTemporaryDir tmp;
+        EnvGuard config("XDG_CONFIG_HOME", tmp.filePath("xdg").toUtf8());
+        EnvGuard snap("SNAP", "/snap/jeffdrive/12");
+        auto a = jd::makeSystemAutostart();
+        QVERIFY(!a->available());   // (the page then hides the choice, as it does where there is no code for the system)
+        QVERIFY(!a->enabled());
+        QString error;
+        QVERIFY(!a->setEnabled(true, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!QFileInfo::exists(tmp.filePath("xdg/autostart")));
+    }
+    void theSystemOneRecordsTheAppImage()
+    {
+        QTemporaryDir tmp;
+        const QString image = tmp.filePath("JeffDrive.AppImage");
+        QFile f(image);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        EnvGuard config("XDG_CONFIG_HOME", tmp.filePath("xdg").toUtf8());
+        EnvGuard snap("SNAP", QByteArray());
+        EnvGuard app("APPIMAGE", image.toUtf8());
+        auto a = jd::makeSystemAutostart();
+        QVERIFY(a->setEnabled(true));
+        const QByteArray text = readAll(tmp.filePath("xdg/autostart/jeffdrive.desktop"));
+        QCOMPARE(jd::desktopExecWords(valueOf(text, "Exec")), QStringList({image, "--background"}));
+        QCOMPARE(valueOf(text, "TryExec"), image);
+    }
+    void anOlderEntryWithAStalePathIsCorrectedAtStart()
+    {
+        QTemporaryDir tmp;
+        const QString folder = tmp.filePath("autostart");
+        QVERIFY(QDir().mkpath(folder));
+        const QString file = folder + "/jeffdrive.desktop";
+        QFile f(file);   // as the first build wrote it: no TryExec, a path that is gone
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("[Desktop Entry]\nType=Application\nVersion=1.0\nName=JeffDrive\nExec=/tmp/.mount_Old/usr/bin/jeffdrive --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+        f.close();
+        auto a = jd::makeDesktopEntryAutostart(folder, "/opt/jeffdrive/bin/jeffdrive");
+        a->refresh();
+        QCOMPARE(readAll(file), jd::desktopEntryText("/opt/jeffdrive/bin/jeffdrive").toUtf8());
+        QVERIFY(a->enabled());
+        // already right: left alone (not rewritten)
+        QVERIFY(QFile::setPermissions(file, QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup));   // (a mark a rewrite would remove)
+        a->refresh();
+        QVERIFY(QFileInfo(file).permissions().testFlag(QFile::ReadGroup));
+        // no entry: refresh makes none (the person has it off)
+        QVERIFY(a->setEnabled(false));
+        a->refresh();
+        QVERIFY(!a->enabled());
+    }
+    void turningItOffRemovesAnEntryWhateverPathItHolds()
+    {
+        QTemporaryDir tmp;
+        const QString folder = tmp.filePath("autostart");
+        QVERIFY(QDir().mkpath(folder));
+        QFile f(folder + "/jeffdrive.desktop");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("[Desktop Entry]\nType=Application\nName=JeffDrive\nExec=\"/gone/Old Place/jeffdrive\" --background\nTryExec=/gone/Old Place/jeffdrive\n");
+        f.close();
+        auto a = jd::makeDesktopEntryAutostart(folder, "/opt/jeffdrive/bin/jeffdrive");
+        QVERIFY(a->enabled());
+        QVERIFY(a->setEnabled(false));
+        QVERIFY(!QFileInfo::exists(f.fileName()));
+    }
     void theSystemOneWritesUnderTheConfigurationFolder()
     {
         QTemporaryDir tmp;
         EnvGuard config("XDG_CONFIG_HOME", tmp.filePath("xdg").toUtf8());
         EnvGuard home("HOME", tmp.filePath("home").toUtf8());
+        EnvGuard snap("SNAP", QByteArray());
+        EnvGuard app("APPIMAGE", QByteArray());
         QCOMPARE(jd::defaultAutostartFolder(), tmp.filePath("xdg/autostart"));
         auto a = jd::makeSystemAutostart();
         QVERIFY(a->available());

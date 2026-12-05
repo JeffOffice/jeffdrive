@@ -82,6 +82,20 @@ public:
             }
             return true;
         }
+        return write(error);
+    }
+    void refresh() override
+    {
+        QFile f(file());
+        if (f.open(QIODevice::ReadOnly) && f.readAll() != desktopEntryText(m_program).toUtf8()) {
+            f.close();
+            write(nullptr);   // (the entry is there but is not what this build writes: the program moved, or an older build wrote it)
+        }
+    }
+
+private:
+    bool write(QString *error)
+    {
         if (!QDir().mkpath(m_folder)) {
             if (error) *error = say("The folder for sign-in entries could not be made.");
             return false;
@@ -93,8 +107,6 @@ public:
         }
         return true;
     }
-
-private:
     QString file() const { return m_folder + QLatin1Char('/') + QLatin1String(kEntryName); }
     QString m_folder, m_program;
 };
@@ -152,10 +164,19 @@ QStringList desktopExecWords(const QString &value)
     return words;
 }
 
+QString autostartProgram(const QString &applicationFilePath, const QProcessEnvironment &env)
+{
+    if (!env.value(QStringLiteral("SNAP")).isEmpty()) return QString();
+    const QString image = env.value(QStringLiteral("APPIMAGE"));
+    if (!image.isEmpty() && QFileInfo(image).isFile()) return QFileInfo(image).absoluteFilePath();
+    const QString real = QFileInfo(applicationFilePath).canonicalFilePath();
+    return real.isEmpty() ? applicationFilePath : real;
+}
+
 QString desktopEntryText(const QString &program)
 {
-    return QStringLiteral("[Desktop Entry]\nType=Application\nVersion=1.0\nName=JeffDrive\nExec=%1 --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
-        .arg(desktopExecWord(program));
+    return QStringLiteral("[Desktop Entry]\nType=Application\nVersion=1.0\nName=JeffDrive\nTryExec=%2\nExec=%1 --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
+        .arg(desktopExecWord(program), fileEscape(program));
 }
 
 QString defaultAutostartFolder()
@@ -172,7 +193,9 @@ std::unique_ptr<Autostart> makeDesktopEntryAutostart(const QString &autostartFol
 
 std::unique_ptr<Autostart> makeSystemAutostart()
 {
-    return makeDesktopEntryAutostart(defaultAutostartFolder(), QCoreApplication::applicationFilePath());
+    const QString program = autostartProgram(QCoreApplication::applicationFilePath(), QProcessEnvironment::systemEnvironment());
+    if (program.isEmpty()) return std::make_unique<Unavailable>();   // (a snap: it declares its own start at sign-in)
+    return makeDesktopEntryAutostart(defaultAutostartFolder(), program);
 }
 
 std::unique_ptr<Autostart> makeTestAutostart(const QString &folder, const QString &program) { return makeDesktopEntryAutostart(folder, program); }
