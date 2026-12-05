@@ -159,6 +159,43 @@ struct KeptRig {
     }
 };
 
+// The packs that hold a piece of the version of `path` that computer A has now.
+std::set<std::string> packsHolding(Pair &p, const std::string &path) {
+    std::set<std::string> keys;
+    PieceIndex idx;
+    CHECK(idx.rebuild(p.mem).ok());
+    PieceLocation loc;
+    for (const RecipePiece &rp : p.dev(0).knownDriveState().files.at(path).recipe().pieces)
+        if (idx.find(rp.fp, loc)) keys.insert(loc.packKey);
+    return keys;
+}
+
+void dropPacks(Pair &p, const std::set<std::string> &keys) {
+    for (const std::string &k : keys) p.mem.objects.erase(k);
+}
+
+// f.txt with two versions, both synced to both computers; the packs of each are known, so a test can lose one.
+struct SafeRig {
+    Pair p;
+    Bytes v1, v2;
+    std::set<std::string> packs1, packs2;
+    std::vector<VersionInfo> v;
+    explicit SafeRig(const std::string &name) : p(name) {
+        v1 = bytesOf(310, 9000);
+        v2 = bytesOf(311, 9100);
+        put(p.root(0) / "f.txt", v1);
+        p.sync(0);
+        packs1 = packsHolding(p, "f.txt");
+        p.tick();
+        put(p.root(0) / "f.txt", v2);
+        p.both();
+        packs2 = packsHolding(p, "f.txt");
+        History h(p.dev(1));
+        v = allVersions(h, "f.txt");
+        CHECK_EQ(v.size(), size_t(2));
+    }
+};
+
 }  // namespace
 
 // ---- H1: versions of one path
@@ -472,6 +509,58 @@ TEST(history_restore_never_overwrites_unpublished_bytes) {
     CHECK(again.result == RestoreResult::Restored && again.keptAs.empty());
     p.both();
     CHECK(slurp(p.root(0) / "f.txt") == v1);
+}
+
+// A restore may replace bytes without a copy only when a version with those bytes has all its pieces in the bucket.
+TEST(history_restore_keeps_bytes_of_an_old_version_whose_pack_is_gone) {
+    SafeRig r("hist_safe_old_gone");
+    History h(r.p.dev(1));
+    put(r.p.root(1) / "f.txt", r.v1);     // the bytes of version 1, not published
+    dropPacks(r.p, r.packs1);
+    auto o = h.restoreVersion("f.txt", r.v[0].id);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v2);
+    CHECK(!o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / o.keptAs) == r.v1);
+}
+
+TEST(history_restore_keeps_the_synced_bytes_when_that_versions_pack_is_gone) {
+    SafeRig r("hist_safe_synced_gone");
+    History h(r.p.dev(1));
+    put(r.p.root(1) / "f.txt", r.v2);     // the synced version's bytes, written again (so not trusted by time)
+    dropPacks(r.p, r.packs2);
+    auto o = h.restoreVersion("f.txt", r.v[1].id);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+    CHECK(!o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / o.keptAs) == r.v2);
+}
+
+TEST(history_restore_replaces_bytes_without_a_copy_while_their_pieces_are_in_the_bucket) {
+    SafeRig r("hist_safe_present");
+    History h(r.p.dev(1));
+    put(r.p.root(1) / "f.txt", r.v1);
+    auto o = h.restoreVersion("f.txt", r.v[0].id);
+    CHECK(o.result == RestoreResult::Restored && o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v2);
+    put(r.p.root(1) / "f.txt", r.v2);
+    auto o2 = h.restoreVersion("f.txt", r.v[1].id);
+    CHECK(o2.result == RestoreResult::Restored && o2.keptAs.empty());
+    CHECK_EQ(copiesOf(r.p.root(1), r.v1, "f.txt"), size_t(0));
+    CHECK_EQ(copiesOf(r.p.root(1), r.v2, "f.txt"), size_t(0));
+}
+
+TEST(history_restore_keeps_bytes_when_the_bucket_cannot_be_asked_about_their_pack) {
+    SafeRig r("hist_safe_cannot_tell");
+    History h(r.p.dev(1));
+    put(r.p.root(1) / "f.txt", r.v1);
+    CHECK(!r.packs1.empty());
+    r.p.flaky.downKey = *r.packs1.begin();     // the pack is there, but the check cannot reach it
+    auto o = h.restoreVersion("f.txt", r.v[0].id);
+    r.p.flaky.downKey.clear();
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(!o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / o.keptAs) == r.v1);
 }
 
 TEST(history_save_a_copy_as_and_refused_places) {
@@ -843,6 +932,23 @@ TEST(history_remove_newer_keeps_a_file_whose_bytes_are_not_safe_and_counts_it) {
     const std::vector<std::string> want = {"n1.bin", "newdir/n5.bin", "newdir/sub/n3.bin"};
     CHECK(r.deletedPaths(0) == want);
     CHECK(r.deletedPaths(1) == want);
+}
+
+// Restore to a Day goes through the same rule: a newer file with history's bytes is moved only if that version's pieces are there.
+TEST(history_remove_newer_keeps_a_file_whose_matching_version_has_lost_its_pack) {
+    NewerRig r("hist_newer_pack_gone");
+    const Bytes first = r.newer["n1.bin"];
+    const std::set<std::string> packs = packsHolding(r.p, "n1.bin");
+    put(r.p.root(0) / "n1.bin", bytesOf(799, 4100));
+    r.p.both();
+    put(r.p.root(1) / "n1.bin", first);                       // history's bytes, but that version's pack is gone
+    dropPacks(r.p, packs);
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK(f.status.ok());
+    CHECK_EQ(f.newerKept, uint64_t(1));
+    CHECK_EQ(f.movedToDeleted, uint64_t(4));
+    CHECK(slurp(r.p.root(1) / "n1.bin") == first);
 }
 
 // Red line: scope is one folder: nothing outside it is touched, and the scope folder, emptied, goes if it did not exist then.

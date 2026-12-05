@@ -84,17 +84,6 @@ RestoreResult parentFault(const fs::path &root, const std::string &target, std::
     return RestoreResult::Restored;
 }
 
-// The one place that decides "these bytes are in history, so replacing them loses nothing": they equal the version this
-// computer last synced here, or some version of the path. That is true today because nothing removes old pieces. Once the
-// cleanup of old versions exists (docs/design.md, "Retention"), a version only counts if its pieces are still in the
-// bucket (checkPieces says Yes for it), or the bytes must be kept as a copy like any unpublished ones.
-bool bytesAreSafeInHistory(const Recipe &bytes, const Recipe *synced, const std::vector<VersionRef> &versions) {
-    if (synced && sameContent(bytes, *synced)) return true;
-    for (const VersionRef &v : versions)
-        if (v.kind == Change::Put && sameContent(bytes, v.change().recipe)) return true;
-    return false;
-}
-
 bool sameBytes(const fs::path &a, const fs::path &b) {
     IFile x(a, std::ios::binary), y(b, std::ios::binary);
     if (!x || !y) return false;
@@ -223,6 +212,29 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
         else a = (bad + gone > 0 || (unknown > 0 && searched && !undecided)) ? Availability::No : Availability::Unknown;
         return;
     }
+}
+
+// The one place that decides "these bytes are in history, so replacing them loses nothing". They count only if some put
+// version of the path has the same content and every piece of it is still in the bucket (checkPieces says Yes, with a
+// look at each pack it needs, once per pack for the whole restore through `c`). That covers the version this computer last
+// synced as well, since it is one of the path's versions. A version whose pieces are gone, or whose packs could not be
+// asked about, is no safe copy: the bytes are kept like unpublished ones. Old versions can be cleaned up some day
+// (docs/design.md, "Retention"); a pack may also be lost already.
+bool History::bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c) {
+    const bool savedSearch = options_.searchPacks, savedExists = options_.packsExist;
+    options_.searchPacks = true;
+    options_.packsExist = true;
+    bool safe = false;
+    for (const VersionRef &v : versions) {
+        if (v.kind != Change::Put || !sameContent(bytes, v.change().recipe)) continue;
+        Availability av;
+        uint64_t missing = 0;
+        checkPieces(v, c, av, missing);
+        if (av == Availability::Yes) { safe = true; break; }
+    }
+    options_.searchPacks = savedSearch;
+    options_.packsExist = savedExists;
+    return safe;
 }
 
 Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit) {
@@ -386,7 +398,7 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
             t.newerBytes += e.size;
             std::string why;
             FileFacts seen;
-            it.unsaved = newerFate(e.path, false, contested, why, seen) == NewerFate::Keep;
+            it.unsaved = newerFate(e.path, false, contested, why, seen, check) == NewerFate::Keep;
             if (it.unsaved) ++t.newerUnsavedFiles;
         }
         if (sink && !sink(it)) go = false;
@@ -461,6 +473,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     constexpr uint64_t kChunkBytes = uint64_t(256) << 20;
     constexpr size_t kChunkFiles = 32;
     bool killed = false;
+    Check safeCheck;   // which packs are in the bucket, asked once each for all the files of this restore
     std::vector<char> reported(wants.size(), 0);
     for (size_t from = 0; from < wants.size() && !killed;) {
         if (stop()) break;
@@ -564,7 +577,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             if (stop()) { std::error_code e2; fs::remove(tmps[k], e2); o.result = RestoreResult::Cancelled; continue; }
             d_.progress_.setCurrentFile(w.target);
             if (k > 0 && control.onStart) control.onStart(w.target, w.ref.change().recipe.size);
-            o = placeOne(w, tmps[k]);
+            o = placeOne(w, tmps[k], safeCheck);
             if (o.result == RestoreResult::Killed) killed = true;
             else if (control.onFile) { control.onFile(o); reported[ready[k]] = true; }
         }
@@ -583,10 +596,10 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
 
 // The fetched, checked file `tmp` goes to the name. A file already there gets a second name first (a hard link, or a
 // durable copy where the system has none) and is looked at again under it: if it is the version this computer last
-// synced (or bytes some version in history already has) it is not lost, so the second name goes after the new file is
+// synced, or has bytes of a version whose pieces are all in the bucket, it is not lost, so the second name goes after the new file is
 // in place; otherwise it holds changes not published yet, and the second name becomes a kept copy beside the name, named
 // as a conflict copy is. The name itself is never empty: the new file replaces it in one step, after the kept copy exists.
-RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
+RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safeCheck) {
     RestoreOutcome o;
     o.path = w.target;
     o.bytes = w.ref.change().recipe.size;
@@ -673,7 +686,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp) {
             if (e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before)) safe = true;
             if (!safe) {
                 Result<Recipe> cut = cutRecipe(q, d_.crypto());
-                if (cut.ok()) safe = bytesAreSafeInHistory(cut.value, e != d_.snap_.files.end() ? &e->second.recipe : nullptr, d_.drive_->versionRefs(w.target));
+                if (cut.ok()) safe = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(w.target), safeCheck);
             }
         }
         if (!safe) {
@@ -845,7 +858,7 @@ std::set<std::string> History::contestedPaths(const State &now) {
     return out;
 }
 
-History::NewerFate History::newerFate(const std::string &path, bool full, const std::set<std::string> &contested, std::string &why, FileFacts &seen) {
+History::NewerFate History::newerFate(const std::string &path, bool full, const std::set<std::string> &contested, std::string &why, FileFacts &seen, Check &safeCheck) {
     const RestoreResult pf = parentFault(d_.folder_, path, why);
     if (pf != RestoreResult::Restored) return NewerFate::Keep;
     const fs::path dest = d_.folder_ / fs::u8path(path);
@@ -862,7 +875,7 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     why = "it has changes that are not saved to the drive yet";
     if (!full) return NewerFate::Keep;
     Result<Recipe> cut = cutRecipe(dest, d_.crypto());
-    if (cut.ok() && bytesAreSafeInHistory(cut.value, &e->second.recipe, d_.drive_->versionRefs(path)))
+    if (cut.ok() && bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(path), safeCheck))
         return NewerFate::Safe;
     return NewerFate::Keep;
 }
@@ -876,6 +889,7 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
     auto stop = [&]() { return d_.pause_.load() || (control.cancelled && control.cancelled()); };
     const std::string from = folder.empty() ? std::string() : folder + "/";
     const std::set<std::string> contested = contestedPaths(now);
+    Check safeCheck;
     const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
     std::set<std::string> parents;
     for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
@@ -899,7 +913,7 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
         o.bytes = b->second.size;
         std::string why;
         FileFacts seen;
-        NewerFate fate = newerFate(path, true, contested, why, seen);
+        NewerFate fate = newerFate(path, true, contested, why, seen, safeCheck);
         const fs::path dest = d_.folder_ / fs::u8path(path);
         if (fate == NewerFate::Safe) {
             // Still the file that was judged? Then it goes.

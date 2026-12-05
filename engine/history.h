@@ -263,13 +263,14 @@ private:
     void tally(FolderRestore &f, const RestoreOutcome &o) const;
     // Fetches and places `wants` in order; `out` gets one outcome each (Cancelled for those not reached).
     void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control);
-    RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp);
+    bool bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c);
+    RestoreOutcome placeOne(const Want &w, const std::filesystem::path &tmp, Check &safeCheck);
     std::string findKeptCopy(const std::filesystem::path &dest, const std::string &target, const std::filesystem::path &like);
     // What is at a path that did not exist at the moment, as far as removing it goes: nothing there, safe to take out (its bytes
     // are in the drive), or to leave. `full` reads the file when its size, time, and identity do not settle it.
     enum class NewerFate { Gone, Safe, Keep };
     // `contested`: the paths with more than one live version (a conflict copy and the path it is a head of); such a file stays.
-    NewerFate newerFate(const std::string &path, bool full, const std::set<std::string> &contested, std::string &why, FileFacts &seen);
+    NewerFate newerFate(const std::string &path, bool full, const std::set<std::string> &contested, std::string &why, FileFacts &seen, Check &safeCheck);
     static std::set<std::string> contestedPaths(const State &now);
     void removeNewerFiles(const State &then, const State &now, const std::string &folder, const ApplyOptions &options,
                           const RestoreControl &control, FolderRestore &f);
