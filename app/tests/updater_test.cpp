@@ -356,6 +356,9 @@ private Q_SLOTS:
     }
     void aSnapCopyAsksNothing()
     {
+#ifndef Q_OS_LINUX
+        QSKIP("the JeffOffice check looks for a snap (the SNAP variable) on Linux only, so there is no snap message on this system");
+#endif
         jdtest::FakeGitHub gh;
         if (!gh.usable() || !gh.enter()) QSKIP("this system's TLS cannot serve the stand-in");
         Dialogs dialogs;
