@@ -1,7 +1,7 @@
 {
   "components": [
     {"id": "qt", "name": "Qt", "version": "@QT@", "license": "LGPL-3.0", "text": "qt-lgpl-3.0.txt", "notices": "pending",
-     "modules": ["Core", "Gui", "Widgets", "PrintSupport", "Svg", "Network", "DBus"]},
+     "modules": ["Core", "Gui", "Widgets", "PrintSupport", "Svg", "Network", "DBus", "OpenGL", "WaylandClient", "XcbQpa"]},
     {"id": "libsodium", "name": "libsodium", "version": "1.0.22", "license": "ISC", "text": "libsodium.txt",
      "fetch": "libsodium_src", "versionVar": "JD_SODIUM_VERSION"},
     {"id": "libcurl", "name": "libcurl", "version": "8.23.0", "license": "curl license", "text": "curl.txt",

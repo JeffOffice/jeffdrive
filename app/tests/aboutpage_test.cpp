@@ -177,6 +177,22 @@ private Q_SLOTS:
         for (const QString &a : kNoTextYet) QVERIFY2(ids.contains(a), qPrintable(QStringLiteral("allowlist names no component: ") + a));
         QCOMPARE(QSet<QString>(ids.begin(), ids.end()).size(), ids.size());   // (an id is used once)
     }
+    void theLicenseFolderAndTheManifestNameTheSameFiles()
+    {
+        // (a text named "A+B" is two files kept at the top of the repository)
+        QSet<QString> named;
+        for (const Component &c : jd::aboutComponents())
+            if (!c.textFile.contains(QLatin1Char('+'))) named.insert(c.textFile);
+        QSet<QString> held;
+        for (const QString &f : QDir(sourcePath("resources/licenses")).entryList(QDir::Files))
+            if (f != QLatin1String("manifest.json")) held.insert(f);
+        for (const QString &f : named)
+            QVERIFY2(held.contains(f), qPrintable(QStringLiteral("the manifest names %1, which resources/licenses does not hold").arg(f)));
+        for (const QString &f : held)
+            QVERIFY2(named.contains(f), qPrintable(QStringLiteral("resources/licenses/%1 is not named by the manifest").arg(f)));
+        // and each is compiled into the program, which is where the About page reads it
+        for (const QString &f : named) QVERIFY2(QFile::exists(QStringLiteral(":/licenses/") + f), qPrintable(f + QStringLiteral(" is not in app.qrc")));
+    }
     void selectingAComponentShowsItsTextAsPlainText()
     {
         AboutPage page;

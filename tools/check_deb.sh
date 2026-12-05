@@ -97,6 +97,32 @@ for t in $(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | grep -v '+'); do
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"
 done
 [ "$n" -ge 1 ] || note "no license texts found in the manifest"
+# and nothing else is in the folder: a text that no manifest component names would be shown nowhere
+for f in $(ls "$doc"); do
+  case $f in LICENSE|ADDITIONAL-TERMS.md|manifest.json|copyright|changelog.gz) continue ;; esac
+  grep -q "\"text\": *\"$f\"" "$man" || note "$f is in /usr/share/doc/jeffdrive but no manifest component names it"
+done
+# Every library the package bundles is claimed by a manifest component. The map is explicit: a new bundled library (or plugin) has no
+# entry here, fails this check, and so cannot ship until someone says which component's license covers it and that component is in the
+# manifest. Patterns are matched against the path under /opt/jeffdrive. (The program itself carries libsodium, libcurl, the JeffOffice
+# code, and the Lucide icons inside its one file; no separate library file stands for them.)
+bundled_map='lib/libQt6*|qt
+lib/libicu*|qt
+plugins/*|qt'
+ids=$(sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' "$man")
+nb=0
+while IFS= read -r f; do
+  rel=${f#$x/opt/jeffdrive/}
+  case $rel in lib/*|plugins/*) ;; *) continue ;; esac
+  nb=$((nb + 1))
+  owner=""
+  while IFS='|' read -r pat id; do
+    case $rel in $pat) owner=$id; break ;; esac
+  done <<< "$bundled_map"
+  if [ -z "$owner" ]; then note "bundled $rel is claimed by no entry of the license map in tools/check_deb.sh"
+  elif ! printf '%s\n' "$ids" | grep -qx "$owner"; then note "bundled $rel is mapped to '$owner', which is not a component of the manifest"; fi
+done < <(find "$x/opt/jeffdrive" -type f \( -name '*.so' -o -name '*.so.*' \))
+[ "$nb" -ge 10 ] || note "only $nb bundled libraries found for the license map"
 if [ -s "$doc/copyright" ]; then
   head -n 1 "$doc/copyright" | grep -q '^Format: ' || note "the copyright file is not in the machine-readable format"
   grep -q 'ADDITIONAL-TERMS.md' "$doc/copyright" || note "the copyright file does not name the Additional Terms"

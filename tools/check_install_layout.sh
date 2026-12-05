@@ -41,6 +41,10 @@ for t in $(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | grep -v '+'); do
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"
 done
 [ "$n" -ge 1 ] || note "no license texts found in the manifest"
+for f in $(ls "$doc"); do
+  case $f in LICENSE|ADDITIONAL-TERMS.md|manifest.json) continue ;; esac
+  grep -q "\"text\": *\"$f\"" "$man" || note "$f is installed in share/doc/jeffdrive but no manifest component names it"
+done
 
 d=$P/share/applications/com.jeffoffice.jeffdrive.desktop
 if [ ! -f "$d" ]; then note "the desktop entry is missing"
