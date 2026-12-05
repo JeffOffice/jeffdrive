@@ -10,6 +10,7 @@
 #    --appimage-extract-and-run when not;
 #  - with start at sign-in turned on through the program's own call (JD_SET_AUTOSTART=on, the one the Settings page uses), the entry it
 #    wrote starts the AppImage FILE (Exec and TryExec), not a path inside the mount.
+# JD_APPIMAGE_NO_FUSE=1 takes the extract-and-run way even where FUSE works.
 # Prints one line, "appimage: OK ..." or "appimage: FAILED; what is wrong"; exit status 1 when wrong.
 # Usage: tools/check_appimage.sh <JeffDrive-version-x86_64.AppImage>
 set -u
@@ -27,7 +28,7 @@ ver=$("$root/packaging/version.sh") || { echo "appimage: FAILED; packaging/versi
 # FUSE: the runtime mounts the image with it; without it the image is unpacked and run from there.
 mode="mounted"
 extra=()
-if ! { [ -c /dev/fuse ] && [ -r /dev/fuse ] && [ -w /dev/fuse ] && { command -v fusermount3 || command -v fusermount; } > /dev/null 2>&1; }; then
+if [ "${JD_APPIMAGE_NO_FUSE:-}" = 1 ] || ! { [ -c /dev/fuse ] && [ -r /dev/fuse ] && [ -w /dev/fuse ] && { command -v fusermount3 || command -v fusermount; } > /dev/null 2>&1; }; then
   mode="extract-and-run (no FUSE here)"
   extra=(--appimage-extract-and-run)
 fi

@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Linux'
         # libssl-dev: libcurl's TLS (OpenSSL); libdbus-1-dev: Qt DBus and the Secret Service store; the rest is what Qt's
         # offscreen platform and its plugins load.
-        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring desktop-file-utils lintian dpkg-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring desktop-file-utils lintian dpkg-dev squashfs-tools
 
       - name: Packages (macOS)
         if: runner.os == 'macOS'
@@ -286,6 +286,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: AppImage (Linux)
+        id: appimage
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 30
+        # Makes the AppImage from the build above (builds nothing; squashfs-tools makes the image), then checks it: unpacks it, starts it
+        # offscreen (mounted when FUSE works, else extracted and run), and turns start at sign-in on to see the entry name the AppImage
+        # file. The runtime in front of the image is fetched from its one pinned URL and checked against the pinned size and sha256
+        # (packaging/linux/appimage-runtime.pin). The file is a workflow artifact only; nothing is published.
+        run: |
+          mkdir -p logs appimage-out
+          code=0
+          JD_FETCH_RUNTIME=1 bash packaging/linux/build-appimage.sh build appimage-out > logs/appimage.log 2>&1 || code=$?
+          if [ $code -eq 0 ]; then bash tools/check_appimage.sh appimage-out/JeffDrive-*-x86_64.AppImage >> logs/appimage.log 2>&1 || code=$?; fi
+          cat logs/appimage.log
+          exit $code
+
+      - name: AppImage (artifact)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.appimage.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jeffdrive-appimage
+          path: appimage-out/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Summary
         if: ${{ !cancelled() }}
         shell: bash
@@ -306,6 +332,12 @@ jobs:
           # The Debian package check's one line (Linux only).
           if [ -s logs/deb.log ]; then
             l=$(tail -n 1 logs/deb.log)
+            echo "${{ matrix.name }}: $l"
+            echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The AppImage check's one line (Linux only).
+          if [ -s logs/appimage.log ]; then
+            l=$(tail -n 1 logs/appimage.log)
             echo "${{ matrix.name }}: $l"
             echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
           fi

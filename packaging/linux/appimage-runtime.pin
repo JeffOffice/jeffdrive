@@ -1,7 +1,7 @@
-# The AppImage runtime (the program at the front of every AppImage file that mounts the rest), pinned. build-appimage.sh refuses any
-# other file. PROPOSED, NOT APPROVED: the owner must approve the source below before the file is fetched or copied into place; nothing
-# is downloaded by any script. The file goes to build/appimage-runtime/runtime-x86_64 (or wherever JD_APPIMAGE_RUNTIME points).
-RUNTIME_VERSION="AppImage type2-runtime commit 8f39b89 (static, squashfuse 0.5.2), the one inside JeffOffice's v0.8.0 AppImages"
+# The AppImage runtime (the program at the front of every AppImage file that mounts the rest), pinned by exact release, size, and sha256
+# (the owner approved this one on Dec 5, 2026). build-appimage.sh refuses any other file. It goes to build/appimage-runtime/runtime-x86_64
+# (or wherever JD_APPIMAGE_RUNTIME points). Nothing fetches it unless JD_FETCH_RUNTIME=1 (CI sets it), and then only RUNTIME_URL.
+RUNTIME_VERSION="20251108"
 RUNTIME_SIZE=944632
-RUNTIME_SHA256=168fd44ba13a325ac94c7ce161bf6b69c39f5fb925e27a8f20e463254e3b9064
-RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"

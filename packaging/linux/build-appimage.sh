@@ -55,13 +55,21 @@ if [ -n "${JD_KEEP_APPDIR:-}" ]; then rm -rf "$JD_KEEP_APPDIR"; mkdir -p "$JD_KE
 # 3. The pinned runtime, and the squashfs tool.
 . "$here/appimage-runtime.pin"
 runtime=${JD_APPIMAGE_RUNTIME:-$src/build/appimage-runtime/runtime-x86_64}
+# True when the file is exactly the pinned one (size and sha256).
+pinned() { [ "$(stat -c %s "$1")" = "$RUNTIME_SIZE" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$RUNTIME_SHA256" ]; }
+if [ ! -f "$runtime" ] && [ "${JD_FETCH_RUNTIME:-}" = 1 ]; then   # (the one pinned URL, nothing else; checked before it is used)
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$work/runtime.part" "$RUNTIME_URL" || { echo "build-appimage: could not fetch $RUNTIME_URL" >&2; exit 1; }
+  pinned "$work/runtime.part" || { echo "build-appimage: what $RUNTIME_URL gave is not the pinned runtime (size $RUNTIME_SIZE, sha256 $RUNTIME_SHA256)" >&2; exit 1; }
+  mkdir -p "$(dirname "$runtime")"
+  install -m 0644 "$work/runtime.part" "$runtime"
+fi
 if [ ! -f "$runtime" ]; then
   echo "build-appimage: the AppImage runtime is not at $runtime." >&2
-  echo "  It is pinned in packaging/linux/appimage-runtime.pin: $RUNTIME_VERSION, $RUNTIME_SIZE bytes, sha256 $RUNTIME_SHA256," >&2
-  echo "  from $RUNTIME_URL. Nothing is downloaded by this script: put that exact file there once the owner has approved it." >&2
+  echo "  It is pinned in packaging/linux/appimage-runtime.pin: release $RUNTIME_VERSION, $RUNTIME_SIZE bytes, sha256 $RUNTIME_SHA256," >&2
+  echo "  from $RUNTIME_URL. Nothing is downloaded unless JD_FETCH_RUNTIME=1." >&2
   exit 1
 fi
-[ "$(sha256sum "$runtime" | cut -d' ' -f1)" = "$RUNTIME_SHA256" ] || { echo "build-appimage: $runtime is not the pinned runtime (sha256 $RUNTIME_SHA256)" >&2; exit 1; }
+pinned "$runtime" || { echo "build-appimage: $runtime is not the pinned runtime (size $RUNTIME_SIZE, sha256 $RUNTIME_SHA256)" >&2; exit 1; }
 command -v mksquashfs > /dev/null 2>&1 || { echo "build-appimage: mksquashfs is not installed (Debian and Ubuntu: the squashfs-tools package)" >&2; exit 1; }
 
 # 4. The image, and the runtime in front of it. (Zstandard is read by the pinned runtime; the files belong to root in the image.)
