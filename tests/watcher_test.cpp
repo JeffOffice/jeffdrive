@@ -250,6 +250,84 @@ TEST(watcher_scanning_reports_a_file_the_walk_found_gone_that_is_back) {
     CHECK(w->take().covers("f.txt"));
 }
 
+// A walk that read the file as A (the scan's picture) after one that read it as B must not make the watcher forget B: the drive may
+// hold B (the second walk can fail or be paused before it journals anything).
+TEST(watcher_scanning_keeps_what_an_earlier_walk_saw_when_a_later_walk_agrees_with_the_scan) {
+    const fs::path root = watchDir("w_scan_told_keep");
+    put(root / "doc.txt", "aaaa");
+    const int64_t first = fileFacts(root / "doc.txt").mtimeMs;
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    put(root / "doc.txt", "bbbb");
+    setModifiedTime(root / "doc.txt", first + 5000);
+    w->seen("doc.txt", fileFacts(root / "doc.txt"));  // walk 1 published this
+    put(root / "doc.txt", "aaaa");
+    setModifiedTime(root / "doc.txt", first);
+    w->seen("doc.txt", fileFacts(root / "doc.txt"));  // walk 2 read it as the scan saw it, and did not finish
+    w->service(1000);
+    CHECK(w->take().covers("doc.txt"));
+    w->service(2000);
+    CHECK(!w->pending());
+}
+
+// The folder gone is not a wave of deletions: what the walks told is not turned into reports of removed files.
+TEST(watcher_scanning_does_not_report_what_a_walk_told_when_the_folder_is_lost) {
+    const fs::path root = watchDir("w_scan_told_lost");
+    WatchOptions o = optionsFor(root);
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeScanningWatcher(o);
+    CHECK(w->start());
+    w->service(0);
+    put(root / "made.txt", "x");
+    w->seen("made.txt", fileFacts(root / "made.txt"));
+    const fs::path away = fs::path(root.string() + "_away");
+    std::error_code ec;
+    fs::remove_all(away, ec);
+    fs::rename(root, away);
+    w->service(1000);
+    CHECK(w->rootLost());
+    CHECK(!w->take().covers("made.txt"));
+    fs::rename(away, root);
+    w->service(2000);
+    CHECK(!w->rootLost());
+}
+
+#ifdef __linux__
+// After the native kind has run out of watches and the scanning kind has taken over, that one needs to be told what a walk saw and
+// what a pull put in place, as it is on every system without a native kind.
+TEST(watcher_after_the_hand_over_a_file_a_walk_saw_and_that_is_removed_before_the_scan_is_reported) {
+    const fs::path root = watchDir("w_handover_told");
+    WatchOptions o = optionsFor(root);
+    o.failWatchAt = 1;  // only the root gets a watch
+    o.scanPeriodMs = 1000;
+    filesAreOld(o);
+    auto w = makeFolderWatcher(o);
+    CHECK(w->start());
+    fs::create_directories(root / "new");
+    WatchChanges seen;
+    CHECK(pumpUntil(*w, seen, [&](const WatchChanges &) { return w->scanning(); }));
+    const int64_t t0 = steadyMs();
+    w->service(t0);
+    w->take();
+    put(root / "walked.txt", "x");
+    put(root / "pulled.txt", "y");
+    w->seen("walked.txt", fileFacts(root / "walked.txt"));
+    w->adopt({"pulled.txt"}, t0);
+    fs::remove(root / "walked.txt");
+    fs::remove(root / "pulled.txt");
+    w->service(t0 + 100000);
+    WatchChanges c = w->take();
+    CHECK(c.covers("walked.txt"));
+    CHECK(c.covers("pulled.txt"));
+    w->stop();
+}
+#endif
+
 #ifdef __linux__
 TEST(watcher_new_folder_race_files_made_before_the_watch) {
     const fs::path root = watchDir("w_race");

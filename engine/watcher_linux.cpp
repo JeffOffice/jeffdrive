@@ -114,6 +114,13 @@ public:
     bool scanning() const override { return fallback_ != nullptr; }
     bool ranOutOfWatches() const override { return fallback_ != nullptr; }
     bool rootLost() const override { return fallback_ ? fallback_->rootLost() : rootLost_; }
+    // The native kind sees every change itself; once the scanning kind has taken over it needs both.
+    void adopt(const std::vector<std::string> &paths, int64_t nowMs) override {
+        if (fallback_) fallback_->adopt(paths, nowMs);
+    }
+    void seen(const std::string &path, const FileFacts &facts) override {
+        if (fallback_) fallback_->seen(path, facts);
+    }
 
 private:
     // Watches this folder and every folder under it. `report`: the entries found are changes (the folder is new,

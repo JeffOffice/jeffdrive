@@ -952,7 +952,10 @@ TEST(runner_with_the_scanning_watcher_a_file_changed_before_the_first_sync_and_p
     mo.scanningWatcher = true;
     Computer *ap = nullptr;
     int64_t firstTime = 0;
-    mo.afterWatcherStart = [&] { writeFile(ap->folder / "doc.txt", body(72, 3000)); };
+    mo.afterWatcherStart = [&] {
+        writeFile(ap->folder / "doc.txt", body(72, 3000));
+        setModifiedTime(ap->folder / "doc.txt", firstTime + 5000);  // a time of its own, whatever the file clock's grain
+    };
     auto a = makeComputer("Alpha", bucket, "runner_race_back_a", mo);
     ap = a.get();
     auto b = makeComputer("Bravo", bucket, "runner_race_back_b");
@@ -961,6 +964,7 @@ TEST(runner_with_the_scanning_watcher_a_file_changed_before_the_first_sync_and_p
     CHECK(startAndSettle(*a));
     CHECK(startAndSettle(*b));
     CHECK(readFile(b->folder / "doc.txt") == body(72, 3000));
+    CHECK(a->device->knownDriveState().files.at("doc.txt").mtimeMs != firstTime);
     writeFile(a->folder / "doc.txt", body(71, 3000));
     setModifiedTime(a->folder / "doc.txt", firstTime);  // as the watcher first saw it
     CHECK(a->clock->advance(30000));
@@ -994,6 +998,38 @@ TEST(runner_with_the_scanning_watcher_a_file_published_by_a_later_full_sync_and_
     CHECK(a->clock->advance(5000));
     CHECK(b->clock->advance(30000));
     CHECK(untilTrue([&] { return !fs::exists(b->folder / "late.txt"); }, 5000));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// The folder goes away (an unmounted disk) after the sync published what was in it: the scan must not turn that into deletions.
+TEST(runner_with_the_scanning_watcher_a_lost_folder_is_not_published_as_deletions) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.manualWatcher = false;
+    mo.scanningWatcher = true;
+    Computer *ap = nullptr;
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(76, 1200)); };
+    auto a = makeComputer("Alpha", bucket, "runner_lost_a", mo);
+    ap = a.get();
+    auto b = makeComputer("Bravo", bucket, "runner_lost_b");
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    CHECK(fs::exists(b->folder / "race.txt"));
+    const fs::path away = fs::path(a->folder.string() + "_away");
+    std::error_code ec;
+    fs::remove_all(away, ec);
+    fs::rename(a->folder, away);
+    CHECK(a->clock->advance(30000));  // the scan finds nothing there
+    CHECK(a->clock->advance(5000));
+    CHECK(b->clock->advance(30000));
+    CHECK(a->device->knownDriveState().files.count("race.txt") == 1);
+    CHECK(fs::exists(b->folder / "race.txt"));
+    fs::rename(away, a->folder);
+    CHECK(a->clock->advance(35000));
+    CHECK(b->clock->advance(30000));
+    CHECK(a->device->knownDriveState().files.count("race.txt") == 1);
+    CHECK(fs::exists(b->folder / "race.txt"));
     a->runner->stop();
     b->runner->stop();
 }

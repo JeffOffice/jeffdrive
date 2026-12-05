@@ -88,13 +88,17 @@ public:
         // A file held back was in no signature, so its removal would show nowhere: say it here (it may have come from a pull).
         for (const auto &kv : held_)
             if (!s.held.count(kv.first) && !s.known.count(kv.first)) changes_.add(kv.first, false);
-        // What a publish walk saw since the last scan: anything the disk shows differently now changed after the walk.
-        for (const auto &kv : told_) {
-            if (s.held.count(kv.first)) continue;  // changed lately: its own report comes when it has settled
-            auto k = s.known.find(kv.first);
-            const bool same = k == s.known.end() ? kv.second.kind == FileFacts::Missing : sameThing(k->second, kv.second);
-            if (!same) changes_.add(kv.first, false);
-        }
+        // What a publish walk saw since the last scan: anything the disk shows differently from any of it changed after that walk.
+        // (A lost root is not a wave of deletions: the full sync that follows its return reads everything again.)
+        if (!rootLost_)
+            for (const auto &kv : told_) {
+                if (s.held.count(kv.first)) continue;  // changed lately: its own report comes when it has settled
+                auto k = s.known.find(kv.first);
+                bool same = !kv.second.many;
+                for (const Entry &t : kv.second.facts)
+                    same = same && (k == s.known.end() ? t.kind == FileFacts::Missing : sameThing(k->second, t));
+                if (!same) changes_.add(kv.first, false);
+            }
         told_.clear();
         before_ = std::move(s.sigs);
         known_ = std::move(s.known);
@@ -111,11 +115,15 @@ public:
         cur.mtimeMs = f.mtimeMs;
         auto k = known_.find(path);
         const bool same = k == known_.end() ? cur.kind == FileFacts::Missing : sameThing(k->second, cur);
-        if (same) {
-            if (!told_.empty()) told_.erase(path);  // the walk and the last scan agree: nothing to remember
-        } else {
-            told_[path] = cur;
-        }
+        auto t = told_.find(path);
+        // A fact that agrees with the last scan is not kept, unless an earlier one for the path is: that walk may have
+        // published something else, and only a completed scan settles it.
+        if (same && t == told_.end()) return;
+        Told &d = t == told_.end() ? told_[path] : t->second;
+        for (const Entry &e : d.facts)
+            if (sameThing(e, cur)) return;
+        if (d.facts.size() >= 4) d.many = true;  // too many different looks: the scan reports it whatever it finds
+        else d.facts.push_back(cur);
     }
     void adopt(const std::vector<std::string> &paths, int64_t nowMs) override {
         if (!armed_) return;  // the first scan has not begun: what is there now is the baseline
@@ -290,7 +298,11 @@ private:
     Sigs before_;
     std::map<std::string, Entry> known_;  // each entry as last reported
     std::map<std::string, Held> held_;    // changed files not yet at rest
-    std::map<std::string, Entry> told_;   // what a publish walk saw where the last scan saw something else (see seen())
+    struct Told {
+        std::vector<Entry> facts;
+        bool many = false;
+    };
+    std::map<std::string, Told> told_;   // what a publish walk saw where the last scan saw something else (see seen())
     ChangeSet changes_;
     Waker waker_;
     std::atomic<bool> interrupt_{false};
