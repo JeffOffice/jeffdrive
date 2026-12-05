@@ -108,6 +108,9 @@ struct History::Check {
     // A restore is about to fetch: a piece that is on the bad list is tried again by the fetch (a pack that was gone may
     // be back; one that verifies comes off the list), so it is not counted as missing here.
     bool tryBad = false;
+    // The bucket's list of packs is read at most once for all the files that share this (a lost pack would otherwise be
+    // looked for with a full listing per file); `listOk` is whether that one reading worked.
+    bool listed = false, listOk = true;
 };
 
 struct History::AsOfKept {
@@ -204,8 +207,12 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
         }
         if (unknown > 0 && options_.searchPacks && !searched) {
             searched = true;
-            if (d_.index_.addNewPacks(d_.countedStore(), nullptr, d_.crypto()).ok()) continue;
-            undecided = true;
+            if (!c.listed) {
+                c.listed = true;
+                c.listOk = d_.index_.addNewPacks(d_.countedStore(), nullptr, d_.crypto()).ok();
+                if (c.listOk) continue;
+            }
+            if (!c.listOk) undecided = true;
         }
         missing = bad + unknown + gone;
         if (missing == 0) a = undecided ? Availability::Unknown : Availability::Yes;
@@ -214,27 +221,30 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
     }
 }
 
-// The one place that decides "these bytes are in history, so replacing them loses nothing". They count only if some put
-// version of the path has the same content and every piece of it is still in the bucket (checkPieces says Yes, with a
-// look at each pack it needs, once per pack for the whole restore through `c`). That covers the version this computer last
-// synced as well, since it is one of the path's versions. A version whose pieces are gone, or whose packs could not be
-// asked about, is no safe copy: the bytes are kept like unpublished ones. Old versions can be cleaned up some day
-// (docs/design.md, "Retention"); a pack may also be lost already.
+// The one place that decides "these bytes are in history, so replacing or removing them loses nothing". They count only if
+// some put version of the path has the same content and every piece of it is still in the bucket (checkPieces says Yes for
+// it). That holds for the version this computer last synced as well, which is one of the path's versions: a restore asks the
+// same question about a file unchanged since the sync (with the snapshot's recipe, so the file is not read again). A version
+// whose pieces are gone, or whose packs could not be asked about, is no safe copy: the bytes are kept like unpublished ones.
+// `c` keeps the answers for the whole restore: each pack is asked about once, and the bucket's pack list read once.
 bool History::bytesAreSafeInHistory(const Recipe &bytes, const std::vector<VersionRef> &versions, Check &c) {
-    const bool savedSearch = options_.searchPacks, savedExists = options_.packsExist;
-    options_.searchPacks = true;
-    options_.packsExist = true;
-    bool safe = false;
+    struct Forced {
+        HistoryOptions &o;
+        bool search, exists;
+        explicit Forced(HistoryOptions &options) : o(options), search(options.searchPacks), exists(options.packsExist) {
+            o.searchPacks = true;
+            o.packsExist = true;
+        }
+        ~Forced() { o.searchPacks = search; o.packsExist = exists; }
+    } forced(options_);
     for (const VersionRef &v : versions) {
         if (v.kind != Change::Put || !sameContent(bytes, v.change().recipe)) continue;
         Availability av;
         uint64_t missing = 0;
         checkPieces(v, c, av, missing);
-        if (av == Availability::Yes) { safe = true; break; }
+        if (av == Availability::Yes) return true;
     }
-    options_.searchPacks = savedSearch;
-    options_.packsExist = savedExists;
-    return safe;
+    return false;
 }
 
 Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit) {
@@ -683,8 +693,10 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         bool safe = false;
         if (now.kind == FileFacts::File && now.size == before.size && now.mtimeMs == before.mtimeMs && (!linked || sameIdentity(now, before))) {
             auto e = d_.snap_.files.find(w.target);
-            if (e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before)) safe = true;
-            if (!safe) {
+            const bool unchanged = e != d_.snap_.files.end() && now.size == e->second.recipe.size && now.mtimeMs == e->second.mtimeMs && Device::trusted(e->second, before);
+            // Unchanged since the sync is no proof that the bucket still holds that version: its pieces are asked about too.
+            if (unchanged) safe = bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(w.target), safeCheck);
+            else {
                 Result<Recipe> cut = cutRecipe(q, d_.crypto());
                 if (cut.ok()) safe = bytesAreSafeInHistory(cut.value, d_.drive_->versionRefs(w.target), safeCheck);
             }
@@ -869,7 +881,11 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     if (contested.count(path) || d_.drive_->liveHeads(path) > 1) { why = "the name has a conflict, with more than one version of it live"; return NewerFate::Keep; }
     auto e = d_.snap_.files.find(path);
     // The version this computer last synced, unchanged on disk (the same test a restore uses before it replaces a file).
-    if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) return NewerFate::Safe;
+    if (e != d_.snap_.files.end() && d_.unchangedOnDisk(dest, seen, e->second)) {
+        if (bytesAreSafeInHistory(e->second.recipe, d_.drive_->versionRefs(path), safeCheck)) return NewerFate::Safe;
+        why = "the drive no longer holds all the pieces of this version";
+        return NewerFate::Keep;
+    }
     // Without a record of it here, taking it out would journal nothing: the next pull would bring it back. It stays.
     if (e == d_.snap_.files.end()) { why = "this computer has not recorded it as synced yet"; return NewerFate::Keep; }
     why = "it has changes that are not saved to the drive yet";

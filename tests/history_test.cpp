@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <random>
 #include <set>
 #include "check.h"
@@ -52,13 +54,19 @@ class PackFlakyStore : public jd::ObjectStore {
 public:
     explicit PackFlakyStore(jd::ObjectStore &inner) : inner_(inner) {}
     std::string downKey;
+    std::atomic<int> lists{0};                  // list() calls
+    std::mutex askedMutex;
+    std::map<std::string, int> existsAsked;     // exists() calls by key
     jd::Status put(const std::string &k, const jd::Bytes &d) override { return inner_.put(k, d); }
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override { return inner_.putIfAbsent(k, d); }
     jd::Result<jd::Bytes> get(const std::string &k) override { return down(k) ? bad<jd::Bytes>() : inner_.get(k); }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return down(k) ? bad<jd::Bytes>() : inner_.getRange(k, o, l); }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { return down(k) ? bad<jd::Tail>() : inner_.getTail(k, l); }
-    jd::Result<bool> exists(const std::string &k) override { return down(k) ? bad<bool>() : inner_.exists(k); }
-    jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    jd::Result<bool> exists(const std::string &k) override {
+        { std::lock_guard<std::mutex> g(askedMutex); ++existsAsked[k]; }
+        return down(k) ? bad<bool>() : inner_.exists(k);
+    }
+    jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { ++lists; return inner_.list(p, a, n); }
     jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
     jd::Status remove(const std::string &k) override { return inner_.remove(k); }
 
@@ -563,6 +571,110 @@ TEST(history_restore_keeps_bytes_when_the_bucket_cannot_be_asked_about_their_pac
     CHECK(slurp(r.p.root(1) / o.keptAs) == r.v1);
 }
 
+// A file that is the synced version, unchanged, is no safer than any other bytes: its pieces must be in the bucket.
+TEST(history_restore_keeps_an_unchanged_synced_file_when_its_pack_is_gone) {
+    SafeRig r("hist_safe_unchanged_gone");
+    History h(r.p.dev(1));
+    dropPacks(r.p, r.packs2);                 // B's f.txt is still exactly the version synced; the bucket lost its pack
+    auto o = h.restoreVersion("f.txt", r.v[1].id);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+    CHECK(!o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / o.keptAs) == r.v2);
+}
+
+TEST(history_restore_replaces_an_unchanged_synced_file_without_a_copy_while_its_pieces_are_there) {
+    SafeRig r("hist_safe_unchanged_present");
+    History h(r.p.dev(1));
+    auto o = h.restoreVersion("f.txt", r.v[1].id);
+    CHECK(o.result == RestoreResult::Restored && o.keptAs.empty());
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+}
+
+// A computer that began from a checkpoint knows the version it syncs as a version of the path (the checkpoint holds whole batches).
+TEST(history_a_computer_started_from_a_checkpoint_replaces_its_synced_file_without_a_copy) {
+    SafeRig r("hist_safe_checkpoint");
+    fs::path root = r.p.base / "c-folder", state = r.p.base / "c-state";
+    fs::create_directories(root);
+    Device::Options o;
+    o.reserveBytes = 1 << 20;
+    o.displayName = "Checkpointer";
+    o.packTarget = 64 * 1024;
+    o.checkpointEveryBatches = 1;
+    o.checkpointEveryMs = 0;
+    {
+        Device w(r.p.flaky, root, state, o);
+        w.hooks.clock = [&r]() { return r.p.now; };
+        CHECK(w.sync().ok());
+        r.p.tick();
+        put(root / "g.txt", bytesOf(330, 500));
+        CHECK(w.sync().ok());
+    }
+    bool used = false;
+    fs::path root2 = r.p.base / "d-folder", state2 = r.p.base / "d-state";
+    fs::create_directories(root2);
+    Device::Options o2 = o;
+    o2.displayName = "Joiner";
+    Device j(r.p.flaky, root2, state2, o2);
+    j.hooks.clock = [&r]() { return r.p.now; };
+    CHECK(j.sync().ok());
+    used = j.openReport().checkpointUsed;
+    CHECK(used);
+    CHECK(slurp(root2 / "f.txt") == r.v2);
+    History h(j);
+    auto v = allVersions(h, "f.txt");
+    CHECK_EQ(v.size(), size_t(2));
+    auto res = h.restoreVersion("f.txt", v[1].id);
+    CHECK(res.result == RestoreResult::Restored && res.keptAs.empty());
+    CHECK(slurp(root2 / "f.txt") == r.v1);
+}
+
+// Several files over one lost pack: each pack is asked about once and the bucket's pack list is read once for the lot.
+TEST(history_a_restore_of_several_files_over_one_lost_pack_asks_the_bucket_once) {
+    Pair p("hist_safe_cost");
+    const int kFiles = 4;
+    std::map<std::string, Bytes> b1, b2, b3;
+    for (int i = 0; i < kFiles; ++i) {
+        const std::string n = "d" + std::to_string(i) + ".bin";
+        b1[n] = bytesOf(400 + i, 3000);
+        b2[n] = bytesOf(420 + i, 3100);
+        b3[n] = bytesOf(440 + i, 3200);
+        put(p.root(0) / n, b1[n]);
+    }
+    p.sync(0);
+    p.tick(1000);
+    const int64_t then = p.now;
+    p.tick(60000);
+    for (const auto &kv : b2) put(p.root(0) / kv.first, kv.second);
+    p.both();
+    std::set<std::string> lost;
+    for (const auto &kv : b2) for (const std::string &k : packsHolding(p, kv.first)) lost.insert(k);
+    p.tick();
+    for (const auto &kv : b3) put(p.root(0) / kv.first, kv.second);
+    p.both();
+    for (const auto &kv : b2) put(p.root(1) / kv.first, kv.second);   // B holds version 2's bytes again, unpublished
+    dropPacks(p, lost);
+    p.c[1].dev.reset();                                                // B starts without what it knew of the packs
+    std::error_code ec;
+    fs::remove(p.c[1].state / "cache" / "packs", ec);
+    p.start(1);
+    History h(p.dev(1));
+    p.flaky.lists = 0;
+    { std::lock_guard<std::mutex> g(p.flaky.askedMutex); p.flaky.existsAsked.clear(); }
+    ApplyOptions ao;
+    FolderRestore f = h.applyAsOf(then, "", ao);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.restored, uint64_t(kFiles));
+    for (const auto &kv : b1) CHECK(slurp(p.root(1) / kv.first) == kv.second);
+    size_t copies = 0;
+    for (const auto &kv : b2) copies += copiesOf(p.root(1), kv.second, kv.first);
+    CHECK_EQ(copies, size_t(kFiles));                                  // every file's bytes were kept
+    int lostAsks = 0;
+    { std::lock_guard<std::mutex> g(p.flaky.askedMutex); for (const std::string &k : lost) lostAsks += p.flaky.existsAsked[k]; }
+    CHECK(lostAsks <= int(lost.size()));                                // a lost pack is asked about at most once, however many files
+    CHECK(p.flaky.lists.load() <= 2);                                  // one listing for the wanted pieces, one for the rest
+}
+
 TEST(history_save_a_copy_as_and_refused_places) {
     Pair p("hist_saveas");
     const Bytes v1 = bytesOf(110, 5000), v2 = bytesOf(111, 5100);
@@ -934,21 +1046,57 @@ TEST(history_remove_newer_keeps_a_file_whose_bytes_are_not_safe_and_counts_it) {
     CHECK(r.deletedPaths(1) == want);
 }
 
-// Restore to a Day goes through the same rule: a newer file with history's bytes is moved only if that version's pieces are there.
+// Restore to a Day goes through the same rule: a newer file is moved only if a version with its bytes has all its pieces in the
+// bucket, whether it was edited (history's bytes written again) or is the synced version, unchanged. Which files lose their
+// pieces depends on how the files share packs, so the test asks the packs and counts the files that touch a lost one.
 TEST(history_remove_newer_keeps_a_file_whose_matching_version_has_lost_its_pack) {
     NewerRig r("hist_newer_pack_gone");
     const Bytes first = r.newer["n1.bin"];
-    const std::set<std::string> packs = packsHolding(r.p, "n1.bin");
+    std::map<std::string, std::set<std::string>> packsOf;
+    for (const auto &kv : r.newer) packsOf[kv.first] = packsHolding(r.p, kv.first);
+    const std::set<std::string> lost = packsOf["n1.bin"];
     put(r.p.root(0) / "n1.bin", bytesOf(799, 4100));
     r.p.both();
     put(r.p.root(1) / "n1.bin", first);                       // history's bytes, but that version's pack is gone
-    dropPacks(r.p, packs);
+    dropPacks(r.p, lost);
+    size_t touched = 0;
+    for (const auto &kv : packsOf)
+        for (const std::string &k : kv.second)
+            if (lost.count(k)) { ++touched; break; }
+    CHECK(touched >= 1);
     History h(r.p.dev(1));
+    std::set<std::string> keptPaths;
+    RestoreControl rc;
+    rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::NewerKept) keptPaths.insert(o.path); };
+    FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.newerKept, uint64_t(touched));
+    CHECK_EQ(f.movedToDeleted, uint64_t(r.newer.size() - touched));
+    CHECK(keptPaths.count("n1.bin") == 1);
+    for (const auto &kv : packsOf) {
+        bool hit = false;
+        for (const std::string &k : kv.second) hit = hit || lost.count(k);
+        CHECK_EQ(keptPaths.count(kv.first), size_t(hit ? 1 : 0));
+        CHECK_EQ(fs::exists(r.p.root(1) / kv.first), hit);
+    }
+    CHECK(slurp(r.p.root(1) / "n1.bin") == first);
+}
+
+// The same for a file that was never touched here: it is the synced version, unchanged, and its pack is gone.
+TEST(history_remove_newer_keeps_an_unchanged_file_whose_pack_is_gone) {
+    NewerRig r("hist_newer_unchanged_gone");
+    const std::set<std::string> lost = packsHolding(r.p, "newdir/n2.bin");
+    dropPacks(r.p, lost);
+    History h(r.p.dev(1));
+    auto plan = h.diffAsOf(r.then, "", false, [&](const DiffItem &it) {
+        if (it.kind == DiffItem::Newer && it.path == "newdir/n2.bin") CHECK(it.unsaved);
+        return true;
+    });
+    CHECK(plan.ok());
     FolderRestore f = h.applyAsOf(r.then, "", r.options());
     CHECK(f.status.ok());
-    CHECK_EQ(f.newerKept, uint64_t(1));
-    CHECK_EQ(f.movedToDeleted, uint64_t(4));
-    CHECK(slurp(r.p.root(1) / "n1.bin") == first);
+    CHECK(fs::exists(r.p.root(1) / "newdir/n2.bin"));
+    CHECK(f.newerKept >= 1);
 }
 
 // Red line: scope is one folder: nothing outside it is touched, and the scope folder, emptied, goes if it did not exist then.
