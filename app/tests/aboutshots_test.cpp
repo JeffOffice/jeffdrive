@@ -18,7 +18,7 @@ class AboutShotTests : public QObject {
     Q_OBJECT
     QString m_dir;
 
-    bool grab(const QString &name, int theme, bool select, bool terms = false)
+    bool grab(const QString &name, int theme, bool select, bool terms = false, bool qt = false)
     {
         jp::applyUiTheme(theme);
         QCoreApplication::setApplicationVersion(QStringLiteral(JD_VERSION));
@@ -35,6 +35,13 @@ class AboutShotTests : public QObject {
             QTest::keyClick(tree, Qt::Key_Home);
             QTest::keyClick(tree, Qt::Key_Down);
             auto *scroll = w.findChild<QScrollArea *>(QStringLiteral("aboutScroll"));
+            if (scroll) scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
+        }
+        if (qt) {
+            auto *page = w.findChild<jd::AboutPage *>();
+            auto *scroll = w.findChild<QScrollArea *>(QStringLiteral("aboutScroll"));
+            if (!page) return false;
+            page->selectComponent(QStringLiteral("qt"));
             if (scroll) scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
         }
         if (terms) {
@@ -66,6 +73,10 @@ private Q_SLOTS:
     void withAComponentSelected()
     {
         for (const int theme : {1, 2}) QVERIFY(grab(QStringLiteral("about-selected"), theme, true));
+    }
+    void withTheQtRowSelected()
+    {
+        for (const int theme : {1, 2}) QVERIFY(grab(QStringLiteral("about-qt"), theme, false, false, true));
     }
     void withTheAdditionalTermsChosen()
     {
