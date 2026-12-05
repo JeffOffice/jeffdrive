@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Linux'
         # libssl-dev: libcurl's TLS (OpenSSL); libdbus-1-dev: Qt DBus and the Secret Service store; the rest is what Qt's
         # offscreen platform and its plugins load.
-        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring desktop-file-utils lintian dpkg-dev
 
       - name: Packages (macOS)
         if: runner.os == 'macOS'
@@ -261,6 +261,31 @@ jobs:
           cat logs/install-layout.log
           exit $code
 
+      - name: Debian package (Linux)
+        id: deb
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 30
+        # Makes the .deb from the build above (builds nothing), then checks it: unpacks it, starts the program offscreen from the unpacked
+        # tree, runs lintian, and installs it with apt in a clean container of this runner's release (that pulls the distro's own packages).
+        # The package is a workflow artifact only; nothing is published.
+        run: |
+          mkdir -p logs deb-out
+          code=0
+          bash packaging/linux/build-deb.sh build deb-out > logs/deb.log 2>&1 || code=$?
+          if [ $code -eq 0 ]; then bash tools/check_deb.sh deb-out/jeffdrive_*.deb >> logs/deb.log 2>&1 || code=$?; fi
+          cat logs/deb.log
+          exit $code
+
+      - name: Debian package (artifact)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.deb.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jeffdrive-deb
+          path: deb-out/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Summary
         if: ${{ !cancelled() }}
         shell: bash
@@ -275,6 +300,12 @@ jobs:
           # The install layout check's one line (Linux only).
           if [ -s logs/install-layout.log ]; then
             l=$(tail -n 1 logs/install-layout.log)
+            echo "${{ matrix.name }}: $l"
+            echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The Debian package check's one line (Linux only).
+          if [ -s logs/deb.log ]; then
+            l=$(tail -n 1 logs/deb.log)
             echo "${{ matrix.name }}: $l"
             echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -1,0 +1,55 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: JeffDrive
+Upstream-Contact: JeffOffice LLC <info@jeffoffice.com>
+
+Files: *
+Copyright: 2026 JeffOffice LLC
+License: GPL-3-with-Additional-Terms
+
+Files: opt/jeffdrive/lib/libQt6* opt/jeffdrive/lib/libicu* opt/jeffdrive/plugins/*
+Copyright: The Qt Company Ltd. and other Qt contributors; the International Components for Unicode (ICU) authors
+License: LGPL-3
+ Qt is bundled unmodified, as the unmodified libraries of the Qt 6.8.3 release the program was built with.
+
+Files: usr/share/doc/jeffdrive/curl.txt
+Copyright: 1996-2026 Daniel Stenberg, <daniel@haxx.se>, and many contributors
+License: curl
+ libcurl is built into the program. Its text is in /usr/share/doc/jeffdrive/curl.txt.
+
+Files: usr/share/doc/jeffdrive/libsodium.txt
+Copyright: 2013-2026 Frank Denis <j at pureftpd dot org>
+License: ISC
+ libsodium is built into the program. Its text is in /usr/share/doc/jeffdrive/libsodium.txt.
+
+Files: usr/share/doc/jeffdrive/lucide.txt
+Copyright: Cole Bemis 2013-2022 (portions, from Feather); Lucide Contributors 2022
+License: ISC
+ The Lucide icons are built into the program. Their text is in /usr/share/doc/jeffdrive/lucide.txt.
+
+Files: usr/share/doc/jeffdrive/openssl.txt
+Copyright: The OpenSSL Project Authors
+License: Apache-2.0
+ OpenSSL is not in this package: the program uses the system's libssl3 and libcrypto3 (a dependency). Its text is in
+ /usr/share/doc/jeffdrive/openssl.txt.
+
+License: GPL-3-with-Additional-Terms
+ JeffDrive is free software under the GNU General Public License, version 3,
+ with the Additional Terms added under section 7 of that license. The full
+ texts are in /usr/share/doc/jeffdrive/LICENSE (the GNU General Public License
+ version 3) and /usr/share/doc/jeffdrive/ADDITIONAL-TERMS.md (the Additional
+ Terms).
+
+License: LGPL-3
+ The text is in /usr/share/doc/jeffdrive/qt-lgpl-3.0.txt (the GNU Lesser
+ General Public License, version 3), and on Debian systems in
+ /usr/share/common-licenses/LGPL-3.
+
+License: curl
+ See /usr/share/doc/jeffdrive/curl.txt.
+
+License: ISC
+ See /usr/share/doc/jeffdrive/libsodium.txt and /usr/share/doc/jeffdrive/lucide.txt.
+
+License: Apache-2.0
+ See /usr/share/doc/jeffdrive/openssl.txt, and on Debian systems
+ /usr/share/common-licenses/Apache-2.0.
