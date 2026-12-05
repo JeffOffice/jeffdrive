@@ -222,6 +222,74 @@ private Q_SLOTS:
         a->refresh();
         QVERIFY(!a->enabled());
     }
+    void refreshRepairsOnlyThePathsAndKeepsEverythingElse()
+    {
+        QTemporaryDir tmp;
+        const QString folder = tmp.filePath("autostart");
+        QVERIFY(QDir().mkpath(folder));
+        const QString file = folder + "/jeffdrive.desktop";
+        const QByteArray before =
+            "# the person's own file\n[Desktop Entry]\nType=Application\nName=JeffDrive\nName[de]=Meins\nExec=/gone/jeffdrive --background --extra\n"
+            "Hidden=true\nX-GNOME-Autostart-enabled=false\nX-Custom-Key=kept\nX-GNOME-Autostart-Delay=30\n\n[Desktop Action more]\nName=More\nExec=/gone/other\n";
+        const auto put = [&](const QByteArray &text) {
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        put(before);
+        auto a = jd::makeDesktopEntryAutostart(folder, "/opt/Jeff Drive/jeffdrive");
+        a->refresh();
+        const QByteArray after = readAll(file);
+        QCOMPARE(jd::desktopExecWords(valueOf(after, "Exec")), QStringList({"/opt/Jeff Drive/jeffdrive", "--background", "--extra"}));
+        QCOMPARE(valueOf(after, "TryExec"), QString("/opt/Jeff Drive/jeffdrive"));
+        // every other line is as found, in the same order (the other group's Exec too)
+        const auto others = [](const QByteArray &t) {
+            QStringList out;
+            for (const QString &l : QString::fromUtf8(t).split('\n'))
+                if (!l.startsWith("TryExec=") && !(l.startsWith("Exec=") && !l.contains("/gone/other"))) out << l;
+            return out;
+        };
+        QCOMPARE(others(after), others(before));
+        QVERIFY(after.contains("Hidden=true\n"));
+        QVERIFY(after.contains("X-GNOME-Autostart-enabled=false\n"));
+        const QByteArray again = readAll(file);
+        a->refresh();
+        QCOMPARE(readAll(file), again);   // (settled)
+        // not a desktop entry, or empty: left alone
+        for (const QByteArray &odd : {QByteArray("just some text\nExec=/x\n"), QByteArray()}) {
+            put(odd);
+            a->refresh();
+            QCOMPARE(readAll(file), odd);
+        }
+    }
+    void anEntryTheDesktopSwitchedOffReadsAsOffAndTurningItOnClearsTheMarks()
+    {
+        QTemporaryDir tmp;
+        const QString folder = tmp.filePath("autostart");
+        QVERIFY(QDir().mkpath(folder));
+        const QString file = folder + "/jeffdrive.desktop";
+        const QString program = "/opt/jeffdrive/bin/jeffdrive";
+        auto a = jd::makeDesktopEntryAutostart(folder, program);
+        const QList<QPair<QByteArray, bool>> cases = {{"Hidden=true\n", false},
+                                                      {"X-GNOME-Autostart-enabled=false\n", false},
+                                                      {"Hidden=false\nX-GNOME-Autostart-enabled=true\n", true},
+                                                      {"X-Custom=1\n", true}};
+        for (const auto &c : cases) {
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[Desktop Entry]\nType=Application\nName=JeffDrive\nExec=/gone/jd --background\n" + c.first);
+            f.close();
+            QCOMPARE(a->enabled(), c.second);
+            QVERIFY(a->setEnabled(true));
+            QVERIFY(a->enabled());
+            const QByteArray text = readAll(file);
+            QVERIFY(!text.contains("Hidden=true"));
+            QVERIFY(!text.contains("X-GNOME-Autostart-enabled=false"));
+            QCOMPARE(jd::desktopExecWords(valueOf(text, "Exec")), QStringList({program, "--background"}));
+            QCOMPARE(valueOf(text, "TryExec"), program);
+            if (c.first == "X-Custom=1\n") QVERIFY(text.contains("X-Custom=1\n"));
+        }
+    }
     void turningItOffRemovesAnEntryWhateverPathItHolds()
     {
         QTemporaryDir tmp;

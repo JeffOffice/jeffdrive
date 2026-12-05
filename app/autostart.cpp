@@ -68,11 +68,93 @@ QString fileUnescape(const QString &s)
     return out;
 }
 
+// The key of a "key=value" line (trimmed), empty for anything else.
+QString keyOf(const QString &line)
+{
+    const int eq = line.indexOf(QLatin1Char('='));
+    return eq > 0 && !line.startsWith(QLatin1Char('#')) ? line.left(eq).trimmed() : QString();
+}
+QString valueOfLine(const QString &line) { return line.mid(line.indexOf(QLatin1Char('=')) + 1).trimmed(); }
+
+// The entry's lines, with the range of the "[Desktop Entry]" group's lines; false when the text has no such group.
+bool entryGroup(const QStringList &lines, int *first, int *end)
+{
+    int i = 0;
+    while (i < lines.size() && lines[i].trimmed() != QLatin1String("[Desktop Entry]")) ++i;
+    if (i == lines.size()) return false;
+    *first = ++i;
+    while (i < lines.size() && !lines[i].trimmed().startsWith(QLatin1Char('['))) ++i;
+    *end = i;
+    return true;
+}
+
+int findKey(const QStringList &lines, int first, int end, const char *key)
+{
+    for (int i = first; i < end; ++i)
+        if (keyOf(lines[i]) == QLatin1String(key)) return i;
+    return -1;
+}
+
+// Whether the desktop's own startup tool has switched the entry off (it sets Hidden=true, or GNOME's own key to false, in the file).
+bool switchedOff(const QStringList &lines, int first, int end)
+{
+    const int h = findKey(lines, first, end, "Hidden"), g = findKey(lines, first, end, "X-GNOME-Autostart-enabled");
+    return (h >= 0 && valueOfLine(lines[h]).toLower() == QLatin1String("true")) || (g >= 0 && valueOfLine(lines[g]).toLower() == QLatin1String("false"));
+}
+
+// The entry's text with only what is stale put right: the program in Exec (its other words stay) and TryExec (added when missing), and,
+// when `turnOn`, the two marks that switch it off cleared. Every other line stays as found. A null string when the text is no desktop entry.
+QString mendedEntry(const QString &text, const QString &program, bool turnOn)
+{
+    QStringList lines = text.split(QLatin1Char('\n'));
+    int first = 0, end = 0;
+    if (!entryGroup(lines, &first, &end)) return QString();
+    const auto endOfGroup = [&] {
+        int f = 0, e2 = 0;
+        entryGroup(lines, &f, &e2);
+        while (e2 > f && lines[e2 - 1].trimmed().isEmpty()) --e2;   // (before the blank lines that part it from the next group)
+        return e2;
+    };
+    const QString execWord = desktopExecWord(program);
+    int e = findKey(lines, first, end, "Exec");
+    if (e < 0) {
+        lines.insert(endOfGroup(), QLatin1String("Exec=") + execWord + QLatin1String(" --background"));
+    } else {
+        QStringList words = desktopExecWords(valueOfLine(lines[e]));
+        if (words.isEmpty() || words.first() != program) {   // (the other words stay)
+            QString exec = execWord;
+            if (words.isEmpty()) exec += QLatin1String(" --background");
+            for (int i = 1; i < words.size(); ++i) exec += QLatin1Char(' ') + desktopExecWord(words[i]);
+            lines[e] = QLatin1String("Exec=") + exec;
+        }
+    }
+    entryGroup(lines, &first, &end);
+    const int t = findKey(lines, first, end, "TryExec");
+    const QString tryLine = QLatin1String("TryExec=") + fileEscape(program);
+    if (t < 0) lines.insert(findKey(lines, first, end, "Exec"), tryLine);
+    else if (fileUnescape(valueOfLine(lines[t])) != program) lines[t] = tryLine;
+    if (turnOn) {
+        entryGroup(lines, &first, &end);
+        const int h = findKey(lines, first, end, "Hidden");
+        if (h >= 0 && valueOfLine(lines[h]).toLower() == QLatin1String("true")) lines.removeAt(h);
+        entryGroup(lines, &first, &end);
+        const int g = findKey(lines, first, end, "X-GNOME-Autostart-enabled");
+        if (g >= 0 && valueOfLine(lines[g]).toLower() == QLatin1String("false")) lines[g] = QLatin1String("X-GNOME-Autostart-enabled=true");
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
 class DesktopEntryAutostart : public Autostart {
 public:
     DesktopEntryAutostart(QString folder, QString program) : m_folder(std::move(folder)), m_program(std::move(program)) {}
     bool available() const override { return true; }
-    bool enabled() const override { return QFileInfo(file()).isFile(); }
+    bool enabled() const override
+    {
+        if (!QFileInfo(file()).isFile()) return false;
+        const QStringList lines = QString::fromUtf8(readFile()).split(QLatin1Char('\n'));
+        int first = 0, end = 0;
+        return !entryGroup(lines, &first, &end) || !switchedOff(lines, first, end);   // (switched off by the desktop's tool: not on)
+    }
     bool setEnabled(bool on, QString *error) override
     {
         if (!on) {
@@ -82,26 +164,33 @@ public:
             }
             return true;
         }
-        return write(error);
+        const QString old = QString::fromUtf8(readFile());
+        const QString mended = QFileInfo(file()).isFile() ? mendedEntry(old, m_program, true) : QString();
+        if (!mended.isNull() && mended == old) return true;
+        return write(mended.isNull() ? desktopEntryText(m_program) : mended, error);
     }
     void refresh() override
     {
-        QFile f(file());
-        if (f.open(QIODevice::ReadOnly) && f.readAll() != desktopEntryText(m_program).toUtf8()) {
-            f.close();
-            write(nullptr);   // (the entry is there but is not what this build writes: the program moved, or an older build wrote it)
-        }
+        if (!QFileInfo(file()).isFile()) return;
+        const QString old = QString::fromUtf8(readFile());
+        const QString mended = mendedEntry(old, m_program, false);   // (the program moved, or an older build wrote it; the person's choices stay)
+        if (!mended.isNull() && mended != old) write(mended, nullptr);
     }
 
 private:
-    bool write(QString *error)
+    QByteArray readFile() const
+    {
+        QFile f(file());
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+    bool write(const QString &text, QString *error)
     {
         if (!QDir().mkpath(m_folder)) {
             if (error) *error = say("The folder for sign-in entries could not be made.");
             return false;
         }
         QSaveFile f(file());
-        if (!f.open(QIODevice::WriteOnly) || f.write(desktopEntryText(m_program).toUtf8()) < 0 || !f.commit()) {
+        if (!f.open(QIODevice::WriteOnly) || f.write(text.toUtf8()) < 0 || !f.commit()) {
             if (error) *error = say("The sign-in entry could not be saved.");
             return false;
         }
