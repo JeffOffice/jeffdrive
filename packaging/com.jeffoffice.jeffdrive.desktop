@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=JeffDrive
+Exec=jeffdrive
+TryExec=jeffdrive
+Icon=jeffdrive
+Terminal=false
+Categories=Network;FileTransfer;

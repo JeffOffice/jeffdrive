@@ -248,6 +248,19 @@ jobs:
           echo "sim: 4 seeds, $failed failed"
           [ "$failed" -eq 0 ]
 
+      - name: Install layout (Linux)
+        id: layout
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 5
+        # Installs the build above into a temporary prefix and checks what is there (builds nothing).
+        run: |
+          mkdir -p logs
+          code=0
+          sh tools/check_install_layout.sh build > logs/install-layout.log 2>&1 || code=$?
+          cat logs/install-layout.log
+          exit $code
+
       - name: Summary
         if: ${{ !cancelled() }}
         shell: bash
@@ -259,6 +272,12 @@ jobs:
           line="${{ matrix.name }}: engine tests: $eng (exit $engcode); app tests: $app (exit $appcode)"
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          # The install layout check's one line (Linux only).
+          if [ -s logs/install-layout.log ]; then
+            l=$(tail -n 1 logs/install-layout.log)
+            echo "${{ matrix.name }}: $l"
+            echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+          fi
           # A test class that crashed, hung, or did not start (the runner prints "CLASS FAILED: <name> <why>"): named, not only missing from the count.
           grep -h "^CLASS FAILED" logs/apptests.log 2>/dev/null | while IFS= read -r l; do
             echo "${{ matrix.name }}: $l"

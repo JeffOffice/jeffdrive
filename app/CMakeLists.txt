@@ -108,3 +108,31 @@ if(JD_RELEASE_BUILD)
 endif()
 add_test(NAME jeffdriveapptests COMMAND jeffdriveapptests)
 set_tests_properties(jeffdriveapptests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+# Where a Linux install puts things (tools/check_install_layout.sh checks it). Everything else the program needs is compiled in
+# (app.qrc holds the icon, the license texts, and the manifest), so no translation or data file is installed. Windows and macOS
+# are packaged by their own jobs later.
+if(UNIX AND NOT APPLE)
+  include(GNUInstallDirs)
+  set(JD_ROOT ${CMAKE_SOURCE_DIR})
+  # (the installed program keeps the build's run path: CMake's rewrite of it fails on a trailing colon the Qt link line has, and the
+  # packaging jobs set the run path they need)
+  set(CMAKE_SKIP_INSTALL_RPATH ON)
+  install(TARGETS jeffdrive RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES ${JD_ROOT}/packaging/com.jeffoffice.jeffdrive.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+  install(FILES ${JD_ROOT}/resources/app.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps RENAME jeffdrive.png)
+  # The license files, and every text the About page's manifest names (the manifest is read here, so the two cannot drift apart).
+  set(JD_MANIFEST ${JD_ROOT}/resources/licenses/manifest.json)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${JD_MANIFEST})
+  set(JD_DOC_FILES ${JD_ROOT}/LICENSE ${JD_ROOT}/ADDITIONAL-TERMS.md ${JD_MANIFEST})
+  file(READ ${JD_MANIFEST} JD_MANIFEST_TEXT)
+  string(JSON JD_PART_COUNT LENGTH "${JD_MANIFEST_TEXT}" components)
+  math(EXPR JD_PART_LAST "${JD_PART_COUNT} - 1")
+  foreach(i RANGE ${JD_PART_LAST})
+    string(JSON JD_PART_TEXT GET "${JD_MANIFEST_TEXT}" components ${i} text)
+    if(NOT JD_PART_TEXT MATCHES "\\+")   # ("LICENSE+ADDITIONAL-TERMS.md" names the two files above)
+      list(APPEND JD_DOC_FILES ${JD_ROOT}/resources/licenses/${JD_PART_TEXT})
+    endif()
+  endforeach()
+  install(FILES ${JD_DOC_FILES} DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/jeffdrive)
+endif()
