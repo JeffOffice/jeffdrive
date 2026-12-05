@@ -85,6 +85,7 @@ QList<Component> aboutComponents(QString *problem)
         c.versionVar = o.value(QLatin1String("versionVar")).toString();
         c.notices = o.value(QLatin1String("notices")).toString();
         c.textSource = o.value(QLatin1String("textSource")).toString();
+        c.partOf = o.value(QLatin1String("partOf")).toString();
         for (const QJsonValue &p : o.value(QLatin1String("platforms")).toArray()) c.platforms << p.toString();
         for (const QJsonValue &m : o.value(QLatin1String("modules")).toArray()) c.modules << m.toString();
         if (c.id.isEmpty() || c.name.isEmpty()) return fail(QStringLiteral("manifest.json: a component has no id or name"));
@@ -237,6 +238,8 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
         if (!c.shipsHere()) continue;
         QList<QStandardItem *> row{new QStandardItem(c.name), new QStandardItem(c.version), new QStandardItem(c.license)};
         row[0]->setData(c.id, Qt::UserRole);
+        // (the names Qt's records give are long; a cell the column cannot hold is cut, and the whole text is in its tip)
+        for (QStandardItem *item : row) item->setToolTip(jp::plainToolTip(item->text()));
         model->appendRow(row);
     }
     table->setModel(model);
@@ -256,10 +259,16 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
     table->horizontalHeader()->setSectionsClickable(false);
     table->horizontalHeader()->setStretchLastSection(false);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    // (version and license fit their text, but no more than a fixed width: Qt's records give some very long ones, cut, with the whole text in the tip)
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
     table->setFocusPolicy(Qt::StrongFocus);
     styleTable(table);
+    for (int col : {1, 2}) {
+        int need = table->horizontalHeader()->fontMetrics().horizontalAdvance(model->headerData(col, Qt::Horizontal).toString());
+        for (int r = 0; r < model->rowCount(); ++r) need = qMax(need, table->fontMetrics().horizontalAdvance(model->index(r, col).data().toString()));
+        table->horizontalHeader()->resizeSection(col, qMin(need + 22, 200));   // (10 pixels each side, from the style sheet)
+    }
     table->setFixedHeight(table->horizontalHeader()->sizeHint().height() + model->rowCount() * 36 + 2);
     v->addWidget(table);
     if (!pendingNotices(aboutComponents()).isEmpty()) {

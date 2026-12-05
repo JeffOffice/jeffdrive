@@ -36,14 +36,15 @@ done
 man=$root/resources/licenses/manifest.json
 [ -f "$doc/manifest.json" ] && cmp -s "$man" "$doc/manifest.json" || note "manifest.json is missing or differs"
 n=0
-for t in $(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | grep -v '+'); do
+texts=$(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | tr '+' '\n' | grep -vx -e LICENSE -e ADDITIONAL-TERMS.md | sort -u)   # ("A+B" is two files)
+for t in $texts; do
   n=$((n + 1))
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"
 done
 [ "$n" -ge 1 ] || note "no license texts found in the manifest"
 for f in $(ls "$doc"); do
   case $f in LICENSE|ADDITIONAL-TERMS.md|manifest.json) continue ;; esac
-  grep -q "\"text\": *\"$f\"" "$man" || note "$f is installed in share/doc/jeffdrive but no manifest component names it"
+  printf '%s\n' "$texts" | grep -qxF -e "$f" || note "$f is installed in share/doc/jeffdrive but no manifest component names it"
 done
 
 d=$P/share/applications/com.jeffoffice.jeffdrive.desktop

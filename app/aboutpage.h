@@ -24,6 +24,7 @@ struct Component {
     QStringList modules;     // the Qt modules the program links (Qt only)
     QString notices;         // "pending": the third-party notices of this component are not bundled yet
     QString textSource;      // where the bundled text came from
+    QString partOf;          // the id of the component this part is inside of (a third-party part of Qt)
     bool shipsHere() const;  // in the program built for this system
 };
 

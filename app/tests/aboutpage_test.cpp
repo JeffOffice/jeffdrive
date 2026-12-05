@@ -7,9 +7,16 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QTemporaryDir>
 #include <QLabel>
+#include <QMap>
 #include <QMimeData>
 #include <QPlainTextEdit>
 #include <QRegularExpression>
@@ -179,13 +186,14 @@ private Q_SLOTS:
     }
     void theLicenseFolderAndTheManifestNameTheSameFiles()
     {
-        // (a text named "A+B" is two files kept at the top of the repository)
+        // (a text named "A+B" is two files; LICENSE and ADDITIONAL-TERMS.md are kept at the top of the repository)
         QSet<QString> named;
         for (const Component &c : jd::aboutComponents())
-            if (!c.textFile.contains(QLatin1Char('+'))) named.insert(c.textFile);
+            for (const QString &f : c.textFile.split(QLatin1Char('+')))
+                if (f != QLatin1String("LICENSE") && f != QLatin1String("ADDITIONAL-TERMS.md")) named.insert(f);
         QSet<QString> held;
         for (const QString &f : QDir(sourcePath("resources/licenses")).entryList(QDir::Files))
-            if (f != QLatin1String("manifest.json")) held.insert(f);
+            if (f != QLatin1String("manifest.json") && f != QLatin1String("SOURCES.json")) held.insert(f);
         for (const QString &f : named)
             QVERIFY2(held.contains(f), qPrintable(QStringLiteral("the manifest names %1, which resources/licenses does not hold").arg(f)));
         for (const QString &f : held)
@@ -239,31 +247,107 @@ private Q_SLOTS:
         QVERIFY(t->styleSheet().contains(QStringLiteral("border-radius: 8px")));
         QVERIFY(t->styleSheet().contains(QStringLiteral("QHeaderView::section")));
         QCOMPARE(t->horizontalHeader()->sectionResizeMode(0), QHeaderView::Stretch);
-        QCOMPARE(t->horizontalHeader()->sectionResizeMode(2), QHeaderView::ResizeToContents);
+        QCOMPARE(t->horizontalHeader()->sectionResizeMode(1), QHeaderView::Interactive);
+        QCOMPARE(t->horizontalHeader()->sectionResizeMode(2), QHeaderView::Interactive);
+        QVERIFY(t->columnWidth(1) <= 200 && t->columnWidth(2) <= 200);
         QTRY_VERIFY(t->isVisible() && t->width() > 400);
         const QFontMetrics fm(t->font());
         const int pad = 20;   // (10 pixels each side, from the style sheet)
         QVERIFY(t->model()->rowCount() >= 3);
-        for (int r = 0; r < t->model()->rowCount(); ++r)
+        QSet<QString> qtParts;   // (the third-party parts of Qt, and ICU, carry the names and versions Qt's own records give, some of them long: cut, with the whole text in the tip)
+        for (const Component &comp : jd::aboutComponents())
+            if (!comp.partOf.isEmpty() || comp.id == QLatin1String("icu")) qtParts.insert(comp.id);
+        QVERIFY(!qtParts.isEmpty());
+        for (int r = 0; r < t->model()->rowCount(); ++r) {
+            if (qtParts.contains(t->model()->index(r, 0).data(Qt::UserRole).toString())) {
+                for (int c = 0; c < t->model()->columnCount(); ++c)
+                    QCOMPARE(t->model()->index(r, c).data(Qt::ToolTipRole).toString(), t->model()->index(r, c).data().toString());
+                continue;
+            }
             for (int c = 0; c < t->model()->columnCount(); ++c) {
                 const QString cell = t->model()->index(r, c).data().toString();
                 QVERIFY2(fm.horizontalAdvance(cell) + pad <= t->columnWidth(c),
                          qPrintable(QStringLiteral("cell cut off: \"%1\" needs %2, column %3 is %4").arg(cell).arg(fm.horizontalAdvance(cell) + pad).arg(c).arg(t->columnWidth(c))));
             }
+        }
         // and the three columns fill the card, with no sideways scroll
         QCOMPARE(t->columnWidth(0) + t->columnWidth(1) + t->columnWidth(2), t->viewport()->width());
     }
-    void theQtEntryAdmitsItsThirdPartyNoticesAreNotBundledYet()
+    void theQtEntryHasItsThirdPartyNoticesBundled()
     {
-        Component qt;
-        for (const Component &c : jd::aboutComponents())
-            if (c.id == QLatin1String("qt")) qt = c;
-        QCOMPARE(qt.notices, QStringLiteral("pending"));
+        QStringList ids;
+        for (const Component &c : jd::aboutComponents()) {
+            ids << c.id;
+            if (c.id == QLatin1String("qt")) QVERIFY(c.notices.isEmpty());
+        }
+        QVERIFY(jd::pendingNotices(jd::aboutComponents()).isEmpty());
+        // (the parts Qt's own records say are inside the shipped libraries, and ICU, which ships beside them)
+        for (const char *id : {"icu", "qt-qtbase-harfbuzz-ng", "qt-qtbase-libpng", "qt-qtbase-libjpeg", "qt-qtbase-pcre2", "qt-qtbase-doubleconversion"})
+            QVERIFY2(ids.contains(QLatin1String(id)), id);
         AboutPage page;
-        auto *note = page.findChild<QLabel *>(QStringLiteral("aboutNotices"));
-        QVERIFY(note);
-        QCOMPARE(note->text(), QStringLiteral("Qt includes other open-source code with its own notices. The full list will be added with the installers."));
-        QCOMPARE(note->textFormat(), Qt::PlainText);
+        QVERIFY(!page.findChild<QLabel *>(QStringLiteral("aboutNotices")));
+    }
+    void everyThirdPartyTextIsRecordedWithItsUpstreamFileAndHash()
+    {
+        const QJsonArray rec = QJsonDocument::fromJson(fileBytes(sourcePath("resources/licenses/SOURCES.json"))).array();
+        QVERIFY(!rec.isEmpty());
+        QSet<QString> recorded;
+        for (const QJsonValue &v : rec) {
+            const QJsonObject o = v.toObject();
+            const QString text = o.value(QLatin1String("text")).toString();
+            QVERIFY(!o.value(QLatin1String("package")).toString().isEmpty());
+            QVERIFY(!o.value(QLatin1String("path")).toString().isEmpty());
+            recorded.insert(text);
+            const QByteArray bytes = fileBytes(sourcePath("resources/licenses/") + text);
+            QVERIFY2(!bytes.isEmpty(), qPrintable(text));
+            QVERIFY2(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() == o.value(QLatin1String("sha256")).toString().toLatin1(),
+                     qPrintable(text + QStringLiteral(" no longer matches the hash recorded in SOURCES.json")));
+        }
+        // every text of a Qt part, and ICU's, has a record
+        const QJsonArray comps = QJsonDocument::fromJson(fileBytes(sourcePath("resources/licenses/manifest.json"))).object().value(QLatin1String("components")).toArray();
+        int n = 0;
+        for (const QJsonValue &v : comps) {
+            const QJsonObject c = v.toObject();
+            if (c.value(QLatin1String("partOf")).toString() != QLatin1String("qt") && c.value(QLatin1String("id")).toString() != QLatin1String("icu")) continue;
+            for (const QString &t : c.value(QLatin1String("text")).toString().split(QLatin1Char('+'))) {
+                ++n;
+                QVERIFY2(recorded.contains(t), qPrintable(t + QStringLiteral(" has no record in SOURCES.json")));
+            }
+        }
+        QVERIFY(n >= 50);
+    }
+    void theRecordedTextsAreByteForByteTheUpstreamFiles()
+    {
+        // The upstream packages are not in the repository: JD_UPSTREAM_DIR (and the dependency cache, JD_DEPS_CACHE) hold them when they are around.
+        QStringList dirs;
+        for (const char *e : {"JD_UPSTREAM_DIR", "JD_DEPS_CACHE"})
+            if (!qEnvironmentVariableIsEmpty(e)) dirs << QString::fromLocal8Bit(qgetenv(e));
+        QMap<QString, QJsonArray> byPackage;
+        for (const QJsonValue &v : QJsonDocument::fromJson(fileBytes(sourcePath("resources/licenses/SOURCES.json"))).array()) {
+            QJsonArray &a = byPackage[v.toObject().value(QLatin1String("package")).toString()];
+            a.append(v);
+        }
+        int checked = 0;
+        for (auto it = byPackage.cbegin(); it != byPackage.cend(); ++it) {
+            QString pkg;
+            for (const QString &d : dirs)
+                if (QFile::exists(d + QLatin1Char('/') + it.key())) pkg = d + QLatin1Char('/') + it.key();
+            if (pkg.isEmpty()) continue;
+            QTemporaryDir tmp;
+            QVERIFY(tmp.isValid());
+            QStringList args{QStringLiteral("-xf"), pkg, QStringLiteral("-C"), tmp.path()};
+            for (const QJsonValue &v : it.value()) args << v.toObject().value(QLatin1String("path")).toString();
+            QProcess tar;
+            tar.start(QStringLiteral("tar"), args);
+            if (!tar.waitForFinished(300000) || tar.exitStatus() != QProcess::NormalExit || tar.exitCode() != 0) QSKIP("tar is not available to read the upstream packages");
+            for (const QJsonValue &v : it.value()) {
+                const QJsonObject o = v.toObject();
+                QVERIFY2(fileBytes(tmp.path() + QLatin1Char('/') + o.value(QLatin1String("path")).toString()) == fileBytes(sourcePath("resources/licenses/") + o.value(QLatin1String("text")).toString()),
+                         qPrintable(o.value(QLatin1String("text")).toString() + QStringLiteral(" differs from ") + o.value(QLatin1String("path")).toString() + QStringLiteral(" in ") + it.key()));
+                ++checked;
+            }
+        }
+        if (checked == 0) QSKIP("none of the upstream packages is at hand (set JD_UPSTREAM_DIR to the folder that holds them)");
     }
     void aPendingNoticeIsFoundByTheReleaseCheck()
     {

@@ -92,7 +92,8 @@ done
 man=$root/resources/licenses/manifest.json
 cmp -s "$man" "$doc/manifest.json" 2> /dev/null || note "manifest.json is missing or differs"
 n=0
-for t in $(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | grep -v '+'); do
+texts=$(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | tr '+' '\n' | grep -vx -e LICENSE -e ADDITIONAL-TERMS.md | sort -u)   # ("A+B" is two files)
+for t in $texts; do
   n=$((n + 1))
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"
 done
@@ -100,14 +101,14 @@ done
 # and nothing else is in the folder: a text that no manifest component names would be shown nowhere
 for f in $(ls "$doc"); do
   case $f in LICENSE|ADDITIONAL-TERMS.md|manifest.json|copyright|changelog.gz) continue ;; esac
-  grep -q "\"text\": *\"$f\"" "$man" || note "$f is in /usr/share/doc/jeffdrive but no manifest component names it"
+  printf '%s\n' "$texts" | grep -qxF -e "$f" || note "$f is in /usr/share/doc/jeffdrive but no manifest component names it"
 done
 # Every library the package bundles is claimed by a manifest component. The map is explicit: a new bundled library (or plugin) has no
 # entry here, fails this check, and so cannot ship until someone says which component's license covers it and that component is in the
 # manifest. Patterns are matched against the path under /opt/jeffdrive. (The program itself carries libsodium, libcurl, the JeffOffice
 # code, and the Lucide icons inside its one file; no separate library file stands for them.)
 bundled_map='lib/libQt6*|qt
-lib/libicu*|qt
+lib/libicu*|icu
 plugins/*|qt'
 ids=$(sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' "$man")
 nb=0
