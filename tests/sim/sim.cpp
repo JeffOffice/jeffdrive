@@ -1692,13 +1692,13 @@ struct Sim {
                 // and says nothing of it. The bytes must then be on the disk under another name, and every computer must get them.
                 if (stopped)
                     for (const auto &kv : scan(d.root))
-                        if (kept.empty() && !kv.second.dir && kv.first != wrote && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) kept = kv.first;
+                        if (kept.empty() && !kv.second.dir && kv.first != wrote && !beforeDisk.count(kv.first) && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) kept = kv.first;
                 if (!kept.empty()) ledgerMove(d, wrote, kept);
                 else ledgerErase(d, wrote);
                 if (kept.empty() && !inJournals(wrote, keptBytesKey)) {
                     std::string where = "nowhere on disk";
                     for (const auto &kv : scan(d.root))
-                        if (!kv.second.dir && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) where = kv.first;
+                        if (!kv.second.dir && !beforeDisk.count(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) where = kv.first;
                     fail("restore", wrote, "an unpublished edit was overwritten and is in no version (interrupt " + std::to_string(interrupt) + " at " + point + ", stopped " + std::to_string(stopped) + ", result " + std::to_string(int(outcome.result)) + "; the bytes are " + where + ")");
                 }
             }
