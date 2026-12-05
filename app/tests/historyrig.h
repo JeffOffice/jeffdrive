@@ -128,9 +128,26 @@ inline jd::HistoryModel::Options opts(int pageSize = 3)
     return o;
 }
 
+// Waits until the computer's first full sync is done. A file made before that can be published by it without the watcher
+// ever having seen it (the watcher's first look is taken when the runner starts), and a scanning watcher (macOS) then
+// misses its removal until its first scan: the file would stay on the other computer. (Gives up quietly after kWait.)
+inline void firstSyncDone(Comp &c)
+{
+    QElapsedTimer t;
+    t.start();
+    for (;;) {
+        const jd::RunnerStatus st = c.runner()->status();
+        const bool working = st.state == jd::RunState::Starting || st.state == jd::RunState::Syncing;
+        if (st.pullPasses > 0 || !working || t.elapsed() >= jdtest::kWait) break;   // (the first full sync ends with its pull)
+        QTest::qWait(10);
+    }
+}
+
 // Writes `bytes` to `rel` on `from` and waits until `to` has them (so they are published, and one version).
 inline void put(Comp &from, Comp &to, const QString &rel, const QByteArray &bytes)
 {
+    firstSyncDone(from);
+    firstSyncDone(to);
     jdtest::writeFile(from.file(rel), bytes);
     QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), jdtest::kWait);
 }
