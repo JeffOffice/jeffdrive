@@ -1,6 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: JeffDrive
 Upstream-Contact: JeffOffice LLC <info@jeffoffice.com>
+Source: https://github.com/JeffOffice/jeffdrive
 
 Files: *
 Copyright: 2026 JeffOffice LLC

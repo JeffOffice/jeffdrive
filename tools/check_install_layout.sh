@@ -47,6 +47,8 @@ if [ ! -f "$d" ]; then note "the desktop entry is missing"
 else
   tryexec=$(sed -n 's/^TryExec=//p' "$d")
   [ -n "$tryexec" ] && [ -x "$P/bin/$tryexec" ] || note "the desktop entry has no TryExec naming an installed program"
+  want=$(sed -n 's/^Comment=//p' "$root/packaging/com.jeffoffice.jeffdrive.desktop")
+  [ -n "$want" ] && [ "$(sed -n 's/^Comment=//p' "$d")" = "$want" ] || note "the desktop entry has no Comment, or not the repository's"
   icon=$(sed -n 's/^Icon=//p' "$d")
   [ -n "$icon" ] && [ -s "$P/share/icons/hicolor/256x256/apps/$icon.png" ] || note "the desktop entry's icon '$icon' is not installed"
   if command -v desktop-file-validate > /dev/null 2>&1; then

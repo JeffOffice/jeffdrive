@@ -11,6 +11,12 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# Packaged programs must not carry this machine's folders in their file names (__FILE__, asserts): the later map wins, so the build folder
+# (which may sit inside the source folder) is listed after it.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+  add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=. -ffile-prefix-map=${CMAKE_BINARY_DIR}=_build)
+endif()
+
 # Where downloaded source tarballs are kept between builds (each is checked
 # against its pinned SHA-256 whenever it is used). With the tarballs here, a
 # build needs no network. Set JD_DEPS_CACHE in the environment to share one

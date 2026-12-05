@@ -62,7 +62,8 @@ note() { bad="$bad; $*"; }
 fin() { echo "deb: FAILED$bad"; exit 1; }
 
 # lintian errors that are expected for this package: the start of the message after "E: jeffdrive: ", a bar, and why.
-allowed_lintian='dir-or-file-in-opt|the package installs under /opt/jeffdrive with its own Qt, as the owner decided and the jeffoffice package does
+allowed_lintian='description-synopsis-is-duplicated|the approved sentence is both the synopsis and the whole extended description
+dir-or-file-in-opt|the package installs under /opt/jeffdrive with its own Qt, as the owner decided and the jeffoffice package does
 embedded-library curl|libcurl is built into the program from a pinned source tarball (cmake/libcurl.cmake), on purpose
 embedded-library libjpeg|libjpeg is inside Qt'"'"'s own JPEG plugin, which is bundled unmodified'
 
@@ -108,7 +109,11 @@ else
   [ "$(readlink "$x/usr/bin/jeffdrive")" = /opt/jeffdrive/bin/jeffdrive ] || note "/usr/bin/jeffdrive is not a link to /opt/jeffdrive/bin/jeffdrive"
   icon=$(sed -n 's/^Icon=//p' "$d")
   [ -n "$icon" ] && [ -s "$x/usr/share/icons/hicolor/256x256/apps/$icon.png" ] || note "the desktop entry's icon '$icon' is not installed"
-  grep -q '^Comment' "$d" && note "the desktop entry has a Comment line (its sentence is not approved yet)"
+  want=$(sed -n 's/^Comment=//p' "$root/packaging/com.jeffoffice.jeffdrive.desktop")   # (the one definition of the approved sentence)
+  [ -n "$want" ] || note "the repository's desktop entry has no Comment"
+  [ "$(sed -n 's/^Comment=//p' "$d")" = "$want" ] || note "the desktop entry's Comment differs from the repository's"
+  [ "$(field Description)" = "${want%.}
+ $want" ] || note "the control Description is not the approved sentence alone"
   if command -v desktop-file-validate > /dev/null 2>&1; then
     desktop-file-validate "$d" > "$T/dfv" 2>&1 || note "desktop-file-validate: $(head -n 2 "$T/dfv" | tr '\n' ' ')"
     dfv=validated
@@ -141,6 +146,7 @@ if [ -x "$prog" ]; then
   done
   [ -z "$qtbad" ] || note "Qt libraries from outside the package: $qtbad"
 fi
+if [ -x "$prog" ] && grep -aqF -e "$root" "$prog"; then note "the program contains this checkout's path $root"; fi
 hits=$(grep -rIl -e '/home/' -e "$root" "$x" 2> /dev/null | sed "s|^$x/||" | head -n 3 | tr '\n' ' ')
 [ -z "$hits" ] || note "text files that name /home/ or this checkout: $hits"
 

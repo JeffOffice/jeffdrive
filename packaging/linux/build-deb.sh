@@ -130,6 +130,10 @@ printf 'jeffdrive (%s) unstable; urgency=low\n\n  * Release %s.\n\n -- JeffOffic
 # Debug symbols are not shipped.
 find "$opt/lib" "$opt/plugins" -name '*.so*' -exec strip --strip-unneeded {} +
 
+# The one sentence (the desktop entry's Comment) is the control file's description too.
+sentence=$(sed -n 's/^Comment=//p' "$here/../com.jeffoffice.jeffdrive.desktop")
+[ -n "$sentence" ] || { echo "build-deb: the desktop entry has no Comment" >&2; exit 1; }
+
 # 6. Permissions, size, control file, and the package.
 find "$deb" -type d -exec chmod 755 {} +
 find "$deb" -type f ! -path "$opt/bin/jeffdrive" -exec chmod 644 {} +
@@ -143,9 +147,8 @@ Architecture: $arch
 Installed-Size: $size
 Depends: $deps
 Maintainer: JeffOffice LLC <info@jeffoffice.com>
-Description: Folder sync app
- This program keeps a folder on this computer in sync with a drive. It lives
- in the tray and starts with the login when you turn that on.
+Description: ${sentence%.}
+ $sentence
 CONTROL
 rm -f "$out/jeffdrive_${ver}_${arch}.deb"
 dpkg-deb --build --root-owner-group "$deb" "$out/jeffdrive_${ver}_${arch}.deb" > /dev/null

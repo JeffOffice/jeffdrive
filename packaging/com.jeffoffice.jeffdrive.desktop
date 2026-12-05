@@ -1,6 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=JeffDrive
+Comment=Folder sync with any S3-compatible storage you choose, hosted or your own.
 Exec=jeffdrive
 TryExec=jeffdrive
 Icon=jeffdrive
