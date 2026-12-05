@@ -82,6 +82,10 @@ int main(int argc, char *argv[])
     bool ok = false;
     const int quitAfter = qEnvironmentVariable("JD_QUIT_AFTER_MS").toInt(&ok);
     if (ok) QTimer::singleShot(quitAfter, &shell, &jd::AppShell::quit);
+    // (and, for the package checks, the Settings page's own call: JD_SET_AUTOSTART=on or off writes or removes the sign-in entry)
+    const QString setAutostart = qEnvironmentVariable("JD_SET_AUTOSTART");
+    if (!setAutostart.isEmpty() && autostart->available() && !autostart->setEnabled(setAutostart == QLatin1String("on")))
+        qWarning("JD_SET_AUTOSTART: the entry could not be changed");
 
     if (demo.isEmpty()) jd::startUpdateChecks(shell.window());   // (the check waits a moment, and is quiet unless a new version is out)
     if (!background && !shell.needsSetup()) shell.window()->show();   // (with no drive, the setup window is what shows)
