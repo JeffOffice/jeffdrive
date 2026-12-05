@@ -11,7 +11,7 @@
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
 #   --first    the first seed (default 1); seed k uses 2 + (k mod 4) computers
 #   --jobs     processes at once (default 8, at most 8)
-#   --timeout  seconds one seed may take (default 1200)
+#   --timeout  seconds one seed may take (default 1200; 3600 with --restore-heavy)
 #   --encrypted / --plain  force every seed to one kind (default: the seed decides, about half each)
 #   --restore-heavy  the restore step is about 30 times as frequent (a dedicated run; the default mix is unchanged)
 #   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, leave-out
@@ -32,7 +32,7 @@
 # engine/platform.h): it models a power cut by destroying the program at
 # chosen points, never by losing unflushed writes, and the flushes only cost time.
 root=$(cd "$(dirname "$0")/.." && pwd)
-seeds=200; steps=5000; first=1; jobs=8; limit=1200; swaps=""; crypt=""; nofault=""; replay=""; stepsgiven=""
+seeds=200; steps=5000; first=1; jobs=8; limit=1200; limitgiven=""; swaps=""; crypt=""; nofault=""; replay=""; stepsgiven=""
 
 if [ "$1" = "--run-one" ]; then
     # internal: one seed. Environment: JD_SIM_STEPS, JD_SIM_LIMIT, JD_SIM_SWAPS.
@@ -71,11 +71,11 @@ while [ $# -gt 0 ]; do
         --steps) steps=$2; stepsgiven=1; shift 2 ;;
         --first) first=$2; shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
-        --timeout) limit=$2; shift 2 ;;
+        --timeout) limit=$2; limitgiven=1; shift 2 ;;
         --no-kind-swaps) kindswaps=1; shift ;;
         --encrypted) crypt="--encrypted"; shift ;;
         --plain) crypt="--plain"; shift ;;
-        --restore-heavy) crypt="$crypt --restore-heavy"; shift ;;
+        --restore-heavy) crypt="$crypt --restore-heavy"; heavy=1; shift ;;
         --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
         --replay-check) replay=1; shift ;;
         --kind-swaps) shift ;;
@@ -83,6 +83,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ "$jobs" -gt 8 ] && jobs=8
+[ -n "$heavy" ] && [ -z "$limitgiven" ] && limit=3600
 [ -n "$kindswaps" ] && swaps="--no-kind-swaps"
 
 start=$(date +%s)
