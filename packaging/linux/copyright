@@ -7,10 +7,15 @@ Files: *
 Copyright: 2026 JeffOffice LLC
 License: GPL-3-with-Additional-Terms
 
-Files: opt/jeffdrive/lib/libQt6* opt/jeffdrive/lib/libicu* opt/jeffdrive/plugins/*
-Copyright: The Qt Company Ltd. and other Qt contributors; the International Components for Unicode (ICU) authors
+Files: opt/jeffdrive/lib/libQt6* opt/jeffdrive/plugins/*
+Copyright: The Qt Company Ltd. and other Qt contributors
 License: LGPL-3
  Qt is bundled unmodified, as the unmodified libraries of the Qt 6.8.3 release the program was built with.
+
+Files: opt/jeffdrive/lib/libicu*
+Copyright: Copyright © 1991-2023 Unicode, Inc. All rights reserved.
+License: Unicode-DFS-2016
+ ICU is bundled unmodified. Its text is in /usr/share/doc/jeffdrive/icu-73.2-LICENSE.txt.
 
 Files: usr/share/doc/jeffdrive/curl.txt
 Copyright: 1996-2026 Daniel Stenberg, <daniel@haxx.se>, and many contributors
@@ -44,6 +49,9 @@ License: LGPL-3
  The text is in /usr/share/doc/jeffdrive/qt-lgpl-3.0.txt (the GNU Lesser
  General Public License, version 3), and on Debian systems in
  /usr/share/common-licenses/LGPL-3.
+
+License: Unicode-DFS-2016
+ See /usr/share/doc/jeffdrive/icu-73.2-LICENSE.txt.
 
 License: curl
  See /usr/share/doc/jeffdrive/curl.txt.

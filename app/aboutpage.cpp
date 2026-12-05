@@ -239,7 +239,7 @@ AboutPage::AboutPage(QWidget *parent) : QWidget(parent)
         QList<QStandardItem *> row{new QStandardItem(c.name), new QStandardItem(c.version), new QStandardItem(c.license)};
         row[0]->setData(c.id, Qt::UserRole);
         // (the names Qt's records give are long; a cell the column cannot hold is cut, and the whole text is in its tip)
-        for (QStandardItem *item : row) item->setToolTip(jp::plainToolTip(item->text()));
+        for (QStandardItem *item : row) if (!item->text().isEmpty()) item->setToolTip(jp::plainToolTip(item->text()));
         model->appendRow(row);
     }
     table->setModel(model);

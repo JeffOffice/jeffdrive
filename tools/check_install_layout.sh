@@ -42,6 +42,11 @@ for t in $texts; do
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"
 done
 [ "$n" -ge 1 ] || note "no license texts found in the manifest"
+# the owner-approved Qt notice: shown before Qt's license, so it must ship, byte-identical and with the approved hash
+nsum=$(sha256sum "$root/resources/licenses/QT-NOTICE.txt" 2> /dev/null | cut -d' ' -f1)
+[ "$nsum" = 649181886ace8dad211acb839f243f60fe9e89d60378d39bc6ffd8ad1667b54b ] || note "resources/licenses/QT-NOTICE.txt is not the approved text"
+printf '%s\n' "$texts" | grep -qxF QT-NOTICE.txt || note "the manifest does not name QT-NOTICE.txt"
+cmp -s "$root/resources/licenses/QT-NOTICE.txt" "$doc/QT-NOTICE.txt" || note "QT-NOTICE.txt is missing or differs from the repository's"
 for f in $(ls "$doc"); do
   case $f in LICENSE|ADDITIONAL-TERMS.md|manifest.json) continue ;; esac
   printf '%s\n' "$texts" | grep -qxF -e "$f" || note "$f is installed in share/doc/jeffdrive but no manifest component names it"

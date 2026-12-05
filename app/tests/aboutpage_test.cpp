@@ -177,7 +177,7 @@ private Q_SLOTS:
         QStringList ids;
         for (const Component &c : all) {
             ids << c.id;
-            QVERIFY2(!c.name.isEmpty() && !c.version.isEmpty() && !c.license.isEmpty(), qPrintable(c.id));
+            QVERIFY2(!c.name.isEmpty() && !c.license.isEmpty(), qPrintable(c.id));   // (a part whose upstream entry gives no version has an empty one)
             if (kNoTextYet.contains(c.id)) continue;
             QVERIFY2(!jd::componentText(c).trimmed().isEmpty(), qPrintable(QStringLiteral("no bundled license text for ") + c.id));
         }
@@ -286,6 +286,52 @@ private Q_SLOTS:
             QVERIFY2(ids.contains(QLatin1String(id)), id);
         AboutPage page;
         QVERIFY(!page.findChild<QLabel *>(QStringLiteral("aboutNotices")));
+    }
+    void theQtNoticeIsTheApprovedTextAndIsShownBeforeQtsLicense()
+    {
+        // (the owner approved this exact file; it has no upstream package, so SOURCES.json does not record it: its hash is pinned here)
+        const QByteArray bytes = fileBytes(sourcePath("resources/licenses/QT-NOTICE.txt"));
+        QVERIFY(!bytes.isEmpty());
+        QCOMPARE(QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()),
+                 QStringLiteral("649181886ace8dad211acb839f243f60fe9e89d60378d39bc6ffd8ad1667b54b"));
+        QFile embedded(QStringLiteral(":/licenses/QT-NOTICE.txt"));
+        QVERIFY(embedded.open(QIODevice::ReadOnly));
+        QCOMPARE(embedded.readAll(), bytes);
+        Component qt;
+        for (const Component &c : jd::aboutComponents())
+            if (c.id == QLatin1String("qt")) qt = c;
+        QCOMPARE(qt.textFile, QStringLiteral("QT-NOTICE.txt+qt-lgpl-3.0.txt"));
+        const QString text = jd::componentText(qt);
+        const QString notice = QString::fromUtf8(bytes);
+        QVERIFY(text.startsWith(notice + jd::licenseSeparator()));
+        QVERIFY(text.endsWith(fileText(sourcePath("resources/licenses/qt-lgpl-3.0.txt"))));
+        // and the page shows both when the Qt row is selected
+        AboutPage page;
+        page.selectComponent(QStringLiteral("qt"));
+        auto *shown = page.findChild<QPlainTextEdit *>(QStringLiteral("aboutPartText"));
+        QVERIFY(shown);
+        QCOMPARE(shown->toPlainText(), text);
+    }
+    void aPartWithNoVersionShowsAnEmptyCellAndNothingSaysUnknown()
+    {
+        QVERIFY(!fileText(sourcePath("resources/licenses/manifest.json")).contains(QLatin1String("unknown"), Qt::CaseInsensitive));
+        AboutPage page;
+        auto *t = page.findChild<QTableView *>(QStringLiteral("aboutParts"));
+        QVERIFY(t);
+        int empty = 0;
+        for (int r = 0; r < t->model()->rowCount(); ++r) {
+            const QString id = t->model()->index(r, 0).data(Qt::UserRole).toString();
+            bool none = false;
+            for (const Component &c : jd::aboutComponents())
+                if (c.id == id) none = c.version.isEmpty();
+            for (int c = 0; c < t->model()->columnCount(); ++c)
+                QVERIFY2(!t->model()->index(r, c).data().toString().contains(QLatin1String("unknown"), Qt::CaseInsensitive), qPrintable(id));
+            if (!none) continue;
+            ++empty;
+            QVERIFY2(t->model()->index(r, 1).data().toString().isEmpty(), qPrintable(id));
+            QVERIFY2(t->model()->index(r, 1).data(Qt::ToolTipRole).toString().isEmpty(), qPrintable(id));
+        }
+        QVERIFY(empty >= 10);
     }
     void everyThirdPartyTextIsRecordedWithItsUpstreamFileAndHash()
     {

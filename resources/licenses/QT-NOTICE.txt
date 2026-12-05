@@ -1,0 +1,9 @@
+This program uses the Qt toolkit, version 6, under the GNU Lesser General
+Public License, version 3 (LGPL-3.0). The license text is in qt-lgpl-3.0.txt;
+the GNU General Public License version 3 that it refers to is in the LICENSE
+file of this package.
+
+Qt's source code: https://download.qt.io/archive/qt/
+
+You may replace the Qt libraries shipped with this program with your own
+build of Qt.
