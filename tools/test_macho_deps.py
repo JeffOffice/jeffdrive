@@ -86,6 +86,19 @@ class T(unittest.TestCase):
             problems, *_ = m.check_bundle(root, None, None, tools)
             self.assertTrue(any('install name /opt/homebrew/lib/x.dylib' in p for p in problems))
 
+    def test_static_libraries_built_for_a_newer_macos_are_refused(self):
+        def otool(minos_b):
+            return ('Archive : /x/libssl.a\n/x/libssl.a(libssl-lib-a.o):\nLoad command 1\n          cmd LC_BUILD_VERSION\n        minos 13.0\n'
+                    '/x/libssl.a(libssl-lib-b.o):\nLoad command 1\n          cmd LC_BUILD_VERSION\n        minos %s\n' % minos_b)
+        problems, n = m.check_archive('/x/libssl.a', '13.0', {'load': lambda p: otool('13.0')})
+        self.assertEqual((problems, n), ([], 2))
+        problems, n = m.check_archive('/x/libssl.a', '13.0', {'load': lambda p: otool('27.0')})
+        self.assertEqual(n, 2)
+        self.assertEqual(len(problems), 1)
+        self.assertIn('libssl-lib-b.o) was built for macOS 27.0, newer than 13.0', problems[0])
+        problems, n = m.check_archive('/x/e.a', '13.0', {'load': lambda p: 'not an archive\n'})
+        self.assertIn('holds no object files', problems[0])
+
 
 if __name__ == '__main__':
     unittest.main()

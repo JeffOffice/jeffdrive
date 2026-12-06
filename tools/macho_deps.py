@@ -2,6 +2,7 @@
 """Checks every program and library inside a JeffDrive.app (the macOS packaging rule), with the Mac's own otool, lipo, and vtool.
 
     tools/macho_deps.py <JeffDrive.app> [--allow packaging/macos/allowed-libs.txt] [--max-minos 13.0] [--list]
+    tools/macho_deps.py --archives <libX.a>... --max-minos 13.0
 
 For each Mach-O file in the bundle (found by its first bytes; links are skipped):
   - every library it loads is the system's (/System/..., /usr/lib/...) or a file inside the bundle, found through @rpath, @executable_path, or
@@ -11,6 +12,8 @@ For each Mach-O file in the bundle (found by its first bytes; links are skipped)
     would not load on the oldest Mac the program supports;
   - with --allow, the files are exactly the list (a path from Contents/, one per line, # starts a comment): an extra file, such as a
     Qt plugin that nothing here uses, or a missing one is a problem.
+--archives checks static libraries instead: each object inside one needs no newer macOS than --max-minos. (A program made from objects built for a
+newer system, such as Homebrew's OpenSSL, still says the older version itself, so only its libraries can show it.)
 Prints "problem: ..." lines, then one summary line "macho: N files, archs ..., newest minos ...", and exits 1 if there was a problem.
 Python 3.9 is enough (the Command Line Tools'); run it with -I.
 """
@@ -147,6 +150,38 @@ def check_file(path, bundle, bundle_real, exe_dir, tools, max_minos):
     return problems, archs, newest
 
 
+def check_archive(path, max_minos, tools=None):
+    """(problems, number of objects) of one static library: every object's system version against max_minos (otool -l prints them all, each under
+    a line "libx.a(object.o):")."""
+    if tools is None:
+        tools = {'load': lambda p: run(['otool', '-l', p])}
+    problems = []
+    count = 0
+    name = None
+    block = []
+
+    def finish():
+        nonlocal count
+        if name is None:
+            return
+        count += 1
+        for v in parse_minos('\n'.join(block)):
+            if max_minos and version_tuple(v) > version_tuple(max_minos):
+                problems.append('%s(%s) was built for macOS %s, newer than %s' % (path, name, v, max_minos))
+                break
+    for line in tools['load'](path).splitlines():
+        m = re.match(r'^.*\((.+\.o)\):$', line)
+        if m:
+            finish()
+            name, block = m.group(1), []
+        else:
+            block.append(line)
+    finish()
+    if count == 0:
+        problems.append('%s holds no object files' % path)
+    return problems, count
+
+
 def read_allowed(path):
     with open(path, encoding='utf-8') as f:
         return [l.strip() for l in f if l.strip() and not l.strip().startswith('#')]
@@ -206,10 +241,15 @@ def main(argv):
     allow = None
     max_minos = None
     listing = False
+    archives = None
     i = 0
     while i < len(args):
         a = args[i]
-        if a == '--allow':
+        if a == '--archives':
+            archives = []; i += 1
+            while i < len(args) and not args[i].startswith('--'):
+                archives.append(args[i]); i += 1
+        elif a == '--allow':
             allow = read_allowed(args[i + 1]); i += 2
         elif a == '--max-minos':
             max_minos = args[i + 1]; i += 2
@@ -220,6 +260,24 @@ def main(argv):
         else:
             print('usage: macho_deps.py <JeffDrive.app> [--allow FILE] [--max-minos X.Y] [--list]', file=sys.stderr)
             return 2
+    if archives is not None:
+        if not archives or not max_minos:
+            print('usage: macho_deps.py --archives <libX.a>... --max-minos X.Y', file=sys.stderr)
+            return 2
+        problems, objects = [], 0
+        for a in archives:
+            try:
+                pr, n = check_archive(a, max_minos)
+            except RuntimeError as e:
+                pr, n = [str(e)], 0
+            problems += pr
+            objects += n
+        for p in problems[:20]:
+            print('problem: ' + p)
+        if len(problems) > 20:
+            print('problem: ... and %d more' % (len(problems) - 20))
+        print('archives: %d libraries, %d objects, none newer than macOS %s' % (len(archives), objects, max_minos) if not problems else 'archives: %d problems' % len(problems))
+        return 1 if problems else 0
     if not bundle or not os.path.isdir(os.path.join(bundle, 'Contents')):
         print('usage: macho_deps.py <JeffDrive.app> [--allow FILE] [--max-minos X.Y] [--list]', file=sys.stderr)
         return 2

@@ -14,8 +14,8 @@
 #   Windows (MinGW or MSVC): set CURL_USE_SCHANNEL ON and CURL_USE_OPENSSL OFF
 #     below; Schannel uses the Windows certificate store, and Windows adds the
 #     system library ws2_32 (curl's CMake already links it) and crypt32.
-#   macOS: current curl no longer has Secure Transport, so it uses OpenSSL here too: the build machine's (Homebrew's openssl@3), linked in
-#     statically (CMakeLists.txt, JD_OPENSSL_STATIC), so the program needs no OpenSSL file on a person's Mac. The certificates are the Mac's
+#   macOS: current curl no longer has Secure Transport, so it uses OpenSSL here too: built from source (cmake/openssl.cmake) and linked in
+#     statically, so the program needs no OpenSSL file on a person's Mac. The certificates are the Mac's
 #     own /etc/ssl/cert.pem, named below.
 include(FetchContent)
 

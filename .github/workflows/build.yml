@@ -85,12 +85,11 @@ jobs:
 
       - name: Packages (macOS)
         if: runner.os == 'macOS'
-        # libcurl needs OpenSSL here (current curl has no Secure Transport, and cmake/libcurl.cmake asks for OpenSSL off Windows):
-        # the runner's Homebrew openssl@3 is used, and its prefix is handed to cmake below (OPENSSL_ROOT_DIR).
+        # (libcurl needs OpenSSL here, as current curl has no Secure Transport: cmake/openssl.cmake builds it from source, about a minute, into
+        # deps-cache, which is cached below; the runner's Homebrew openssl@3 is not used, so this build links the same OpenSSL a release does.)
         run: |
           brew list ninja >/dev/null 2>&1 || brew install ninja
           brew list ccache >/dev/null 2>&1 || brew install ccache
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
 
       - name: MinGW, Ninja, and ccache (Windows)
         if: runner.os == 'Windows'
@@ -119,7 +118,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: deps-cache
-          key: deps-${{ hashFiles('cmake/libsodium.cmake', 'cmake/libcurl.cmake') }}
+          key: deps-${{ hashFiles('cmake/libsodium.cmake', 'cmake/libcurl.cmake', 'cmake/openssl.cmake') }}
 
       - name: JeffOffice commit
         id: jo
@@ -163,7 +162,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then CC=gcc CXX=g++; else CC=cc CXX=c++; fi
           EXTRA=""
-          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA="-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA="-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"; fi
           LAUNCH=""
           if command -v ccache >/dev/null 2>&1; then LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; else echo "ccache is missing: building without it"; fi
           JO="$PWD/jeffoffice-src"
@@ -527,8 +526,9 @@ jobs:
   # The macOS disk image (installer-plan job 8), made and checked on the owner's own Mac (label jd-mac), from a build of its own in a fresh folder.
   # Only a push (main, ci/**) or a run by hand: never a pull request, whose code must not run on that machine (the `if` says so even if the
   # triggers above change). It uses the tools that are on that machine already: JeffDrive's own Qt 6.8.3 in /Users/Shared/jd-qt (the version in
-  # packaging/windows/qt-version.txt, never JeffOffice's Qt in /Users/Shared/jo-qt), Homebrew's CMake, Ninja, ccache, and openssl@3 (linked in
-  # statically), and Apple's command line tools; it installs nothing and downloads no Qt. The app is ad-hoc signed, as JeffOffice's Mac build is
+  # packaging/windows/qt-version.txt, never JeffOffice's Qt in /Users/Shared/jo-qt), Homebrew's CMake, Ninja, and ccache, and Apple's command line
+  # tools; it installs nothing and downloads no Qt. OpenSSL is built from source by cmake/openssl.cmake (never Homebrew's, which is made for the newest macOS
+  # and not for 13), linked in statically; its folder, with the other dependencies' tarballs, is the agent's own HOME (the agent runs as jeff). The app is ad-hoc signed, as JeffOffice's Mac build is
   # today (job 12: the one place is packaging/macos/build-dmg.sh, SIGNING). The image is a workflow artifact only.
   macos-dmg:
     name: macOS disk image (our Mac)
@@ -545,16 +545,15 @@ jobs:
       - name: Tools on this machine
         shell: bash
         # JeffDrive's own Qt (/Users/Shared/jd-qt/<version in packaging/windows/qt-version.txt>/macos: an aqtinstall of Qt <version> for the Mac, desktop,
-        # clang_64, base modules only), CMake, Ninja, and openssl@3 with its static libraries (Homebrew, /opt/homebrew), and Apple's tools. A missing one stops the
+        # clang_64, base modules only), CMake and Ninja (Homebrew, /opt/homebrew), and Apple's tools. A missing one stops the
         # job here, by name; there is no fallback to another Qt and nothing is installed or downloaded.
         run: |
           qtv=$(tr -d ' \r\n' < packaging/windows/qt-version.txt)
           qt="/Users/Shared/jd-qt/$qtv/macos"
           brew=/opt/homebrew
-          ssl=$brew/opt/openssl@3
           missing=""
           for f in "$qt/bin/macdeployqt" "$qt/lib/QtCore.framework/QtCore" "$qt/plugins/platforms/libqcocoa.dylib" "$qt/plugins/platforms/libqoffscreen.dylib" \
-                   "$brew/bin/cmake" "$brew/bin/ninja" "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" /usr/bin/python3 /usr/bin/git /usr/bin/codesign /usr/bin/hdiutil \
+                   "$brew/bin/cmake" "$brew/bin/ninja" /usr/bin/python3 /usr/bin/git /usr/bin/codesign /usr/bin/hdiutil \
                    /usr/bin/iconutil /usr/bin/sips /usr/bin/otool /usr/bin/lipo /usr/bin/install_name_tool /usr/bin/strings /usr/libexec/PlistBuddy /usr/bin/ditto; do
             [ -e "$f" ] || missing="$missing $f"
           done
@@ -567,28 +566,23 @@ jobs:
           xcode-select -p > /dev/null 2>&1 || { echo "Apple's command line tools are not installed (xcode-select -p fails)"; exit 1; }
           echo "$brew/bin" >> "$GITHUB_PATH"
           echo "JD_QT_DIR=$qt" >> "$GITHUB_ENV"
-          echo "JD_OPENSSL_DIR=$ssl" >> "$GITHUB_ENV"
+          # (perl and make build OpenSSL; both are Apple's)
+          for f in /usr/bin/perl /usr/bin/make; do [ -x "$f" ] || { echo "missing on this Mac: $f"; exit 1; }; done
 
       - name: Paths and the compiler cache
         shell: bash
         # (the build folder, _dmg in the workspace, is emptied and made again each run, so nothing of an earlier run is in it; ccache keeps compiled files in a
         # folder of its own, and its base is the workspace so that the files hit from run to run)
         run: |
-          rm -rf _dmg && mkdir -p _dmg /Users/Shared/jd-ccache
+          rm -rf _dmg && mkdir -p _dmg /Users/Shared/jd-ccache /Users/Shared/jd-ci-home/jd-deps-cache
           {
             echo "JD_RUN_DIR=$GITHUB_WORKSPACE/_dmg"
-            echo "JD_DEPS_CACHE=$GITHUB_WORKSPACE/deps-cache"
+            echo "JD_DEPS_CACHE=/Users/Shared/jd-ci-home/jd-deps-cache"
             echo "CCACHE_DIR=/Users/Shared/jd-ccache"
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
             echo "CCACHE_MAXSIZE=2G"
             echo "CCACHE_COMPILERCHECK=content"
           } >> "$GITHUB_ENV"
-
-      - name: Dependency tarballs (cache)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: deps-cache
-          key: deps-${{ hashFiles('cmake/libsodium.cmake', 'cmake/libcurl.cmake') }}
 
       - name: JeffOffice commit
         id: jo
@@ -623,12 +617,13 @@ jobs:
         shell: bash
         timeout-minutes: 60
         # Configure and build only the program (the tests are the build job's); at most 8 compile jobs, as this is the owner's own computer. The system
-        # version it needs is macOS 13 (the Info.plist says so; the packaging check fails on anything newer), and OpenSSL is Homebrew's, linked in statically.
+        # version it needs is macOS 13 (the Info.plist says so; the packaging check fails on anything newer), and OpenSSL is built from source for it in the first
+        # configure (about a minute the first time, none after: it is kept in JD_DEPS_CACHE with the dependencies' tarballs).
         run: |
           LAUNCH=""
           if command -v ccache >/dev/null 2>&1; then LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; else echo "ccache is missing: building without it"; fi
           cmake -S . -B "$JD_RUN_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release $LAUNCH "-DCMAKE_PREFIX_PATH=$JD_QT_DIR" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            "-DOPENSSL_ROOT_DIR=$JD_OPENSSL_DIR" "-DJD_JEFFOFFICE_DIR=$PWD/jeffoffice-src"
+            "-DJD_JEFFOFFICE_DIR=$PWD/jeffoffice-src"
           grep -q "^Qt6_DIR:PATH=$JD_QT_DIR/" "$JD_RUN_DIR/build/CMakeCache.txt" || { echo "CMake found a Qt that is not in $JD_QT_DIR"; exit 1; }
           cmake --build "$JD_RUN_DIR/build" --target jeffdrive -- -j8
           ccache -s 2>/dev/null | head -n 8 || true

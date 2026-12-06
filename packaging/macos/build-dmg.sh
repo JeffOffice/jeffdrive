@@ -94,7 +94,13 @@ cp "$manifest" "$r/licenses/"
 # The OpenSSL in the program is the one the manifest says (its text and version are shipped for macOS).
 want=$(python3 -I "$src/tools/manifest_texts.py" "$manifest" --version openssl)
 strings -a "$c/MacOS/JeffDrive" > "$work/strings.txt"   # (a file, not a pipe into grep -q: that ends the pipe early and pipefail calls it a failure)
-grep -q -F "OpenSSL $want " "$work/strings.txt" || fail "the program does not carry OpenSSL $want, the version resources/licenses/manifest.json names (the build machine's openssl@3 differs: update the manifest, its text, and the notice together)"
+grep -q -F "OpenSSL $want " "$work/strings.txt" || fail "the program does not carry OpenSSL $want, the version resources/licenses/manifest.json names (cmake/openssl.cmake builds it: update JD_OPENSSL_VERSION, its SHA-256, the manifest, its text, and the notice together)"
+# ... and it is the one cmake/openssl.cmake builds from source for the deployment target, never the machine's own (Homebrew's objects need the
+# newer system they were built on, which the finished program does not show: only its libraries do).
+grep -q "^JD_OPENSSL_SYSTEM:BOOL=OFF$" "$build/CMakeCache.txt" || fail "the build used the machine's own OpenSSL (JD_OPENSSL_SYSTEM): such a program is never packaged"
+grep -Eq "^OPENSSL_ROOT_DIR:PATH=.*/openssl-$want-[a-z0-9_]+-macos[0-9.]+$" "$build/CMakeCache.txt" || fail "the build's OPENSSL_ROOT_DIR is not the copy cmake/openssl.cmake builds (openssl-$want-<arch>-macos<target>)"
+grep -q "OPENSSLDIR: \"/etc/ssl\"" "$work/strings.txt" || fail "the program's OpenSSL does not name /etc/ssl as its folder (a copy not made by cmake/openssl.cmake)"
+! grep -q -F "/opt/homebrew" "$work/strings.txt" || fail "the program names a Homebrew path (it was linked with a Homebrew library)"
 
 # 3. SIGNING (job 12 of installer-plan.md): the ONE place. Today every file is signed ad hoc ("-"), inside out: each plugin, then each framework as
 # a bundle, then the app (the app's seal covers the files in Resources). That order, not "codesign --deep" (which Apple deprecates for signing and
@@ -107,7 +113,12 @@ while IFS= read -r f; do sign "$f"; done < <(find "$c/PlugIns" -type f -name '*.
 for fw in "$c"/Frameworks/*.framework; do [ -d "$fw" ] && sign "$fw"; done
 sign "$stage/JeffDrive.app"
 
-# 4. every file is allowed, loads only the system's or the bundle's own libraries, and needs no newer macOS than the Info.plist says.
+# 4. every static library that went into the program (found in the build folder and in the OpenSSL copy) is made for no newer macOS than the
+# Info.plist says, and every file in the bundle is allowed, loads only the system's or the bundle's own libraries, and needs no newer macOS than the Info.plist says.
+openssl_root=$(sed -n 's/^OPENSSL_ROOT_DIR:PATH=//p' "$build/CMakeCache.txt")
+find "$build" "$openssl_root/lib" -name '*.a' > "$work/archives.txt"
+[ "$(wc -l < "$work/archives.txt")" -ge 4 ] || fail "found fewer than four static libraries (libcurl, libsodium, libssl, libcrypto) in the build"
+xargs python3 -I "$src/tools/macho_deps.py" --max-minos "$minsys" --archives < "$work/archives.txt" > "$work/archives.log" || { cat "$work/archives.log" >&2; fail "a static library in the program needs a newer macOS than $minsys"; }
 python3 -I "$src/tools/macho_deps.py" "$stage/JeffDrive.app" --allow "$here/allowed-libs.txt" --max-minos "$minsys" > "$work/macho.log" || { cat "$work/macho.log" >&2; fail "the bundle fails tools/macho_deps.py"; }
 archs=$(tail -n 1 "$work/macho.log")
 codesign --verify --deep --strict "$stage/JeffDrive.app" || fail "the signature does not verify"

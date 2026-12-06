@@ -12,7 +12,7 @@
 #     and the copyright line = the About page's;
 #  4. tools/macho_deps.py: every Mach-O file is on packaging/macos/allowed-libs.txt, loads only the system's libraries or the bundle's own (otool -L),
 #     has only run paths inside the bundle, and needs no newer macOS than 13.0; lipo -archs is the same for all files;
-#  5. no OpenSSL file in the bundle, and the OpenSSL inside the program is the version the manifest names;
+#  5. no OpenSSL file in the bundle, and the OpenSSL inside the program is the version the manifest names, built by cmake/openssl.cmake (not Homebrew's);
 #  6. the license files and every text the manifest names for macOS are byte-identical to the repository's, and nothing else is in Resources;
 #  7. starts the program ONLY with its settings kept apart: HOME and TMPDIR in <Work>, JP_SETTINGS_FOLDER, JD_DEMO_STATE=uptodate (the real drive is not
 #     started: no network, no password-store call, so the login keychain is never asked), JD_QUIT_AFTER_MS, QT_QPA_PLATFORM=offscreen (no window or
@@ -136,6 +136,10 @@ main() {
   ssl=$(python3 -I "$root/tools/manifest_texts.py" "$manifest" --version openssl)
   strings -a "$c/MacOS/JeffDrive" > "$work/strings.txt"
   grep -q -F "OpenSSL $ssl " "$work/strings.txt" || note "the program does not carry OpenSSL $ssl, the manifest's version"
+  # (the OpenSSL is the copy cmake/openssl.cmake builds: its folder is /etc/ssl; Homebrew's names its own, and a program linked with it says macOS 13 itself
+  # while its objects need a newer system, so this is how a finished image shows it)
+  grep -q "OPENSSLDIR: \"/etc/ssl\"" "$work/strings.txt" || note "the program's OpenSSL does not name /etc/ssl as its folder (not the copy cmake/openssl.cmake builds)"
+  ! grep -q -F "/opt/homebrew" "$work/strings.txt" || note "the program names a Homebrew path (linked with a Homebrew library)"
   grep -q -F "/etc/ssl/cert.pem" "$work/strings.txt" || note "the program does not name /etc/ssl/cert.pem as its certificate file"
 
   # ---- 6. license files and texts

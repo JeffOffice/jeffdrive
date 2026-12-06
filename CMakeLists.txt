@@ -33,13 +33,14 @@ else()
 endif()
 # (forward slashes: a Windows path with backslashes would be parsed as escapes in the generated download projects)
 file(TO_CMAKE_PATH "${JD_DEPS_CACHE}" JD_DEPS_CACHE)
-# macOS: a Mac has no OpenSSL of its own, and a copy next to the program would need its install names rewritten (and would carry the build
-# machine's minimum system version), so the program takes OpenSSL's static libraries into itself. libcurl's find_package and the engine's
-# below read this variable too, so both link the one copy. -DJD_OPENSSL_STATIC=OFF links the machine's dynamic one (a developer build).
+# macOS: a Mac has no OpenSSL of its own, so the program takes OpenSSL's static libraries into itself: built from the pinned source for the
+# deployment target (cmake/openssl.cmake), never Homebrew's, which is built for the machine's own system. libcurl's find_package and the
+# engine's below read the same variables, so both link the one copy. -DJD_OPENSSL_SYSTEM=ON uses the machine's instead (a developer build; the
+# packaging checks refuse a program made so).
 if(APPLE)
-  option(JD_OPENSSL_STATIC "Link OpenSSL statically on macOS" ON)
-  if(JD_OPENSSL_STATIC)
-    set(OPENSSL_USE_STATIC_LIBS ON)
+  option(JD_OPENSSL_SYSTEM "DEVELOPER ONLY: link the machine's own OpenSSL on macOS (such a program cannot be packaged)" OFF)
+  if(NOT JD_OPENSSL_SYSTEM)
+    include(cmake/openssl.cmake)
   endif()
 endif()
 include(cmake/libsodium.cmake)
@@ -91,9 +92,12 @@ target_include_directories(driveengine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/engine
 target_link_libraries(driveengine PUBLIC drivesodium PRIVATE CURL::libcurl)
 if(NOT WIN32)
   # (the same OpenSSL libcurl uses: the connection's agreed group and cipher are read from it. libcurl's own find_package reads the same
-  # cache variables (OPENSSL_ROOT_DIR and the like, as the macOS CI job sets them), so both find one copy; and the engine checks the two
+  # cache variables (OPENSSL_ROOT_DIR and the like, set by cmake/openssl.cmake on macOS), so both find one copy; and the engine checks the two
   # versions agree at run time before it reads anything. Windows uses Schannel: no OpenSSL is looked for, linked, or included there.)
   find_package(OpenSSL REQUIRED)
+  if(APPLE AND NOT JD_OPENSSL_SYSTEM AND NOT OPENSSL_INCLUDE_DIR MATCHES "^${OPENSSL_ROOT_DIR}/")
+    message(FATAL_ERROR "OpenSSL was found at ${OPENSSL_INCLUDE_DIR}, not in ${OPENSSL_ROOT_DIR} (cmake/openssl.cmake)")
+  endif()
   target_link_libraries(driveengine PRIVATE OpenSSL::SSL)
   target_compile_definitions(driveengine PRIVATE JD_TLS_OPENSSL)
 endif()
