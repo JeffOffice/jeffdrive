@@ -65,6 +65,9 @@ parts:
     source: .
     # The Qt libraries and plugins are in the tree; these are the libraries from the system that they open (what the .deb leaves to its
     # Depends), taken from Ubuntu 24.04 (snapcraft leaves out what core24 already has).
+    # The list between the markers is REWRITTEN by packaging/linux/build-snap.sh from dpkg-shlibdeps (the computation behind the .deb's
+    # Depends) run on the staged tree, so it always matches the files. The list below is only what that gave on Ubuntu 24.04.
+    # BEGIN stage-packages
     stage-packages:
       - libssl3t64
       - libdbus-1-3
@@ -75,6 +78,7 @@ parts:
       - libpng16-16t64
       - libzstd1
       - libgl1
+      - libopengl0
       - libx11-xcb1
       - libxkbcommon0
       - libxkbcommon-x11-0
@@ -91,6 +95,23 @@ parts:
       - libxcb-xkb1
       - libwayland-client0
       - libwayland-cursor0
+    # END stage-packages
+    # No GPU driver stack. libgl1 and libegl1 depend on Mesa (libgallium and LLVM, about 180 MB unpacked), which only a program that
+    # creates an OpenGL context runs; Qt Widgets draw with the raster engine and this program makes no context (nothing in the sources
+    # uses QOpenGL, QQuick, QSurfaceFormat, or QRhi). The small glvnd dispatch libraries stay, because QtGui links them. Snapcraft has no
+    # "stage-packages minus", so the files are left out of the snap (an exclusion-only list keeps everything else). The Debian copyright
+    # files of those packages stay in usr/share/doc.
+    prime:
+      - -usr/lib/x86_64-linux-gnu/libLLVM*
+      - -usr/lib/x86_64-linux-gnu/libgallium*
+      - -usr/lib/x86_64-linux-gnu/libGLX_mesa*
+      - -usr/lib/x86_64-linux-gnu/libEGL_mesa*
+      - -usr/lib/x86_64-linux-gnu/libgbm*
+      - -usr/lib/x86_64-linux-gnu/libglapi*
+      - -usr/lib/x86_64-linux-gnu/dri
+      - -usr/lib/x86_64-linux-gnu/gbm
+      - -usr/share/glvnd/egl_vendor.d/*mesa*
+      - -usr/share/drirc.d
     override-pull: |
       craftctl default
       craftctl set version="$(sh "$CRAFT_PART_SRC/packaging/version.sh")"

@@ -88,6 +88,15 @@ for i in $(seq 150); do [ -f "$T/run.code" ] && break; sleep 0.2; done
 code=$(cat "$T/run.code" 2> /dev/null || echo none)
 [ "$code" = 0 ] || note "the confined program did not end cleanly (exit $code; 124 means it hung)"
 unset QT_QPA_PLATFORM JD_DEMO_STATE JD_QUIT_AFTER_MS JP_SETTINGS_FOLDER
+# 2b. a second confined start on a real X server (Xvfb), the xcb platform: it shows a missing X11 or GL piece that offscreen cannot.
+# Only printed, never fatal (access control off for this throwaway server: the snap cannot read the runner's X authority file).
+if command -v xvfb-run > /dev/null 2>&1; then
+  QT_QPA_PLATFORM=xcb JD_DEMO_STATE=uptodate JD_QUIT_AFTER_MS=6000 JP_SETTINGS_FOLDER="$real/snap/jeffdrive/common/jd-test-settings" \
+    timeout -k 5 60 xvfb-run -a -s "-ac -screen 0 1280x800x24" snap run jeffdrive > "$T/xcb.log" 2>&1
+  echo "info: second start, QT_QPA_PLATFORM=xcb under xvfb-run: exit $? (0 is clean); output:"; tail -n 25 "$T/xcb.log" | sed 's/^/info:   /'
+else
+  echo "info: no xvfb-run here, so no second start on the xcb platform"
+fi
 echo "---- where the program put its data"; ls -a "$real/snap/jeffdrive/current" "$real/snap/jeffdrive/common" 2>&1 | head -n 20
 
 # 3. file access (the shell of the snap: its HOME is its own folder, SNAP_REAL_HOME is the real one)

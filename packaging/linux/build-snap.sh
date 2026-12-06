@@ -42,7 +42,23 @@ sed -i -e 's|^Icon=.*|Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/jeffdriv
 find "$tree" -type d -exec chmod 755 {} +
 find "$tree" -type f ! -path "$opt/bin/jeffdrive" -exec chmod 644 {} +
 
+# The system packages to stage: what dpkg-shlibdeps says the staged files link (the same call as build-deb.sh step 5, so the snap holds what
+# the .deb depends on), and libxcb-cursor0 and fontconfig-config, which Qt and fontconfig open at run time. Versions and alternatives
+# ("a (>= 1) | b" is "a") are dropped; libc6, libgcc-s1, and libstdc++6 are core24's own. Anything else is staged, also what core24 might have.
+mkdir -p "$work/sd/debian"
+printf 'Source: jeffdrive\n\nPackage: jeffdrive\nArchitecture: any\n' > "$work/sd/debian/control"
+elfs=(-e"$opt/bin/jeffdrive")
+for f in $(find "$opt/lib" "$opt/plugins" -name '*.so*'); do elfs+=(-e"$f"); done
+sd=$(cd "$work/sd" && dpkg-shlibdeps -O --ignore-missing-info -l"$opt/lib" "${elfs[@]}" 2> "$work/shlibdeps.log") || { tail -n 8 "$work/shlibdeps.log" >&2; exit 1; }
+pkgs=$( { printf '%s\n' "${sd#shlibs:Depends=}" | tr ',' '\n'; printf 'libxcb-cursor0\nfontconfig-config\n'; } \
+  | sed -e 's/([^)]*)//g' -e 's/|.*//' -e 's/^ *//' -e 's/ *$//' | grep -vx -e '' -e libc6 -e libgcc-s1 -e 'libstdc++6' | sort -u)
+[ "$(printf '%s\n' "$pkgs" | wc -l)" -ge 10 ] || { echo "build-snap: only these packages came out of dpkg-shlibdeps: $pkgs" >&2; exit 1; }
 cp "$src/snap/snapcraft.yaml" "$proj/snap/snapcraft.yaml"
+grep -q '^    # BEGIN stage-packages$' "$proj/snap/snapcraft.yaml" && grep -q '^    # END stage-packages$' "$proj/snap/snapcraft.yaml" || { echo "build-snap: snapcraft.yaml has no stage-packages markers" >&2; exit 1; }
+printf '%s\n' "$pkgs" > "$work/pkgs"
+awk -v list="$work/pkgs" '/^    # BEGIN stage-packages$/ {print; print "    stage-packages:"; while ((getline p < list) > 0) print "      - " p; skip = 1; next}
+  /^    # END stage-packages$/ {skip = 0} !skip {print}' "$proj/snap/snapcraft.yaml" > "$work/snapcraft.yaml" && cp "$work/snapcraft.yaml" "$proj/snap/snapcraft.yaml"
+echo "build-snap: stage-packages from dpkg-shlibdeps: $(tr '\n' ' ' < "$work/pkgs")"
 cp "$src/packaging/version.sh" "$proj/packaging/version.sh"
 cp "$src/CMakeLists.txt" "$proj/CMakeLists.txt"
 cp "$src/resources/app.png" "$proj/resources/app.png"

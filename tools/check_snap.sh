@@ -193,6 +193,69 @@ if [ -x "$prog" ] && grep -aqF -e "$root" "$prog"; then note "the program contai
 hits=$(grep -rIl -e '/home/' -e "$root" "$x" 2> /dev/null | sed "s|^$x/||" | head -n 3 | tr '\n' ' ')
 [ -z "$hits" ] || note "text files that name /home/ or this checkout: $hits"
 
+# 4b. every dependency of every program and library in the snap resolves, against the snap's own folders and core24 (no host libraries: the
+# start test below runs on this machine's libraries and would not notice a missing one; the installed snap's first CI run did, libOpenGL.so.0).
+# core24 is the base the snap runs on: /snap/core24/current (the build installs it), or JD_CORE24 for another place.
+core=${JD_CORE24:-/snap/core24/current}
+if [ ! -d "$core/usr/lib/x86_64-linux-gnu" ]; then
+  echo "snap: info: no core24 at $core, so the unresolved-dependency check was not made"
+else
+  : > "$T/have"; : > "$T/need"
+  for d in "$x/opt/jeffdrive/lib" "$x/usr/lib/x86_64-linux-gnu" "$x/usr/lib" "$x/lib/x86_64-linux-gnu" \
+           "$core/lib/x86_64-linux-gnu/" "$core/usr/lib/x86_64-linux-gnu/" "$core/usr/lib/"; do
+    find "$d" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' 2> /dev/null >> "$T/have"
+  done
+  sort -u -o "$T/have" "$T/have"
+  declare -A needs=() realof=() hit=()
+  nl=0
+  while IFS= read -r f; do
+    head -c 4 "$f" | grep -q 'ELF' || continue
+    nl=$((nl + 1))
+    n=$(readelf -d "$f" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | tr '\n' ' ')
+    needs[$f]=$n
+    for sn in $n; do printf '%s %s\n' "$sn" "${f#$x/}" >> "$T/need"; done
+  done < <(find "$x/opt/jeffdrive" "$x/usr/lib" -type f)
+  miss=$(awk 'NR == FNR {h[$1] = 1; next} !($1 in h) {m[$1] = m[$1] " " $2} END {for (k in m) print k " <- " substr(m[k], 1, 120)}' "$T/have" "$T/need" | sort)
+  [ -z "$miss" ] || note "unresolved dependencies (not in the snap, not in core24): $(printf '%s' "$miss" | head -n 6 | tr '\n' ';')"
+  # What is staged from Ubuntu but linked by nothing we ship (a library opened at run time shows here too): printed, not judged.
+  while IFS= read -r f; do realof[${f##*/}]=$(readlink -f "$f"); done < <(find "$x/usr/lib" "$x/opt/jeffdrive/lib" \( -type f -o -type l \) -name '*.so*' 2> /dev/null)
+  todo=()
+  for f in "${!needs[@]}"; do case $f in "$x"/opt/jeffdrive/bin/*|"$x"/opt/jeffdrive/plugins/*) todo+=(${needs[$f]}) ;; esac; done
+  while [ ${#todo[@]} -gt 0 ]; do
+    sn=${todo[${#todo[@]} - 1]}; unset 'todo[${#todo[@]} - 1]'
+    r=${realof[$sn]:-}; [ -n "$r" ] || continue
+    [ -z "${hit[$r]:-}" ] || continue
+    hit[$r]=1; todo+=(${needs[$r]:-})
+  done
+  : > "$T/orph"
+  for f in "${!needs[@]}"; do case $f in "$x"/usr/lib/*) [ -n "${hit[$f]:-}" ] || printf '%s %s\n' "$(du -k "$f" | cut -f1)" "${f#$x/usr/lib/x86_64-linux-gnu/}" >> "$T/orph" ;; esac; done
+  echo "snap: info: $nl ELF files checked against the snap and $core; staged libraries nothing we ship links (KB, largest 12): $(sort -rn "$T/orph" | head -n 12 | tr '\n' ';')"
+fi
+
+# 4c. every package staged from Ubuntu's archive brought its copyright file (those libraries are not in our manifest)
+if [ -n "$PY" ] && [ -f "$x/snap/manifest.yaml" ]; then
+  "$PY" -I - "$x/snap/manifest.yaml" > "$T/stagepk" 2> /dev/null <<'PYEOF'
+import sys, yaml
+def walk(d):
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k in ('stage-packages', 'packages') and isinstance(v, list):
+                for e in v: print(str(e).split('=')[0].split(':')[0])
+            else: walk(v)
+    elif isinstance(d, list):
+        for e in d: walk(e)
+walk(yaml.safe_load(open(sys.argv[1])))
+PYEOF
+  np=0; nocr=""
+  for pk in $(sort -u "$T/stagepk"); do
+    np=$((np + 1))
+    [ -e "$x/usr/share/doc/$pk/copyright" ] || nocr="$nocr $pk"
+  done
+  [ "$np" -ge 5 ] || note "snap/manifest.yaml lists only $np staged packages"
+  [ -z "$nocr" ] || note "staged packages without usr/share/doc/<package>/copyright in the snap:$nocr"
+  echo "snap: info: $np staged packages recorded in snap/manifest.yaml"
+fi
+
 # 5. the program starts (outside confinement: see the header)
 st=$(start_test "$x") || note "start-up: $st"
 
