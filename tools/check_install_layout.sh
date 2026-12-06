@@ -25,6 +25,13 @@ if ! cmake --install "$B" --prefix "$P" > "$P.log" 2>&1; then
 fi
 rm -f "$P.log"
 
+# The Windows installer's "is running" messages name a tray menu entry ("choose Quit JeffDrive."): the program must still have it.
+for f in packaging/windows/jeffdrive.iss packaging/windows/closedfirst.isi; do
+  entry=$(sed -n 's/.*and choose \(.*\)\. Then click.*/\1/p' "$root/$f" | head -n 1)
+  if [ -z "$entry" ]; then note "$f names no tray menu entry in its is-running message"
+  elif ! grep -qF "\"$entry\"" "$root/app/traymenu.cpp"; then note "$f says to choose '$entry', which app/traymenu.cpp does not have"; fi
+done
+
 prog=$P/bin/jeffdrive
 if [ ! -x "$prog" ]; then note "bin/jeffdrive is missing or not executable"
 elif ! grep -aqF "$ver" "$prog"; then note "bin/jeffdrive does not contain the version $ver"; fi

@@ -85,6 +85,9 @@ FinishedLabel={#Suite} {#VERSION} is installed.
 FinishedLabelNoIcons={#Suite} {#VERSION} is installed.
 UninstalledAll=%1 was removed from this computer.
 
+[CustomMessages]
+english.StartNow=Start JeffDrive now
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
@@ -94,6 +97,11 @@ Name: "{app}"; Flags: uninsalwaysuninstall
 
 [Files]
 Source: "{#STAGE_FILES}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+
+[Run]
+; The last page's box (ticked): starts the installed program as a person starts it, with no --background, so that a first start opens its window.
+; A silent install (the check, an updater) never starts it: skipifsilent.
+Filename: "{app}\jeffdrive.exe"; Description: "{cm:StartNow}"; Flags: nowait postinstall skipifsilent
 
 [Icons]
 ; (/NOICONS leaves the Start menu entry out: the package check uses it so that the person's own Start menu is not touched)
@@ -123,7 +131,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if AppsRunning(WizardDirValue) then
-    Result := '{#RunningList} is running.' + #13#10#13#10 + 'Save your work and close it, then click Next to try again.';
+    Result := '{#RunningList} is running.' + #13#10#13#10 + 'To close it, right-click its icon near the clock and choose Quit JeffDrive. Then click Next to try again.';
 end;
 
 // Uninstall takes out the program's folder (Inno's own log of what it installed), and the program's start at sign-in: its Run value and

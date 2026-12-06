@@ -164,6 +164,11 @@ if (Has $startLnk) { Fail 'a Start menu shortcut was made despite /NOICONS'; Rem
 if (Has $deskLnk) { Fail 'a desktop shortcut was made'; Remove-Item -Force $deskLnk }
 if (HasValue $runKey 'JeffDrive') { Fail 'setup made a Run value'; Remove-ItemProperty -Path $runKey -Name 'JeffDrive' }
 
+# the silent install did not start the program (the "Start JeffDrive now" box is skipped when silent): no jeffdrive.exe of the test folder, and no pipe
+Start-Sleep -Seconds 3
+if (Get-Process -Name jeffdrive -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($appFull, [StringComparison]::OrdinalIgnoreCase) }) { Fail 'a silent install started the program' }
+if (PipeNames) { Fail 'a JeffDrive is running right after the silent install' }
+
 # ---- the installed program starts and ends cleanly (only the redirected settings, and only the demo state)
 $exe = Join-Path $app 'jeffdrive.exe'
 $run = Join-Path $Work 'run'

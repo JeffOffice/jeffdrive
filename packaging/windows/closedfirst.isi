@@ -45,7 +45,7 @@ begin
       Result := False;
       Break;
     end;
-    if MsgBox('{#RunningList} is running.' + #13#10#13#10 + 'Save your work and close it, then click OK to continue. Click Cancel to stop.',
+    if MsgBox('{#RunningList} is running.' + #13#10#13#10 + 'To close it, right-click its icon near the clock and choose Quit JeffDrive. Then click OK to continue. Click Cancel to stop.',
       mbError, MB_OKCANCEL) <> IDOK then
     begin
       Result := False;
