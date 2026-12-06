@@ -1360,6 +1360,30 @@ TEST(a_throwing_hand_over_leaves_no_temporary_file_of_a_file_that_failed_or_was_
     CHECK(!fs::exists(rig.out / bad));
 }
 
+// The same with requests still going when the callback throws: the fetches that end while the call unwinds find
+// everything they use still there (a sanitizer build reports a fetch that ends after its caller's locals are gone).
+TEST(a_throwing_hand_over_with_fetches_still_running_leaves_nothing_a_fetch_still_uses) {
+    for (int round = 0; round < 3; ++round) {
+        ParRig rig("throw-busy", 12, 1500000, 400 * 1024);
+        WindowStore slow(rig.mem, 0, 0, 25);
+        CountingPool pool(makeThreadPool(4));
+        FileStore fsr(slow, rig.index, 64 * 1024, nullptr, &pool);
+        FileStore::RestoreOptions o;
+        o.groupSize = 1;
+        size_t calls = 0;
+        bool thrown = false;
+        try {
+            fsr.restoreStream(rig.jobs(), {}, o, [&](const std::vector<size_t> &) -> bool {
+                if (++calls == 2) throw std::runtime_error("the caller gave up");
+                return true;
+            });
+        } catch (const std::runtime_error &) {
+            thrown = true;
+        }
+        CHECK(thrown);
+    }
+}
+
 // ---- pieces taken from the local old version of the same path
 
 namespace {

@@ -1146,22 +1146,6 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
     std::deque<Flying> flying;
     size_t pending = 0;
     std::atomic<bool> stopped{false}, closing{false};
-    // An exception (the caller's hand-over, say) leaves no fetch running for the locals that are about to go.
-    Guard drain{[&] {
-        if (std::uncaught_exceptions() <= unwinding) return;
-        closing = true;
-        slots->close();  // a fetch thread asleep for a place is let go: the replies that would free one are dropped below
-        if (fetchGate) fetchGate->close();
-        std::deque<Flying> rest;
-        {
-            std::lock_guard<std::mutex> lock(planM);
-            rest.swap(flying);
-        }
-        for (auto &fl : rest) {
-            pool->discard(fl.ticket);
-            if (fl.box->hasProc) processPool->discard(fl.box->proc);
-        }
-    }};
     // handed to the pool and not ended: the running ones and as many waiting; and not taken in yet, ended or not (each
     // is a few bytes: its reply is let go)
     std::function<void()> topUp = [&] {
@@ -1190,6 +1174,23 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
             flying.push_back({ticket, std::move(box), i});
         }
     };
+    // An exception (the caller's hand-over, say) leaves no fetch running for the locals that are about to go. It is declared
+    // after topUp, which a fetch calls as it ends, so it runs (and waits for the fetches) before topUp is destroyed.
+    Guard drain{[&] {
+        if (std::uncaught_exceptions() <= unwinding) return;
+        closing = true;
+        slots->close();  // a fetch thread asleep for a place is let go: the replies that would free one are dropped below
+        if (fetchGate) fetchGate->close();
+        std::deque<Flying> rest;
+        {
+            std::lock_guard<std::mutex> lock(planM);
+            rest.swap(flying);
+        }
+        for (auto &fl : rest) {
+            pool->discard(fl.ticket);
+            if (fl.box->hasProc) processPool->discard(fl.box->proc);
+        }
+    }};
     if (tuner) {
         tuner->begin();
         topUpNow = [&] { topUp(); };
