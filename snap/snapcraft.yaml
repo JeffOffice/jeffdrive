@@ -42,6 +42,9 @@ apps:
     environment:
       # Qt finds its plugins through bin/qt.conf. The font and icon folders are the snap's own and then the host's, which the
       # desktop interface makes visible.
+      # The snap's own Qt first: the program's run path may be a RUNPATH, which LD_LIBRARY_PATH (the snap's stage-packages) would outrank.
+      LD_LIBRARY_PATH: "$SNAP/opt/jeffdrive/lib:${LD_LIBRARY_PATH:-}"
+      QT_PLUGIN_PATH: "$SNAP/opt/jeffdrive/plugins"
       XDG_DATA_DIRS: "$SNAP/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
       FONTCONFIG_PATH: "$SNAP/etc/fonts"
       FONTCONFIG_FILE: "$SNAP/etc/fonts/fonts.conf"

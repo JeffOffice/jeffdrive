@@ -3,7 +3,7 @@
 # and shows what tools/check_snap.sh cannot: the program under real confinement. In order:
 #  1. the plugs: `snap connections jeffdrive` lists exactly the nine declared plugs; home and network are connected, and removable-media and
 #     password-manager-service are NOT (the others are listed in the log; whether the runner connects them is not asserted);
-#  2. the program starts (offscreen, a made-up drive state, a quit after a few seconds, as check_snap.sh) and its single-instance socket
+#  2. the program starts (on the runner's own session bus, see below; offscreen, a made-up drive state, a quit after a few seconds, as check_snap.sh) and its single-instance socket
 #     appears in the snap's private /tmp; its stderr, the AppArmor denials, and the journal lines are printed when anything fails;
 #  3. file access, with `snap run --shell` (no switch of the program checks a folder without its window): a file in the real home
 #     (SNAP_REAL_HOME) is read and a new one written; a hidden file there, a file in /srv, and one in /mnt (removable-media is not
@@ -32,17 +32,24 @@ cleanup() {
 }
 trap cleanup EXIT
 diag() {
-  echo "---- program output"; tail -n 40 "$T/run.log" 2> /dev/null
-  echo "---- AppArmor denials (kernel log)"; sudo journalctl -k --no-pager 2> /dev/null | grep -i apparmor | tail -n 30
-  echo "---- journal lines naming jeffdrive"; sudo journalctl --no-pager -n 400 2> /dev/null | grep -i jeffdrive | tail -n 30
+  echo "---- program exit code: $(cat "$T/run.code" 2> /dev/null || echo 'not finished')"
+  echo "---- program output (stdout and stderr, last 80 lines)"; tail -n 80 "$T/run.log" 2> /dev/null
+  echo "---- AppArmor denials and seccomp kills of snap.jeffdrive.* (kernel log; other snaps' lines left out)"
+  sudo journalctl -k --no-pager 2> /dev/null | grep -E 'apparmor="(DENIED|AUDIT)".*profile="snap\.jeffdrive\.|type=1326.*comm="jeffdrive|SECCOMP.*comm="jeffdrive' | tail -n 40
+  echo "---- journal lines naming snap.jeffdrive (scopes, snapd)"; sudo journalctl --no-pager -n 600 2> /dev/null | grep -E 'snap\.jeffdrive|snap-confine.*jeffdrive' | tail -n 30
+  echo "---- snap changes"; snap changes 2>&1 | tail -n 8
+  echo "---- snap logs"; snap logs jeffdrive 2>&1 | tail -n 10
   echo "---- snap connections"; snap connections jeffdrive 2>&1 | head -n 20
-  echo "---- snap's private /tmp"; sudo ls -la /tmp/snap-private-tmp/snap.jeffdrive/tmp 2>&1 | head -n 20
-  echo "---- snap data"; ls -la "$real/snap/jeffdrive" 2>&1 | head -n 10
+  echo "---- snap's private /tmp"; sudo ls -laR /tmp/snap-private-tmp/snap.jeffdrive 2>&1 | head -n 30
+  echo "---- runtime folders of the snap"; sudo ls -laR "/run/user/$(id -u)/snap.jeffdrive" 2>&1 | head -n 20
+  echo "---- snap data"; ls -laR "$real/snap/jeffdrive" 2>&1 | head -n 40
 }
 fin() { diag; echo "snap: FAILED$bad"; exit 1; }
 
 sudo snap install --dangerous "$snap" > "$T/install.log" 2>&1 || { cat "$T/install.log"; note "snap install --dangerous failed"; fin; }
 snap list jeffdrive 2>&1 | tail -n 1
+echo "---- 15 largest files under usr/lib in the installed snap (KB)"
+find /snap/jeffdrive/current/usr/lib -type f -printf '%k %P\n' 2> /dev/null | sort -rn | head -n 15
 
 # 1. the plugs
 snap connections jeffdrive > "$T/conn" 2>&1
@@ -59,8 +66,17 @@ done
 
 # 2. the program starts and the single-instance socket appears
 priv=/tmp/snap-private-tmp/snap.jeffdrive/tmp
-export QT_QPA_PLATFORM=offscreen JD_DEMO_STATE=uptodate JD_QUIT_AFTER_MS=12000
-( timeout -k 5 90 dbus-run-session -- snap run jeffdrive > "$T/run.log" 2>&1; echo $? > "$T/run.code" ) &
+# `snap run` must reach the runner's own user session bus: it asks the user manager for a transient scope (snapd tracks a snap's
+# processes by cgroup) and refuses to run from a service's cgroup without one. So NO private bus here (a dbus-run-session has no systemd,
+# and the first CI run failed on that). The program on that bus still cannot reach a password store or a desktop service: the runner has no
+# desktop session, and password-manager-service is not connected (asserted above), so AppArmor refuses it the Secret Service names; its
+# settings are kept in a folder of the snap's own (JP_SETTINGS_FOLDER), never the real ones.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+echo "info: XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS; user bus socket: $(ls -l "$XDG_RUNTIME_DIR/bus" 2>&1 | head -n 1)"
+mkdir -p "$real/snap/jeffdrive/common/jd-test-settings"
+export QT_QPA_PLATFORM=offscreen JD_DEMO_STATE=uptodate JD_QUIT_AFTER_MS=12000 JP_SETTINGS_FOLDER="$real/snap/jeffdrive/common/jd-test-settings"
+( timeout -k 5 90 snap run jeffdrive > "$T/run.log" 2>&1; echo $? > "$T/run.code" ) &
 seen=0
 for i in $(seq 100); do
   if sudo ls "$priv" 2> /dev/null | grep -q '^jeffdrive-' || sudo find /run/user -maxdepth 3 -name 'jeffdrive-*' 2> /dev/null | grep -q .; then seen=1; break; fi
@@ -71,7 +87,7 @@ done
 for i in $(seq 150); do [ -f "$T/run.code" ] && break; sleep 0.2; done
 code=$(cat "$T/run.code" 2> /dev/null || echo none)
 [ "$code" = 0 ] || note "the confined program did not end cleanly (exit $code; 124 means it hung)"
-unset QT_QPA_PLATFORM JD_DEMO_STATE JD_QUIT_AFTER_MS
+unset QT_QPA_PLATFORM JD_DEMO_STATE JD_QUIT_AFTER_MS JP_SETTINGS_FOLDER
 echo "---- where the program put its data"; ls -a "$real/snap/jeffdrive/current" "$real/snap/jeffdrive/common" 2>&1 | head -n 20
 
 # 3. file access (the shell of the snap: its HOME is its own folder, SNAP_REAL_HOME is the real one)
