@@ -5,11 +5,14 @@
 #include "singleinstance.h"
 #include "synccontroller.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QTemporaryDir>
 #include <QTest>
 
 namespace {
+
+constexpr const char *PINNED_KEY = "daf3efca810c";   // sha256("/home/jdtest"), first 12 hex digits
 
 // Sets an environment variable (or removes it, for a null value) for one test and puts it back.
 struct EnvGuard {
@@ -73,6 +76,23 @@ private Q_SLOTS:
         QCOMPARE(jd::realHomeFolder(), QDir::homePath());
     }
 
+    // The key main computes today: the first 12 hex digits of the SHA-256 of QDir::homePath() (kept as written, so that a program that
+    // is updated still finds its older copy running).
+    static QString keyOf(const QString &home)
+    {
+        return QStringLiteral("jeffdrive-") + QString::fromLatin1(QCryptographicHash::hash(home.toUtf8(), QCryptographicHash::Sha256).toHex().left(12));
+    }
+
+    void outsideASnapTheKeyIsTheOneMainComputes()
+    {
+        EnvGuard snap("SNAP", nullptr), real("SNAP_REAL_HOME", path("real").toUtf8());
+        QCOMPARE(jd::SingleInstance::defaultKey(), keyOf(QDir::homePath()));
+#ifndef Q_OS_WIN   // (Windows reads its home from USERPROFILE, not HOME)
+        EnvGuard home("HOME", "/home/jdtest");
+        QCOMPARE(jd::SingleInstance::defaultKey(), QString("jeffdrive-" "%1").arg(QString::fromLatin1(PINNED_KEY)));
+#endif
+    }
+
     void theSingleInstanceKeyDoesNotChangeWithTheSnapRevision()
     {
         EnvGuard real("SNAP_REAL_HOME", path("real").toUtf8()), snap("SNAP", "/snap/jeffdrive/12");
@@ -83,12 +103,9 @@ private Q_SLOTS:
         const QString second = jd::SingleInstance::defaultKey();
         qputenv("HOME", home);
         QCOMPARE(first, second);
-        // and it is the key of a program outside a snap whose home is that folder
-        EnvGuard off("SNAP", nullptr);
-        qputenv("HOME", path("real").toUtf8());
-        const QString plain = jd::SingleInstance::defaultKey();
-        qputenv("HOME", home);
-        QCOMPARE(first, plain);
+        // and it is the key a program outside a snap would have for that folder (in the form QDir::homePath() gives on every system)
+        QCOMPARE(first, keyOf(QDir::cleanPath(path("real"))));
+        QCOMPARE(jd::realHomeFolder(), QDir::cleanPath(path("real")));
     }
 
     void theDemoFolderIsInTheRealHome()

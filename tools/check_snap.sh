@@ -53,6 +53,11 @@ start_test() {
   return 0
 }
 
+# (a runner's python3 may be a toolcache one without PyYAML; the system's /usr/bin/python3 has it once python3-yaml is installed)
+PY=""
+for c in python3 /usr/bin/python3; do
+  if "$c" -I -c 'import yaml' > /dev/null 2>&1; then PY=$c; break; fi
+done
 snap=${1:-}
 [ -f "$snap" ] || { echo "snap: FAILED; usage: tools/check_snap.sh <file.snap>"; exit 1; }
 snap=$(cd "$(dirname "$snap")" && pwd)/$(basename "$snap")
@@ -71,7 +76,7 @@ chmod -R u+rwX "$x"
 # 1. meta/snap.yaml
 y=$x/meta/snap.yaml
 if [ ! -f "$y" ]; then note "meta/snap.yaml is missing"; fin; fi
-yget() { python3 -I - "$y" "$1" <<'PY'
+yget() { "$PY" -I - "$y" "$1" <<'PY'
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1]))
 for k in sys.argv[2].split('.'):
@@ -80,7 +85,9 @@ if isinstance(d, list): d = ' '.join(sorted(map(str, d)))
 print('' if d is None else str(d).strip())
 PY
 }
-python3 -I -c 'import sys,yaml;yaml.safe_load(open(sys.argv[1]))' "$y" > /dev/null 2>&1 || { note "meta/snap.yaml does not parse"; fin; }
+echo "snap: top level of the unpacked snap: $(ls "$x" | tr '\n' ' ')"; echo "snap: meta/: $(ls "$x/meta" 2>&1 | tr '\n' ' ')"
+if [ -z "$PY" ]; then note "no python3 with PyYAML (install python3-yaml)"; sed 's/^/snap: snap.yaml| /' "$y"; fin; fi
+"$PY" -I -c 'import sys,yaml;yaml.safe_load(open(sys.argv[1]))' "$y" > "$T/yamlerr" 2>&1 || { note "meta/snap.yaml does not parse: $(tail -n 2 "$T/yamlerr" | tr '\n' ' ')"; sed 's/^/snap: snap.yaml| /' "$y"; fin; }
 [ "$(yget name)" = jeffdrive ] || note "name is '$(yget name)', not jeffdrive"
 [ "$(yget version)" = "$ver" ] || note "version is '$(yget version)', version.sh says '$ver'"
 [ "$(yget base)" = core24 ] || note "base is '$(yget base)', not core24"
@@ -90,7 +97,7 @@ want=$(sed -n 's/^Comment=//p' "$root/packaging/com.jeffoffice.jeffdrive.desktop
 [ "$(yget description)" = "$want" ] || note "the description is not the approved sentence alone"
 [ "$(yget apps.jeffdrive.plugs)" = "$want_plugs" ] || note "the plugs are '$(yget apps.jeffdrive.plugs)', not exactly '$want_plugs'"
 [ "$(yget plugs)" = "" ] || [ "$(yget plugs)" = "$want_plugs" ] || note "top-level plugs differ: $(yget plugs)"
-[ "$(python3 -I -c 'import sys,yaml;print(len(yaml.safe_load(open(sys.argv[1])).get("apps",{})))' "$y")" = 1 ] || note "the snap has other apps than jeffdrive"
+[ "$("$PY" -I -c 'import sys,yaml;print(len(yaml.safe_load(open(sys.argv[1])).get("apps",{})))' "$y")" = 1 ] || note "the snap has other apps than jeffdrive"
 grep -q 'autostart' "$y" && note "meta/snap.yaml declares autostart (not offered in a snap)"
 grep -qE '^(daemon|passthrough):' "$y" && note "meta/snap.yaml has a daemon or passthrough entry"
 
@@ -191,4 +198,5 @@ st=$(start_test "$x") || note "start-up: $st"
 
 [ -z "$bad" ] || fin
 size=$(du -k "$snap" | cut -f1)
+echo "snap: size $size KB; largest in the snap: $(du -k -d 3 "$x" 2> /dev/null | sort -rn | sed -n '2,11p' | awk '{printf "%s=%dK ", $2, $1}' | sed "s|$x/||g")"
 echo "snap: OK $(basename "$snap") ${size} KB, $(find "$x" -type f | wc -l) files, meta/snap.yaml (strict, 9 plugs), $((n + 3)) license files, desktop entry ($dfv), no build paths in $nelf binaries, started offscreen outside confinement"

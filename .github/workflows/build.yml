@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Linux'
         # libssl-dev: libcurl's TLS (OpenSSL); libdbus-1-dev: Qt DBus and the Secret Service store; the rest is what Qt's
         # offscreen platform and its plugins load.
-        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring desktop-file-utils lintian dpkg-dev squashfs-tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache libssl-dev libdbus-1-dev libgl1-mesa-dev libxkbcommon-dev libegl1 libfontconfig1 fonts-dejavu-core dbus-daemon gnome-keyring desktop-file-utils lintian dpkg-dev squashfs-tools python3-yaml
 
       - name: Packages (macOS)
         if: runner.os == 'macOS'
