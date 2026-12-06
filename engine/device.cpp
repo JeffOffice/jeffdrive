@@ -1383,16 +1383,23 @@ Status Device::open() {
             quarantineLeaf(q.filename().u8string(), prefix, qleaf);
             const fs::path dest = q.parent_path() / fs::u8path(qleaf);
             const FileFacts df = fileFacts(dest);
-            if (df.kind == FileFacts::Unknown) continue;  // cannot tell; leave it for the next open
+            const std::string rel = fs::relative(dest, folder_).generic_u8string();
+            if (df.kind == FileFacts::Unknown) {  // cannot tell; leave it for the next open, and no publish takes its name for deleted
+                parked_[rel] = q;
+                continue;
+            }
             if (df.kind == FileFacts::Missing) {
                 // The pull stopped between moving it aside and putting the new one there: put it back.
-                MoveResult m = renameNoReplace(q, dest);
+                MoveResult m = hooks.probeHold && hooks.probeHold(rel) != Hold::None ? MoveResult::Failed : renameNoReplace(q, dest);
                 if (m == MoveResult::NotSupported) {
                     fs::rename(q, dest, lec);
                     m = lec ? MoveResult::Failed : MoveResult::Moved;
                 }
                 if (m == MoveResult::Moved) { ++openReport_.quarantineMovedBack; continue; }
-                if (m != MoveResult::Exists) continue;
+                if (m != MoveResult::Exists) {  // (held by another program): it stays parked, and every pull tries again first
+                    parked_[rel] = q;
+                    continue;
+                }
             }
             // The name is taken. A second name of the very file that is there (a restore gave it one before it replaced
             // the file, and stopped) holds nothing more.
@@ -2420,12 +2427,12 @@ Status Device::pullInner(PullSummary &sum) {
     // that a program holding hundreds of files cannot keep the pull for minutes: after that each file gets one try and no wait.
     // Nothing waits once a pause or stop was asked for. `hold` is what the last try said.
     int waitsLeft = kBusyBudgetMs / kBusyPauseMs;
-    auto untilFree = [&](const std::string &path, Hold &hold, const std::function<void(Hold &)> &once) {
+    auto untilFree = [&](const std::string &path, Hold &hold, const std::function<void(Hold &)> &once, bool waitOnRefused = true) {
         for (int tries = 1;; ++tries) {
             hold = Hold::None;
             if (hooks.moveAsideBusy && hooks.moveAsideBusy(path)) hold = Hold::Open;
             else once(hold);
-            if (hold == Hold::None || tries >= kBusyTries || waitsLeft <= 0 || pause_.load()) return;
+            if (hold == Hold::None || (hold == Hold::Refused && !waitOnRefused) || tries >= kBusyTries || waitsLeft <= 0 || pause_.load()) return;
             --waitsLeft;
             if (hooks.busyPause) hooks.busyPause(kBusyPauseMs);
             else std::this_thread::sleep_for(std::chrono::milliseconds(kBusyPauseMs));
@@ -2459,6 +2466,7 @@ Status Device::pullInner(PullSummary &sum) {
             std::error_code ec;
             fs::rename(q, dest, ec);
             m = ec ? MoveResult::Failed : MoveResult::Moved;
+            hold = holdOf(ec);
         }
         if (m == MoveResult::Exists && keepBeside(q, dest)) {
             ++sum.keptAside;
@@ -2469,7 +2477,8 @@ Status Device::pullInner(PullSummary &sum) {
             return true;
         }
         parked_[path] = q;
-        leftBusy(path);
+        if (hold == Hold::Open) leftBusy(path);
+        else waiting.insert(path);  // (not held: the folder is gone, or access is refused; kept and tried again, nothing raised)
         return false;
     };
     // Is the file moved to `q` still what the check before the move saw (`before`) and what the
@@ -2961,7 +2970,7 @@ Status Device::pullInner(PullSummary &sum) {
         // found when the file is moved aside, as before.)
         if (f.kind == FileFacts::File) {
             Hold hold = Hold::None;
-            untilFree(path, hold, [&](Hold &h) { h = holdOnFile(dest); });
+            untilFree(path, hold, [&](Hold &h) { h = hooks.probeHold ? hooks.probeHold(path) : holdOnFile(dest); }, false);
             if (hold == Hold::Open) {
                 leftBusy(path);
                 continue;

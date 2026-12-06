@@ -1940,6 +1940,72 @@ TEST(sync_a_users_file_that_cannot_be_put_back_before_a_restart_is_put_back_by_t
     CHECK_EQ(jdNames(g.b.root), size_t(0));
 }
 
+TEST(sync_a_users_file_still_held_after_a_restart_is_not_published_as_deleted) {
+    GapWorld g("sync_busy_park_restart_held");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    editWhenLastChecked(*g.b.dev, g.b.root / "f", user);
+    bool armed = false;
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { armed = true; return false; };
+    g.b.dev->hooks.moveAsideBusy = [&](const std::string &) { return armed; };
+    g.b.dev->hooks.busyPause = [](int) {};
+    CHECK(g.b.dev->pull().ok());
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    g.b.restart();  // started again while the other program still holds the file
+    g.b.dev->hooks.probeHold = [](const std::string &) { return Hold::Open; };
+    CHECK(g.b.dev->open().ok());
+    CHECK(!fs::exists(g.b.root / "f"));
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    CHECK(someFileHolds(g.b.root, user));
+    CHECK(g.a.dev->pull().ok());
+    CHECK(readFile(g.a.root / "f") == g.v2);
+    // Let go: the next pull puts it back, and it is the user's edit like any other.
+    g.b.hooksOff();
+    CHECK(g.b.dev->pull().ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK(g.b.sync().ok());
+    CHECK(g.a.sync().ok());
+    CHECK(someFileHolds(g.a.root, user));
+}
+
+TEST(sync_a_file_moved_aside_by_a_pull_that_was_killed_comes_back_at_the_next_start) {
+    GapWorld g("sync_busy_killed_aside");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    editWhenLastChecked(*g.b.dev, g.b.root / "f", user);
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { return true; };
+    (void)g.b.dev->pull();
+    CHECK(someFileHolds(g.b.root, user));
+    CHECK(!fs::exists(g.b.root / "f"));
+    g.b.restart();
+    CHECK(g.b.dev->open().ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+}
+
+TEST(sync_a_refused_look_at_a_file_is_not_waited_for) {
+    GapWorld g("sync_busy_refused_probe");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    int looks = 0, pauses = 0;
+    g.b.dev->hooks.probeHold = [&](const std::string &) { ++looks; return Hold::Refused; };
+    g.b.dev->hooks.busyPause = [&](int) { ++pauses; };
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(looks, 1);
+    CHECK_EQ(pauses, 0);
+    CHECK_EQ(r.value.busyTotal, uint64_t(0));
+}
+
 #ifndef _WIN32
 TEST(sync_a_file_this_account_may_not_replace_is_never_called_held) {
     if (::geteuid() == 0) return jdtest::skip("sync_a_file_this_account_may_not_replace_is_never_called_held", "root may change anything");
@@ -1965,6 +2031,41 @@ TEST(sync_a_file_this_account_may_not_replace_is_never_called_held) {
     CHECK_EQ(r.value.busyTotal, uint64_t(0));  // nothing is "open in another program", and nothing is tried on a timer
     CHECK(r.value.busy.empty());
     CHECK_EQ(jdNames(b.root), size_t(0));
+}
+#endif
+
+#ifndef _WIN32
+TEST(sync_a_users_file_that_cannot_be_put_back_for_another_reason_is_kept_and_not_called_held) {
+    if (::geteuid() == 0) return jdtest::skip("sync_a_users_file_that_cannot_be_put_back_for_another_reason_is_kept_and_not_called_held", "root may change anything");
+    GapWorld g("sync_busy_park_denied");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    editWhenLastChecked(*g.b.dev, g.b.root / "f", user);
+    bool armed = false;
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { armed = true; return false; };
+    g.b.dev->hooks.moveAsideBusy = [&](const std::string &) { return armed; };
+    g.b.dev->hooks.busyPause = [](int) {};
+    CHECK(g.b.dev->pull().ok());
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    // Not held now, but the folder refuses the move.
+    g.b.hooksOff();
+    g.b.dev->hooks.busyPause = [](int) {};
+    fs::permissions(g.b.root, fs::perms::owner_read | fs::perms::owner_exec);
+    auto r = g.b.dev->pull();
+    auto p = g.b.dev->publish();
+    fs::permissions(g.b.root, fs::perms::owner_all);
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(0));  // nothing "open in another program" is raised
+    CHECK(r.value.busy.empty());
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));  // and the file is still never taken for deleted
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    CHECK(someFileHolds(g.b.root, user));
+    auto back = g.b.dev->pull();
+    CHECK(back.ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
 }
 #endif
 

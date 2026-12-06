@@ -269,6 +269,9 @@ public:
         // pull(): before each look at whether a file can be replaced, and before each try to move one aside or into place. true:
         // act as if another program had the file open for this try (it is tried again for a moment, then left for a later pull).
         std::function<bool(const std::string &path)> moveAsideBusy;
+        // pull(): replaces what the look at a file for a hold (before it is replaced) answers. open(): true acts as if the
+        // file moved aside could not be moved back.
+        std::function<Hold(const std::string &path)> probeHold;
         // pull(): before a file or folder is removed: a code other than none makes the removal fail with that error.
         std::function<std::error_code(const std::string &path)> removeFails;
         // pull(): each wait between two such tries, in milliseconds (the pull sleeps itself when this is not set).
