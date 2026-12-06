@@ -1723,7 +1723,9 @@ struct Sim {
                         newerSafe.erase(o.path);
                     }
                 for (const auto &kv : newerSafe) {
-                    if (fileFacts(d.root / kv.first).kind != FileFacts::Missing)
+                    // Taken out: Missing, or a folder the moment has there (the restore itself made it where the file stood).
+                    const FileFacts now = fileFacts(d.root / kv.first);
+                    if (now.kind != FileFacts::Missing && !(now.kind == FileFacts::Folder && then.folders.count(kv.first)))
                         fail("restore", kv.first, "a newer file whose bytes are in the drive was not taken out by a restore to a moment (moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", interrupt " + std::to_string(interrupt) + ")");
                 }
                 for (const auto &kv : newerUnsafe) {
