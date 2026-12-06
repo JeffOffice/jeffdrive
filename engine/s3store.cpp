@@ -1379,7 +1379,7 @@ Result<std::vector<UnfinishedUpload>> S3Store::listUnfinished(const std::string 
     return out;
 }
 
-Result<std::string> S3Store::presignGet(const std::string &key, int64_t expiresSeconds) {
+Result<std::string> S3Store::presignGet(const std::string &key, int64_t expiresSeconds, int64_t signAtSeconds) {
     Result<std::string> out;
     out.status = d_->keyCheck(key);
     if (!out.status.ok()) return out;
@@ -1393,7 +1393,7 @@ Result<std::string> S3Store::presignGet(const std::string &key, int64_t expiresS
     pr.secret = reinterpret_cast<const uint8_t *>(d_->s.secretKey.view().data());
     pr.secretSize = d_->s.secretKey.view().size();
     pr.region = d_->s.region;
-    pr.date = amzDate(d_->opt.now ? d_->opt.now() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
+    pr.date = amzDate(signAtSeconds > 0 ? signAtSeconds : d_->opt.now ? d_->opt.now() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
     pr.expiresSeconds = expiresSeconds;
     const std::string query = presignGetQuery(pr);
     if (query.empty()) { out.status = fail(Status::BadArgument, "the link could not be made"); return out; }

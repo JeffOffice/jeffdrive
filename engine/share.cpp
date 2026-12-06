@@ -1,5 +1,6 @@
 #include "share.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include "crypto.h"
 #include "partupload.h"
@@ -12,10 +13,20 @@ namespace {
 const std::string kSharedPrefix = "shared/";
 constexpr size_t kExpiryDigits = 10, kIdChars = 32;
 constexpr size_t kPage = 1000;
-
 Status fail(Status::Code c, const char *m) { return Status::error(c, m); }
+constexpr int64_t kLastKeySecond = 9999999999LL;  // 10 digits
+bool inRange(int64_t t) { return t >= 0 && t <= kLastClockSecond; }
 
-bool validUtf8(const std::string &s) {
+Status clockProblem(const ShareClock &c) {
+    if (!inRange(c.local) || !inRange(c.service())) return fail(Status::BadArgument, "the time is out of range");
+    if (c.offset > kMaxClockDisagreeSeconds || c.offset < -kMaxClockDisagreeSeconds)
+        return fail(Status::BadArgument, "this computer's clock and the storage service's clock disagree");
+    return Status::good();
+}
+
+
+// UTF-8 that is well formed, and free of the code points a name must not carry.
+bool nameCodePointsOk(const std::string &s) {
     size_t i = 0;
     while (i < s.size()) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
@@ -33,6 +44,9 @@ bool validUtf8(const std::string &s) {
             cp = (cp << 6) | (d & 0x3F);
         }
         if (cp < least || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        if ((cp >= 0x80 && cp <= 0x9F) || cp == 0x200E || cp == 0x200F || (cp >= 0x202A && cp <= 0x202E) ||
+            (cp >= 0x2066 && cp <= 0x2069))
+            return false;
         i += n + 1;
     }
     return true;
@@ -54,16 +68,20 @@ std::string randomHex() {
 }
 
 // Best effort: take away whatever a failed or doubtful upload may have left under `key`.
-void cleanUp(S3Store &store, const std::string &key, const std::string &uploadId) {
-    if (!uploadId.empty()) store.abortUpload(key, uploadId);
-    auto open = store.listUnfinished(key, 20);
-    if (open.ok())
-        for (const UnfinishedUpload &u : open.value)
-            if (u.key == key) store.abortUpload(u.key, u.uploadId);
-    store.remove(key);
+void cleanUp(S3Store &store, const std::string &key, const std::string &uploadId) noexcept {
+    try {
+        if (!uploadId.empty()) store.abortUpload(key, uploadId);
+        auto open = store.listUnfinished(key, 20);
+        if (open.ok())
+            for (const UnfinishedUpload &u : open.value)
+                if (u.key == key) store.abortUpload(u.key, u.uploadId);
+        store.remove(key);
+    } catch (...) {
+    }
 }
 
 bool sameFile(const FileFacts &a, const FileFacts &b) {
+    if (a.identityKnown() && !sameIdentity(a, b)) return false;
     return a.kind == b.kind && a.size == b.size && a.mtimeMs == b.mtimeMs && a.changeNs == b.changeNs;
 }
 
@@ -73,7 +91,7 @@ bool shareNameOk(const std::string &name) {
     if (name.empty() || name.size() > kMaxShareNameBytes || name == "." || name == "..") return false;
     for (unsigned char c : name)
         if (c < 0x20 || c == 0x7f || c == '/') return false;
-    return validUtf8(name);
+    return nameCodePointsOk(name);
 }
 
 bool parseShareKey(const std::string &key, Share &out) {
@@ -96,20 +114,32 @@ bool parseShareKey(const std::string &key, Share &out) {
     return true;
 }
 
-int64_t serviceNow(S3Store &store, int64_t localNow) {
+ShareClock measureClock(S3Store &store, int64_t localNow) {
+    ShareClock c;
+    c.local = localNow;
     const Diagnosis d = store.diagnose();
-    return d.haveServiceTime ? localNow + d.serviceMinusLocal : localNow;
+    if (d.haveServiceTime) c.offset = d.serviceMinusLocal;
+    return c;
 }
 
-Result<ShareMade> createShare(S3Store &store, const std::string &path, int64_t lifetimeSeconds, int64_t now,
-                              const ShareHooks &hooks) {
+namespace {
+
+struct Upload {
+    std::string key, uploadId;
+};
+
+Result<ShareMade> createInner(S3Store &store, const std::string &path, int64_t lifetimeSeconds, const ShareClock &clock,
+                              const ShareHooks &hooks, Upload &up) {
     Result<ShareMade> out;
     if (lifetimeSeconds < 1 || lifetimeSeconds > kMaxShareSeconds) {
         out.status = fail(Status::BadArgument, "a share link can last from 1 second to 7 days");
         return out;
     }
-    if (now < 0 || now + lifetimeSeconds > 9999999999LL) {
-        out.status = fail(Status::BadArgument, "the clock is out of range");
+    out.status = clockProblem(clock);
+    if (!out.status.ok()) return out;
+    const int64_t now = clock.service();
+    if (now + lifetimeSeconds > kLastKeySecond) {
+        out.status = fail(Status::BadArgument, "the time is out of range");
         return out;
     }
     const std::filesystem::path p = std::filesystem::u8path(path);
@@ -119,19 +149,24 @@ Result<ShareMade> createShare(S3Store &store, const std::string &path, int64_t l
         return out;
     }
     const FileFacts before = fileFacts(p);
+    if (before.kind == FileFacts::Missing) { out.status = fail(Status::LocalIo, "the file was not found"); return out; }
     if (before.kind != FileFacts::File) {
-        out.status = fail(Status::LocalIo, "the file cannot be read");
+        out.status = fail(before.kind == FileFacts::Unknown ? Status::LocalIo : Status::BadArgument,
+                          before.kind == FileFacts::Unknown ? "the file cannot be read" : "only a regular file can be shared");
         return out;
     }
     const int64_t expiry = now + lifetimeSeconds;
     const std::string key = kSharedPrefix + expiryText(expiry) + "-" + randomHex() + "/" + name;
     const char *changed = "the file changed while it was being shared";
+    const char *cannotOpen = "the file cannot be opened";
 
+    if (hooks.stop && hooks.stop()) { out.status = fail(Status::Paused, "sharing was stopped"); return out; }
+    up.key = key;  // from here on a failure may have left something behind
     if (before.size <= kMinPartSize) {
         Bytes data(static_cast<size_t>(before.size));
         {
             IFile in(p, std::ios::binary);
-            if (!in.is_open()) { out.status = fail(Status::LocalIo, "the file cannot be read"); return out; }
+            if (!in.is_open()) { out.status = fail(Status::LocalIo, cannotOpen); return out; }
             if (!data.empty()) in.read(reinterpret_cast<char *>(data.data()), std::streamsize(data.size()));
             if (data.size() && (!in || size_t(in.gcount()) != data.size())) {
                 out.status = fail(Status::LocalIo, changed);
@@ -140,77 +175,92 @@ Result<ShareMade> createShare(S3Store &store, const std::string &path, int64_t l
             char extra;
             if (in.read(&extra, 1) && in.gcount() == 1) { out.status = fail(Status::LocalIo, changed); return out; }
         }
-        if (hooks.stop && hooks.stop()) { out.status = fail(Status::Paused, "sharing was stopped"); return out; }
         const Status st = store.put(key, data);
-        if (!st.ok()) {
-            cleanUp(store, key, "");
-            out.status = st;
-            return out;
-        }
+        if (!st.ok()) { out.status = st; return out; }
     } else {
         PartSource src = fileSource(p.u8string());
+        if (src.size == 0) { out.status = fail(Status::LocalIo, cannotOpen); return out; }
         if (src.size != before.size) { out.status = fail(Status::LocalIo, changed); return out; }
         ResumeRecord rec;
         UploadHooks h;
         h.stop = hooks.stop;
-        auto up = uploadInParts(store, key, src, rec, h);
-        if (!up.ok()) {
-            cleanUp(store, key, rec.uploadId);
-            out.status = up.status;
-            return out;
-        }
-        if (up.value == UploadEnd::Stopped) {
-            cleanUp(store, key, rec.uploadId);
-            out.status = fail(Status::Paused, "sharing was stopped");
-            return out;
-        }
+        // The record names the upload as soon as the service has given its id, so a throw can still abort it.
+        h.progress = [&](const ResumeRecord &r) { up.uploadId = r.uploadId; };
+        auto sent = uploadInParts(store, key, src, rec, h);
+        up.uploadId = rec.uploadId;
+        if (!sent.ok()) { out.status = sent.status; return out; }
+        if (sent.value == UploadEnd::Stopped) { out.status = fail(Status::Paused, "sharing was stopped"); return out; }
     }
-    if (!sameFile(before, fileFacts(p))) {
-        cleanUp(store, key, "");
-        out.status = fail(Status::LocalIo, changed);
+    if (!sameFile(before, fileFacts(p))) { out.status = fail(Status::LocalIo, changed); return out; }
+    const int64_t localAfter = hooks.localNow ? hooks.localNow() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    if (localAfter + clock.offset >= expiry) {
+        out.status = fail(Status::Unavailable, "the link ran out while the file was being sent");
         return out;
     }
-    auto link = store.presignGet(key, lifetimeSeconds);
-    if (!link.ok()) {
-        cleanUp(store, key, "");
-        out.status = link.status;
-        return out;
-    }
+    auto link = store.presignGet(key, lifetimeSeconds, now);
+    if (!link.ok()) { out.status = link.status; return out; }
     out.value.key = key;
     out.value.link = link.value;
     out.value.expiry = expiry;
     return out;
 }
 
-Result<ShareList> listShares(S3Store &store, size_t maxShares) {
+}  // namespace
+
+Result<ShareMade> createShare(S3Store &store, const std::string &path, int64_t lifetimeSeconds, const ShareClock &clock,
+                              const ShareHooks &hooks) {
+    Upload up;
+    Result<ShareMade> out;
+    try {
+        out = createInner(store, path, lifetimeSeconds, clock, hooks, up);
+    } catch (const std::exception &) {
+        out = Result<ShareMade>();
+        out.status = fail(Status::IoError, "sharing failed unexpectedly");
+    } catch (...) {
+        out = Result<ShareMade>();
+        out.status = fail(Status::IoError, "sharing failed unexpectedly");
+    }
+    if (!out.ok()) {
+        if (!up.key.empty()) cleanUp(store, up.key, up.uploadId);
+        out.value = ShareMade();
+    }
+    return out;
+}
+
+Result<ShareList> listShares(S3Store &store, size_t maxShares, size_t maxScanned) {
     Result<ShareList> out;
     std::string after;
+    size_t scanned = 0;
     for (;;) {
         auto page = store.list(kSharedPrefix, after, kPage);
         if (!page.ok()) { out.status = page.status; out.value = {}; return out; }
         for (const std::string &k : page.value) {
             if (k <= after || k.compare(0, kSharedPrefix.size(), kSharedPrefix) != 0) continue;  // a store that does not honor the paging
+            if (scanned >= maxScanned) { out.value.truncated = true; return out; }
+            ++scanned;
             after = k;
             Share s;
             if (!parseShareKey(k, s)) { ++out.value.skipped; continue; }
             if (out.value.shares.size() >= maxShares) { out.value.truncated = true; return out; }
             out.value.shares.push_back(std::move(s));
         }
-        if (page.value.size() < kPage) return out;
-        if (after.empty()) return out;
+        if (page.value.size() < kPage || after.empty()) return out;
     }
 }
 
-Result<std::string> shareLink(S3Store &store, const std::string &key, int64_t now) {
+Result<std::string> shareLink(S3Store &store, const std::string &key, const ShareClock &clock) {
     Result<std::string> out;
     Share s;
     if (!parseShareKey(key, s)) { out.status = fail(Status::BadArgument, "that is not a share"); return out; }
+    out.status = clockProblem(clock);
+    if (!out.status.ok()) return out;
+    const int64_t now = clock.service();
     const int64_t left = s.expiry - now;
     if (left < 1) { out.status = fail(Status::BadArgument, "this share has expired"); return out; }
     auto here = store.exists(key);
     if (!here.ok()) { out.status = here.status; return out; }
     if (!here.value) { out.status = fail(Status::NotFound, "this share is gone"); return out; }
-    return store.presignGet(key, std::min(left, kMaxShareSeconds));
+    return store.presignGet(key, std::min(left, kMaxShareSeconds), now);
 }
 
 Status stopShare(S3Store &store, const std::string &key) {
@@ -219,48 +269,74 @@ Status stopShare(S3Store &store, const std::string &key) {
     return store.remove(key);
 }
 
-Result<SweepCounts> sweepShares(S3Store &store, int64_t now, size_t maxWork) {
+Result<SweepCounts> sweepShares(S3Store &store, const ShareClock &clock, SweepCursor &cursor, size_t maxWork) {
     Result<SweepCounts> out;
-    const int64_t cutoff = now - kSweepGraceSeconds;  // expired before this second: removable
+    out.status = clockProblem(clock);
+    if (!out.status.ok()) {
+        if (out.status.message.find("disagree") == std::string::npos) return out;
+        out.status = Status::good();
+        out.value.clockRefused = true;
+        cursor = SweepCursor();
+        return out;
+    }
+    // Only a share that both clocks call expired by more than the grace goes.
+    const int64_t cutoff = std::min(clock.local, clock.service()) - kSweepGraceSeconds;
     auto old = [&](const Share &s) { return s.expiry < cutoff; };
-    size_t work = 0, scanned = 0;
     const size_t scanCap = maxWork * 4 + kPage;
-    // Keys sort by expiry, so the walk ends at the first share that must stay.
-    std::string after;
-    bool done = false;
-    while (!done) {
-        auto page = store.list(kSharedPrefix, after, kPage);
-        if (!page.ok()) { out.status = page.status; return out; }
-        for (const std::string &k : page.value) {
-            if (k <= after || k.compare(0, kSharedPrefix.size(), kSharedPrefix) != 0) { done = true; break; }
-            after = k;
-            Share s;
-            if (!parseShareKey(k, s)) {
-                if (++scanned > scanCap) { out.value.more = true; done = true; break; }
-                continue;
+    size_t work = 0, scanned = 0;
+    SweepCounts &c = out.value;
+
+    if (cursor.phase == 0) {
+        bool done = false;
+        while (!done) {
+            auto page = store.list(kSharedPrefix, cursor.after, kPage);
+            if (!page.ok()) { out.status = page.status; return out; }
+            for (const std::string &k : page.value) {
+                if (k <= cursor.after || k.compare(0, kSharedPrefix.size(), kSharedPrefix) != 0) { done = true; break; }
+                if (scanned >= scanCap) { c.more = true; return out; }
+                Share s;
+                const bool share = parseShareKey(k, s);
+                if (share && !old(s)) { done = true; break; }  // keys sort by expiry: nothing after this one is due
+                if (share && work >= maxWork) { c.more = true; return out; }
+                ++scanned;
+                cursor.after = k;
+                if (!share) continue;
+                ++work;
+                if (store.remove(k).ok()) ++c.removed;
+                else ++c.failed;
             }
-            if (!old(s)) { done = true; break; }
-            if (work >= maxWork) { out.value.more = true; done = true; break; }
-            const Status st = store.remove(k);
-            if (!st.ok()) { out.status = st; return out; }
-            ++out.value.removed;
-            ++work;
+            if (page.value.size() < kPage) done = true;
         }
-        if (page.value.size() < kPage) done = true;
+        cursor.phase = 1;
+        cursor.after.clear();
+        cursor.uploadSkip = 0;
     }
-    if (work >= maxWork) { out.value.more = true; return out; }
-    // Unfinished uploads whose share would be removable.
-    auto open = store.listUnfinished(kSharedPrefix, maxWork + kPage);
+
+    const size_t limit = cursor.uploadSkip + scanCap;
+    auto open = store.listUnfinished(kSharedPrefix, limit);
     if (!open.ok()) { out.status = open.status; return out; }
-    for (const UnfinishedUpload &u : open.value) {
+    const bool full = open.value.size() >= limit;
+    size_t i = cursor.uploadSkip;
+    for (; i < open.value.size(); ++i) {
+        const UnfinishedUpload &u = open.value[i];
         Share s;
-        if (!parseShareKey(u.key, s) || !old(s)) continue;
-        if (work >= maxWork) { out.value.more = true; break; }
-        const Status st = store.abortUpload(u.key, u.uploadId);
-        if (!st.ok()) { out.status = st; return out; }
-        ++out.value.abortedUploads;
+        const bool share = parseShareKey(u.key, s);
+        if (share && !old(s)) { cursor = SweepCursor(); return out; }
+        if (!share) { ++cursor.uploadSkip; continue; }
+        if (work >= maxWork) { c.more = true; return out; }
         ++work;
+        if (store.abortUpload(u.key, u.uploadId).ok()) {
+            ++c.abortedUploads;
+            // gone from the next listing, so the places after it move up by one
+            open.value.erase(open.value.begin() + std::ptrdiff_t(i));
+            --i;
+        } else {
+            ++c.failed;
+            ++cursor.uploadSkip;
+        }
     }
+    if (full) { c.more = true; return out; }  // more beyond what this call looked at
+    cursor = SweepCursor();
     return out;
 }
 

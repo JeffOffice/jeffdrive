@@ -156,8 +156,9 @@ public:
     Result<std::vector<UnfinishedUpload>> listUnfinished(const std::string &prefix, size_t limit);
 
     // A link anyone can GET until it expires, 1 second to 7 days (BadArgument outside that). Holds the key
-    // id and a signature, never the secret.
-    Result<std::string> presignGet(const std::string &key, int64_t expiresSeconds);
+    // id and a signature, never the secret. The link is signed as of `signAtSeconds` (seconds since 1970) and works
+    // from then for `expiresSeconds`; 0 means this store's own clock now.
+    Result<std::string> presignGet(const std::string &key, int64_t expiresSeconds, int64_t signAtSeconds = 0);
 
     // One list request, not retried, read for what it says about the setup (see Problem).
     Diagnosis diagnose();

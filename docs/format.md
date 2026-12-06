@@ -656,15 +656,21 @@ A running computer asks for each computer it knows, one small request each, but 
 
 A share link is a whole, readable copy of one file, kept apart from the drive. It is not encrypted, even on an encrypted drive, and it is not a piece of the drive's data: nothing in the packs or the journals refers to it.
 
-**Key.** `shared/<expiry>-<random>/<file name>`. The expiry is 10 decimal digits, zero-padded: the Unix second after which the link stops working, by the service's clock (this computer's clock plus the difference it measured, when the service answers). The random part is 32 lowercase hexadecimal characters from the cryptographic random source, so no two copies share a name. The file name is the file's own name, so a browser saves the download under the right name. A name is 1 to 255 bytes of UTF-8 with no `/`, no NUL or other control byte, and is not `.` or `..`. A link lasts at most 7 days.
+**Key.** `shared/<expiry>-<random>/<file name>`. The expiry is 10 decimal digits, zero-padded: the Unix second after which the link stops working, by the service's clock (this computer's clock plus the difference it measured). The random part is 32 lowercase hexadecimal characters from the cryptographic random source, so no two copies share a name. The file name is the file's own name, so a browser saves the download under the right name. A name is 1 to 255 bytes of well-formed UTF-8 with no `/`, no NUL or other control byte (the C1 controls U+0080 to U+009F included), none of the characters that change the direction of text (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), and is not `.` or `..`. A link lasts at most 7 days.
 
-**Body.** The file's bytes as they were on the disk, nothing added. A large file is sent in parts, like any large object, and the copy exists only when the last part is joined.
+**The two clocks.** A computer trusts the service's clock only when it is within 15 minutes of its own. If the two differ by more, it makes no new share and no new link, and removes nothing.
+
+**Link.** A link is signed as of the same service time the key's expiry was made from, for the time from then to the expiry, so it ends exactly at the key's expiry whatever this computer's clock says. If the upload ends after the expiry, the copy is removed and no link is given.
+
+**Body.** The file's bytes as they were on the disk, nothing added. A file of up to 5 MiB is sent in one request; a larger one is sent in parts, like any large object, and the copy exists only when the last part is joined.
 
 **No other record.** The folder where the file lives on the drive is never stored. Listing `shared/` is the list of shares, from any computer. A link is never stored either: a computer makes a new one from the key, good for the time that remains.
 
-**Reading the list.** Keys in the bucket may have been written by anyone, so a key is used only when it matches the layout exactly (digit count, lowercase hexadecimal, one name with no `/`). Any other key under `shared/` is skipped and left alone.
+**Reading the list.** Keys in the bucket may have been written by anyone, so a key is used only when it matches the layout exactly (digit count, lowercase hexadecimal, one name with no `/`). Any other key under `shared/` is skipped and left alone. A reader looks at a bounded number of keys per call.
 
-**Sweeping.** Stopping a share removes its object. A share that nobody stopped is removed by a sweep once its expiry is more than 1 hour in the past; the hour covers clocks that are wrong, so a link that could still work is never removed early. The same sweep aborts unfinished uploads under `shared/` whose key's expiry is that old. A sweep does a bounded amount of work, oldest first, because the keys sort by expiry.
+**After a failure.** If a share fails part way (the file changed while it was being sent, the service refused a part, the program was stopped), the computer tries to remove the object and to abort the unfinished upload. That is best effort: a copy it could not remove stays listed, so it can be stopped, and the sweep takes it after its expiry.
+
+**Sweeping.** Stopping a share removes its object. A share that nobody stopped is removed by a sweep once its expiry is more than 1 hour in the past by both this computer's clock and the service's, so a link that could still work is never removed early. The same sweep aborts unfinished uploads under `shared/` whose key's expiry is that old. The keys sort by expiry, so a sweep walks from the oldest and stops at the first share that must stay. It removes a bounded number of objects and looks at a bounded number of keys per call, and hands back a place to go on from, so keys that are not shares cannot hold it up for good. A removal the service refuses is counted and the sweep goes on.
 
 ## What a reader does about a recipe that is too big for the disk
 

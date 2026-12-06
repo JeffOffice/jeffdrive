@@ -5,6 +5,7 @@
 #include "check.h"
 #include "fakehttp.h"
 #include "platform.h"
+#include <new>
 #include "share.h"
 
 using namespace jd;
@@ -33,8 +34,9 @@ S3Store &shareStore(FakeS3 &fake, std::unique_ptr<S3Store> &holder) {
     return *holder;
 }
 
-fs::path shareDir(const char *name) {
-    const fs::path d = fs::path(JD_TEST_TMP) / name;
+fs::path shareDir(const std::string &name) {
+    static int counter = 0;
+    const fs::path d = fs::path(JD_TEST_TMP) / (name + "_" + std::to_string(++counter));
     std::error_code ec;
     fs::remove_all(d, ec);
     fs::create_directories(d, ec);
@@ -55,6 +57,20 @@ size_t countSharedObjects(FakeS3 &f) {
     return n;
 }
 
+ShareClock clk(int64_t t, int64_t offset = 0) {
+    ShareClock c;
+    c.local = t;
+    c.offset = offset;
+    return c;
+}
+// The calls with the clock the tests control: the time they pass in, and the same time again after an upload.
+Result<ShareMade> make(S3Store &st, const std::string &path, int64_t life, int64_t now, ShareHooks h = {}) {
+    if (!h.localNow) h.localNow = [now] { return now; };
+    return createShare(st, path, life, clk(now), h);
+}
+Result<std::string> link(S3Store &st, const std::string &key, int64_t now) { return shareLink(st, key, clk(now)); }
+Result<SweepCounts> sweep(S3Store &st, int64_t now, size_t maxWork = 500) { return sweepShares(st, clk(now), maxWork); }
+
 }  // namespace
 
 TEST(shareRoundTrip) {
@@ -63,7 +79,7 @@ TEST(shareRoundTrip) {
     S3Store &st = shareStore(fake, h);
     const fs::path d = shareDir("share_round");
     writeFile(d / "report.txt", "hello share");
-    auto made = createShare(st, (d / "report.txt").u8string(), 3600, kNow);
+    auto made = make(st, (d / "report.txt").u8string(), 3600, kNow);
     CHECK(made.ok());
     CHECK_EQ(made.value.expiry, kNow + 3600);
     Share parsed;
@@ -81,14 +97,14 @@ TEST(shareRoundTrip) {
     CHECK(list.ok() && list.value.shares.size() == 1 && list.value.skipped == 0);
     if (list.value.shares.size() == 1) CHECK_EQ(list.value.shares[0].key, made.value.key);
 
-    auto link = shareLink(st, made.value.key, kNow + 3000);
-    CHECK(link.ok());
-    CHECK(link.value.find("X-Amz-Expires=600") != std::string::npos);
-    CHECK_EQ(shareLink(st, made.value.key, kNow + 3600).status.code, Status::BadArgument);  // none remains
+    auto lk = link(st, made.value.key, kNow + 3000);
+    CHECK(lk.ok());
+    CHECK(lk.value.find("X-Amz-Expires=600") != std::string::npos);
+    CHECK_EQ(link(st, made.value.key, kNow + 3600).status.code, Status::BadArgument);  // none remains
 
     CHECK(stopShare(st, made.value.key).ok());
     CHECK_EQ(countSharedObjects(fake), size_t(0));
-    CHECK_EQ(shareLink(st, made.value.key, kNow).status.code, Status::NotFound);
+    CHECK_EQ(link(st, made.value.key, kNow).status.code, Status::NotFound);
     CHECK(fake.problems.empty());
 }
 
@@ -99,18 +115,18 @@ TEST(shareLifetimeBounds) {
     const fs::path d = shareDir("share_bounds");
     writeFile(d / "f", "x");
     const std::string f = (d / "f").u8string();
-    CHECK_EQ(createShare(st, f, 0, kNow).status.code, Status::BadArgument);
-    CHECK_EQ(createShare(st, f, -5, kNow).status.code, Status::BadArgument);
-    CHECK_EQ(createShare(st, f, 604801, kNow).status.code, Status::BadArgument);
+    CHECK_EQ(make(st, f, 0, kNow).status.code, Status::BadArgument);
+    CHECK_EQ(make(st, f, -5, kNow).status.code, Status::BadArgument);
+    CHECK_EQ(make(st, f, 604801, kNow).status.code, Status::BadArgument);
     CHECK_EQ(fake.requests, 0);
-    auto one = createShare(st, f, 1, kNow);
-    auto max = createShare(st, f, 604800, kNow);
+    auto one = make(st, f, 1, kNow);
+    auto max = make(st, f, 604800, kNow);
     CHECK(one.ok() && max.ok());
     CHECK_EQ(one.value.expiry, kNow + 1);
     CHECK_EQ(max.value.expiry, kNow + 604800);
     CHECK(max.value.link.find("X-Amz-Expires=604800") != std::string::npos);
     // A link made later never outlasts the share, nor the 7 days.
-    auto l = shareLink(st, max.value.key, kNow - 100000);
+    auto l = link(st, max.value.key, kNow - 100000);
     CHECK(l.ok());
     CHECK(l.value.find("X-Amz-Expires=604800") != std::string::npos);
 }
@@ -211,7 +227,7 @@ TEST(shareSweepKeepsWhatCouldStillWork) {
     fake.objects[keyAt(kNow - 100000, "older", "ffffffffffffffffffffffffffffffff")] = toBytes("x");
     fake.objects["shared/junk"] = toBytes("x");
     fake.objects["journal/aa/1"] = toBytes("x");
-    auto r = sweepShares(st, kNow);
+    auto r = sweep(st, kNow);
     CHECK(r.ok());
     CHECK_EQ(r.value.removed, size_t(2));
     CHECK(!r.value.more);
@@ -229,7 +245,7 @@ TEST(shareSweepAbortsOldUnfinishedUploadsOnly) {
     const std::string live = keyAt(kNow + 500, "live"), recent = keyAt(kNow - 59 * 60, "recent"), old = keyAt(kNow - 61 * 60, "old");
     for (const std::string &k : {live, recent, old, std::string("shared/junk"), std::string("journal/aa/big")})
         CHECK(st.startUpload(k).ok());
-    auto r = sweepShares(st, kNow);
+    auto r = sweep(st, kNow);
     CHECK(r.ok());
     CHECK_EQ(r.value.abortedUploads, size_t(1));
     CHECK_EQ(r.value.removed, size_t(0));
@@ -244,23 +260,14 @@ TEST(shareSweepWorkIsBounded) {
     std::unique_ptr<S3Store> h;
     S3Store &st = shareStore(fake, h);
     for (int i = 0; i < 5; ++i) fake.objects[keyAt(kNow - 100000 + i, "f" + std::to_string(i))] = toBytes("x");
-    auto r = sweepShares(st, kNow, 2);
+    auto r = sweep(st, kNow, 2);
     CHECK(r.ok());
     CHECK_EQ(r.value.removed, size_t(2));
     CHECK(r.value.more);
     CHECK_EQ(countSharedObjects(fake), size_t(3));
-    auto r2 = sweepShares(st, kNow, 10);
+    auto r2 = sweep(st, kNow, 10);
     CHECK_EQ(r2.value.removed, size_t(3));
     CHECK(!r2.value.more);
-}
-
-TEST(shareServiceClockIsUsedWhenItAnswers) {
-    FakeS3 fake;
-    std::unique_ptr<S3Store> h;
-    S3Store &st = shareStore(fake, h);
-    CHECK_EQ(serviceNow(st, 1369353600 - 100), int64_t(1369353600 - 100));  // no Date header: local
-    fake.dateHeader = "Fri, 24 May 2013 00:01:40 GMT";  // 100 seconds ahead of the store's clock
-    CHECK_EQ(serviceNow(st, 5000), int64_t(5100));
 }
 
 TEST(shareFileChangedWhileSharingLeavesNothing) {
@@ -285,7 +292,7 @@ TEST(shareFileChangedWhileSharingLeavesNothing) {
                 }
                 return std::nullopt;
             };
-            auto made = createShare(st, f.u8string(), 600, kNow);
+            auto made = make(st, f.u8string(), 600, kNow);
             CHECK(touched);
             CHECK(!made.ok());
             CHECK(made.status.message.find("changed while it was being shared") != std::string::npos);
@@ -309,7 +316,7 @@ TEST(shareBigFileGoesUpInParts) {
         biggest = std::max(biggest, req.payload().size());
         return std::nullopt;
     };
-    auto made = createShare(st, f.u8string(), 600, kNow);
+    auto made = make(st, f.u8string(), 600, kNow);
     CHECK(made.ok());
     CHECK_EQ(fake.partsReceived.size(), size_t(3));
     CHECK(biggest <= 5 * kMiB);  // one part at a time, never the whole file
@@ -320,7 +327,7 @@ TEST(shareBigFileGoesUpInParts) {
     std::unique_ptr<S3Store> h2;
     S3Store &st2 = shareStore(fake2, h2);
     writeFile(f, std::string(5 * kMiB, 'r'));
-    CHECK(createShare(st2, f.u8string(), 600, kNow).ok());
+    CHECK(make(st2, f.u8string(), 600, kNow).ok());
     CHECK(fake2.partsReceived.empty());
 }
 
@@ -337,7 +344,7 @@ TEST(shareFailedUploadLeavesNothing) {
                 return okReply(403, errorXml("AccessDenied"));
             return std::nullopt;
         };
-        auto made = createShare(st, f.u8string(), 600, kNow);
+        auto made = make(st, f.u8string(), 600, kNow);
         CHECK(!made.ok());
         CHECK(fake.uploads.empty());
         CHECK_EQ(countSharedObjects(fake), size_t(0));
@@ -349,7 +356,7 @@ TEST(shareFailedUploadLeavesNothing) {
         int asked = 0;
         ShareHooks hooks;
         hooks.stop = [&] { return ++asked == 2; };
-        auto made = createShare(st, f.u8string(), 600, kNow, hooks);
+        auto made = make(st, f.u8string(), 600, kNow, hooks);
         CHECK_EQ(made.status.code, Status::Paused);
         CHECK(fake.uploads.empty());
         CHECK_EQ(countSharedObjects(fake), size_t(0));
@@ -363,15 +370,309 @@ TEST(shareFailedUploadLeavesNothing) {
             if (req.method == "PUT") return okReply(403, errorXml("AccessDenied"));
             return std::nullopt;
         };
-        CHECK_EQ(createShare(st, (d / "small").u8string(), 600, kNow).status.code, Status::AccessRefused);
+        CHECK_EQ(make(st, (d / "small").u8string(), 600, kNow).status.code, Status::AccessRefused);
         CHECK_EQ(countSharedObjects(fake), size_t(0));
     }
     {  // a file that is not there, and names that cannot be shared
         FakeS3 fake;
         std::unique_ptr<S3Store> h;
         S3Store &st = shareStore(fake, h);
-        CHECK(!createShare(st, (d / "missing").u8string(), 600, kNow).ok());
-        CHECK(!createShare(st, d.u8string(), 600, kNow).ok());
+        CHECK(!make(st, (d / "missing").u8string(), 600, kNow).ok());
+        CHECK(!make(st, d.u8string(), 600, kNow).ok());
         CHECK_EQ(fake.requests, 0);
     }
+}
+
+// ---- the clock -----------------------------------------------------------------------------------------
+
+TEST(shareLinkIsSignedAtTheServiceClock) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);  // the store's own clock is 2013
+    const fs::path d = shareDir("share_signed");
+    writeFile(d / "f.txt", "x");
+    ShareHooks hooks;
+    hooks.localNow = [] { return kNow - 50 + 10; };  // 10 seconds pass during the upload
+    auto made = createShare(st, (d / "f.txt").u8string(), 3600, clk(kNow - 50, 50), hooks);
+    CHECK(made.ok());
+    CHECK_EQ(made.value.expiry, kNow + 3600);
+    CHECK(made.value.link.find("X-Amz-Date=" + jd::amzDate(kNow)) != std::string::npos);
+    CHECK(made.value.link.find("X-Amz-Expires=3600") != std::string::npos);
+    auto later = shareLink(st, made.value.key, clk(kNow + 1000 - 50, 50));
+    CHECK(later.ok());
+    CHECK(later.value.find("X-Amz-Date=" + jd::amzDate(kNow + 1000)) != std::string::npos);
+    CHECK(later.value.find("X-Amz-Expires=2600") != std::string::npos);  // ends at the key's expiry
+}
+
+TEST(shareUploadThatOutlastsTheLinkFails) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const fs::path d = shareDir("share_ranout");
+    writeFile(d / "f.txt", "x");
+    ShareHooks hooks;
+    hooks.localNow = [] { return kNow + 20; };  // the upload ended after the expiry
+    auto made = createShare(st, (d / "f.txt").u8string(), 20, clk(kNow), hooks);
+    CHECK(!made.ok());
+    CHECK_EQ(countSharedObjects(fake), size_t(0));
+    hooks.localNow = [] { return kNow + 19; };
+    CHECK(createShare(st, (d / "f.txt").u8string(), 20, clk(kNow), hooks).ok());
+}
+
+TEST(shareRefusesAServiceClockThatDisagrees) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const fs::path d = shareDir("share_wild");
+    writeFile(d / "f.txt", "x");
+    const std::string f = (d / "f.txt").u8string();
+    for (int64_t off : {int64_t(899), int64_t(-899)}) CHECK(make(st, f, 600, kNow).ok() && createShare(st, f, 600, clk(kNow, off)).ok());
+    for (int64_t off : {int64_t(901), int64_t(-901)}) {
+        auto r = createShare(st, f, 600, clk(kNow, off));
+        CHECK(!r.ok());
+        CHECK(r.status.message.find("clock") != std::string::npos);
+        CHECK(!shareLink(st, keyAt(kNow + 2000), clk(kNow, off)).ok());
+    }
+    fake.objects[keyAt(kNow + 2000)] = toBytes("x");
+    CHECK(shareLink(st, keyAt(kNow + 2000), clk(kNow, 899)).ok());
+    CHECK_EQ(shareLink(st, keyAt(kNow + 2000), clk(kNow, 901)).status.code, Status::BadArgument);
+    // The measured difference: a Date 100 seconds ahead is believed; one in the year 2200, even on an error page, is not.
+    fake.dateHeader = "Fri, 24 May 2013 00:01:40 GMT";
+    CHECK_EQ(measureClock(st, 5000).offset, int64_t(100));
+    fake.dateHeader = "Wed, 01 Jan 2200 00:00:00 GMT";
+    fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return okReply(403, errorXml("AccessDenied")); };
+    const ShareClock wild = measureClock(st, 1369353600);
+    CHECK(wild.offset > 900);
+    fake.intercept = nullptr;
+    fake.objects[keyAt(kNow - 100000, "old")] = toBytes("x");
+    SweepCursor cur;
+    auto r = sweepShares(st, clk(kNow, wild.offset), cur);
+    CHECK(r.ok() && r.value.clockRefused && r.value.removed == 0);
+    CHECK(fake.objects.count(keyAt(kNow - 100000, "old")));
+}
+
+TEST(shareSweepGoesByTheEarlierClock) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    fake.objects[keyAt(kNow - 3550, "a")] = toBytes("x");  // 3550 s by this computer, 4050 by a service 500 ahead
+    fake.objects[keyAt(kNow - 3650, "b")] = toBytes("x");  // 3650 here, 3150 by a service 500 behind
+    SweepCursor c1;
+    auto ahead = sweepShares(st, clk(kNow, 500), c1);
+    CHECK(ahead.ok() && ahead.value.removed == 1);
+    CHECK(fake.objects.count(keyAt(kNow - 3550, "a")) && !fake.objects.count(keyAt(kNow - 3650, "b")));
+    fake.objects[keyAt(kNow - 3650, "b")] = toBytes("x");
+    SweepCursor c2;
+    auto behind = sweepShares(st, clk(kNow, -500), c2);
+    CHECK(behind.ok() && behind.value.removed == 0);
+    CHECK_EQ(countSharedObjects(fake), size_t(2));
+}
+
+TEST(shareTimesOutOfRangeAreRefused) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const fs::path d = shareDir("share_range");
+    writeFile(d / "f", "x");
+    const std::string f = (d / "f").u8string();
+    for (int64_t t : {int64_t(-1), kLastClockSecond + 1, int64_t(INT64_MAX), int64_t(INT64_MIN)}) {
+        CHECK_EQ(createShare(st, f, 600, clk(t)).status.code, Status::BadArgument);
+        CHECK_EQ(shareLink(st, keyAt(kNow), clk(t)).status.code, Status::BadArgument);
+        SweepCursor c;
+        CHECK_EQ(sweepShares(st, clk(t), c).status.code, Status::BadArgument);
+    }
+    CHECK_EQ(createShare(st, f, 600, clk(9999999999LL)).status.code, Status::BadArgument);  // the key has 10 digits
+    CHECK_EQ(fake.requests, 0);
+}
+
+// ---- the sweep's limits ------------------------------------------------------------------------------
+
+TEST(shareSweepWalksPastJunkKeys) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    for (int i = 0; i < 2500; ++i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "shared/!junk%05d", i);
+        fake.objects[b] = toBytes("x");
+    }
+    const std::string old = keyAt(kNow - 100000, "old");
+    fake.objects[old] = toBytes("x");
+    SweepCursor cur;
+    auto first = sweepShares(st, clk(kNow), cur, 2);  // looks at about a thousand keys, no more
+    CHECK(first.ok());
+    CHECK_EQ(first.value.removed, size_t(0));
+    CHECK(first.value.more);
+    CHECK(fake.objects.count(old));
+    size_t removed = 0;
+    for (int call = 0; call < 10 && removed == 0; ++call) {
+        auto r = sweepShares(st, clk(kNow), cur, 2);
+        CHECK(r.ok());
+        removed += r.value.removed;
+    }
+    CHECK_EQ(removed, size_t(1));
+    CHECK(!fake.objects.count(old));
+    CHECK_EQ(fake.objects.size(), size_t(2500));  // junk is never touched
+}
+
+TEST(shareSweepWalksPastJunkUploads) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    for (int i = 0; i < 1200; ++i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "shared/!junk%05d", i);
+        CHECK(st.startUpload(b).ok());
+    }
+    CHECK(st.startUpload(keyAt(kNow - 100000, "old")).ok());
+    SweepCursor cur;
+    auto first = sweepShares(st, clk(kNow), cur, 2);
+    CHECK(first.ok() && first.value.abortedUploads == 0 && first.value.more);
+    size_t aborted = 0;
+    for (int call = 0; call < 10 && aborted == 0; ++call) {
+        auto r = sweepShares(st, clk(kNow), cur, 2);
+        CHECK(r.ok());
+        aborted += r.value.abortedUploads;
+    }
+    CHECK_EQ(aborted, size_t(1));
+    CHECK_EQ(fake.uploads.size(), size_t(1200));
+}
+
+TEST(shareSweepGoesOnAfterAFailure) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const std::string stuck = keyAt(kNow - 100001, "stuck");
+    for (int i = 0; i < 3; ++i) fake.objects[keyAt(kNow - 100000 + i, "f" + std::to_string(i))] = toBytes("x");
+    fake.objects[stuck] = toBytes("x");
+    fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        if (req.method == "DELETE" && req.url.find("stuck") != std::string::npos) return okReply(403, errorXml("AccessDenied"));
+        return std::nullopt;
+    };
+    auto r = sweep(st, kNow);
+    CHECK(r.ok());
+    CHECK_EQ(r.value.removed, size_t(3));
+    CHECK_EQ(r.value.failed, size_t(1));
+    CHECK(fake.objects.count(stuck));
+}
+
+TEST(shareListBoundsTheKeysItLooksAt) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    for (int i = 0; i < 50; ++i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "shared/!junk%05d", i);
+        fake.objects[b] = toBytes("x");
+    }
+    fake.objects[keyAt(kNow)] = toBytes("x");
+    auto cut = listShares(st, 5000, 20);
+    CHECK(cut.ok() && cut.value.truncated && cut.value.shares.empty() && cut.value.skipped == 20);
+    auto all = listShares(st, 5000, 51);
+    CHECK(all.ok() && !all.value.truncated && all.value.shares.size() == 1);
+}
+
+// ---- failures ----------------------------------------------------------------------------------------
+
+TEST(shareAThrowStillCleansUp) {
+    const fs::path d = shareDir("share_throw");
+    writeFile(d / "big.bin", std::string(11 * kMiB, 'q'));
+    writeFile(d / "small", "x");
+    {  // the caller's stop hook throws during the parts
+        FakeS3 fake;
+        std::unique_ptr<S3Store> h;
+        S3Store &st = shareStore(fake, h);
+        int asked = 0;
+        ShareHooks hooks;
+        hooks.stop = [&]() -> bool { if (++asked == 3) throw std::bad_alloc(); return false; };
+        auto made = createShare(st, (d / "big.bin").u8string(), 600, clk(kNow), hooks);
+        CHECK(!made.ok());
+        CHECK(fake.uploads.empty());
+        CHECK_EQ(countSharedObjects(fake), size_t(0));
+    }
+    {  // the network layer throws during the put
+        FakeS3 fake;
+        std::unique_ptr<S3Store> h;
+        S3Store &st = shareStore(fake, h);
+        fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (req.method == "PUT") throw std::bad_alloc();
+            return std::nullopt;
+        };
+        auto made = createShare(st, (d / "small").u8string(), 600, clk(kNow));
+        CHECK(!made.ok());
+        CHECK_EQ(countSharedObjects(fake), size_t(0));
+    }
+}
+
+TEST(sharePutThatStoredButFailedIsRemoved) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const fs::path d = shareDir("share_stored");
+    writeFile(d / "small", "x");
+    fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        if (req.method != "PUT") return std::nullopt;
+        const size_t at = req.url.find("/bkt/");
+        std::string key = pctDecode(req.url.substr(at + 5, req.url.find('?') == std::string::npos ? std::string::npos : req.url.find('?') - at - 5));
+        fake.objects[key] = req.payload();  // the service kept it, and the answer was lost
+        return okReply(403, errorXml("AccessDenied"));
+    };
+    CHECK(!make(st, (d / "small").u8string(), 600, kNow).ok());
+    CHECK_EQ(countSharedObjects(fake), size_t(0));
+}
+
+TEST(shareSizesAtTheSinglePutLimit) {
+    const fs::path d = shareDir("share_sizes");
+    struct Case { size_t size; size_t parts; };
+    for (Case c : {Case{0, 0}, Case{1, 0}, Case{5 * kMiB, 0}, Case{5 * kMiB + 1, 2}}) {
+        FakeS3 fake;
+        std::unique_ptr<S3Store> h;
+        S3Store &st = shareStore(fake, h);
+        const std::string text(c.size, 'z');
+        writeFile(d / "f", text);
+        auto made = make(st, (d / "f").u8string(), 600, kNow);
+        CHECK(made.ok());
+        CHECK_EQ(fake.partsReceived.size(), c.parts);
+        CHECK(fake.objects[made.value.key] == toBytes(text));
+        CHECK(fake.uploads.empty());
+    }
+}
+
+TEST(shareStopBeforeASmallFileGoesUp) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const fs::path d = shareDir("share_stopsmall");
+    writeFile(d / "small", "x");
+    ShareHooks hooks;
+    hooks.stop = [] { return true; };
+    auto made = make(st, (d / "small").u8string(), 600, kNow, hooks);
+    CHECK_EQ(made.status.code, Status::Paused);
+    CHECK_EQ(fake.requests, 0);
+}
+
+TEST(shareMessagesSayWhatHappened) {
+    FakeS3 fake;
+    std::unique_ptr<S3Store> h;
+    S3Store &st = shareStore(fake, h);
+    const fs::path d = shareDir("share_messages");
+    auto folder = make(st, d.u8string(), 600, kNow);
+    CHECK(!folder.ok() && folder.status.message.find("regular file") != std::string::npos);
+    auto gone = make(st, (d / "missing").u8string(), 600, kNow);
+    CHECK(!gone.ok() && gone.status.message.find("not found") != std::string::npos);
+    CHECK(gone.status.message.find("changed") == std::string::npos);
+}
+
+TEST(shareNamesRefuseSpoofingCharacters) {
+    const std::vector<std::string> bad = {
+        "a\xc2\x80" "b", "a\xc2\x9f" "b",                               // C1 controls
+        "a\xe2\x80\x8e" "b", "a\xe2\x80\x8f" "b",                       // U+200E, U+200F
+        "a\xe2\x80\xaa" "b", "a\xe2\x80\xab", "a\xe2\x80\xac", "a\xe2\x80\xad", "a\xe2\x80\xae" "txt.exe",  // U+202A-U+202E
+        "a\xe2\x81\xa6", "a\xe2\x81\xa7", "a\xe2\x81\xa8", "a\xe2\x81\xa9",  // U+2066-U+2069
+    };
+    for (const std::string &n : bad)
+        if (shareNameOk(n)) fail(__FILE__, __LINE__, "a name with a spoofing character was accepted");
+    CHECK(shareNameOk("a\xc2\xa0" "b"));          // U+00A0 is an ordinary space
+    CHECK(shareNameOk("a\xe2\x80\x8d" "b"));      // U+200D joins letters in some scripts
+    CHECK(shareNameOk("a\xe2\x81\xaa" "b"));      // U+206A is not one of the direction characters
 }
