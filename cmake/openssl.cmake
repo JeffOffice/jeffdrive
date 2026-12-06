@@ -4,9 +4,10 @@
 #   - no-shared (libssl.a and libcrypto.a only), no tests, documentation, or command-line tools, so a build takes about a minute;
 #   - made for CMAKE_OSX_DEPLOYMENT_TARGET and the build's one architecture (the install folder's name says all three with the version, so a
 #     changed setting makes a new copy and an old copy is never reused for another);
+#   - a copy made from other options, or by another version of this script, is built again (its stamp, .complete, holds both);
 #   - installed under JD_DEPS_CACHE (the folder of the other dependencies' tarballs, which CI keeps between runs), so it is built once per cache.
-# OPENSSLDIR is /etc/ssl: the one folder every Mac and every Linux knows, where the certificates are (/etc/ssl/cert.pem on a Mac; cmake/libcurl.cmake
-# names that file). The program never reads a configuration file from it (no-autoload-config): its behavior must not depend on one on a person's Mac.
+# OPENSSLDIR is /etc/ssl, the folder every Mac and every Linux knows. The program never reads a configuration file from it (no-autoload-config), and
+# trusts no certificate file there: the Mac's own trust settings decide (cmake/libcurl.cmake), so its behavior must not depend on a file on a person's Mac.
 # The tarball is the project's own release asset (github.com/openssl/openssl/releases), its SHA-256 the one published beside it (the .sha256 file).
 # Sets OPENSSL_ROOT_DIR and OPENSSL_USE_STATIC_LIBS for find_package(OpenSSL) here and in cmake/libcurl.cmake, and stops the configure if that finds
 # any other copy. -DJD_OPENSSL_SYSTEM=ON (CMakeLists.txt) skips all of this: a developer build with the machine's own, never one to package.
@@ -28,7 +29,25 @@ endif()
 set(_osslDeploy ${CMAKE_OSX_DEPLOYMENT_TARGET})
 set(_osslPrefix ${JD_DEPS_CACHE}/openssl-${JD_OPENSSL_VERSION}-${_osslArch}-macos${_osslDeploy})
 
-if(NOT EXISTS ${_osslPrefix}/.complete)
+# What a copy was made from: the steps (every option and flag, the compiler) and this script's own text. A copy whose stamp says otherwise is not reused.
+set(_osslFlags -mmacosx-version-min=${_osslDeploy})
+if(CMAKE_OSX_SYSROOT)
+  list(APPEND _osslFlags -isysroot ${CMAKE_OSX_SYSROOT})
+endif()
+find_program(JD_PERL perl REQUIRED)
+find_program(JD_MAKE make REQUIRED)
+set(_osslSteps
+  "${JD_PERL}|Configure|${_osslTarget}|no-shared|no-tests|no-docs|no-apps|no-module|no-autoload-config|--prefix=${_osslPrefix}|--openssldir=/etc/ssl|--libdir=lib|${_osslFlags}"
+  "${JD_MAKE}|-j8|build_libs"
+  "${JD_MAKE}|install_dev")
+file(SHA256 ${CMAKE_CURRENT_LIST_FILE} _osslScriptHash)
+set(_osslStamp "OpenSSL ${JD_OPENSSL_VERSION} ${_osslArch} macOS ${_osslDeploy}\nsteps: ${_osslSteps}\ncompiler: ${CMAKE_C_COMPILER}\nscript: ${_osslScriptHash}\n")
+set(_osslHave "")
+if(EXISTS ${_osslPrefix}/.complete)
+  file(READ ${_osslPrefix}/.complete _osslHave)
+endif()
+
+if(NOT _osslHave STREQUAL _osslStamp)
   set(_osslTar ${JD_DEPS_CACHE}/openssl-${JD_OPENSSL_VERSION}.tar.gz)
   if(NOT EXISTS ${_osslTar})
     message(STATUS "Downloading OpenSSL ${JD_OPENSSL_VERSION}")
@@ -54,16 +73,6 @@ if(NOT EXISTS ${_osslPrefix}/.complete)
   file(MAKE_DIRECTORY ${_osslSrc})
   file(ARCHIVE_EXTRACT INPUT ${_osslTar} DESTINATION ${_osslSrc})
   set(_osslDir ${_osslSrc}/openssl-${JD_OPENSSL_VERSION})
-  set(_osslFlags -mmacosx-version-min=${_osslDeploy})
-  if(CMAKE_OSX_SYSROOT)
-    list(APPEND _osslFlags -isysroot ${CMAKE_OSX_SYSROOT})
-  endif()
-  find_program(JD_PERL perl REQUIRED)
-  find_program(JD_MAKE make REQUIRED)
-  set(_osslSteps
-    "${JD_PERL}|Configure|${_osslTarget}|no-shared|no-tests|no-docs|no-apps|no-module|no-autoload-config|--prefix=${_osslPrefix}|--openssldir=/etc/ssl|--libdir=lib|${_osslFlags}"
-    "${JD_MAKE}|-j8|build_libs"
-    "${JD_MAKE}|install_dev")
   # (the C compiler is the build's own, so the objects come from the same clang as the program's)
   foreach(_step IN LISTS _osslSteps)
     string(REPLACE "|" ";" _cmd "${_step}")
@@ -74,7 +83,7 @@ if(NOT EXISTS ${_osslPrefix}/.complete)
       message(FATAL_ERROR "OpenSSL ${JD_OPENSSL_VERSION} failed to build at '${_cmd}' (see ${_osslLog})")
     endif()
   endforeach()
-  file(WRITE ${_osslPrefix}/.complete "OpenSSL ${JD_OPENSSL_VERSION} ${_osslArch} macOS ${_osslDeploy}\n")
+  file(WRITE ${_osslPrefix}/.complete "${_osslStamp}")
   file(REMOVE_RECURSE ${_osslSrc})
 endif()
 
