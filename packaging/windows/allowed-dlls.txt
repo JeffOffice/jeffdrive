@@ -1,0 +1,22 @@
+# Every DLL a JeffDrive package may hold, by path from the program's folder (one per line; # starts a comment). packaging\windows\build-installer.ps1
+# takes only these out of what windeployqt copies and stops on a DLL it does not list; tools\check_installer_win.ps1 fails on any installed DLL that is
+# not here, so no other Qt plugin (qtiff, qwebp, qoffscreen, qminimal, qdirect2d, ...) can ship.
+# Qt 6.8.3 libraries the program links
+Qt6Core.dll
+Qt6Gui.dll
+Qt6Widgets.dll
+Qt6Network.dll
+Qt6Svg.dll
+Qt6PrintSupport.dll
+# the compiler's runtime (MinGW-w64, GCC 13.1)
+libgcc_s_seh-1.dll
+libstdc++-6.dll
+libwinpthread-1.dll
+# plugins: the window system, the look, the SVG pictures the style sheet names (the program loads no JPEG, GIF, TIFF, WebP, or ICO file), and the
+# two TLS backends (Windows' own Schannel, and the one that only reads certificates)
+platforms\qwindows.dll
+styles\qmodernwindowsstyle.dll
+imageformats\qsvg.dll
+iconengines\qsvgicon.dll
+tls\qschannelbackend.dll
+tls\qcertonlybackend.dll

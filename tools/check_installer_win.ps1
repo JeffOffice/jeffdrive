@@ -1,9 +1,10 @@
 # Checks the finished Windows installer by really installing it, per user, into a folder of its own, starting the installed program, and
 # uninstalling it. Prints one line, "installer-win: OK ..." or "installer-win: FAILED; what is wrong" (exit status 1 when wrong).
-#   tools\check_installer_win.ps1 -Dist <build-installer.ps1's -Out folder> -Work <a folder named jd-..., which this script empties> [-Iscc <ISCC.exe>] [-Program <the built jeffdrive.exe>]
+#   tools\check_installer_win.ps1 -Dist <build-installer.ps1's -Out folder> -Work <a folder named jd-..., which this script empties> [-QtDir <JeffDrive's Qt, mingw_64 folder>] [-Iscc <ISCC.exe>] [-Program <the built jeffdrive.exe>]
 # Run from the repository's top folder. What it does, and never does:
 #  - It REFUSES to start when this user already has a JeffDrive: an install (its uninstall entry JeffDrive_is1), a Run value named JeffDrive,
-#    a Start menu or desktop shortcut of that name, or a running one (its single-instance pipe). The installer's own uninstaller removes the
+#    a Start menu or desktop shortcut of that name, or a running one of THIS account (its single-instance pipe, named from the home folder as app/singleinstance.cpp does; another
+#    account's JeffDrive on the same computer does not stop the check). The installer's own uninstaller removes the
 #    Run value named JeffDrive, so a real one would be lost.
 #  - Install flags: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /DIR=<Work>\app /LOG=<Work>\setup.log. /NOICONS leaves the Start menu
 #    entry out and the desktop shortcut is a task that is not ticked, so the person's own Start menu and desktop are not touched. Uninstall:
@@ -15,6 +16,7 @@
 param(
   [Parameter(Mandatory)][string]$Dist,
   [Parameter(Mandatory)][string]$Work,
+  [string]$QtDir = $env:JD_QT_DIR,
   [string]$Iscc,
   [string]$Program
 )
@@ -28,8 +30,31 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JeffDrive_is1'
 $settingsKey = 'HKCU:\Software\JeffOffice\JeffDrive'
+$settingsReg = 'HKCU\Software\JeffOffice\JeffDrive'
+# The Qt the program is built with, in one place: packaging/windows/qt-version.txt (build-installer.ps1 and the workflow read it too).
+$qtVersion = [version]((Get-Content -Raw (Join-Path (Get-Location).Path 'packaging/windows/qt-version.txt')).Trim())
+# Every DLL the package may hold: the list build-installer.ps1 takes its files by.
+$allowedDlls = @(Get-Content (Join-Path (Get-Location).Path 'packaging/windows/allowed-dlls.txt') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
 function HasValue([string]$key, [string]$name) { (Test-Path $key) -and ((Get-Item $key).GetValueNames() -contains $name) }
-function PipeNames { try { [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*jeffdrive-*' } } catch { @() } }
+# This account's single-instance pipe: "jeffdrive-" and the first 12 hex digits of the SHA-256 of the home folder as Qt writes it (QDir::homePath(): the
+# profile folder with forward slashes), as in SingleInstance::defaultKey().
+function OwnPipeName {
+  $h = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath('UserProfile') }
+  $h = $h.Replace('\', '/'); if ($h.Length -gt 3) { $h = $h.TrimEnd('/') }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  'jeffdrive-' + ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($h))).Replace('-', '').ToLower().Substring(0, 12))
+}
+function PipeNames { $own = OwnPipeName; try { [System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { (Split-Path -Leaf $_) -eq $own } } catch { @() } }
+# A special folder or variable can be empty (a service account's profile may have no Desktop): then there is no path, and nothing to look at.
+function InFolder([string]$folder, [string]$rest) { if ($folder) { Join-Path $folder $rest } else { '' } }
+function Has([string]$path) { [bool]$path -and (Test-Path -LiteralPath $path) }
+# The registry key as `reg export` writes it (its SHA-256, so that any change at all shows), or 'absent'.
+function RegExport([string]$key, [string]$file) {
+  if (Test-Path $file) { Remove-Item -Force $file }
+  & reg.exe export $key $file /y *> $null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) { return 'absent' }
+  $h = (Get-FileHash -Algorithm SHA256 $file).Hash; Remove-Item -Force $file; $h
+}
 function KeyDump([string]$key) {
   if (-not (Test-Path $key)) { return 'absent' }
   $k = Get-Item $key
@@ -73,14 +98,14 @@ $others = @(Get-ChildItem $Dist -Filter '*Setup*.exe' | Where-Object { $_.Name -
 if ($others.Count) { Fail "other installer files: $($others.Name -join ', ')" }
 
 # nothing of the person's own may be there (see the top)
-$startLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\JeffDrive.lnk'
-$deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'JeffDrive.lnk'
+$startLnk = InFolder $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\JeffDrive.lnk'
+$deskLnk = InFolder ([Environment]::GetFolderPath('Desktop')) 'JeffDrive.lnk'
 $refuse = @()
 if (Test-Path $uninstKey) { $refuse += 'an installed JeffDrive (uninstall entry JeffDrive_is1)' }
 if (HasValue $runKey 'JeffDrive') { $refuse += 'a Run value named JeffDrive' }
 if (HasValue $approvedKey 'JeffDrive') { $refuse += 'a StartupApproved value named JeffDrive' }
-if (Test-Path $startLnk) { $refuse += 'a Start menu shortcut JeffDrive' }
-if (Test-Path $deskLnk) { $refuse += 'a desktop shortcut JeffDrive' }
+if (Has $startLnk) { $refuse += 'a Start menu shortcut JeffDrive' }
+if (Has $deskLnk) { $refuse += 'a desktop shortcut JeffDrive' }
 if (PipeNames) { $refuse += 'a running JeffDrive' }
 if ($refuse.Count) { $script:refused = 'this user already has ' + ($refuse -join ', ') + ': nothing was run'; return }
 
@@ -88,6 +113,8 @@ if (Test-Path $Work) { Remove-Item -Recurse -Force $Work }
 New-Item -ItemType Directory -Force $Work | Out-Null
 $app = Join-Path $Work 'app'
 $settingsBefore = KeyDump $settingsKey
+$settingsExport = Join-Path $Work 'settings-key.reg'
+$settingsRegBefore = RegExport $settingsReg $settingsExport
 $runBefore = KeyDump $runKey
 $sw = [Diagnostics.Stopwatch]::StartNew()
 
@@ -99,7 +126,17 @@ if (-not $p.WaitForExit(180000)) { $p.Kill(); Fail 'setup did not finish in 3 mi
 foreach ($f in 'jeffdrive.exe', 'jeffdrive.ico', 'unins000.exe', 'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll', 'Qt6Svg.dll', 'Qt6PrintSupport.dll', 'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll', 'platforms\qwindows.dll', 'styles\qmodernwindowsstyle.dll', 'tls\qschannelbackend.dll') {
   if (-not (Test-Path (Join-Path $app $f))) { Fail "$f is not installed" }
 }
-if (Get-ChildItem $app -Recurse -Include 'libssl*', 'libcrypto*' -ErrorAction SilentlyContinue) { Fail 'an OpenSSL library is installed' }
+# JeffDrive's own Qt, at the version the project expects (not JeffOffice's)
+$coreV = [version](Get-Item (Join-Path $app 'Qt6Core.dll')).VersionInfo.FileVersion
+if ($coreV.Major -ne $qtVersion.Major -or $coreV.Minor -ne $qtVersion.Minor -or $coreV.Build -ne $qtVersion.Build) { Fail "the installed Qt6Core.dll is version $coreV, not $qtVersion" }
+# no DLL, plugin or other, that is not on the list (qtiff, qwebp, qoffscreen, qminimal, qdirect2d, ...), and none of the list missing
+$appFull = (Resolve-Path $app).Path.TrimEnd('\') + '\'
+foreach ($d in Get-ChildItem $app -Recurse -File -Include *.dll, *.so, *.pyd) {
+  $rel = $d.FullName.Substring($appFull.Length)
+  if ($allowedDlls -notcontains $rel) { Fail "$rel is installed but is not on packaging/windows/allowed-dlls.txt" }
+}
+foreach ($a in $allowedDlls) { if (-not (Test-Path (Join-Path $app $a))) { Fail "$a (allowed-dlls.txt) is not installed" } }
+if (Get-ChildItem $app -Recurse -Include 'libssl*\', 'libcrypto*' -ErrorAction SilentlyContinue) { Fail 'an OpenSSL library is installed' }
 foreach ($f in 'LICENSE', 'ADDITIONAL-TERMS.md') { if ((Sha (Join-Path $app $f)) -ne (Sha (Join-Path $root $f))) { Fail "$f differs from the repository's or is missing" } }
 $manifestFile = Join-Path $root 'resources/licenses/manifest.json'
 if ((Sha (Join-Path $app 'licenses\manifest.json')) -ne (Sha $manifestFile)) { Fail 'licenses\manifest.json differs or is missing' }
@@ -123,8 +160,8 @@ if (-not (Test-Path $uninstKey)) { Fail 'no uninstall entry under HKCU' } else {
   if ($u.Publisher -ne 'JeffOffice LLC') { Fail "Publisher is '$($u.Publisher)'" }
 }
 # no shortcut was made in the person's Start menu or on the desktop, and nothing starts at sign-in
-if (Test-Path $startLnk) { Fail 'a Start menu shortcut was made despite /NOICONS'; Remove-Item -Force $startLnk }
-if (Test-Path $deskLnk) { Fail 'a desktop shortcut was made'; Remove-Item -Force $deskLnk }
+if (Has $startLnk) { Fail 'a Start menu shortcut was made despite /NOICONS'; Remove-Item -Force $startLnk }
+if (Has $deskLnk) { Fail 'a desktop shortcut was made'; Remove-Item -Force $deskLnk }
 if (HasValue $runKey 'JeffDrive') { Fail 'setup made a Run value'; Remove-ItemProperty -Path $runKey -Name 'JeffDrive' }
 
 # ---- the installed program starts and ends cleanly (only the redirected settings, and only the demo state)
@@ -139,8 +176,9 @@ Remove-Item Env:JD_SET_AUTOSTART -ErrorAction SilentlyContinue
 # The package carries only the platform plugin people use (windows). The check runs without a screen, on Qt's offscreen one, which it puts beside
 # the installed one for the run and takes out again before it uninstalls (the uninstaller leaves a file it did not install).
 $offscreen = Join-Path $app 'platforms\qoffscreen.dll'
-$qtOffscreen = Join-Path (Split-Path (Get-Command windeployqt.exe).Source) '..\plugins\platforms\qoffscreen.dll'
-if (-not (Test-Path $qtOffscreen)) { Fail "Qt's offscreen platform plugin was not found at $qtOffscreen" } else { Copy-Item $qtOffscreen $offscreen }
+$qtOffscreen = if ($QtDir) { Join-Path $QtDir 'plugins\platforms\qoffscreen.dll' } else { '' }
+if (-not $QtDir) { Fail 'Qt is not given: pass -QtDir or set JD_QT_DIR (JeffDrive''s own Qt, mingw_64 folder)' }
+elseif (-not (Test-Path $qtOffscreen)) { Fail "Qt's offscreen platform plugin was not found at $qtOffscreen" } else { Copy-Item $qtOffscreen $offscreen }
 $first = Start-Process -FilePath $exe -WorkingDirectory $run -PassThru -RedirectStandardOutput (Join-Path $run 'out1.log') -RedirectStandardError (Join-Path $run 'err1.log')
 $seen = $false
 for ($i = 0; $i -lt 100 -and -not $seen -and -not $first.HasExited; $i++) { if (PipeNames) { $seen = $true } else { Start-Sleep -Milliseconds 200 } }
@@ -154,8 +192,9 @@ if (-not $seen) { Fail 'the single-instance pipe never appeared' } else {
 if (-not $first.WaitForExit(60000)) { $first.Kill(); Fail 'the program did not end by JD_QUIT_AFTER_MS' } elseif ($first.ExitCode -ne 0) { Fail "the program ended with $($first.ExitCode)" }
 if (PipeNames) { Start-Sleep -Seconds 1; if (PipeNames) { Fail 'the single-instance pipe is still there after the program ended' } }
 foreach ($v in 'JP_SETTINGS_FOLDER', 'JD_DEMO_STATE', 'JD_QUIT_AFTER_MS', 'QT_QPA_PLATFORM') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
-if (-not (Test-Path (Join-Path $Work 'settings\state'))) { Fail 'the program did not keep itself apart in the settings folder it was given (it may have used the real ones)' }
-if ((KeyDump $settingsKey) -ne $settingsBefore) { Fail 'the registry key of the program settings changed while the program ran' }
+# kept apart: the run wrote its own settings file inside the folder it was given, and the registry key of the program's settings is as it was, byte for byte
+if (-not (Get-ChildItem (Join-Path $Work 'settings') -Recurse -File -Include *.ini, *.conf -ErrorAction SilentlyContinue)) { Fail 'the program wrote no settings file in the settings folder it was given (it may have used the real ones)' }
+if ((KeyDump $settingsKey) -ne $settingsBefore -or (RegExport $settingsReg $settingsExport) -ne $settingsRegBefore) { Fail 'the registry key of the program settings changed while the program ran' }
 if ((KeyDump $runKey) -ne $runBefore) { Fail 'the Run list changed while the program ran' }
 
 if (Test-Path $offscreen) { Remove-Item -Force $offscreen }
@@ -171,8 +210,8 @@ if (Test-Path $app) { Fail "the program folder is still there: $((Get-ChildItem 
 if (Test-Path $uninstKey) { Fail 'the uninstall entry is still there' }
 if (HasValue $runKey 'JeffDrive') { Fail 'a Run value named JeffDrive is there after uninstall' }
 if (HasValue $approvedKey 'JeffDrive') { Fail 'a StartupApproved value named JeffDrive is there after uninstall' }
-if ((KeyDump $settingsKey) -ne $settingsBefore) { Fail 'the registry key of the program settings changed (install or uninstall)' }
-if (Test-Path $startLnk) { Fail 'a Start menu shortcut is there after uninstall' }
+if ((KeyDump $settingsKey) -ne $settingsBefore -or (RegExport $settingsReg $settingsExport) -ne $settingsRegBefore) { Fail 'the registry key of the program settings changed (install or uninstall)' }
+if (Has $startLnk) { Fail 'a Start menu shortcut is there after uninstall' }
 $phase1 = [int]$sw.Elapsed.TotalSeconds
 
 # ---- the uninstaller removes the sign-in value and the off switch: proved with an installer built from the same files, with a test value name
