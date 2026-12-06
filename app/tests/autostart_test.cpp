@@ -730,10 +730,17 @@ private Q_SLOTS:
         f.state = jd::LoginItemStatus::Enabled;
         QVERIFY(a->enabled());
     }
-    void availabilityIsTheServices()
+    void availabilityFollowsTheServiceAndItsStatusEachTime()
     {
         FakeLoginItems f;
         auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        for (const auto s : {jd::LoginItemStatus::NotRegistered, jd::LoginItemStatus::Enabled, jd::LoginItemStatus::RequiresApproval}) {
+            f.state = s;
+            QVERIFY(a->available());
+        }
+        f.state = jd::LoginItemStatus::NotFound;   // (the system cannot find this program: the choice would not work)
+        QVERIFY(!a->available());
+        f.state = jd::LoginItemStatus::NotRegistered;   // (moved to Applications or signed later: asked again, not remembered)
         QVERIFY(a->available());
         f.usable = false;
         QVERIFY(!a->available());

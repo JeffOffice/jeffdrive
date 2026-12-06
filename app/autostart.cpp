@@ -516,7 +516,8 @@ namespace {
 class LoginItemAutostart : public Autostart {
 public:
     explicit LoginItemAutostart(std::unique_ptr<LoginItemService> service) : m_service(std::move(service)) {}
-    bool available() const override { return m_service->available(); }
+    // (asked each time: the system cannot find a program that is not an application bundle or is not where it can be known; moving it or signing it later changes that)
+    bool available() const override { return m_service->available() && m_service->status() != LoginItemStatus::NotFound; }
     bool enabled() const override { return m_service->status() == LoginItemStatus::Enabled; }
     bool setEnabled(bool on, QString *error) override
     {
