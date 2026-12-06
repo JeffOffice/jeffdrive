@@ -1,0 +1,97 @@
+name: jeffdrive
+title: JeffDrive
+base: core24
+adopt-info: jeffdrive      # the version, from CMakeLists.txt (packaging/version.sh)
+summary: Folder sync with any S3-compatible storage you choose, hosted or your own.
+description: Folder sync with any S3-compatible storage you choose, hosted or your own.
+license: GPL-3.0-only
+contact: info@jeffoffice.com
+website: https://github.com/JeffOffice/jeffdrive
+source-code: https://github.com/JeffOffice/jeffdrive
+issues: https://github.com/JeffOffice/jeffdrive/issues
+icon: resources/app.png
+grade: devel           # "stable" once the first reviewed release is out; devel can only go to edge or beta
+confinement: strict
+platforms:
+  amd64:
+    build-on: [amd64]
+    build-for: [amd64]
+
+# Built as the JeffOffice snap is, with these differences. JeffOffice takes Qt from the KDE content snap (extension kde-neon-6) and
+# builds inside snapcraft. This snap packs the tree that .github/workflows/build.yml built and tested (packaging/linux/build-snap.sh
+# stages it as snap-tree/): the same program and the same Qt 6.8.3 and plugins as the .deb and the AppImage, so no content snap is
+# needed and no other Qt version can run the program. The cost: the extension's desktop set-up (fonts, theme, portal) is ours.
+#
+# Interfaces, the smallest set (what breaks without each one is in tools/check_snap.sh's header):
+#   home                      auto-connected: the sync folder in the person's home (visible files and folders only)
+#   removable-media           NOT auto-connected: the sync folder on a USB drive or other disk (the person runs
+#                             `sudo snap connect jeffdrive:removable-media`)
+#   network                   auto-connected: storage over HTTPS, and the proxy
+#   password-manager-service  NOT auto-connected: the keys live only in the system password store (Secret Service); the store
+#                             must grant auto-connection, or the person connects it by hand
+#   desktop, desktop-legacy   auto-connected: fonts, themes, the file-chooser portal, input methods and accessibility
+#   unity7                    auto-connected: the tray icon (StatusNotifierItem on the session bus)
+#   x11, wayland              auto-connected: the window
+# Not plugged: opengl (Qt Widgets draw in software and the program asks for no GL context: inferred, to be shown by a first run on a
+# machine with snapd; if the window does not appear, add it, it is auto-connected), network-bind, cups.
+# No `autostart:` key: start at sign-in is not offered in a snap (app/autostart.cpp reports it as not available there).
+apps:
+  jeffdrive:
+    command: opt/jeffdrive/bin/jeffdrive
+    desktop: usr/share/applications/com.jeffoffice.jeffdrive.desktop
+    environment:
+      # Qt finds its plugins through bin/qt.conf. The font and icon folders are the snap's own and then the host's, which the
+      # desktop interface makes visible.
+      XDG_DATA_DIRS: "$SNAP/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+      FONTCONFIG_PATH: "$SNAP/etc/fonts"
+      FONTCONFIG_FILE: "$SNAP/etc/fonts/fonts.conf"
+    plugs:
+      - home
+      - removable-media
+      - network
+      - password-manager-service
+      - desktop
+      - desktop-legacy
+      - unity7
+      - x11
+      - wayland
+
+parts:
+  jeffdrive:
+    plugin: nil
+    source: .
+    # The Qt libraries and plugins are in the tree; these are the libraries from the system that they open (what the .deb leaves to its
+    # Depends), taken from Ubuntu 24.04 (snapcraft leaves out what core24 already has).
+    stage-packages:
+      - libssl3t64
+      - libdbus-1-3
+      - libglib2.0-0t64
+      - libfontconfig1
+      - fontconfig-config
+      - libfreetype6
+      - libpng16-16t64
+      - libzstd1
+      - libgl1
+      - libx11-xcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libxcb-cursor0
+      - libxcb-glx0
+      - libxcb-icccm4
+      - libxcb-image0
+      - libxcb-keysyms1
+      - libxcb-randr0
+      - libxcb-render-util0
+      - libxcb-shape0
+      - libxcb-sync1
+      - libxcb-xfixes0
+      - libxcb-xkb1
+      - libwayland-client0
+      - libwayland-cursor0
+    override-pull: |
+      craftctl default
+      craftctl set version="$(sh "$CRAFT_PART_SRC/packaging/version.sh")"
+    override-build: |
+      set -eu
+      [ -x "$CRAFT_PART_SRC/snap-tree/opt/jeffdrive/bin/jeffdrive" ] || { echo "snapcraft: no snap-tree: run packaging/linux/build-snap.sh" >&2; exit 1; }
+      cp -a "$CRAFT_PART_SRC/snap-tree/." "$CRAFT_PART_INSTALL/"
