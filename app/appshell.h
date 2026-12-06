@@ -80,6 +80,13 @@ public:
     void setShowSetupAtLaunch(bool on) { m_showSetupAtLaunch = on; }
     // Ends the program (the window would otherwise refuse to close and hold it).
     void quit();
+    // Ends were asked for, by the menu's Quit or by the system (Command+Q, logging out, the end of the event loop): the drive is stopped and the window lets go.
+    bool shuttingDown() const { return m_shuttingDown; }
+
+protected:
+    // The application-level quit (QEvent::Quit, which the system's own Quit requests become) stops the drive and frees the window first, so that the window
+    // does not refuse it.
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 Q_SIGNALS:
     void startSettled();   // startFinished() just became true
@@ -93,6 +100,7 @@ private:
     void settle(int generation, DriveConfig config, StoreTuning tuning);
     void updateTray();
     void stopDrive();
+    void shutDown();
     void finishDisconnect(const QStringList &keysLeft);
     SyncController m_controller;
     std::unique_ptr<RunnerBridge> m_bridge;
@@ -116,6 +124,7 @@ private:
     std::function<void()> m_quitAction;
     QSettings *m_driveSettings = nullptr;
     bool m_disconnecting = false;
+    bool m_shuttingDown = false;
     QString m_disconnectedName;
     bool m_needsSetup = false, m_showSetupAtLaunch = true;
 };

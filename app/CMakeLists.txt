@@ -117,6 +117,7 @@ add_executable(jeffdriveapptests
   tests/traymenu_test.cpp
   tests/trayicons_test.cpp
   tests/mainwindow_test.cpp
+  tests/quit_test.cpp
   tests/singleinstance_test.cpp
   tests/look_test.cpp
   tests/secretstore_test.cpp

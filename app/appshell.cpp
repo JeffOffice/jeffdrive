@@ -52,6 +52,10 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_window, &MainWindow::disconnectRequested, this, &AppShell::disconnectDrive);
     connect(&m_menu, &TrayMenu::quitRequested, this, &AppShell::quit);
     connect(&m_window, &MainWindow::quitRequested, this, &AppShell::quit);
+    // Quits that do not come from the menu: the system's (a Mac's Command+Q, the Dock and menu bar Quit, logging out, restarting, and shutting down reach
+    // the application as QEvent::Quit) and any end of the event loop (a session that ends on Windows or Linux closes the window and then ends it).
+    qApp->installEventFilter(this);
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { if (!m_shuttingDown) shutDown(); });
 
     connect(&m_conflicts, &ConflictNotice::noticeReady, this, [this](const QString &title, const QString &text) {
         if (m_tray) m_tray->showMessage(title, text, QSystemTrayIcon::Information, 10000);
@@ -77,6 +81,12 @@ struct AppShell::StartToken {
     std::mutex m;
     AppShell *shell = nullptr;
 };
+
+bool AppShell::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == qApp && event->type() == QEvent::Quit && !m_shuttingDown) shutDown();   // (then the system's quit goes on as it would: the windows close, the loop ends)
+    return QObject::eventFilter(watched, event);
+}
 
 AppShell::~AppShell()
 {
@@ -250,6 +260,15 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
 
 void AppShell::quit()
 {
+    shutDown();
+    if (m_quitAction) m_quitAction();
+    else QCoreApplication::quit();
+}
+
+// Everything that ends the program does this first: the setup window goes, the drive stops, and the main window stops refusing to close.
+void AppShell::shutDown()
+{
+    m_shuttingDown = true;
     if (m_setup) {   // (what was typed is dropped; a finish under way is taken back)
         SetupWindow *w = m_setup.data();
         w->model()->cancel();
@@ -265,8 +284,6 @@ void AppShell::quit()
     m_history.reset();   // (it stops a restore at its next file, and lets go of the runner)
     if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
     m_window.allowClose();
-    if (m_quitAction) m_quitAction();
-    else QCoreApplication::quit();
 }
 
 namespace {
