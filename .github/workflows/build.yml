@@ -394,7 +394,7 @@ jobs:
           persist-credentials: false
 
       - name: Tools on this machine
-        shell: powershell
+        shell: pwsh
         # The tools are on the machine already (C:\jo): JeffDrive's own Qt (C:\jo\jd-qt\<version in packaging/windows/qt-version.txt>\mingw_64), the
         # MinGW compiler (GCC 13.1, the one Qt 6.8.3 is built with, from JeffOffice's Qt installation: only its Tools folder is used, never its Qt),
         # CMake and Ninja (pip's, in Python's Scripts folder), ccache, Inno Setup, PowerShell 7, and Git. Only this job's PATH is changed. A missing
