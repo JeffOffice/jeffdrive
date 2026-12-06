@@ -267,6 +267,10 @@ private Q_SLOTS:
             }
             for (int c = 0; c < t->model()->columnCount(); ++c) {
                 const QString cell = t->model()->index(r, c).data().toString();
+                if (c > 0 && fm.horizontalAdvance(cell) + pad > t->columnWidth(c)) {   // (a version or license wider than its capped column is cut, with the whole text in the tip)
+                    QCOMPARE(t->model()->index(r, c).data(Qt::ToolTipRole).toString(), cell);
+                    continue;
+                }
                 QVERIFY2(fm.horizontalAdvance(cell) + pad <= t->columnWidth(c),
                          qPrintable(QStringLiteral("cell cut off: \"%1\" needs %2, column %3 is %4").arg(cell).arg(fm.horizontalAdvance(cell) + pad).arg(c).arg(t->columnWidth(c))));
             }
@@ -274,7 +278,7 @@ private Q_SLOTS:
         // and the three columns fill the card, with no sideways scroll
         QCOMPARE(t->columnWidth(0) + t->columnWidth(1) + t->columnWidth(2), t->viewport()->width());
     }
-    void everyPartsNameFitsTheNameColumnOnEverySystem()
+    void everyPartsThreeCellsFitTheirColumnsOrAreCutWithTheirTipOnEverySystem()
     {
         AboutPage page;
         page.resize(720, 800);
@@ -284,12 +288,23 @@ private Q_SLOTS:
         QTRY_VERIFY(t->isVisible() && t->width() > 400);
         const QFontMetrics fm(t->font());
         const int pad = 20;   // (10 pixels each side, from the style sheet)
-        const int nameColumn = t->viewport()->width() - 200 - 200;   // (the narrowest it gets: the other two columns at their cap)
+        const int cap = 200;   // (the version and license columns, as the page caps them)
+        const int nameColumn = t->viewport()->width() - cap - cap;   // (the narrowest the name column gets)
         for (const Component &c : jd::aboutComponents()) {
-            if (!c.partOf.isEmpty() || c.id == QLatin1String("icu")) continue;   // (cut, with the whole text in the tip)
+            if (!c.partOf.isEmpty() || c.id == QLatin1String("icu")) continue;   // (Qt's own long names are cut, with the whole name in the tip)
             QVERIFY2(fm.horizontalAdvance(c.name) + pad <= nameColumn,
                      qPrintable(QStringLiteral("name too wide: \"%1\" needs %2, the name column is %3").arg(c.name).arg(fm.horizontalAdvance(c.name) + pad).arg(nameColumn)));
         }
+        // version and license text wider than the cap is cut, on every row, with the whole text in the tip (the page gives each cell its tip)
+        for (int r = 0; r < t->model()->rowCount(); ++r)
+            for (int col : {1, 2}) {
+                const QModelIndex ix = t->model()->index(r, col);
+                const QString cell = ix.data().toString();
+                if (fm.horizontalAdvance(cell) + pad > cap) {
+                    QCOMPARE(ix.data(Qt::ToolTipRole).toString(), cell);
+                    QVERIFY(t->columnWidth(col) <= cap);
+                }
+            }
     }
     void theQtEntryHasItsThirdPartyNoticesBundled()
     {

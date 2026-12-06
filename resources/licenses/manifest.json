@@ -63,7 +63,7 @@
     {"id": "qt-qtwayland-wayland-xdg-output-protocol", "name": "Wayland XDG Output Protocol", "version": "unstable v1, version 3", "license": "MIT License", "text": "qtwayland_src_3rdparty_protocol_MIT_LICENSE.txt", "partOf": "qt", "platforms": ["linux"]},
     {"id": "qt-qtwayland-wayland-xdg-shell-protocol", "name": "Wayland XDG Shell Protocol", "version": "1.18", "license": "MIT License", "text": "qtwayland_src_3rdparty_protocol_MIT_LICENSE.txt", "partOf": "qt", "platforms": ["linux"]},
     {"id": "icu", "name": "ICU", "version": "73.2", "license": "UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE", "text": "icu-73.2-LICENSE.txt", "platforms": ["linux"]},
-    {"id": "gcc-runtime", "name": "GCC runtime libraries", "version": "13.1.0", "license": "GPL-3.0-or-later with the GCC Runtime Library Exception 3.1", "text": "mingw1310_64_licenses_gcc_COPYING.RUNTIME.txt", "platforms": ["windows"]},
+    {"id": "gcc-runtime", "name": "GCC runtime libraries", "version": "13.1.0", "license": "GPL-3.0-or-later WITH GCC-exception-3.1", "text": "mingw1310_64_licenses_gcc_COPYING.RUNTIME.txt", "platforms": ["windows"]},
     {"id": "mingw-winpthreads", "name": "winpthreads", "version": "11.0.1", "license": "MIT License and BSD 3-clause \"New\" or \"Revised\" License", "text": "mingw1310_64_licenses_winpthreads_COPYING.txt", "platforms": ["windows"]},
     {"id": "libsodium", "name": "libsodium", "version": "1.0.22", "license": "ISC", "text": "libsodium.txt", "fetch": "libsodium_src", "versionVar": "JD_SODIUM_VERSION"},
     {"id": "libcurl", "name": "libcurl", "version": "8.23.0", "license": "curl license", "text": "curl.txt", "fetch": "libcurl_src", "versionVar": "JD_CURL_VERSION"},
