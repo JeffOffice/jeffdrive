@@ -1155,6 +1155,48 @@ TEST(runner_a_full_disk_is_reported_and_clears_when_there_is_room) {
     b->runner->stop();
 }
 
+TEST(runner_a_file_held_open_is_listed_and_placed_later_with_nothing_new_from_the_drive) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_busy_a");
+    auto b = makeComputer("Bravo", bucket, "runner_busy_b");
+    writeFile(a->folder / "doc.txt", body(90, 3000));
+    writeFile(a->folder / "other.txt", body(91, 3000));
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    CHECK(readFile(b->folder / "doc.txt") == body(90, 3000));
+    // From here the file is "open in another program" for 120 tries: more than two pulls' short waits.
+    std::atomic<int> calls{0};
+    b->device->hooks.moveAsideBusy = [&](const std::string &p) { return p == "doc.txt" && calls++ < 120; };
+    writeFile(a->folder / "doc.txt", body(92, 4000));
+    writeFile(a->folder / "other.txt", body(93, 4000));
+    a->manual->push("doc.txt");
+    a->manual->push("other.txt");
+    CHECK(a->clock->advance(1000));  // A publishes both
+    const int aputs = bucketPuts(*a);
+    CHECK(b->clock->advance(30000));  // B's poll finds them, and pulls
+    CHECK(untilTrue([&] { return readFile(b->folder / "other.txt") == body(93, 4000); }, 5000));  // the other file is placed
+    CHECK(readFile(b->folder / "doc.txt") == body(90, 3000));  // the held one is untouched
+    CHECK(b->has(ProblemKind::FileLocked));
+    bool named = false;
+    for (const Problem &p : b->st().problems) named = named || (p.kind == ProblemKind::FileLocked && p.path == "doc.txt");
+    CHECK(named);
+    // The runner keeps trying on its own schedule (5 s, then 10 s), and nothing more comes from the drive.
+    const uint64_t pulls0 = b->st().pullPasses;
+    for (int i = 0; i < 6 && !(readFile(b->folder / "doc.txt") == body(92, 4000)); ++i) CHECK(b->clock->advance(5000 << i));
+    CHECK(readFile(b->folder / "doc.txt") == body(92, 4000));
+    CHECK(b->st().pullPasses >= pulls0 + 2);
+    CHECK(!b->has(ProblemKind::FileLocked));
+    CHECK(b->st().state == RunState::UpToDate);
+    CHECK_EQ(bucketPuts(*a), aputs);
+    // Nothing waits any more: quiet from here (no pull but those a poll finds news for).
+    const uint64_t pulls1 = b->st().pullPasses;
+    for (int i = 0; i < 10; ++i) CHECK(b->clock->advance(30000));
+    CHECK_EQ(b->st().pullPasses, pulls1);
+    for (const auto &e : fs::directory_iterator(b->folder)) CHECK(e.path().filename().string().compare(0, 4, ".jd-") != 0);
+    a->runner->stop();
+    b->runner->stop();
+}
+
 TEST(runner_a_name_this_drive_refuses_is_listed_and_the_rest_is_synced) {
     if (!jdtest::canMakeName(runnerDir("name_probe"), "what?.txt")) return jdtest::skip("runner_a_name_this_drive_refuses_is_listed_and_the_rest_is_synced", "this system cannot hold a file named what?.txt");
     MemStore bucket;

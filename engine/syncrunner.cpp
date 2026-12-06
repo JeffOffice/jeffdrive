@@ -665,6 +665,15 @@ void SyncRunner::setSkipProblems(std::vector<Problem> now) {
     skipProblems_ = std::move(now);
 }
 
+void SyncRunner::setBusyProblems(std::vector<Problem> now) {
+    std::lock_guard<std::mutex> lock(m_);
+    auto &p = st_.problems;
+    p.erase(std::remove_if(p.begin(), p.end(), [&](const Problem &q) { return std::find(busyProblems_.begin(), busyProblems_.end(), q) != busyProblems_.end(); }),
+            p.end());
+    for (const Problem &q : now) p.push_back(q);
+    busyProblems_ = std::move(now);
+}
+
 // A publish that left files out because they could not be read: say which, and try again on a timer (5 s,
 // doubling) until a publish leaves none. A file that moved while it was read is tried again too, without a
 // problem: its own change event usually comes first.
@@ -760,6 +769,24 @@ void SyncRunner::pullOk(const PullSummary &s) {
         clashes.push_back(std::move(p));
     }
     setProblems(ProblemKind::NameClash, std::move(clashes));
+    // Files another program holds open: the old file stays whole, and the pull is made again later, backing off.
+    std::vector<Problem> locked;
+    for (const std::string &path : s.busy) {
+        Problem p;
+        p.kind = ProblemKind::FileLocked;
+        p.path = path;
+        p.message = "another program holds the file open, so the drive's version is not put there yet";
+        p.count = s.busyTotal;
+        locked.push_back(std::move(p));
+    }
+    setBusyProblems(std::move(locked));
+    if (s.busyTotal > 0) {
+        pullBackoffMs_ = pullBackoffMs_ == 0 ? opt_.backoffStartMs : std::min(pullBackoffMs_ * 2, opt_.backoffMaxMs);
+        pullRetryAt_ = clock_->nowMs() + pullBackoffMs_;
+    } else {
+        pullBackoffMs_ = 0;
+        pullRetryAt_ = 0;
+    }
     std::vector<Problem> damaged;
     for (const PullSummary::Failure &f : s.failures) {
         if (damaged.size() >= kProblemListMax) break;
@@ -1065,6 +1092,7 @@ void SyncRunner::loop() {
             }
         }
         if (retryNow) retryAt_ = 0;
+        if (retryNow && pullRetryAt_ != 0) pullRetryAt_ = now;
         int64_t deadline = INT64_MAX;
         if (paused) {
             if (pausedUntil != 0) deadline = pausedUntil;
@@ -1108,10 +1136,15 @@ void SyncRunner::loop() {
             } else if (sched_.pollDue(now)) {
                 guarded([&] { doPoll(now); });
                 acted = true;
+            } else if (pullRetryAt_ != 0 && now >= pullRetryAt_) {
+                pullRetryAt_ = 0;  // set again by the pull if a file is still held
+                guarded([&] { doPull(now); });
+                acted = true;
             }
             if (acted) continue;  // look at everything again before sleeping
             deadline = std::min(next, sched_.nextPollAtMs());
             if (skipRetryAt_ != 0) deadline = std::min(deadline, skipRetryAt_);
+            if (pullRetryAt_ != 0) deadline = std::min(deadline, pullRetryAt_);
         }
         if (watching) deadline = std::min(deadline, watcher_->nextServiceMs());
         if (retryAt_ > now) deadline = std::min(deadline, retryAt_);

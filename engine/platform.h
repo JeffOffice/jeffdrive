@@ -130,6 +130,15 @@ FreeSpace freeSpace(const std::filesystem::path &path);
 //   NotSupported: this system cannot do it (the Windows build, until its port
 //                 has the call): the caller keeps its old, wider-gap behavior.
 MoveResult renameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to);
+// A program that holds a file open can make a move or a replace refuse for a moment (Windows: a sharing or lock violation).
+// Such a move is tried again this many times, this far apart, so a hold of a few milliseconds is waited out.
+constexpr int kBusyTries = 50;
+constexpr int kBusyPauseMs = 5;
+// renameNoReplace(), tried again for that moment while the file is busy. `busy` is true when it is still busy at the end
+// (the result is then Failed and nothing was changed). Systems that do not report a busy file never set it.
+MoveResult renameNoReplaceBusy(const std::filesystem::path &from, const std::filesystem::path &to, bool &busy);
+// Whether `ec` (from the standard library's file calls) says another program holds the file or folder.
+bool busyError(const std::error_code &ec);
 // Moves `from` to `to`, replacing what is there, even a file another program has open (Windows: the replace is made with
 // POSIX semantics where the system has them, else MoveFileEx, and is tried again for a moment if the file is busy; a
 // reader that opened its file with sharing keeps reading the old one). False, with `ec` (the system's own code), if it

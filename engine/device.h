@@ -78,13 +78,18 @@ struct NameClash {
     std::string held;  // the name the disk holds there
 };
 constexpr size_t kNameClashListMax = 50;
+constexpr size_t kBusyListMax = 100;
 
 // What pull() did.
 struct PullSummary {
     uint64_t fetched = 0;
     uint64_t deleted = 0;
     uint64_t adopted = 0;  // disk already had the right bytes: only the record changed
-    uint64_t waiting = 0;  // paths left alone because of a local change not published yet
+    uint64_t waiting = 0;  // paths left alone because of a local change not published yet, or because a program has the file open (see `busy`)
+    // Paths a pull could not change only because another program holds them open (they are counted in `waiting` too): the
+    // first kBusyListMax by path, and how many there are in all. Nothing was lost; the next pull tries them again.
+    std::vector<std::string> busy;
+    uint64_t busyTotal = 0;
     // Paths skipped because of a name clash this pull found (the first kNameClashListMax by path), and how many there are in all.
     std::vector<NameClash> nameClashes;
     uint64_t nameClashTotal = 0;
@@ -261,6 +266,9 @@ public:
         std::function<void(const std::string &path)> afterLastCheck;
         // pull(): the file is moved aside and not looked at again yet. true: stop here, as if killed.
         std::function<bool(const std::string &path)> afterQuarantine;
+        // pull(): before each try to move a file aside or into place. true: act as if another program had the file open for
+        // this try (it is tried again for a moment, then left for a later pull).
+        std::function<bool(const std::string &path)> moveAsideBusy;
         // pull(): a group of files is restored to temporary names, not yet made durable.
         // true: stop here, as if killed.
         std::function<bool()> stopAfterGroupRestored;

@@ -38,7 +38,7 @@ struct RenameInfoEx {  // FILE_RENAME_INFO_EX
     DWORD nameLength;  // in bytes
     WCHAR name[1];
 };
-bool busy(DWORD e) { return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION; }
+bool busyCode(DWORD e) { return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION; }
 }  // namespace
 
 static std::atomic<bool> g_durable{true};
@@ -177,6 +177,20 @@ bool makeHardLink(const std::filesystem::path &existing, const std::filesystem::
     return false;
 }
 
+MoveResult renameNoReplaceBusy(const std::filesystem::path &from, const std::filesystem::path &to, bool &busy) {
+    busy = false;
+    for (int attempt = 0; attempt < kBusyTries; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return MoveResult::Moved;
+        const DWORD e = GetLastError();
+        if (!busyCode(e)) return moveResultFromWinError(e);
+        Sleep(kBusyPauseMs);
+    }
+    busy = true;
+    return MoveResult::Failed;
+}
+
+bool busyError(const std::error_code &ec) { return ec && ec.category() == std::system_category() && busyCode(DWORD(ec.value())); }
+
 // Windows replaces a name that another program has open only if every opener allowed deleting it, and then only with the
 // newer "POSIX semantics" rename (Windows 10 1709 and later, NTFS), which takes the old name away at once. Where that is
 // refused (an older system, another file system), MoveFileExW does the replace. A refusal for a busy file is tried again
@@ -185,7 +199,7 @@ bool replaceFile(const std::filesystem::path &from, const std::filesystem::path 
     ec.clear();
     std::error_code aec;
     const std::wstring full = std::filesystem::absolute(to, aec).make_preferred().wstring();
-    for (int attempt = 0; attempt < 50; ++attempt) {
+    for (int attempt = 0; attempt < kBusyTries; ++attempt) {
         DWORD err = ERROR_SUCCESS;
         if (!aec) {
             HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -204,9 +218,9 @@ bool replaceFile(const std::filesystem::path &from, const std::filesystem::path 
         }
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
         const DWORD e = GetLastError();
-        if (!busy(e) && !busy(err)) { ec = std::error_code(int(e), std::system_category()); return false; }
+        if (!busyCode(e) && !busyCode(err)) { ec = std::error_code(int(e), std::system_category()); return false; }
         ec = std::error_code(int(e), std::system_category());
-        Sleep(5);
+        Sleep(kBusyPauseMs);
     }
     return false;
 }

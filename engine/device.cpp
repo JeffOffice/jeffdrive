@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstddef>
 #include <chrono>
+#include <thread>
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
@@ -2355,6 +2356,7 @@ Status Device::pullInner(PullSummary &sum) {
     auto leftOut = [&](const std::string &path) { return anyLeftOut && left->matchesPath(path); };
     std::set<std::string> keptFolders;  // folders a delete by another computer did not remove, because they hold left-out files
     std::set<std::string> waiting;  // paths left alone, counted once each
+    std::set<std::string> busy;     // of those, the ones another program holds open (a later pull tries them again)
     // The drive paths this disk holds under another spelling (asked of the disk, never of a table); a folder is listed once a pull.
     NameClashFinder clashes(
         [&](const std::string &folder, std::vector<std::string> &names) {
@@ -2395,6 +2397,9 @@ Status Device::pullInner(PullSummary &sum) {
     // except when a test stops the program as if it had been killed.
     auto finish = [&](Status st, bool killed) {
         sum.waiting = waiting.size();
+        sum.busyTotal = busy.size();
+        sum.busy.assign(busy.begin(), busy.end());
+        if (sum.busy.size() > kBusyListMax) sum.busy.resize(kBusyListMax);
         sum.nameClashTotal = clashes.total();
         sum.nameClashes.clear();
         for (const auto &kv : clashes.detail()) sum.nameClashes.push_back({kv.first, kv.second});
@@ -2410,8 +2415,25 @@ Status Device::pullInner(PullSummary &sum) {
     };
     // The moved-aside file `q` goes back to `dest`. If something took the name in the meantime,
     // it is kept under a visible name beside it: it may be the only copy of the user's change.
+    // A move that refuses to replace, waited for a moment while another program holds the file open (the same short wait
+    // as replacing a file makes). `isBusy` is true if it was still held at the end; nothing was changed then.
+    auto movedWhenFree = [&](const std::string &path, const fs::path &from, const fs::path &to, bool &isBusy) {
+        isBusy = false;
+        for (int i = 0; i < kBusyTries; ++i) {
+            if (!(hooks.moveAsideBusy && hooks.moveAsideBusy(path))) return renameNoReplaceBusy(from, to, isBusy);
+            std::this_thread::sleep_for(std::chrono::milliseconds(kBusyPauseMs));
+        }
+        isBusy = true;
+        return MoveResult::Failed;
+    };
+    // Left alone because another program holds it; counted as waiting, and listed so that the caller tries again later.
+    auto leftBusy = [&](const std::string &path) {
+        waiting.insert(path);
+        busy.insert(path);
+    };
     auto putBack = [&](const fs::path &q, const fs::path &dest) {
-        MoveResult m = renameNoReplace(q, dest);
+        bool stillBusy = false;
+        MoveResult m = renameNoReplaceBusy(q, dest, stillBusy);
         if (m == MoveResult::Exists && keepBeside(q, dest)) ++sum.keptAside;
     };
     // Is the file moved to `q` still what the check before the move saw (`before`) and what the
@@ -2463,7 +2485,8 @@ Status Device::pullInner(PullSummary &sum) {
         if (hooks.afterLastCheck) hooks.afterLastCheck(path);
         // Moved aside first, then looked at again, so an edit in the instant since the last look is seen.
         const fs::path dest = diskPath(path), q = asideName(dest);
-        const MoveResult mv = q.empty() ? MoveResult::NotSupported : renameNoReplace(dest, q);
+        bool isBusy = false;
+        const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, dest, q, isBusy);
         if (mv == MoveResult::Moved) {
             if (hooks.afterQuarantine && hooks.afterQuarantine(path)) return finish(kStopped, true);
             if (!stillTheSame(q, f, it->second)) {
@@ -2472,12 +2495,15 @@ Status Device::pullInner(PullSummary &sum) {
                 continue;
             }
             if (!fs::remove(q, ec) || ec) {
+                const bool held = busyError(ec);
                 putBack(q, dest);
-                waiting.insert(path);
+                if (held) leftBusy(path);
+                else waiting.insert(path);
                 continue;
             }
         } else if (mv != MoveResult::NotSupported || !fs::remove(dest, ec) || ec) {
-            waiting.insert(path);
+            if (isBusy || (mv == MoveResult::NotSupported && busyError(ec))) leftBusy(path);
+            else waiting.insert(path);
             continue;
         }
         if (stopped(path)) return finish(kStopped, true);
@@ -2520,7 +2546,10 @@ Status Device::pullInner(PullSummary &sum) {
             continue;
         }
         std::error_code ec;
-        if (!fs::remove(diskPath(f), ec) || ec) continue;
+        if (!fs::remove(diskPath(f), ec) || ec) {
+            if (busyError(ec)) leftBusy(f);  // (not waiting for anything else: it is looked at again by a later pull)
+            continue;
+        }
         if (stopped(f)) return finish(kStopped, true);
         snap_.folders.erase(f);
         snap_.dirs.erase(f);
@@ -2665,30 +2694,38 @@ Status Device::pullInner(PullSummary &sum) {
             // and looked at again, and the new file takes the name only if it is free.
             fs::path q;
             if (h == snap_.files.end()) {
-                MoveResult in = renameNoReplace(w.tmp, w.dest);
+                bool isBusy = false;
+                MoveResult in = movedWhenFree(path, w.tmp, w.dest, isBusy);
                 if (in == MoveResult::NotSupported) {
                     fs::rename(w.tmp, w.dest, ec);
                     in = ec ? MoveResult::Failed : MoveResult::Moved;
+                    isBusy = busyError(ec);
                 }
-                if (in != MoveResult::Moved) {  // a file appeared in the instant since the look
+                if (in != MoveResult::Moved) {  // a file appeared in the instant since the look, or a program holds the new file
                     fs::remove(w.tmp, ec);
-                    waiting.insert(path);
+                    if (isBusy) leftBusy(path);
+                    else waiting.insert(path);
                     continue;
                 }
             } else {
                 q = asideName(w.dest);
-                const MoveResult mv = q.empty() ? MoveResult::NotSupported : renameNoReplace(w.dest, q);
+                bool isBusy = false;
+                const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, w.dest, q, isBusy);
                 if (mv == MoveResult::Exists || mv == MoveResult::Failed) {
+                    // Another program holds the file: it stays as it is, the fetched copy is dropped, and a later pull tries again.
                     fs::remove(w.tmp, ec);
-                    waiting.insert(path);
+                    if (isBusy) leftBusy(path);
+                    else waiting.insert(path);
                     continue;
                 }
                 if (mv == MoveResult::NotSupported) {  // no such call here: one last look was all there was
                     q.clear();
                     fs::rename(w.tmp, w.dest, ec);
                     if (ec) {
+                        const bool held = busyError(ec);
                         fs::remove(w.tmp, ec);
-                        waiting.insert(path);
+                        if (held) leftBusy(path);
+                        else waiting.insert(path);
                         continue;
                     }
                 } else {
@@ -2703,14 +2740,16 @@ Status Device::pullInner(PullSummary &sum) {
                         waiting.insert(path);
                         continue;
                     }
-                    const MoveResult in = renameNoReplace(w.tmp, w.dest);
+                    bool inBusy = false;
+                    const MoveResult in = movedWhenFree(path, w.tmp, w.dest, inBusy);
                     if (in != MoveResult::Moved) {
                         // A file took the name in the instant between: it stays. What was moved aside is
                         // what was last synced, which the bucket has, so it can go.
                         fs::remove(w.tmp, ec);
                         if (in == MoveResult::Exists) fs::remove(q, ec);
                         else putBack(q, w.dest);
-                        waiting.insert(path);
+                        if (inBusy) leftBusy(path);
+                        else waiting.insert(path);
                         continue;
                     }
                 }
