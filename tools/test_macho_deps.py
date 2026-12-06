@@ -49,6 +49,16 @@ class T(unittest.TestCase):
         tools = {'libs': lambda p: libs, 'id': lambda p: 'x:\n' + (ident or '@rpath/x') + '\n' if p.endswith('QtWidgets') else 'x:\n', 'load': lambda p: load, 'archs': lambda p: 'arm64\n'}
         return tools
 
+    def test_system_prefix_is_tested_on_the_normalized_path(self):
+        for lib, ok in (('/usr/lib/libSystem.B.dylib', True), ('/System/Library/Frameworks/Security.framework/Versions/A/Security', True),
+                        ('/usr/lib/../x/libevil.dylib', False), ('/usr/lib/../../tmp/libevil.dylib', False),
+                        ('/System/../tmp/libevil.dylib', False), ('//usr/lib/libx.dylib', False), ('/usr/lib/./libz.1.dylib', True)):
+            with tempfile.TemporaryDirectory() as t:
+                root = os.path.join(t, 'A.app')
+                tools = self.bundle(root, 'x:\n\t%s (compatibility version 1.0.0, current version 1.0.0)\n' % lib, 'Load command 1\n      cmd LC_BUILD_VERSION\n        minos 13.0\n')
+                problems, files, archs, newest = m.check_bundle(root, None, '13.0', tools)
+                self.assertEqual('neither the system' in '\n'.join(problems), not ok, lib)
+
     def test_bad_bundle_is_refused(self):
         with tempfile.TemporaryDirectory() as t:
             root = os.path.join(t, 'A.app')

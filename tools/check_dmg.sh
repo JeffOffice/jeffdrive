@@ -59,6 +59,10 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
+# An image a killed earlier run left attached at this folder's own mount point (only that one) is detached first.
+if mount | grep -q -F " on $mnt ("; then
+  hdiutil detach -quiet "$mnt" > /dev/null 2>&1 || hdiutil detach -quiet -force "$mnt" > /dev/null 2>&1
+fi
 rm -rf "$work"
 mkdir -p "$work/home" "$work/t" "$work/settings" "$work/app" "$mnt" || { echo "dmg: FAILED; cannot make $work"; exit 1; }
 
@@ -105,7 +109,7 @@ main() {
   plutil -lint "$plist" > /dev/null 2>&1 || note "Info.plist is not a valid property list"
   local k want got
   for k in 'CFBundleIdentifier=com.jeffoffice.jeffdrive' 'CFBundleName=JeffDrive' 'CFBundleDisplayName=JeffDrive' 'CFBundleExecutable=JeffDrive' 'CFBundlePackageType=APPL' \
-           "CFBundleShortVersionString=$ver" "CFBundleVersion=$ver" 'LSMinimumSystemVersion=13.0' 'LSUIElement=true' 'CFBundleIconFile=JeffDrive.icns' 'NSHighResolutionCapable=true'; do
+           "CFBundleShortVersionString=$ver" "CFBundleVersion=$ver" 'LSMinimumSystemVersion=13.0' 'LSUIElement=true' 'CFBundleIconFile=JeffDrive.icns' 'CFBundleInfoDictionaryVersion=6.0' 'NSHighResolutionCapable=true'; do
     want=${k#*=}; got=$(pb "${k%%=*}")
     [ "$got" = "$want" ] || note "Info.plist ${k%%=*} is '$got', not '$want'"
   done

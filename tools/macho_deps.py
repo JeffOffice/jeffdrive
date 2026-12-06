@@ -136,7 +136,8 @@ def check_file(path, bundle, bundle_real, exe_dir, tools, max_minos):
         if not inside(bundle_real, target):
             problems.append('%s has the run path %s, which leads out of the bundle' % (rel, r))
     for lib in libs:
-        if lib.startswith('/System/') or lib.startswith('/usr/lib/'):
+        norm = os.path.normpath(lib)   # ("/usr/lib/../x" is /usr/x, not the system's)
+        if norm.startswith('/System/') or norm.startswith('/usr/lib/'):
             continue
         if resolve_ref(lib, rpaths, loader_dir, exe_dir, bundle_real) is None:
             problems.append('%s loads %s, which is neither the system\'s nor in the bundle' % (rel, lib))
