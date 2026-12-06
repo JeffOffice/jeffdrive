@@ -31,6 +31,7 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     QApplication::setApplicationVersion(QStringLiteral(JD_VERSION));
     QApplication::setQuitOnLastWindowClosed(false);   // it lives in the tray
+    jp::keepSettingsApart();   // (does nothing unless JP_SETTINGS_FOLDER or JP_TESTING is set: the package checks give the program a folder of its own, so that it never reads or writes the person's settings)
     jd::setUpLook();
 
     jd::SingleInstance instance(jd::SingleInstance::defaultKey());
