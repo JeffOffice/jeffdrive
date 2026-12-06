@@ -36,6 +36,7 @@
 #include "partupload.h"
 #include "platform.h"
 #include "s3store.h"
+#include "share.h"
 #include "sigv4.h"
 
 using namespace jd;
@@ -602,6 +603,115 @@ void testBucketAndParts(const Config &c, S3Store &s) {
     CHECK(s.presignGet("link-obj", 0).status.code == Status::BadArgument);
 }
 
+// Share links against the real service. The store's key prefix applies to every shared/ key, so the copies live under the
+// run's prefix and the final empty check covers them. Only statuses, sizes, and counts are printed, never a link.
+void shareLinks(const Config &c, S3Store &s) {
+    std::printf("share links, fetched with a plain GET\n");
+    const fs::path dir = fs::path(c.tmp) / ("share-" + c.runPrefix);
+    fs::create_directories(dir);
+    const std::string smallName = "re port +100% caf\xC3\xA9.txt";
+    const std::string bigName = "big copy.bin";
+    const Bytes small = text("share", 4000);
+    const Bytes big = pattern(91, size_t(12) << 20);  // more than 5 MiB, so it goes up in parts
+    writeFile(dir / fs::u8path(smallName), small);
+    writeFile(dir / fs::u8path(bigName), big);
+    const std::string bigHash = sha256Hex(big);
+    int mark = gFailed;
+    auto step = [&mark](int n, const std::string &what) {
+        std::printf("  share step %d: %s%s\n", n, gFailed == mark ? "ok, " : "FAILED, ", what.c_str());
+        mark = gFailed;
+    };
+    const int64_t realNow =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const ShareClock clock = measureClock(s, realNow);
+    CHECK(clock.offset > -kMaxClockDisagreeSeconds && clock.offset < kMaxClockDisagreeSeconds);
+
+    // 1
+    auto a = createShare(s, (dir / fs::u8path(smallName)).string(), 3600, clock);
+    auto b = createShare(s, (dir / fs::u8path(bigName)).string(), 3600, clock);
+    CHECK(a.ok());
+    CHECK(b.ok());
+    if (!a.ok() || !b.ok()) {
+        step(1, "createShare: " + (!a.ok() ? a.status.message : b.status.message));
+        return;
+    }
+    CHECK(a.value.key.compare(0, 7, "shared/") == 0 && b.value.key.compare(0, 7, "shared/") == 0);
+    step(1, "two shares made for 1 hour (4000 bytes, and 12 MiB in parts)");
+
+    // 2
+    HttpResult ra = plainGet(a.value.link, 1 << 20);
+    HttpResult rb = plainGet(b.value.link, uint64_t(16) << 20);
+    CHECK(ra.error == HttpError::None && ra.response.status == 200 && ra.response.body == small);
+    CHECK(rb.error == HttpError::None && rb.response.status == 200 && sha256Hex(rb.response.body) == bigHash);
+    step(2, "plain GET: small HTTP " + std::to_string(ra.response.status) + " " + std::to_string(ra.response.body.size()) +
+                " bytes, large HTTP " + std::to_string(rb.response.status) + " " + std::to_string(rb.response.body.size()) + " bytes");
+
+    // 3
+    auto list = listShares(s);
+    CHECK(list.ok());
+    size_t found = 0;
+    if (list.ok())
+        for (const auto &sh : list.value.shares) found += (sh.key == a.value.key || sh.key == b.value.key);
+    CHECK_EQ(found, size_t(2));
+    auto fresh = shareLink(s, a.value.key, clock);
+    CHECK(fresh.ok());
+    int freshStatus = 0;
+    if (fresh.ok()) {
+        HttpResult rf = plainGet(fresh.value, 1 << 20);
+        freshStatus = rf.response.status;
+        CHECK(rf.error == HttpError::None && rf.response.status == 200 && rf.response.body == small);
+    }
+    step(3, std::to_string(found) + " of ours listed, a fresh link answers HTTP " + std::to_string(freshStatus));
+
+    // 4
+    auto quick = s.presignGet(a.value.key, 1);
+    CHECK(quick.ok());
+    int late = 0;
+    if (quick.ok()) {
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        HttpResult r = plainGet(quick.value, 1 << 20);
+        late = r.response.status;
+        CHECK(r.error == HttpError::None && r.response.status >= 400 && r.response.status < 500);
+    }
+    step(4, "a 1-second link is refused after 4 seconds with HTTP " + std::to_string(late));
+
+    // 5
+    CHECK(stopShare(s, a.value.key).ok());
+    HttpResult gone = plainGet(a.value.link, 1 << 20);
+    CHECK(gone.error == HttpError::None && gone.response.status >= 400 && gone.response.status < 500);
+    auto after = listShares(s);
+    CHECK(after.ok());
+    bool stillThere = false;
+    if (after.ok())
+        for (const auto &sh : after.value.shares) stillThere = stillThere || sh.key == a.value.key;
+    CHECK(!stillThere);
+    step(5, "stopped: its link answers HTTP " + std::to_string(gone.response.status) + ", " +
+                std::to_string(after.ok() ? after.value.shares.size() : 0) + " listed");
+
+    // 6: this computer's clock set 2 hours and 10 minutes ahead, the measured offset kept, so the one-hour share is past its grace
+    ShareClock ahead = clock;
+    ahead.local = realNow + 2 * 3600 + 600;
+    SweepCounts counts;
+    auto sw = sweepShares(s, ahead);
+    if (sw.ok()) counts = sw.value;
+    CHECK(sw.ok());
+    CHECK(!counts.clockRefused);
+    CHECK_EQ(counts.removed, size_t(1));
+    CHECK_EQ(counts.failed, size_t(0));
+    auto left = s.list("shared/", "", 100);
+    CHECK(left.ok() && left.value.empty());
+    auto unfinished = s.listUnfinished("shared/", 100);
+    CHECK(unfinished.ok() && unfinished.value.empty());
+    step(6, "sweep removed " + std::to_string(counts.removed) + ", aborted " + std::to_string(counts.abortedUploads) + ", failed " +
+                std::to_string(counts.failed) + "; " + std::to_string(left.ok() ? left.value.size() : 0) + " keys and " +
+                std::to_string(unfinished.ok() ? unfinished.value.size() : 0) + " unfinished uploads left under shared/");
+
+    // 7
+    std::printf("  share step 7: measured clock offset %lld s (service minus this computer)\n", (long long)clock.offset);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 // drivebucket --mistakes: six wrong set-ups made from the right one (nothing printed but the service's status
 // and error code, and the sentence the person would read), to see which sentence a real service gets.
 int runMistakes(const Config &good) {
@@ -858,6 +968,7 @@ int main(int argc, char **argv) {
     bigList(*s, 5000);
     bigObject(*s);
     testBucketAndParts(c, *s);
+    shareLinks(c, *s);
     twoDevices(c, *s);
     polling(c);
     removeAll(*s);
