@@ -14,9 +14,9 @@
 #   Windows (MinGW or MSVC): set CURL_USE_SCHANNEL ON and CURL_USE_OPENSSL OFF
 #     below; Schannel uses the Windows certificate store, and Windows adds the
 #     system library ws2_32 (curl's CMake already links it) and crypt32.
-#   macOS: current curl no longer has Secure Transport, so either the macOS
-#     port ships a pinned OpenSSL (a second cmake file like this one) or it
-#     implements HttpClient (engine/http.h) on NSURLSession and skips libcurl.
+#   macOS: current curl no longer has Secure Transport, so it uses OpenSSL here too: the build machine's (Homebrew's openssl@3), linked in
+#     statically (CMakeLists.txt, JD_OPENSSL_STATIC), so the program needs no OpenSSL file on a person's Mac. The certificates are the Mac's
+#     own /etc/ssl/cert.pem, named below.
 include(FetchContent)
 
 set(JD_CURL_VERSION 8.23.0)
@@ -67,6 +67,12 @@ if(WIN32)
   set(CURL_USE_OPENSSL OFF CACHE BOOL "" FORCE)
 else()
   set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
+endif()
+if(APPLE)
+  # The certificates the program trusts: the file every Mac has (curl would otherwise choose a path the build machine happens to have, such
+  # as Homebrew's, which a person's Mac does not).
+  set(CURL_CA_BUNDLE /etc/ssl/cert.pem CACHE STRING "" FORCE)
+  set(CURL_CA_PATH none CACHE STRING "" FORCE)
 endif()
 
 FetchContent_MakeAvailable(libcurl_src)

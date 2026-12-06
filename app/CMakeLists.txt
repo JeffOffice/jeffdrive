@@ -60,9 +60,40 @@ else()
   target_compile_options(jdapp PRIVATE -Wall -Wextra)
 endif()
 
-add_executable(jeffdrive WIN32 main.cpp)
+add_executable(jeffdrive WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(jeffdrive PRIVATE jdapp)
 target_compile_definitions(jeffdrive PRIVATE JD_VERSION="${PROJECT_VERSION}")
+if(APPLE)
+  # JeffDrive.app: a menu-bar program (the Info.plist makes it LSUIElement: no Dock icon). The icon is made here from resources/app.png with
+  # the Mac's own tools (sips and iconutil), so no binary icon is kept in the repository; the picture is 256 px, so the set stops there.
+  set(JD_ICONSET ${CMAKE_CURRENT_BINARY_DIR}/JeffDrive.iconset)
+  set(JD_ICNS ${CMAKE_CURRENT_BINARY_DIR}/JeffDrive.icns)
+  set(JD_ICON_PNG ${CMAKE_SOURCE_DIR}/resources/app.png)
+  add_custom_command(OUTPUT ${JD_ICNS}
+    COMMAND ${CMAKE_COMMAND} -E rm -rf ${JD_ICONSET}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${JD_ICONSET}
+    COMMAND sips -z 16 16 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_16x16.png
+    COMMAND sips -z 32 32 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_16x16@2x.png
+    COMMAND sips -z 32 32 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_32x32.png
+    COMMAND sips -z 64 64 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_32x32@2x.png
+    COMMAND sips -z 128 128 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_128x128.png
+    COMMAND sips -z 256 256 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_128x128@2x.png
+    COMMAND sips -z 256 256 ${JD_ICON_PNG} --out ${JD_ICONSET}/icon_256x256.png
+    COMMAND iconutil -c icns ${JD_ICONSET} -o ${JD_ICNS}
+    DEPENDS ${JD_ICON_PNG}
+    VERBATIM)
+  set_source_files_properties(${JD_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  target_sources(jeffdrive PRIVATE ${JD_ICNS})
+  set_target_properties(jeffdrive PROPERTIES
+    OUTPUT_NAME JeffDrive
+    MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in
+    MACOSX_BUNDLE_GUI_IDENTIFIER com.jeffoffice.jeffdrive
+    MACOSX_BUNDLE_ICON_FILE JeffDrive.icns
+    MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
+    MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
+    # (the line the About page shows, from the same words; tools/check_dmg.sh compares the two)
+    MACOSX_BUNDLE_COPYRIGHT "Copyright © 2026 JeffOffice LLC.")
+endif()
 
 add_executable(jeffdriveapptests
   tests/main.cpp
@@ -113,7 +144,7 @@ set_tests_properties(jeffdriveapptests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=o
 
 # Where a Linux install puts things (tools/check_install_layout.sh checks it). Everything else the program needs is compiled in
 # (app.qrc holds the icon, the license texts, and the manifest), so no translation or data file is installed. Windows and macOS
-# are packaged by their own jobs later.
+# are packaged by their own jobs (packaging/windows, packaging/macos).
 if(UNIX AND NOT APPLE)
   include(GNUInstallDirs)
   set(JD_ROOT ${CMAKE_SOURCE_DIR})

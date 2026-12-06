@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
+# macOS 13 is the oldest system JeffDrive supports (the Info.plist says so too); a build that is given no target gets it, and the packaging
+# checks fail on any program or library that needs a newer one. (Before project(), where the compiler flags are decided.)
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Oldest macOS the program runs on")
+endif()
 project(JeffDrive VERSION 0.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -28,6 +33,15 @@ else()
 endif()
 # (forward slashes: a Windows path with backslashes would be parsed as escapes in the generated download projects)
 file(TO_CMAKE_PATH "${JD_DEPS_CACHE}" JD_DEPS_CACHE)
+# macOS: a Mac has no OpenSSL of its own, and a copy next to the program would need its install names rewritten (and would carry the build
+# machine's minimum system version), so the program takes OpenSSL's static libraries into itself. libcurl's find_package and the engine's
+# below read this variable too, so both link the one copy. -DJD_OPENSSL_STATIC=OFF links the machine's dynamic one (a developer build).
+if(APPLE)
+  option(JD_OPENSSL_STATIC "Link OpenSSL statically on macOS" ON)
+  if(JD_OPENSSL_STATIC)
+    set(OPENSSL_USE_STATIC_LIBS ON)
+  endif()
+endif()
 include(cmake/libsodium.cmake)
 include(cmake/libcurl.cmake)
 
