@@ -8,6 +8,7 @@
 #include "teststore.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -137,11 +138,30 @@ class HistoryModelTests : public QObject {
     }
     QString root() { return m_dir.filePath(QString("r%1").arg(m_n)); }
 
+    // Waits until the computer's first full sync is done and its runner is idle (gives up quietly after kWait). A file made
+    // earlier is published by that first sync, and a pass still running when a test goes on (the tail of a pull, a retry
+    // after a failed one that reads the whole drive again, as a restart does) would move the drive's generation in the
+    // quarter second a test then watches for quiet.
+    static void idle(Comp &c)
+    {
+        QElapsedTimer t;
+        t.start();
+        for (;;) {
+            const jd::RunnerStatus st = c.runner()->status();
+            if (st.pullPasses > 0 && st.state == jd::RunState::UpToDate) break;
+            if (t.elapsed() >= kWait) break;
+            QTest::qWait(10);
+        }
+    }
+
     // Writes `bytes` to `rel` on `from` and waits until `to` has them (so they are published, and one version).
     void put(Comp &from, Comp &to, const QString &rel, const QByteArray &bytes)
     {
+        idle(from);
+        idle(to);
         writeFile(from.file(rel), bytes);
         QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), kWait);
+        idle(to);
     }
     void gone(Comp &from, Comp &to, const QString &rel)
     {
