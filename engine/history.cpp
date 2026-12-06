@@ -910,6 +910,7 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
     const fs::path dest = d_.folder_ / fs::u8path(path);
     seen = fileFacts(dest);
     if (seen.kind == FileFacts::Missing) return NewerFate::Gone;
+    if (seen.kind == FileFacts::Folder) return NewerFate::Gone;   // no file is here now (a stopped run took it out, or the person made a folder): nothing to keep or move, and the folder is never touched
     if (seen.kind != FileFacts::File) { why = "it is not an ordinary file"; return NewerFate::Keep; }
     // Taking out one of several live versions of a path retires only that one: another would take the name back.
     if (contested.count(path) || d_.drive_->liveHeads(path) > 1) { why = "the name has a conflict, with more than one version of it live"; return NewerFate::Keep; }

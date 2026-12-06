@@ -1539,6 +1539,93 @@ TEST(history_remove_newer_survives_a_kill_and_a_cancel_and_resumes_across_both_p
     }
 }
 
+// Red line: a name that was a folder then and is a file now (its bytes safe in the drive): a run that removes the file and
+// stops, then the run again, which puts the folder's files back. The second run finds a folder at the name, and says nothing
+// of a newer file kept there (before: "it is not an ordinary file", counted as kept).
+TEST(history_remove_newer_a_file_taken_out_by_a_stopped_run_is_not_reported_kept_when_its_folder_comes_back) {
+    Pair p("hist_newer_folder_back");
+    const Bytes x1 = bytesOf(910, 3000), x2 = bytesOf(911, 3100), asFile = bytesOf(912, 3200);
+    put(p.root(0) / "d0/x1.bin", x1);
+    put(p.root(0) / "d0/x2.bin", x2);
+    p.sync(0);
+    p.tick(1000);
+    p.both();
+    const int64_t then = p.now;
+    p.tick(60000);
+    fs::remove_all(p.root(0) / "d0");
+    put(p.root(0) / "d0", asFile);
+    p.both();
+    CHECK(fs::is_regular_file(p.root(1) / "d0"));
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    {
+        History h(p.dev(1));
+        h.killAt = [&](const std::string &where, const std::string &path) { return where == "removed" && path == "d0"; };
+        FolderRestore f = h.applyAsOf(then, "", ao);
+        CHECK(f.cancelled);
+        CHECK_EQ(f.restored, uint64_t(0));            // the folder's files are in the way of the file: none is placed
+        CHECK_EQ(f.newerKept, uint64_t(0));
+        CHECK_EQ(f.movedToDeleted, uint64_t(0));      // the stop falls between the removal and its count
+    }
+    CHECK(!fs::exists(p.root(1) / "d0"));
+    p.start(1);
+    CHECK(p.dev(1).open().ok());
+    History h(p.dev(1));
+    FolderRestore g = h.applyAsOf(then, "", ao);
+    CHECK(g.status.ok());
+    CHECK(!g.cancelled);
+    CHECK_EQ(g.restored, uint64_t(2));
+    CHECK_EQ(g.newerKept, uint64_t(0));
+    CHECK_EQ(g.movedToDeleted, uint64_t(0));
+    for (const RestoreOutcome &o : g.failures) CHECK(o.path != "d0");
+    CHECK(slurp(p.root(1) / "d0/x1.bin") == x1);
+    CHECK(slurp(p.root(1) / "d0/x2.bin") == x2);
+    // The removed file's bytes are still a version of d0, and its delete reaches every computer.
+    p.both();
+    bool found = false;
+    for (const VersionInfo &v : allVersions(h, "d0"))
+        if (v.size == asFile.size()) found = true;
+    CHECK(found);
+    CHECK(slurp(p.root(0) / "d0/x1.bin") == x1);
+}
+
+// Red line: the user replaced a newer file by a folder here (nothing published yet), with a file of their own inside: the
+// restore does not report a newer file kept (there is none on this disk), and never removes or empties the folder.
+// A path that is simply missing stays "nothing to do", as before.
+TEST(history_remove_newer_a_folder_where_a_newer_file_was_is_left_alone_and_not_reported) {
+    Pair p("hist_newer_user_folder");
+    put(p.root(0) / "a.bin", bytesOf(920, 2000));
+    p.sync(0);
+    p.tick(1000);
+    p.both();
+    const int64_t then = p.now;
+    p.tick(60000);
+    put(p.root(0) / "d0", bytesOf(921, 2100));
+    put(p.root(0) / "gone.bin", bytesOf(922, 2200));
+    p.both();
+    fs::remove(p.root(1) / "d0");
+    const Bytes mine = bytesOf(923, 2300);
+    put(p.root(1) / "d0/mine.txt", mine);
+    fs::remove(p.root(1) / "gone.bin");
+    History h(p.dev(1));
+    auto plan = h.diffAsOf(then, "", false, nullptr);
+    CHECK(plan.ok());
+    CHECK_EQ(plan.value.newerFiles, uint64_t(2));
+    CHECK_EQ(plan.value.newerUnsavedFiles, uint64_t(0));
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore f = h.applyAsOf(then, "", ao);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.newerKept, uint64_t(0));
+    CHECK_EQ(f.movedToDeleted, uint64_t(0));
+    for (const RestoreOutcome &o : f.failures) CHECK(o.result != RestoreResult::NewerKept);
+    CHECK(fs::is_directory(p.root(1) / "d0"));
+    CHECK(slurp(p.root(1) / "d0/mine.txt") == mine);
+    size_t inside = 0;
+    for (auto it = fs::directory_iterator(p.root(1) / "d0"); it != fs::directory_iterator(); ++it) ++inside;
+    CHECK_EQ(inside, size_t(1));
+}
+
 // Red line: onStart is called before each file is fetched, placed, or removed (before: no such call), in the order the files
 // are dealt with, and before that file's onFile; the stale-plan refusal is typed; restoreDeletedFolder says its total first.
 TEST(history_reports_the_file_about_to_start_a_typed_stale_plan_and_the_total_of_a_folder_restore) {
