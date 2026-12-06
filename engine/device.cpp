@@ -1377,6 +1377,7 @@ Status Device::open() {
         }
         for (const fs::path &l : leftovers) fs::remove(l, lec);
         openReport_ = OpenReport();
+        parked_.clear();  // (found again below, by their hidden names)
         for (const fs::path &q : aside) {
             std::string qleaf;
             quarantineLeaf(q.filename().u8string(), prefix, qleaf);
@@ -2092,7 +2093,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // What the snapshot has and the disk no longer shows may be gone.
     std::vector<std::string> goneFiles, goneFolders, newLeaves;
     for (const auto &kv : snap_.files)
-        if (!seenFiles.count(kv.first) && !seenOther.count(kv.first) && !leaveOut.count(kv.first) && !isBlocked(kv.first)) goneFiles.push_back(kv.first);
+        if (!seenFiles.count(kv.first) && !seenOther.count(kv.first) && !leaveOut.count(kv.first) && !isBlocked(kv.first) && !parked_.count(kv.first)) goneFiles.push_back(kv.first);
     for (const std::string &f : snap_.folders)
         if (!dirs.count(f) && !isBlocked(f)) goneFolders.push_back(f);
     for (const std::string &f : leaves)
@@ -2413,28 +2414,63 @@ Status Device::pullInner(PullSummary &sum) {
         if (leaf.size() > 200) return fs::path();
         return dest.parent_path() / fs::u8path(quarantineName(toHex(id_).substr(0, 8), ++tmpCounter_, leaf));
     };
-    // The moved-aside file `q` goes back to `dest`. If something took the name in the meantime,
-    // it is kept under a visible name beside it: it may be the only copy of the user's change.
-    // A move that refuses to replace, waited for a moment while another program holds the file open (the same short wait
-    // as replacing a file makes). `isBusy` is true if it was still held at the end; nothing was changed then.
-    auto movedWhenFree = [&](const std::string &path, const fs::path &from, const fs::path &to, bool &isBusy) {
-        isBusy = false;
-        for (int i = 0; i < kBusyTries; ++i) {
-            if (!(hooks.moveAsideBusy && hooks.moveAsideBusy(path))) return renameNoReplaceBusy(from, to, isBusy);
-            std::this_thread::sleep_for(std::chrono::milliseconds(kBusyPauseMs));
+    // Waiting for a file another program holds open. `once` makes one try and says in `hold` what stopped it; it is called again
+    // (kBusyPauseMs later, at most kBusyTries tries in all) while another program holds the file or the system refuses access,
+    // which for a file being deleted is the same for a moment. The waiting of one pull is limited to kBusyBudgetMs in all, so
+    // that a program holding hundreds of files cannot keep the pull for minutes: after that each file gets one try and no wait.
+    // Nothing waits once a pause or stop was asked for. `hold` is what the last try said.
+    int waitsLeft = kBusyBudgetMs / kBusyPauseMs;
+    auto untilFree = [&](const std::string &path, Hold &hold, const std::function<void(Hold &)> &once) {
+        for (int tries = 1;; ++tries) {
+            hold = Hold::None;
+            if (hooks.moveAsideBusy && hooks.moveAsideBusy(path)) hold = Hold::Open;
+            else once(hold);
+            if (hold == Hold::None || tries >= kBusyTries || waitsLeft <= 0 || pause_.load()) return;
+            --waitsLeft;
+            if (hooks.busyPause) hooks.busyPause(kBusyPauseMs);
+            else std::this_thread::sleep_for(std::chrono::milliseconds(kBusyPauseMs));
         }
-        isBusy = true;
-        return MoveResult::Failed;
+    };
+    // A move that refuses to replace, waited for as above. `hold` is Open if another program still held the file at the end
+    // (the result is Failed, and nothing was changed).
+    auto movedWhenFree = [&](const std::string &path, const fs::path &from, const fs::path &to, Hold &hold) {
+        MoveResult r = MoveResult::Failed;
+        untilFree(path, hold, [&](Hold &h) { r = renameNoReplaceOnce(from, to, h); });
+        return r;
     };
     // Left alone because another program holds it; counted as waiting, and listed so that the caller tries again later.
     auto leftBusy = [&](const std::string &path) {
         waiting.insert(path);
         busy.insert(path);
     };
-    auto putBack = [&](const fs::path &q, const fs::path &dest) {
-        bool stillBusy = false;
-        MoveResult m = renameNoReplaceBusy(q, dest, stillBusy);
-        if (m == MoveResult::Exists && keepBeside(q, dest)) ++sum.keptAside;
+    // (fs::remove, with a way for a test to make it refuse as a held file does)
+    auto removed = [&](const std::string &path, const fs::path &file, std::error_code &ec) {
+        if (hooks.removeFails && (ec = hooks.removeFails(path))) return false;
+        return fs::remove(file, ec) && !ec;
+    };
+    // The moved-aside file `q` goes back to `dest`. If something took the name in the meantime,
+    // it is kept under a visible name beside it: it may be the only copy of the user's change. If it cannot go back
+    // (another program holds the name), it stays under its hidden name, the path is parked (no publish takes it for deleted),
+    // and every pull tries again first. True: it is back (or kept beside).
+    auto putBack = [&](const std::string &path, const fs::path &q, const fs::path &dest) {
+        Hold hold = Hold::None;
+        MoveResult m = movedWhenFree(path, q, dest, hold);
+        if (m == MoveResult::NotSupported && fileFacts(dest).kind == FileFacts::Missing) {
+            std::error_code ec;
+            fs::rename(q, dest, ec);
+            m = ec ? MoveResult::Failed : MoveResult::Moved;
+        }
+        if (m == MoveResult::Exists && keepBeside(q, dest)) {
+            ++sum.keptAside;
+            m = MoveResult::Moved;
+        }
+        if (m == MoveResult::Moved) {
+            parked_.erase(path);
+            return true;
+        }
+        parked_[path] = q;
+        leftBusy(path);
+        return false;
     };
     // Is the file moved to `q` still what the check before the move saw (`before`) and what the
     // snapshot says? The move changes its change time, so that is not compared; size, time, identity,
@@ -2464,11 +2500,22 @@ Status Device::pullInner(PullSummary &sum) {
     for (const auto &kv : snap_.files)
         for (const std::string &a : ancestorsOf(kv.first)) candidates.insert(a);
 
+    // 0. The user's files an earlier pull could not put back: again, before anything else is done to those names.
+    for (const auto &kv : std::map<std::string, fs::path>(parked_)) {
+        if (fileFacts(kv.second).kind != FileFacts::File) parked_.erase(kv.first);  // (the file is not there any more: nothing to keep)
+        else putBack(kv.first, kv.second, diskPath(kv.first));
+    }
+
     // 1. Files the drive no longer has.
     std::vector<std::string> gone;
     for (const auto &kv : snap_.files)
         if (!drive.files.count(kv.first)) gone.push_back(kv.first);
     for (const std::string &path : gone) {
+        if (pause_.load()) {  // between files: the waiting for a held file is not made longer by the files after it
+            sum.paused = true;
+            break;
+        }
+        if (parked_.count(path)) continue;  // the user's file, not back yet: not gone
         auto it = snap_.files.find(path);
         const FileFacts f = fileFacts(diskPath(path));
         if (f.kind == FileFacts::Missing) {  // gone on both sides
@@ -2485,24 +2532,24 @@ Status Device::pullInner(PullSummary &sum) {
         if (hooks.afterLastCheck) hooks.afterLastCheck(path);
         // Moved aside first, then looked at again, so an edit in the instant since the last look is seen.
         const fs::path dest = diskPath(path), q = asideName(dest);
-        bool isBusy = false;
-        const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, dest, q, isBusy);
+        Hold hold = Hold::None;
+        const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, dest, q, hold);
         if (mv == MoveResult::Moved) {
             if (hooks.afterQuarantine && hooks.afterQuarantine(path)) return finish(kStopped, true);
             if (!stillTheSame(q, f, it->second)) {
-                putBack(q, dest);
+                putBack(path, q, dest);
                 waiting.insert(path);
                 continue;
             }
-            if (!fs::remove(q, ec) || ec) {
-                const bool held = busyError(ec);
-                putBack(q, dest);
+            if (!removed(path, q, ec)) {
+                const bool held = holdOf(ec) == Hold::Open;
+                putBack(path, q, dest);
                 if (held) leftBusy(path);
                 else waiting.insert(path);
                 continue;
             }
-        } else if (mv != MoveResult::NotSupported || !fs::remove(dest, ec) || ec) {
-            if (isBusy || (mv == MoveResult::NotSupported && busyError(ec))) leftBusy(path);
+        } else if (mv != MoveResult::NotSupported || !removed(path, dest, ec)) {
+            if (hold == Hold::Open || (mv == MoveResult::NotSupported && holdOf(ec) == Hold::Open)) leftBusy(path);
             else waiting.insert(path);
             continue;
         }
@@ -2546,8 +2593,8 @@ Status Device::pullInner(PullSummary &sum) {
             continue;
         }
         std::error_code ec;
-        if (!fs::remove(diskPath(f), ec) || ec) {
-            if (busyError(ec)) leftBusy(f);  // (not waiting for anything else: it is looked at again by a later pull)
+        if (!removed(f, diskPath(f), ec)) {
+            if (holdOf(ec) == Hold::Open) leftBusy(f);  // (not waiting for anything else: it is looked at again by a later pull)
             continue;
         }
         if (stopped(f)) return finish(kStopped, true);
@@ -2694,27 +2741,27 @@ Status Device::pullInner(PullSummary &sum) {
             // and looked at again, and the new file takes the name only if it is free.
             fs::path q;
             if (h == snap_.files.end()) {
-                bool isBusy = false;
-                MoveResult in = movedWhenFree(path, w.tmp, w.dest, isBusy);
+                Hold hold = Hold::None;
+                MoveResult in = movedWhenFree(path, w.tmp, w.dest, hold);
                 if (in == MoveResult::NotSupported) {
                     fs::rename(w.tmp, w.dest, ec);
                     in = ec ? MoveResult::Failed : MoveResult::Moved;
-                    isBusy = busyError(ec);
+                    hold = holdOf(ec);
                 }
                 if (in != MoveResult::Moved) {  // a file appeared in the instant since the look, or a program holds the new file
                     fs::remove(w.tmp, ec);
-                    if (isBusy) leftBusy(path);
+                    if (hold == Hold::Open) leftBusy(path);
                     else waiting.insert(path);
                     continue;
                 }
             } else {
                 q = asideName(w.dest);
-                bool isBusy = false;
-                const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, w.dest, q, isBusy);
+                Hold hold = Hold::None;
+                const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, w.dest, q, hold);
                 if (mv == MoveResult::Exists || mv == MoveResult::Failed) {
                     // Another program holds the file: it stays as it is, the fetched copy is dropped, and a later pull tries again.
                     fs::remove(w.tmp, ec);
-                    if (isBusy) leftBusy(path);
+                    if (hold == Hold::Open) leftBusy(path);
                     else waiting.insert(path);
                     continue;
                 }
@@ -2722,7 +2769,7 @@ Status Device::pullInner(PullSummary &sum) {
                     q.clear();
                     fs::rename(w.tmp, w.dest, ec);
                     if (ec) {
-                        const bool held = busyError(ec);
+                        const bool held = holdOf(ec) == Hold::Open;
                         fs::remove(w.tmp, ec);
                         if (held) leftBusy(path);
                         else waiting.insert(path);
@@ -2736,19 +2783,19 @@ Status Device::pullInner(PullSummary &sum) {
                     }
                     if (!stillTheSame(q, f, h->second)) {
                         fs::remove(w.tmp, ec);
-                        putBack(q, w.dest);
+                        putBack(path, q, w.dest);
                         waiting.insert(path);
                         continue;
                     }
-                    bool inBusy = false;
-                    const MoveResult in = movedWhenFree(path, w.tmp, w.dest, inBusy);
+                    Hold inHold = Hold::None;
+                    const MoveResult in = movedWhenFree(path, w.tmp, w.dest, inHold);
                     if (in != MoveResult::Moved) {
                         // A file took the name in the instant between: it stays. What was moved aside is
                         // what was last synced, which the bucket has, so it can go.
                         fs::remove(w.tmp, ec);
                         if (in == MoveResult::Exists) fs::remove(q, ec);
-                        else putBack(q, w.dest);
-                        if (inBusy) leftBusy(path);
+                        else putBack(path, q, w.dest);
+                        if (inHold == Hold::Open) leftBusy(path);
                         else waiting.insert(path);
                         continue;
                     }
@@ -2879,6 +2926,7 @@ Status Device::pullInner(PullSummary &sum) {
             continue;
         }
         if (leftOut(path)) { ++sum.leftOut; continue; }
+        if (parked_.count(path)) continue;  // the user's file, not back yet (it is in `busy`)
         const fs::path dest = diskPath(path);
         // Safe to replace: the very file this device synced, or nothing at all
         // when this device has no record of the path.
@@ -2907,6 +2955,17 @@ Status Device::pullInner(PullSummary &sum) {
             ++sum.adopted;
             if (Status st = applied(); !st.ok()) return finish(st, false);
             continue;
+        }
+        // A file another program holds open cannot be replaced, so nothing of it is fetched: the open that a replace makes is made
+        // here first (and closed at once), and what is held is left for a later pull. (A hold that starts after this look is
+        // found when the file is moved aside, as before.)
+        if (f.kind == FileFacts::File) {
+            Hold hold = Hold::None;
+            untilFree(path, hold, [&](Hold &h) { h = holdOnFile(dest); });
+            if (hold == Hold::Open) {
+                leftBusy(path);
+                continue;
+            }
         }
         // The packs the batches announced, read as the files need them; the list of packs/ only when a
         // piece is in none of them (a batch that did not announce its pack, or an announcing journal gone).

@@ -38,7 +38,11 @@ struct RenameInfoEx {  // FILE_RENAME_INFO_EX
     DWORD nameLength;  // in bytes
     WCHAR name[1];
 };
-bool busyCode(DWORD e) { return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION; }
+// replaceFile() waits for any of these (Windows says access denied for a file whose delete is being finished); only the first
+// two say that another program has the file open.
+bool openElsewhere(DWORD e) { return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION; }
+bool busyCode(DWORD e) { return e == ERROR_ACCESS_DENIED || openElsewhere(e); }
+Hold holdOfCode(DWORD e) { return openElsewhere(e) ? Hold::Open : e == ERROR_ACCESS_DENIED ? Hold::Refused : Hold::None; }
 }  // namespace
 
 static std::atomic<bool> g_durable{true};
@@ -177,19 +181,24 @@ bool makeHardLink(const std::filesystem::path &existing, const std::filesystem::
     return false;
 }
 
-MoveResult renameNoReplaceBusy(const std::filesystem::path &from, const std::filesystem::path &to, bool &busy) {
-    busy = false;
-    for (int attempt = 0; attempt < kBusyTries; ++attempt) {
-        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return MoveResult::Moved;
-        const DWORD e = GetLastError();
-        if (!busyCode(e)) return moveResultFromWinError(e);
-        Sleep(kBusyPauseMs);
-    }
-    busy = true;
-    return MoveResult::Failed;
+MoveResult renameNoReplaceOnce(const std::filesystem::path &from, const std::filesystem::path &to, Hold &hold) {
+    hold = Hold::None;
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return MoveResult::Moved;
+    const DWORD e = GetLastError();
+    hold = holdOfCode(e);
+    return moveResultFromWinError(e);
 }
 
-bool busyError(const std::error_code &ec) { return ec && ec.category() == std::system_category() && busyCode(DWORD(ec.value())); }
+Hold holdOf(const std::error_code &ec) {
+    return ec && ec.category() == std::system_category() ? holdOfCode(DWORD(ec.value())) : Hold::None;
+}
+
+Hold holdOnFile(const std::filesystem::path &file) {
+    HANDLE h = CreateFileW(file.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return holdOfCode(GetLastError());
+    CloseHandle(h);
+    return Hold::None;
+}
 
 // Windows replaces a name that another program has open only if every opener allowed deleting it, and then only with the
 // newer "POSIX semantics" rename (Windows 10 1709 and later, NTFS), which takes the old name away at once. Where that is

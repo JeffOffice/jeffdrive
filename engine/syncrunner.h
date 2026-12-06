@@ -41,7 +41,8 @@ enum class ProblemKind {
     DiskFull,             // this computer's disk has no room for what must be written
     NameNotAllowedHere,   // a file or folder name this drive's rules (or this system) refuse: it is not synced
     FileInUse,            // changing constantly for 30 s: waits until it has been still (not a failure)
-    FileLocked,           // another program holds the file (a sharing or lock violation): tried again, not a failure
+    FileLocked,           // another program holds the file (a sharing or lock violation) so it is not sent: tried again, not a failure
+    FileLockedIncoming,   // another program holds the file, so a change from the drive is not put there yet: tried again on a timer, not a failure
     FileNoPermission,     // this user may not read the file
     BucketGone,           // the service says the bucket does not exist
     StorageFull,          // the service says the account's storage is full (quota)

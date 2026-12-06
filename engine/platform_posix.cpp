@@ -142,12 +142,16 @@ bool replaceFile(const std::filesystem::path &from, const std::filesystem::path 
     return !ec;
 }
 
-MoveResult renameNoReplaceBusy(const std::filesystem::path &from, const std::filesystem::path &to, bool &busy) {
-    busy = false;  // a file held open never stops a rename here
+MoveResult renameNoReplaceOnce(const std::filesystem::path &from, const std::filesystem::path &to, Hold &hold) {
+    hold = Hold::None;  // a file held open never stops a rename here
     return renameNoReplace(from, to);
 }
 
-bool busyError(const std::error_code &ec) { return ec && ec.category() == std::generic_category() && (ec.value() == EBUSY || ec.value() == ETXTBSY); }
+Hold holdOf(const std::error_code &ec) {
+    return ec && ec.category() == std::generic_category() && (ec.value() == EBUSY || ec.value() == ETXTBSY) ? Hold::Open : Hold::None;
+}
+
+Hold holdOnFile(const std::filesystem::path &) { return Hold::None; }
 
 bool makeHardLink(const std::filesystem::path &existing, const std::filesystem::path &link, std::error_code &ec) {
     std::filesystem::create_hard_link(existing, link, ec);

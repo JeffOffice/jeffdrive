@@ -266,9 +266,13 @@ public:
         std::function<void(const std::string &path)> afterLastCheck;
         // pull(): the file is moved aside and not looked at again yet. true: stop here, as if killed.
         std::function<bool(const std::string &path)> afterQuarantine;
-        // pull(): before each try to move a file aside or into place. true: act as if another program had the file open for
-        // this try (it is tried again for a moment, then left for a later pull).
+        // pull(): before each look at whether a file can be replaced, and before each try to move one aside or into place. true:
+        // act as if another program had the file open for this try (it is tried again for a moment, then left for a later pull).
         std::function<bool(const std::string &path)> moveAsideBusy;
+        // pull(): before a file or folder is removed: a code other than none makes the removal fail with that error.
+        std::function<std::error_code(const std::string &path)> removeFails;
+        // pull(): each wait between two such tries, in milliseconds (the pull sleeps itself when this is not set).
+        std::function<void(int ms)> busyPause;
         // pull(): a group of files is restored to temporary names, not yet made durable.
         // true: stop here, as if killed.
         std::function<bool()> stopAfterGroupRestored;
@@ -628,6 +632,9 @@ private:
     void resetDrive();         // the one way drive_ is replaced
     void markDriveChanged();
     uint64_t tmpCounter_ = 0;
+    // Files the user changed that a pull moved aside and could not put back (another program holds the name): path to the hidden
+    // name the file waits under. A pull puts them back first; until then publish treats none of them as deleted.
+    std::map<std::string, std::filesystem::path> parked_;
     OpenReport openReport_;
     uint64_t checkpointKnownTotal_ = 0;   // the total of the newest checkpoint this computer loaded, wrote, or saw listed
     int64_t checkpointLastWriteMs_ = 0;

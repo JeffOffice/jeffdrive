@@ -773,7 +773,7 @@ void SyncRunner::pullOk(const PullSummary &s) {
     std::vector<Problem> locked;
     for (const std::string &path : s.busy) {
         Problem p;
-        p.kind = ProblemKind::FileLocked;
+        p.kind = ProblemKind::FileLockedIncoming;
         p.path = path;
         p.message = "another program holds the file open, so the drive's version is not put there yet";
         p.count = s.busyTotal;

@@ -1,9 +1,11 @@
 // Two or more devices on one shared bucket: what the second one's folder
 // becomes, and what it must never do on the way.
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <random>
@@ -11,6 +13,8 @@
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 #include "check.h"
 #include "device.h"
@@ -1485,6 +1489,14 @@ TEST(sync_an_edit_between_the_last_check_and_the_replace_is_not_lost) {
 // ---- a file another program has open: the move waits a moment, and a longer hold is tried again later
 
 namespace {
+// What a removal says when another program holds the file or folder.
+std::error_code busyErrorCode() {
+#ifdef _WIN32
+    return std::error_code(ERROR_SHARING_VIOLATION, std::system_category());
+#else
+    return std::make_error_code(std::errc::device_or_resource_busy);
+#endif
+}
 // The pretend "another program has it open": the first `n` tries to move `path` find it busy.
 struct BusyFor {
     std::string path;
@@ -1492,6 +1504,7 @@ struct BusyFor {
     int calls = 0;
     void on(Device &d) {
         d.hooks.moveAsideBusy = [this](const std::string &p) { return p == path && calls++ < n; };
+        d.hooks.busyPause = [](int) {};  // (no real waiting)
     }
 };
 }  // namespace
@@ -1528,7 +1541,7 @@ TEST(sync_a_file_held_longer_is_untouched_listed_and_placed_by_a_later_pull) {
     writeFile(g.a.root / "f", g.v2);
     CHECK(g.a.dev->publish().ok());
     const FileFacts before = fileFacts(g.b.root / "f");
-    BusyFor busy{"f", 120};  // longer than two pulls' short waits
+    BusyFor busy{"f", 2 * kBusyTries + 20};  // held through two pulls' whole short waits, and 20 tries of the third
     busy.on(*g.b.dev);
     for (int round = 0; round < 2; ++round) {
         auto r = g.b.dev->pull();
@@ -1581,7 +1594,7 @@ TEST(sync_a_delete_of_a_file_held_open_is_tried_again) {
     GapWorld g("sync_busy_delete");
     fs::remove(g.a.root / "f");
     CHECK(g.a.dev->publish().ok());
-    BusyFor busy{"f", 120};
+    BusyFor busy{"f", 2 * kBusyTries + 20};  // as above
     busy.on(*g.b.dev);
     auto r = g.b.dev->pull();
     CHECK(r.ok());
@@ -1623,6 +1636,338 @@ TEST(sync_an_edit_made_while_a_file_waits_is_settled_by_the_edit_rule_and_nothin
     CHECK_EQ(jdNames(g.b.root), size_t(0));
 }
 
+namespace {
+// Every path in `paths` is held, always. Counts the waits the pull makes (none really sleeps); `onFirst` runs at the first.
+struct HeldAlways {
+    std::set<std::string> paths;
+    std::atomic<int> sleeps{0};
+    std::function<void()> onFirst;
+    void on(Device &d) {
+        d.hooks.moveAsideBusy = [this](const std::string &p) { return paths.count(p) != 0; };
+        d.hooks.busyPause = [this](int) {
+            if (sleeps++ == 0 && onFirst) onFirst();
+        };
+    }
+};
+// What the drive's pack objects were asked for (a piece of a file is read from one).
+int packReads(const jdtest::CountingStore &c) {
+    int n = 0;
+    for (const auto &kv : c.asked)
+        if (kv.first.compare(0, 6, "packs/") == 0) n += kv.second;
+    return n;
+}
+// A held file's own name for the user's edit: the content of a file the pull moved aside is replaced before it is looked at again.
+void editWhenLastChecked(Device &d, const fs::path &file, const Bytes &user) {
+    int fired = 0;
+    d.hooks.afterLastCheck = [file, user, fired](const std::string &) mutable {
+        if (fired++ == 0) writeFile(file, user);
+    };
+}
+}  // namespace
+
+TEST(sync_a_file_held_open_is_not_fetched_by_any_pull) {
+    World w("sync_busy_nofetch");
+    jdtest::CountingStore counted(w.mem);
+    Node a(w.base, "A", w.mem), b(w.base, "B", counted);
+    const Bytes v1 = randomBytes(1, 200000), v2 = randomBytes(2, 300000);
+    writeFile(a.root / "f", v1);
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f", v2);
+    CHECK(a.dev->publish().ok());
+    HeldAlways held;
+    held.paths = {"f"};
+    held.on(*b.dev);
+    CHECK(b.dev->pull().ok());  // (this one reads the drive's journal)
+    const int reads = packReads(counted);
+    for (int round = 0; round < 4; ++round) {
+        auto r = b.dev->pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.busyTotal, uint64_t(1));
+        CHECK_EQ(r.value.fetched, uint64_t(0));
+        CHECK(readFile(b.root / "f") == v1);
+        CHECK_EQ(jdNames(b.root), size_t(0));
+    }
+    CHECK_EQ(packReads(counted), reads);  // not one piece of the held file was read in any of them
+    held.paths.clear();
+    auto r = b.dev->pull();
+    CHECK(r.ok());
+    CHECK(packReads(counted) > reads);
+    CHECK(readFile(b.root / "f") == v2);
+    CHECK_EQ(r.value.busyTotal, uint64_t(0));
+}
+
+TEST(sync_many_held_files_cost_a_bounded_number_of_waits) {
+    World w("sync_busy_budget");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const int n = 300;
+    HeldAlways held;
+    for (int i = 0; i < n; ++i) {
+        writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1), 100));
+        held.paths.insert("f" + std::to_string(i));
+    }
+    a.sync();
+    b.sync();
+    for (int i = 0; i < n; ++i) writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1000), 120));
+    CHECK(a.dev->publish().ok());
+    held.on(*b.dev);
+    for (int round = 0; round < 2; ++round) {  // (the budget is each pull's own)
+        held.sleeps = 0;
+        auto r = b.dev->pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.busyTotal, uint64_t(n));
+        CHECK_EQ(r.value.waiting, uint64_t(n));
+        CHECK_EQ(held.sleeps.load(), kBusyBudgetMs / kBusyPauseMs);  // not 300 files times kBusyTries
+        for (int i = 0; i < n; ++i) CHECK(readFile(b.root / ("f" + std::to_string(i))) == randomBytes(uint64_t(i + 1), 100));
+    }
+    held.paths.clear();
+    auto r = b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(0));
+    CHECK_EQ(r.value.fetched, uint64_t(n));
+}
+
+TEST(sync_a_pause_ends_the_waiting_for_held_files_at_once) {
+    World w("sync_busy_pause");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const int n = 300;
+    HeldAlways held;
+    for (int i = 0; i < n; ++i) {
+        writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1), 100));
+        held.paths.insert("f" + std::to_string(i));
+    }
+    a.sync();
+    b.sync();
+    // replaces
+    for (int i = 0; i < n; ++i) writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1000), 120));
+    CHECK(a.dev->publish().ok());
+    held.on(*b.dev);
+    held.onFirst = [&] { b.dev->requestPause(); };
+    auto r = b.dev->pull();
+    CHECK(r.ok());
+    CHECK(r.value.paused);
+    CHECK_EQ(held.sleeps.load(), 1);  // the pause was seen at the next look: no more waits, however many are held
+    CHECK(r.value.busyTotal <= uint64_t(2));
+    held.onFirst = nullptr;
+    held.sleeps = 0;
+    held.paths.clear();
+    auto again = b.dev->pull();  // (a pause lasts one call)
+    CHECK(again.ok());
+    CHECK(!again.value.paused);
+    CHECK_EQ(again.value.busyTotal, uint64_t(0));
+    for (int i = 0; i < n; ++i) CHECK(readFile(b.root / ("f" + std::to_string(i))) == randomBytes(uint64_t(i + 1000), 120));
+}
+
+TEST(sync_a_pause_ends_the_waiting_for_held_deletes_at_once) {
+    World w("sync_busy_pause_del");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const int n = 300;
+    HeldAlways held;
+    for (int i = 0; i < n; ++i) {
+        writeFile(a.root / ("f" + std::to_string(i)), randomBytes(uint64_t(i + 1), 100));
+        held.paths.insert("f" + std::to_string(i));
+    }
+    a.sync();
+    b.sync();
+    for (int i = 0; i < n; ++i) fs::remove(a.root / ("f" + std::to_string(i)));
+    CHECK(a.dev->publish().ok());
+    held.on(*b.dev);
+    held.onFirst = [&] { b.dev->requestPause(); };
+    auto r = b.dev->pull();
+    CHECK(r.ok());
+    CHECK(r.value.paused);
+    CHECK_EQ(held.sleeps.load(), 1);
+    CHECK(r.value.busyTotal <= uint64_t(2));
+    held.onFirst = nullptr;
+    held.paths.clear();
+    CHECK(b.dev->pull().ok());
+    for (int i = 0; i < n; ++i) CHECK(!fs::exists(b.root / ("f" + std::to_string(i))));
+}
+
+TEST(sync_a_delete_that_a_removal_refuses_as_held_puts_the_file_back_and_is_tried_again) {
+    GapWorld g("sync_busy_remove");
+    fs::remove(g.a.root / "f");
+    CHECK(g.a.dev->publish().ok());
+    int fails = 2;
+    g.b.dev->hooks.removeFails = [&](const std::string &p) { return p == "f" && fails-- > 0 ? busyErrorCode() : std::error_code(); };
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(1));
+    CHECK(readFile(g.b.root / "f") == g.v1);  // put back whole, under its own name
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK(g.b.dev->pull().ok());
+    auto last = g.b.dev->pull();
+    CHECK(last.ok());
+    CHECK(!fs::exists(g.b.root / "f"));
+    CHECK_EQ(last.value.busyTotal, uint64_t(0));
+}
+
+TEST(sync_a_folder_that_a_removal_refuses_as_held_stays_and_is_tried_again) {
+    World w("sync_busy_folder");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "d" / "e");
+    a.sync();
+    b.sync();
+    CHECK(fs::exists(b.root / "d" / "e"));
+    fs::remove_all(a.root / "d");
+    CHECK(a.dev->publish().ok());
+    bool held = true;
+    b.dev->hooks.removeFails = [&](const std::string &p) { return held && p == "d/e" ? busyErrorCode() : std::error_code(); };
+    auto r = b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(1));
+    CHECK(fs::exists(b.root / "d" / "e"));
+    held = false;
+    auto later = b.dev->pull();
+    CHECK(later.ok());
+    CHECK_EQ(later.value.busyTotal, uint64_t(0));
+    CHECK(!fs::exists(b.root / "d"));
+}
+
+TEST(sync_a_users_file_that_cannot_be_put_back_stays_unpublished_as_deleted_and_comes_back) {
+    GapWorld g("sync_busy_park_replace");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    editWhenLastChecked(*g.b.dev, g.b.root / "f", user);
+    bool armed = false, holding = true;  // held from the moment the file is moved aside
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { armed = true; return false; };
+    g.b.dev->hooks.moveAsideBusy = [&](const std::string &) { return armed && holding; };
+    g.b.dev->hooks.busyPause = [](int) {};
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(1));
+    CHECK(!fs::exists(g.b.root / "f"));
+    CHECK_EQ(jdNames(g.b.root), size_t(1));  // the user's file waits under its hidden name
+    CHECK(someFileHolds(g.b.root, user));
+    // Nothing is published for the missing name: the path is not deleted.
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    CHECK(g.a.dev->pull().ok());
+    CHECK(readFile(g.a.root / "f") == g.v2);
+    // Pulled again while still held: still parked, still counted.
+    auto still = g.b.dev->pull();
+    CHECK(still.ok());
+    CHECK_EQ(still.value.busyTotal, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    holding = false;
+    auto back = g.b.dev->pull();
+    CHECK(back.ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK_EQ(back.value.busyTotal, uint64_t(0));
+    g.b.hooksOff();
+    CHECK(g.b.sync().ok());  // the edit is published, the drive's rules settle it
+    CHECK(g.a.sync().ok());
+    CHECK(someFileHolds(g.a.root, user));
+    CHECK(someFileHolds(g.b.root, g.v2));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_a_users_file_of_a_deleted_name_that_cannot_be_put_back_does_not_come_back_as_new) {
+    GapWorld g("sync_busy_park_delete");
+    fs::remove(g.a.root / "f");
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    editWhenLastChecked(*g.b.dev, g.b.root / "f", user);
+    bool armed = false, holding = true;
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { armed = true; return false; };
+    g.b.dev->hooks.moveAsideBusy = [&](const std::string &) { return armed && holding; };
+    g.b.dev->hooks.busyPause = [](int) {};
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    // The drive has no such file: a publish used to forget it, and the file then came back as a new one at the next start.
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
+    holding = false;
+    auto back = g.b.dev->pull();
+    CHECK(back.ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK_EQ(back.value.busyTotal, uint64_t(0));
+    // The user's change is a change like any other now: the next publish takes it.
+    g.b.hooksOff();
+    CHECK(g.b.sync().ok());
+    CHECK(g.a.sync().ok());
+    CHECK(someFileHolds(g.a.root, user));
+}
+
+TEST(sync_a_deleted_file_that_cannot_be_removed_or_put_back_is_not_made_new_by_a_restart) {
+    GapWorld g("sync_busy_park_pristine");
+    fs::remove(g.a.root / "f");
+    CHECK(g.a.dev->publish().ok());
+    bool armed = false;
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { armed = true; return false; };
+    g.b.dev->hooks.moveAsideBusy = [&](const std::string &) { return armed; };
+    g.b.dev->hooks.removeFails = [&](const std::string &p) { return p == "f" ? busyErrorCode() : std::error_code(); };
+    g.b.dev->hooks.busyPause = [](int) {};
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.busyTotal, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    CHECK(g.b.dev->publish().ok());  // the drive has no such file: this used to forget the record of it
+    g.b.restart();  // the program is started again before the file is free
+    CHECK(g.b.dev->open().ok());
+    CHECK(readFile(g.b.root / "f") == g.v1);
+    auto later = g.b.dev->pull();
+    CHECK(later.ok());
+    CHECK(!fs::exists(g.b.root / "f"));  // still the deleted file it was, not a new one
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK(g.b.sync().ok());
+    CHECK(g.a.sync().ok());
+    CHECK(!fs::exists(g.a.root / "f"));
+}
+
+TEST(sync_a_users_file_that_cannot_be_put_back_before_a_restart_is_put_back_by_the_restart) {
+    GapWorld g("sync_busy_park_restart");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    const Bytes user = randomBytes(9, 2500);
+    editWhenLastChecked(*g.b.dev, g.b.root / "f", user);
+    bool armed = false;
+    g.b.dev->hooks.afterQuarantine = [&](const std::string &) { armed = true; return false; };
+    g.b.dev->hooks.moveAsideBusy = [&](const std::string &) { return armed; };
+    g.b.dev->hooks.busyPause = [](int) {};
+    CHECK(g.b.dev->pull().ok());
+    CHECK_EQ(jdNames(g.b.root), size_t(1));
+    g.b.restart();
+    CHECK(g.b.dev->open().ok());
+    CHECK(readFile(g.b.root / "f") == user);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+#ifndef _WIN32
+TEST(sync_a_file_this_account_may_not_replace_is_never_called_held) {
+    if (::geteuid() == 0) return jdtest::skip("sync_a_file_this_account_may_not_replace_is_never_called_held", "root may change anything");
+    World w("sync_busy_noperm");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes v1 = randomBytes(1, 2000), v2 = randomBytes(2, 3000);
+    writeFile(a.root / "d" / "f", v1);
+    writeFile(a.root / "g", v1);
+    a.sync();
+    b.sync();
+    writeFile(a.root / "d" / "f", v2);
+    writeFile(a.root / "g", v2);
+    CHECK(a.dev->publish().ok());
+    // A read-only file is replaced like any other here (the folder decides, not the file); a read-only folder is not.
+    fs::permissions(b.root / "g", fs::perms::owner_read);
+    fs::permissions(b.root / "d", fs::perms::owner_read | fs::perms::owner_exec);
+    auto r = b.dev->pull();
+    fs::permissions(b.root / "d", fs::perms::owner_all);
+    CHECK(r.ok());
+    CHECK(readFile(b.root / "g") == v2);
+    CHECK(readFile(b.root / "d" / "f") == v1);
+    // (What the pull says of the read-only folder is its own business: a failed file, as for any file it could not build.)
+    CHECK_EQ(r.value.busyTotal, uint64_t(0));  // nothing is "open in another program", and nothing is tried on a timer
+    CHECK(r.value.busy.empty());
+    CHECK_EQ(jdNames(b.root), size_t(0));
+}
+#endif
+
 #ifdef _WIN32
 // The real thing: a second handle in the test holds the file with no delete sharing, as an editor or a scanner does.
 namespace {
@@ -1639,43 +1984,90 @@ Bytes readThrough(HANDLE h) {
 }
 }  // namespace
 
+// A handle that is closed when the test ends, whatever failed in it.
+struct HeldHandle {
+    HANDLE h;
+    explicit HeldHandle(const fs::path &p) : h(holdOpen(p)) {}
+    ~HeldHandle() { release(); }
+    HeldHandle(const HeldHandle &) = delete;
+    HeldHandle &operator=(const HeldHandle &) = delete;
+    bool ok() const { return h != INVALID_HANDLE_VALUE; }
+    void release() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+    }
+};
+
 TEST(sync_windows_a_file_another_handle_has_open_for_a_moment_is_replaced_in_the_same_pull) {
     GapWorld g("sync_busy_win_short");
     writeFile(g.a.root / "f", g.v2);
     CHECK(g.a.dev->publish().ok());
-    HANDLE h = holdOpen(g.b.root / "f");
-    CHECK(h != INVALID_HANDLE_VALUE);
-    std::thread letGo([h] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        CloseHandle(h);
-    });
+    HeldHandle held(g.b.root / "f");
+    CHECK(held.ok());
+    int waits = 0;
+    g.b.dev->hooks.busyPause = [&](int) {  // the other program lets go at the third wait, and no sooner
+        if (++waits == 3) held.release();
+    };
     auto r = g.b.dev->pull();
-    letGo.join();
     CHECK(r.ok());
+    CHECK_EQ(waits, 3);  // it did wait, and no more than that
+    CHECK(readFile(g.b.root / "f") == g.v2);
+    CHECK_EQ(r.value.waiting, uint64_t(0));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_windows_a_file_held_only_after_the_last_look_is_waited_for_at_the_move) {
+    GapWorld g("sync_busy_win_race");
+    writeFile(g.a.root / "f", g.v2);
+    CHECK(g.a.dev->publish().ok());
+    HeldHandle held(fs::path{});
+    g.b.dev->hooks.afterLastCheck = [&](const std::string &) {  // the look at whether it can be replaced is past
+        held.h = holdOpen(g.b.root / "f");
+    };
+    int waits = 0;
+    g.b.dev->hooks.busyPause = [&](int) {
+        if (++waits == 3) held.release();
+    };
+    auto r = g.b.dev->pull();
+    CHECK(held.h == INVALID_HANDLE_VALUE);  // (it was held, and let go at the third wait)
+    CHECK(r.ok());
+    CHECK_EQ(waits, 3);
     CHECK(readFile(g.b.root / "f") == g.v2);
     CHECK_EQ(r.value.waiting, uint64_t(0));
     CHECK_EQ(jdNames(g.b.root), size_t(0));
 }
 
 TEST(sync_windows_a_file_another_handle_keeps_open_is_untouched_then_replaced_when_let_go) {
-    GapWorld g("sync_busy_win_long");
-    writeFile(g.a.root / "f", g.v2);
-    CHECK(g.a.dev->publish().ok());
-    HANDLE h = holdOpen(g.b.root / "f");
-    CHECK(h != INVALID_HANDLE_VALUE);
-    auto r = g.b.dev->pull();
-    CHECK(r.ok());
-    CHECK_EQ(r.value.busyTotal, uint64_t(1));
-    CHECK_EQ(r.value.waiting, uint64_t(1));
-    CHECK(readThrough(h) == g.v1);  // the held file is whole
-    CHECK(readFile(g.b.root / "f") == g.v1);
-    CHECK_EQ(jdNames(g.b.root), size_t(0));
-    CloseHandle(h);
-    auto later = g.b.dev->pull();
+    World w("sync_busy_win_long");
+    jdtest::CountingStore counted(w.mem);
+    Node a(w.base, "A", w.mem), b(w.base, "B", counted);
+    const Bytes v1 = randomBytes(1, 200000), v2 = randomBytes(2, 300000);
+    writeFile(a.root / "f", v1);
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f", v2);
+    CHECK(a.dev->publish().ok());
+    b.dev->hooks.busyPause = [](int) {};  // (no real waiting)
+    HeldHandle held(b.root / "f");
+    CHECK(held.ok());
+    CHECK(b.dev->pull().ok());
+    const int reads = packReads(counted);
+    for (int round = 0; round < 2; ++round) {
+        auto r = b.dev->pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.busyTotal, uint64_t(1));
+        CHECK_EQ(r.value.waiting, uint64_t(1));
+        CHECK(readThrough(held.h) == v1);  // the held file is whole
+        CHECK(readFile(b.root / "f") == v1);
+        CHECK_EQ(jdNames(b.root), size_t(0));
+    }
+    CHECK_EQ(packReads(counted), reads);  // and none of the new version was fetched for a file that could not take it
+    held.release();
+    auto later = b.dev->pull();
     CHECK(later.ok());
-    CHECK(readFile(g.b.root / "f") == g.v2);
+    CHECK(readFile(b.root / "f") == v2);
     CHECK_EQ(later.value.busyTotal, uint64_t(0));
-    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK_EQ(jdNames(b.root), size_t(0));
 }
 #endif
 

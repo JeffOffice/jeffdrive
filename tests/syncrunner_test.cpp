@@ -1164,9 +1164,11 @@ TEST(runner_a_file_held_open_is_listed_and_placed_later_with_nothing_new_from_th
     CHECK(startAndSettle(*a));
     CHECK(startAndSettle(*b));
     CHECK(readFile(b->folder / "doc.txt") == body(90, 3000));
-    // From here the file is "open in another program" for 120 tries: more than two pulls' short waits.
+    // From here the file is "open in another program" for the whole short wait of two pulls (kBusyTries tries each), and for 20 tries
+    // of the third: the first pull and the retry 5 s later find it held, the retry 10 s after that places the file.
     std::atomic<int> calls{0};
-    b->device->hooks.moveAsideBusy = [&](const std::string &p) { return p == "doc.txt" && calls++ < 120; };
+    b->device->hooks.moveAsideBusy = [&](const std::string &p) { return p == "doc.txt" && calls++ < 2 * kBusyTries + 20; };
+    b->device->hooks.busyPause = [](int) {};  // (no real waiting)
     writeFile(a->folder / "doc.txt", body(92, 4000));
     writeFile(a->folder / "other.txt", body(93, 4000));
     a->manual->push("doc.txt");
@@ -1176,16 +1178,19 @@ TEST(runner_a_file_held_open_is_listed_and_placed_later_with_nothing_new_from_th
     CHECK(b->clock->advance(30000));  // B's poll finds them, and pulls
     CHECK(untilTrue([&] { return readFile(b->folder / "other.txt") == body(93, 4000); }, 5000));  // the other file is placed
     CHECK(readFile(b->folder / "doc.txt") == body(90, 3000));  // the held one is untouched
-    CHECK(b->has(ProblemKind::FileLocked));
+    CHECK(b->has(ProblemKind::FileLockedIncoming));
     bool named = false;
-    for (const Problem &p : b->st().problems) named = named || (p.kind == ProblemKind::FileLocked && p.path == "doc.txt");
+    for (const Problem &p : b->st().problems) named = named || (p.kind == ProblemKind::FileLockedIncoming && p.path == "doc.txt");
     CHECK(named);
     // The runner keeps trying on its own schedule (5 s, then 10 s), and nothing more comes from the drive.
     const uint64_t pulls0 = b->st().pullPasses;
-    for (int i = 0; i < 6 && !(readFile(b->folder / "doc.txt") == body(92, 4000)); ++i) CHECK(b->clock->advance(5000 << i));
+    CHECK(b->clock->advance(5000));  // the second pull: held for all of its tries again
+    CHECK(readFile(b->folder / "doc.txt") == body(90, 3000));
+    CHECK(b->has(ProblemKind::FileLockedIncoming));
+    CHECK(b->clock->advance(10000));  // the third: the hold ends within it
     CHECK(readFile(b->folder / "doc.txt") == body(92, 4000));
-    CHECK(b->st().pullPasses >= pulls0 + 2);
-    CHECK(!b->has(ProblemKind::FileLocked));
+    CHECK_EQ(b->st().pullPasses, pulls0 + 2);
+    CHECK(!b->has(ProblemKind::FileLockedIncoming));
     CHECK(b->st().state == RunState::UpToDate);
     CHECK_EQ(bucketPuts(*a), aputs);
     // Nothing waits any more: quiet from here (no pull but those a poll finds news for).
