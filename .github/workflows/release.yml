@@ -5,8 +5,9 @@ name: release
 # hashes it would publish, and stops, creating no tag and no release. Set `dry` to false to publish. GitHub's own workflow token
 # publishes, so the release is listed as made by github-actions. No secret is used anywhere in this file.
 #
-# What it publishes today: the Linux .deb and AppImage that build.yml's Linux job uploads (artifacts jeffdrive-deb and jeffdrive-appimage).
-# NOT HERE YET (installer-plan jobs 5, 6, 8, 11, 12): the Windows installer and the macOS dmg, and their signing. Each needs three edits:
+# What it publishes today: the Linux .deb and AppImage that build.yml's Linux job uploads (artifacts jeffdrive-deb and jeffdrive-appimage), and
+# the Windows installer (artifact jeffdrive-windows-installer, from build.yml's windows-installer job on our own Windows machine; not signed yet).
+# NOT HERE YET (installer-plan jobs 8, 11, 12): the macOS dmg, and signing. Each needs three edits:
 # build.yml makes and uploads the file, the `pattern` of the download step below lists its artifact, and packaging/release/collect.sh
 # names it (marked WINDOWS and MACOS there). Nothing here pretends to publish them.
 on:

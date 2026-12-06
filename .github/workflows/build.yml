@@ -374,3 +374,143 @@ jobs:
           path: logs/*.log
           if-no-files-found: ignore
           retention-days: 14
+
+  # The Windows installer (installer-plan jobs 5 to 7), made and checked on the owner's own Windows machine (label jd-ryzen), from a build
+  # of its own in a fresh folder. Only a push (main, ci/**) or a run by hand: never a pull request, whose code must not run on that machine
+  # (the `if` says so even if the triggers above change). It uses the Qt, MinGW, CMake, Ninja, and Inno Setup that are on that machine
+  # under C:\jo (Qt 6.11.3, the version JeffOffice's builds use; the build job above tests with 6.8.3), and installs nothing there. The
+  # installer is NOT signed (job 11: the one place is packaging/windows/build-installer.ps1, SIGNING). It is a workflow artifact only.
+  windows-installer:
+    name: windows installer (our Windows machine)
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    runs-on: [self-hosted, jd-ryzen]
+    timeout-minutes: 90
+    env:
+      JD_QT_DIR: C:/jo/Qt/6.11.3/mingw_64
+      JD_CHECK_WORK: C:/jo/jd-installer-check
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Tools on this machine
+        shell: powershell
+        # The tools are on the machine already (C:\jo): Qt and MinGW (JeffOffice's), CMake and Ninja (pip's, in Python's Scripts folder), ccache,
+        # Inno Setup, PowerShell 7, and Git. Only this job's PATH is changed. A missing one stops the job here, by name.
+        run: |
+          $dirs = 'C:\jo\Qt\6.11.3\mingw_64\bin', 'C:\jo\Qt\Tools\mingw1310_64\bin', 'C:\jo\python\Scripts', 'C:\jo\python', 'C:\jo\tools\ccache-4.14.2-windows-x86_64', 'C:\jo\tools\innosetup', 'C:\jo\tools\pwsh', 'C:\Program Files\Git\cmd'
+          $need = @{ 'windeployqt.exe' = 'C:\jo\Qt\6.11.3\mingw_64\bin'; 'g++.exe' = 'C:\jo\Qt\Tools\mingw1310_64\bin'; 'objdump.exe' = 'C:\jo\Qt\Tools\mingw1310_64\bin'; 'cmake.exe' = 'C:\jo\python\Scripts'; 'ninja.exe' = 'C:\jo\python\Scripts'; 'python.exe' = 'C:\jo\python'; 'ISCC.exe' = 'C:\jo\tools\innosetup'; 'pwsh.exe' = 'C:\jo\tools\pwsh'; 'git.exe' = 'C:\Program Files\Git\cmd' }
+          foreach ($k in $need.Keys) { if (-not (Test-Path (Join-Path $need[$k] $k))) { throw "$k is missing from $($need[$k])" } }
+          foreach ($d in $dirs) { [IO.File]::AppendAllText($env:GITHUB_PATH, "$d`n") }
+
+      - name: Paths and the compiler cache
+        shell: pwsh
+        # (forward slashes for CMake; the build folder, _installer in the workspace, is emptied and made again each run, so nothing of an earlier run is
+        # in it; ccache keeps compiled files in its own folder, and its base is the workspace so that the files hit from run to run)
+        run: |
+          $w = ($env:GITHUB_WORKSPACE -replace '\\', '/')
+          $b = "$w/_installer"
+          if (Test-Path $b) { Remove-Item -Recurse -Force $b }
+          New-Item -ItemType Directory -Force $b | Out-Null
+          "JD_RUN_DIR=$b", "JD_DEPS_CACHE=$w/deps-cache", "CCACHE_DIR=C:/jo/jd-ccache", "CCACHE_BASEDIR=$w", "CCACHE_MAXSIZE=2G", "CCACHE_COMPILERCHECK=content" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Dependency tarballs (cache)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: deps-cache
+          key: deps-${{ hashFiles('cmake/libsodium.cmake', 'cmake/libcurl.cmake') }}
+
+      - name: JeffOffice commit
+        id: jo
+        shell: pwsh
+        # The commit of JeffOffice's source that cmake/jdlook.cmake pins.
+        run: |
+          $m = [regex]::Match((Get-Content -Raw cmake/jdlook.cmake), '(?m)^set\(JD_JEFFOFFICE_SHA ([0-9a-f]{40})\)')
+          if (-not $m.Success) { throw 'no JD_JEFFOFFICE_SHA in cmake/jdlook.cmake' }
+          "sha=$($m.Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: JeffOffice source (cache)
+        id: jocache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: jeffoffice-src
+          key: jeffoffice-src-${{ steps.jo.outputs.sha }}
+
+      - name: JeffOffice source (fetch)
+        if: steps.jocache.outputs.cache-hit != 'true'
+        shell: pwsh
+        # One shallow fetch of the pinned commit (the public repository); git checks that the commit is the one asked for.
+        run: |
+          $sha = '${{ steps.jo.outputs.sha }}'
+          if (Test-Path jeffoffice-src) { Remove-Item -Recurse -Force jeffoffice-src }
+          New-Item -ItemType Directory jeffoffice-src | Out-Null
+          Set-Location jeffoffice-src
+          git init -q
+          git remote add origin https://github.com/JeffOffice/jeffoffice
+          git fetch -q --depth 1 origin $sha
+          if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
+          git checkout -q FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $sha) { throw 'the fetched commit is not the pinned one' }
+          Remove-Item -Recurse -Force .git
+
+      - name: Build the program
+        shell: pwsh
+        timeout-minutes: 60
+        # Configure and build only the program (the tests are the build job's); at most 8 compile jobs, as this is the owner's own computer.
+        run: |
+          $jo = ((Resolve-Path jeffoffice-src).Path -replace '\\', '/')
+          cmake -S . -B "$env:JD_RUN_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "-DCMAKE_PREFIX_PATH=$env:JD_QT_DIR" "-DJD_JEFFOFFICE_DIR=$jo"
+          if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+          cmake --build "$env:JD_RUN_DIR/build" --target jeffdrive -- -j8
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          ccache -s 2>$null | Select-Object -First 8
+
+      - name: Installer, and its check
+        id: installer
+        shell: pwsh
+        timeout-minutes: 20
+        # Makes JeffDrive-<version>-Setup.exe from the build (windeployqt, the compiler's runtime DLLs, the license texts, Inno Setup), then really
+        # installs it into a folder of its own (per user; no shortcut in the Start menu or on the desktop), starts the installed program offscreen with
+        # its settings kept apart, uninstalls it, and checks that nothing is left. The last line is the summary.
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $code = 0
+          & packaging/windows/build-installer.ps1 -Build "$env:JD_RUN_DIR/build" -Out "$env:JD_RUN_DIR/dist" *> logs/installer-win.log
+          if (-not $?) { $code = 1; Add-Content logs/installer-win.log 'installer-win: FAILED; the installer was not made' }
+          if ($code -eq 0) {
+            & tools/check_installer_win.ps1 -Dist "$env:JD_RUN_DIR/dist" -Work $env:JD_CHECK_WORK -Program "$env:JD_RUN_DIR/build/jeffdrive.exe" *>> logs/installer-win.log
+            if ($LASTEXITCODE -ne 0) { $code = 1 }
+          }
+          Get-Content logs/installer-win.log -Tail 6
+          exit $code
+
+      - name: Installer (artifact)
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jeffdrive-windows-installer
+          path: ${{ env.JD_RUN_DIR }}/dist/JeffDrive-*-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $l = if (Test-Path logs/installer-win.log) { (Get-Content logs/installer-win.log | Select-Object -Last 1) } else { 'installer-win: not run' }
+          Write-Host $l
+          Add-Content $env:GITHUB_STEP_SUMMARY $l
+
+      - name: Logs
+        if: ${{ !cancelled() && (steps.installer.outcome == 'failure' || job.status == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: logs-windows-installer
+          path: logs/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove this run's folder
+        if: ${{ always() }}
+        shell: pwsh
+        # Only the folder this run made (the compiler cache and the dependency cache are kept).
+        run: |
+          if ($env:JD_RUN_DIR -and (Test-Path $env:JD_RUN_DIR)) { Remove-Item -Recurse -Force $env:JD_RUN_DIR -ErrorAction SilentlyContinue }

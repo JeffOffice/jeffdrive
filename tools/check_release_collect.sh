@@ -16,7 +16,7 @@ if [ "${1:-}" = "--mutants" ]; then
   # One copy of the script per refusal, with that refusal's `refuse` call turned into `true`; each must make the cases fail.
   bad=0
   for m in "does not match the version" "is not of the form" "carries another version" "no files in" "is empty" "is not a file a release may carry" \
-           "no jeffdrive_" "no JeffDrive-" "appears twice" "no release title" "no release notes" "is not an empty folder" \
+           "no jeffdrive_" "no JeffDrive-" "no Windows installer" "appears twice" "no release title" "no release notes" "is not an empty folder" \
            "does not verify in" "is not listed in SHA256SUMS" "lists a file that is not there" "has a character other" "holds a link"; do
     d=$W/mut; rm -rf "$d"; mkdir -p "$d/packaging/release"
     cp "$root/packaging/version.sh" "$d/packaging/"; cp "$root/CMakeLists.txt" "$d/"
@@ -37,9 +37,10 @@ fail() { bad="$bad; $*"; }
 
 # A good input folder the way download-artifact lays it out: one folder per artifact.
 mkset() {
-  rm -rf "$W/in"; mkdir -p "$W/in/jeffdrive-deb" "$W/in/jeffdrive-appimage"
+  rm -rf "$W/in"; mkdir -p "$W/in/jeffdrive-deb" "$W/in/jeffdrive-appimage" "$W/in/jeffdrive-windows-installer"
   echo "fake deb" > "$W/in/jeffdrive-deb/jeffdrive_${ver}_amd64.deb"
   echo "fake appimage" > "$W/in/jeffdrive-appimage/JeffDrive-${ver}-x86_64.AppImage"
+  echo "fake installer" > "$W/in/jeffdrive-windows-installer/JeffDrive-${ver}-Setup.exe"
 }
 # run <name> <expect: ok|refused> <message fragment on refusal> args...   (runs in an empty folder of its own)
 run() {
@@ -60,13 +61,13 @@ mkset
 run "good set" ok "" --tag "v$ver" --in "$W/in" --out "$W/out" --title T --notes-file /dev/null --dry
 printf 'x\n' > "$W/notes.md"
 run "good set, publishing" ok "" --tag "v$ver" --in "$W/in" --out "$W/out" --title T --notes-file "$W/notes.md" --prerelease true
-for n in "collect: files to publish as release v$ver" "jeffdrive_${ver}_amd64.deb" "JeffDrive-${ver}-x86_64.AppImage" "SHA256SUMS" "release title: T" "release notes:"; do
+for n in "collect: files to publish as release v$ver" "jeffdrive_${ver}_amd64.deb" "JeffDrive-${ver}-x86_64.AppImage" "JeffDrive-${ver}-Setup.exe" "SHA256SUMS" "release title: T" "release notes:"; do
   case $LAST in *"$n"*) ;; *) fail "publishing list does not show '$n'" ;; esac
 done
 # SHA256SUMS: verifies with sha256sum -c, names exactly the files, and changes when a file changes.
 rm -rf "$W/keep"; cp -r "$W/out" "$W/keep"
 (cd "$W/out" && sha256sum -c SHA256SUMS > /dev/null 2>&1) || fail "SHA256SUMS does not verify with sha256sum -c"
-[ "$(wc -l < "$W/out/SHA256SUMS")" -eq 2 ] || fail "SHA256SUMS should list the 2 files"
+[ "$(wc -l < "$W/out/SHA256SUMS")" -eq 3 ] || fail "SHA256SUMS should list the 3 files"
 cases=$((cases + 1))
 echo tampered >> "$W/out/jeffdrive_${ver}_amd64.deb"
 (cd "$W/out" && sha256sum -c SHA256SUMS > /dev/null 2>&1) && fail "SHA256SUMS still verifies after a file changed"
@@ -97,12 +98,16 @@ mkset; echo x > "$W/in/jeffdrive-deb/jeffdrive_${other}_amd64.deb"
 run "a deb of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; echo x > "$W/in/jeffdrive-appimage/JeffDrive-${other}-x86_64.AppImage"
 run "an AppImage of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
+mkset; echo x > "$W/in/jeffdrive-windows-installer/JeffDrive-${other}-Setup.exe"
+run "an installer of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; mv "$W/in/jeffdrive-deb/jeffdrive_${ver}_amd64.deb" "$W/in/jeffdrive-deb/jeffdrive_${ver}0_amd64.deb"
 run "a version that only starts like the tag's" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; echo x > "$W/in/jeffdrive-deb/notes.txt"
 run "a file a release may not carry" refused "is not a file a release may carry" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; rm "$W/in/jeffdrive-appimage/"*
 run "no AppImage" refused "no JeffDrive-" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
+mkset; rm "$W/in/jeffdrive-windows-installer/"*
+run "no installer" refused "no Windows installer" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; rm "$W/in/jeffdrive-deb/"*
 run "no deb" refused "no jeffdrive_" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; : > "$W/in/jeffdrive-deb/jeffdrive_${ver}_amd64.deb"
@@ -116,7 +121,7 @@ run "an odd name" refused "has a character other" --tag "v$ver" --in "$W/in" --o
 # The empty set.
 rm -rf "$W/in"; mkdir "$W/in"
 run "an empty folder" refused "no files in" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
-rm -rf "$W/in"; mkdir -p "$W/in/jeffdrive-deb" "$W/in/jeffdrive-appimage"
+rm -rf "$W/in"; mkdir -p "$W/in/jeffdrive-deb" "$W/in/jeffdrive-appimage" "$W/in/jeffdrive-windows-installer"
 run "folders without files" refused "no files in" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 # Title and notes: needed to publish, not to dry-run.
 mkset; : > "$W/blank.md"; printf ' \n\n' > "$W/blank.md"

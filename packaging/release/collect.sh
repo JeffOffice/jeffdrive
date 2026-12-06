@@ -48,7 +48,7 @@ check_names() {
   (cd "$d" && find . -mindepth $((depth + 2)) | grep -q .) && refuse "$d is nested deeper than the downloaded artifacts can be"
   list=$(cd "$d" && find . -mindepth 1 -maxdepth $((depth + 1)) -type f | sed 's|^\./||' | LC_ALL=C sort)
   [ -n "$list" ] || refuse "no files in $d"
-  seen=""; ndeb=0; nimg=0
+  seen=""; ndeb=0; nimg=0; nwin=0
   for f in $list; do
     b=${f##*/}
     [ "$b" = SHA256SUMS ] && [ "$depth" = 0 ] && continue   # (the publishing job's folder holds it; a collected set must not)
@@ -58,15 +58,16 @@ check_names() {
     case $b in
       jeffdrive_"$ver"_[a-z0-9]*.deb) ndeb=$((ndeb + 1)) ;;
       JeffDrive-"$ver"-x86_64.AppImage) nimg=$((nimg + 1)) ;;
-      # WINDOWS (installer-plan job 5/6, not built yet): the installer must be named JeffDrive-"$ver"-Setup.exe (the updater takes the
-      # asset whose name ends in Setup.exe). Add its pattern and a required count here when build.yml produces it.
+      # (the Windows installer: the updater takes the asset whose name ends in Setup.exe; build.yml's windows-installer job makes it)
+      JeffDrive-"$ver"-Setup.exe) nwin=$((nwin + 1)) ;;
       # MACOS (job 8, not built yet): JeffDrive-"$ver".dmg. Add it here with the same two steps.
-      jeffdrive_*.deb|JeffDrive-*.AppImage) refuse "$b carries another version than $ver (the tag's)" ;;
-      *) refuse "$b is not a file a release may carry (expected jeffdrive_${ver}_<arch>.deb and JeffDrive-${ver}-x86_64.AppImage)" ;;
+      jeffdrive_*.deb|JeffDrive-*.AppImage|JeffDrive-*-Setup.exe) refuse "$b carries another version than $ver (the tag's)" ;;
+      *) refuse "$b is not a file a release may carry (expected jeffdrive_${ver}_<arch>.deb, JeffDrive-${ver}-x86_64.AppImage, and JeffDrive-${ver}-Setup.exe)" ;;
     esac
   done
   [ $ndeb -ge 1 ] || refuse "no jeffdrive_${ver}_<arch>.deb in $d"
   [ $nimg -ge 1 ] || refuse "no JeffDrive-${ver}-x86_64.AppImage in $d"
+  [ $nwin -ge 1 ] || refuse "no Windows installer JeffDrive-${ver}-Setup.exe in $d"
   if [ "$depth" = 0 ]; then printf '%s\n' "$list" | grep -vx SHA256SUMS; else printf '%s\n' "$list"; fi
 }
 
