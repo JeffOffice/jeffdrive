@@ -320,7 +320,9 @@ public:
     // says this device last synced. Otherwise it has a change not published
     // yet: the path is left alone ("waiting"); the next publish() journals the
     // change with its old base, the drive's rules settle the conflict, and a
-    // later pull applies the result.
+    // later pull applies the result. A file that a local change does not stop, but another program holds open (so it
+    // cannot be moved aside), is also left as it is, untouched and whole: the move is waited for a moment (kBusyTries), and
+    // what is still held is listed in `busy` for the caller to pull again later (the runner does, on a backoff).
     Result<PullSummary> pull();
     // publish(), then pull().
     Result<SyncSummary> sync();
