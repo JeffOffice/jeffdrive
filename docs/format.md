@@ -652,6 +652,20 @@ A running computer asks for each computer it knows, one small request each, but 
 
 **Reading.** On every poll, pull, and open, a computer asks for the next number it has not seen (a ranged GET of at most 1,025 bytes) and goes on while entries exist, at most 256 per refresh. A missing object ends the walk (as does Amazon's 403 for a missing key). An entry that is longer than 1,024 bytes, does not open, or has the wrong shape is skipped for good. Each id read that this computer did not know is added to the computers it asks about, as if a list had found it. An entry for a computer that has no journal costs that computer's one request per poll and nothing else. A hostile or broken roster can only make a computer ask about more computers, never believe a batch: batches are read, checked, and opened exactly as before.
 
+## Shared copies
+
+A share link is a whole, readable copy of one file, kept apart from the drive. It is not encrypted, even on an encrypted drive, and it is not a piece of the drive's data: nothing in the packs or the journals refers to it.
+
+**Key.** `shared/<expiry>-<random>/<file name>`. The expiry is 10 decimal digits, zero-padded: the Unix second after which the link stops working, by the service's clock (this computer's clock plus the difference it measured, when the service answers). The random part is 32 lowercase hexadecimal characters from the cryptographic random source, so no two copies share a name. The file name is the file's own name, so a browser saves the download under the right name. A name is 1 to 255 bytes of UTF-8 with no `/`, no NUL or other control byte, and is not `.` or `..`. A link lasts at most 7 days.
+
+**Body.** The file's bytes as they were on the disk, nothing added. A large file is sent in parts, like any large object, and the copy exists only when the last part is joined.
+
+**No other record.** The folder where the file lives on the drive is never stored. Listing `shared/` is the list of shares, from any computer. A link is never stored either: a computer makes a new one from the key, good for the time that remains.
+
+**Reading the list.** Keys in the bucket may have been written by anyone, so a key is used only when it matches the layout exactly (digit count, lowercase hexadecimal, one name with no `/`). Any other key under `shared/` is skipped and left alone.
+
+**Sweeping.** Stopping a share removes its object. A share that nobody stopped is removed by a sweep once its expiry is more than 1 hour in the past; the hour covers clocks that are wrong, so a link that could still work is never removed early. The same sweep aborts unfinished uploads under `shared/` whose key's expiry is that old. A sweep does a bounded amount of work, oldest first, because the keys sort by expiry.
+
 ## What a reader does about a recipe that is too big for the disk
 
 A put names a file by its pieces, and a piece may be named many times in one recipe (a large file of zeros is one stored piece repeated), so a small journal object can describe a very large file. A reader cannot refuse repeats. Before it restores a group of files it adds up their sizes and compares them with the room on the disk that holds the folder. A file that would leave less than a reserve free is not fetched in that round, and is counted. The reserve is the larger of 1 GB (1,073,741,824 bytes) or 5% of the size of the disk. When the room grows, a later round fetches it. The size a put states must always equal the sum of its piece lengths; a batch where it does not is refused whole.

@@ -72,6 +72,7 @@ add_library(driveengine STATIC
   engine/s3store.cpp
   engine/straggler.cpp
   engine/partupload.cpp
+  engine/share.cpp
   engine/buckettest.cpp
   engine/sigv4.cpp
   engine/transferpool.cpp
@@ -137,6 +138,7 @@ add_executable(drivetests
   tests/sigv4_test.cpp
   tests/s3store_test.cpp
   tests/partupload_test.cpp
+  tests/share_test.cpp
   tests/buckettest_test.cpp
   tests/http_test.cpp
   tests/connection_test.cpp
