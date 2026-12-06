@@ -689,4 +689,71 @@ SLOW_TEST(http_client_reads_a_real_tls_1_3_handshake_with_a_classic_group) {
 SLOW_TEST(http_client_reads_a_real_tls_1_2_handshake_and_claims_nothing_more) {
     realHandshake("tls12", {"-tls1_2"}, "TLSv1.2", "", false);   // (the group a 1.2 connection names varies with the library)
 }
+
+// What the system decides: a server whose certificate is signed by no root in the system's trust store (a throwaway self-signed one, made here and
+// added to no keychain or store) is refused unless the test seam names it, and a name it does not carry is refused even then.
+struct TlsTry { bool ran = false; HttpResult result; };
+
+TlsTry tlsGetWith(const char *test, const std::string &san, bool seamTrustsIt) {
+    TlsTry t;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("jd-trust-" + std::to_string(::getpid()) + "-" + test);
+    std::filesystem::create_directories(dir);
+    const std::string cert = (dir / "cert.pem").string(), key = (dir / "key.pem").string(), cnf = (dir / "req.cnf").string();
+    {
+        std::ofstream f(cnf);
+        f << "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ext\n[dn]\nCN=jd-test\n[ext]\nsubjectAltName=" << san << "\n";
+    }
+    Child gen({"openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", cnf, "-keyout", key, "-out", cert});
+    if (gen.waitExit() == 0) {
+        const int port = freeLoopbackPort();
+        // (a LibreSSL s_server, the Mac's own, takes only a port and listens on every address; the loopback address is asked for first)
+        std::unique_ptr<Child> server;
+        for (const std::string &accept : {"127.0.0.1:" + std::to_string(port), std::to_string(port)}) {
+            server = std::make_unique<Child>(std::vector<std::string>{"openssl", "s_server", "-accept", accept, "-www", "-cert", cert, "-key", key});
+            for (int i = 0; i < 250 && server->running() && !somethingListensOn(port); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (server->running()) break;
+        }
+        if (server && server->running()) {
+            if (seamTrustsIt) overrideCaFile(&cert);
+            auto c = makeCurlClient(nullptr, std::make_shared<ConnectionRecord>());
+            t.result = c->perform(get("https://127.0.0.1:" + std::to_string(port) + "/"));
+            overrideCaFile(nullptr);
+            t.ran = true;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return t;
+}
+
+TEST(http_client_refuses_a_certificate_the_system_does_not_trust) {
+    const TlsTry t = tlsGetWith("untrusted", "IP:127.0.0.1", false);
+    if (!t.ran) { jdtest::skip("http_client_refuses_a_certificate_the_system_does_not_trust", "the openssl program cannot make or serve a certificate"); return; }
+    CHECK(t.result.error == HttpError::TlsFailed);
+    CHECK(t.result.response.body.empty());
+}
+
+TEST(http_client_accepts_that_certificate_when_the_test_seam_names_it) {
+    const TlsTry t = tlsGetWith("seam", "IP:127.0.0.1", true);
+    if (!t.ran) { jdtest::skip("http_client_accepts_that_certificate_when_the_test_seam_names_it", "the openssl program cannot make or serve a certificate"); return; }
+    CHECK(t.result.error == HttpError::None);
+    CHECK(t.result.response.status == 200);
+}
+
+TEST(http_client_refuses_a_certificate_for_another_host_name_even_when_trusted) {
+    const TlsTry t = tlsGetWith("wronghost", "IP:127.0.0.2,DNS:other.invalid", true);
+    if (!t.ran) { jdtest::skip("http_client_refuses_a_certificate_for_another_host_name_even_when_trusted", "the openssl program cannot make or serve a certificate"); return; }
+    CHECK(t.result.error == HttpError::TlsFailed);
+    CHECK(t.result.response.body.empty());
+}
+
+// One plain anonymous request to a public site, through the system's trust store (needs the network: only when JD_TEST_PUBLIC_TLS names the address).
+TEST(http_client_trusts_a_public_site_through_the_system_store) {
+    const char *url = std::getenv("JD_TEST_PUBLIC_TLS");
+    if (!url || !*url) { jdtest::skip("http_client_trusts_a_public_site_through_the_system_store", "JD_TEST_PUBLIC_TLS is not set (needs the network)"); return; }
+    auto c = makeCurlClient(nullptr, std::make_shared<ConnectionRecord>());
+    const HttpResult r = c->perform(get(url));
+    CHECK(r.error == HttpError::None);
+    CHECK(r.response.status >= 200 && r.response.status < 400);
+}
 #endif

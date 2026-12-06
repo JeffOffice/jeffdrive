@@ -15,8 +15,7 @@
 #     below; Schannel uses the Windows certificate store, and Windows adds the
 #     system library ws2_32 (curl's CMake already links it) and crypt32.
 #   macOS: current curl no longer has Secure Transport, so it uses OpenSSL here too: built from source (cmake/openssl.cmake) and linked in
-#     statically, so the program needs no OpenSSL file on a person's Mac. The certificates are the Mac's
-#     own /etc/ssl/cert.pem, named below.
+#     statically, so the program needs no OpenSSL file on a person's Mac. Trust is the Mac's own, through Apple SecTrust (named below).
 include(FetchContent)
 
 set(JD_CURL_VERSION 8.23.0)
@@ -69,9 +68,13 @@ else()
   set(CURL_USE_OPENSSL ON CACHE BOOL "" FORCE)
 endif()
 if(APPLE)
-  # The certificates the program trusts: the file every Mac has (curl would otherwise choose a path the build machine happens to have, such
-  # as Homebrew's, which a person's Mac does not).
-  set(CURL_CA_BUNDLE /etc/ssl/cert.pem CACHE STRING "" FORCE)
+  # The Mac's own trust settings decide, as Windows' (Schannel) and Linux's (the system store) do: curl's Apple SecTrust support (OpenSSL still
+  # speaks TLS; when its own check finds no trusted root, curl asks the system's SecTrustEvaluateWithError, which follows the keychains' roots and
+  # whatever a person or an administrator marked as trusted or not trusted, and checks the host name against the certificate). No certificate file
+  # or folder is built in, so OpenSSL's own check never succeeds from one and the system's answer is the only way to trust a server (curl never
+  # asks OpenSSL for its default locations unless built with CURL_CA_FALLBACK, which is off). The engine sets CURLSSLOPT_NATIVE_CA (engine/http.cpp).
+  set(USE_APPLE_SECTRUST ON CACHE BOOL "" FORCE)
+  set(CURL_CA_BUNDLE none CACHE STRING "" FORCE)
   set(CURL_CA_PATH none CACHE STRING "" FORCE)
 endif()
 

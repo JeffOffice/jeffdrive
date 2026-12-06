@@ -140,7 +140,9 @@ main() {
   # while its objects need a newer system, so this is how a finished image shows it)
   grep -q "OPENSSLDIR: \"/etc/ssl\"" "$work/strings.txt" || note "the program's OpenSSL does not name /etc/ssl as its folder (not the copy cmake/openssl.cmake builds)"
   ! grep -q -F "/opt/homebrew" "$work/strings.txt" || note "the program names a Homebrew path (linked with a Homebrew library)"
-  grep -q -F "/etc/ssl/cert.pem" "$work/strings.txt" || note "the program does not name /etc/ssl/cert.pem as its certificate file"
+  # (trust is the Mac's own, through Apple SecTrust: the program links the Security framework and names no certificate file)
+  ! grep -q -F "/etc/ssl/cert.pem" "$work/strings.txt" || note "the program names /etc/ssl/cert.pem as a certificate file (trust must be the system's alone)"
+  otool -L "$c/MacOS/JeffDrive" 2> /dev/null | grep -q "/System/Library/Frameworks/Security.framework/" || note "the program does not link the Security framework (Apple SecTrust is not built in)"
 
   # ---- 6. license files and texts
   local r=$c/Resources

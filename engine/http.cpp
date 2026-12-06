@@ -308,6 +308,9 @@ public:
         curl_easy_setopt(c, CURLOPT_NETRC, long(CURL_NETRC_IGNORED));
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+#ifdef __APPLE__
+        curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, long(CURLSSLOPT_NATIVE_CA));   // the Mac's own trust settings decide (cmake/libcurl.cmake)
+#endif
         {
             std::lock_guard<std::mutex> g(gCaMutex);
             if (gCaFile) curl_easy_setopt(c, CURLOPT_CAINFO, gCaFile->c_str());   // (tests only)
