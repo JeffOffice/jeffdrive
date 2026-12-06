@@ -27,6 +27,7 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_window, &MainWindow::openFolderRequested, this, openFolder);
     connect(&m_menu, &TrayMenu::openWindowRequested, &m_window, &MainWindow::bringForward);
     connect(&m_menu, &TrayMenu::showStatusRequested, this, [this] { m_window.bringForward(); m_window.showPage(QStringLiteral("status")); });
+    connect(&m_menu, &TrayMenu::shareFileRequested, this, [this] { m_window.bringForward(); m_window.startShare(); });
     connect(&m_menu, &TrayMenu::showSettingsRequested, this, [this] { m_window.bringForward(); m_window.showPage(QStringLiteral("settings")); });
     auto showInFolder = [this](const QString &path) {
         // the file's folder, or the nearest one that is still there, never one outside the drive's folder
@@ -255,6 +256,15 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
         m_export->setHistory(m_history.get());
         m_export->setBridge(m_bridge.get());
         m_window.setExportModel(m_export.get());
+        // The links of this drive configuration: a new model for each start (the drive was disconnected, reconnected, or its keys typed again).
+        m_window.setShareModel(nullptr);
+        m_share.reset();
+        ShareModel::Options so;
+        so.config = config;
+        so.tuning = tuning;
+        m_share = std::make_unique<ShareModel>(std::move(so));
+        m_share->setController(&m_controller);
+        m_window.setShareModel(m_share.get());
     }
 }
 
@@ -278,6 +288,8 @@ void AppShell::shutDown()
         w->hide();
         w->deleteLater();
     }
+    m_window.setShareModel(nullptr);
+    m_share.reset();   // (it stops a send at its next part)
     m_window.setExportModel(nullptr);
     m_export.reset();   // (it stops an export at the end of its round, and lets go of the runner)
     m_window.setHistoryModel(nullptr);
@@ -302,6 +314,8 @@ QString listed(const QStringList &items)
 // pause the pass in progress and waited for.
 void AppShell::stopDrive()
 {
+    m_window.setShareModel(nullptr);
+    m_share.reset();
     m_window.setExportModel(nullptr);
     m_export.reset();
     m_window.setHistoryModel(nullptr);

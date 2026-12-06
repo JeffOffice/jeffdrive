@@ -73,7 +73,7 @@ endif()
 
 # The line icons (Lucide, ISC license: ${JD_JO}/resources/icons/LICENSE.txt)
 # the app uses, taken from the same source and found as ":/icons/<name>.svg".
-set(JD_ICONS refresh-cw history trash-2 calendar-clock download settings info power)
+set(JD_ICONS refresh-cw history trash-2 calendar-clock download share-2 settings info power)
 set(_files)
 foreach(_n ${JD_ICONS})
   set(_f ${JD_JO}/resources/icons/${_n}.svg)

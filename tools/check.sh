@@ -57,7 +57,7 @@ if [ -x "$dir/b/app/jeffdriveapptests" ]; then
     # Every test class prints a "Start testing" line and a "Totals" line. A class that ran no test at all (0 passed, 0 failed)
     # is a failure unless it is one of the picture or live-server classes, which skip by design when their folder or server is not
     # given. (A skipping class once silenced every class after it, and the run still ended OK.)
-    awk -v by_design=" SettingsShotTests AboutShotTests ExportShotTests StatusShotTests HistoryShotTests ShotTests SetupShotTests BucketCheckLiveTests " '
+    awk -v by_design=" SettingsShotTests AboutShotTests ExportShotTests ShareShotTests StatusShotTests HistoryShotTests ShotTests SetupShotTests BucketCheckLiveTests " '
         /^\*\*\*\*\*\*\*\*\* Start testing of / { cls = $5; started++ }
         /^Totals:/ {
             gsub(",", "", $0)

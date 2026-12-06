@@ -29,6 +29,8 @@ class ExportPage;
 class HistoryModel;
 class RestoreDayPage;
 class SettingsPage;
+class SharePage;
+class ShareModel;
 class VersionHistoryPage;
 
 class MainWindow : public QWidget {
@@ -45,6 +47,12 @@ public:
     void setHistoryModel(HistoryModel *model);
     // What the Export page asks (null: no drive is running here; it says so).
     void setExportModel(ExportModel *model);
+    // What the Share Links page asks (null: no drive is running here; it says so). Not owned.
+    void setShareModel(ShareModel *model);
+    // Test hook: how the Share Links page chooses a file (gets the folder to start in; null: a file dialog).
+    std::function<QString(const QString &)> shareFileChooser;
+    // Opens the Share Links page and starts its file picker (the tray's Share a File).
+    void startShare();
     // What the Settings page changes (null: no program settings here; the page is then a plain title). `autostart` null: the choice to
     // start at sign-in is not offered. Neither is owned.
     void setSettings(AppSettings *settings, Autostart *autostart);
@@ -84,6 +92,8 @@ private:
     QPointer<HistoryModel> m_history;
     QPointer<ExportModel> m_export;
     QPointer<ExportPage> m_exportPage;
+    QPointer<ShareModel> m_share;
+    QPointer<SharePage> m_sharePage;
     std::function<std::optional<DriveConfig>()> m_driveSource;
     std::function<std::optional<ConnectionInfo>()> m_connectionSource;
     std::shared_ptr<ConnectionRecord> m_connectionRecord;

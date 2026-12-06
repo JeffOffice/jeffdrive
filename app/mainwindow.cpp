@@ -8,6 +8,8 @@
 #include "historyscreens.h"
 #include "look.h"
 #include "settingspage.h"
+#include "sharemodel.h"
+#include "sharepage.h"
 #include "statuspage.h"
 
 #include "app/filescreen.h"
@@ -34,6 +36,7 @@ const PageDef kPages[] = {
     {"deleted", "trash-2", QT_TRANSLATE_NOOP("jd::MainWindow", "Deleted Files")},
     {"restore", "calendar-clock", QT_TRANSLATE_NOOP("jd::MainWindow", "Restore to a Day")},
     {"export", "download", QT_TRANSLATE_NOOP("jd::MainWindow", "Export")},
+    {"share", "share-2", QT_TRANSLATE_NOOP("jd::MainWindow", "Share Links")},
 };
 const PageDef kComputerPages[] = {
     {"settings", "settings", QT_TRANSLATE_NOOP("jd::MainWindow", "Settings")},
@@ -114,6 +117,14 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             m_exportPage = page;
             return page;
         }
+        if (key == QLatin1String("share")) {
+            auto *page = new SharePage;
+            page->setDriveFolder(m_controller->folder());
+            page->setModel(m_share);
+            page->chooseFile = shareFileChooser;
+            m_sharePage = page;
+            return page;
+        }
         if (key == QLatin1String("settings") && m_settings) {
             auto *page = new SettingsPage(m_settings, m_autostart);
             m_settingsPage = page;
@@ -148,6 +159,18 @@ void MainWindow::setExportModel(ExportModel *model)
 {
     m_export = model;
     if (m_exportPage) m_exportPage->setModel(model);
+}
+
+void MainWindow::setShareModel(ShareModel *model)
+{
+    m_share = model;
+    if (m_sharePage) m_sharePage->setModel(model);
+}
+
+void MainWindow::startShare()
+{
+    m_screen->showPage(QStringLiteral("share"));
+    if (m_sharePage) m_sharePage->startShare();
 }
 
 void MainWindow::setSettings(AppSettings *settings, Autostart *autostart)

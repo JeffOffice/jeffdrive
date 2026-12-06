@@ -10,8 +10,13 @@
 #include "settingspage.h"
 #include "setupmodel.h"
 #include "setupwindow.h"
+#include "synccontroller.h"
+#include "traymenu.h"
+#include "sharemodel.h"
+#include "sharepage.h"
 #include "teststore.h"
 
+#include "app/filescreen.h"
 #include "app/icons.h"
 #include "app/theme.h"
 
@@ -21,6 +26,7 @@
 #include <QFile>
 #include <QLabel>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalSpy>
@@ -431,6 +437,78 @@ private Q_SLOTS:
         QVERIFY(!rig.shell->needsSetup());
         QVERIFY(!rig.shell->setupWindow());
         QVERIFY(!rig.shell->disconnecting());
+    }
+    void theTrayOffersShareAFileOnlyWhenADriveIsSetUpAndOpensTheSharePage()
+    {
+        jd::AppShell shell(false);
+        auto find = [&]() -> QAction * {
+            for (QAction *a : shell.trayMenu()->menu()->actions())
+                if (a->text() == QString::fromUtf8("Share a File…")) return a;
+            return nullptr;
+        };
+        QVERIFY(!find());   // (no drive: nothing to share from)
+        jd::SyncStatus s;
+        s.setUp = true;
+        s.state = jd::SyncStatus::State::UpToDate;
+        shell.controller()->setFolder("/some/folder");
+        shell.controller()->setStatus(s);
+        QAction *a = find();
+        QVERIFY(a);
+        QVERIFY(a->isEnabled());
+        bool asked = false;
+        shell.window()->shareFileChooser = [&](const QString &) {
+            asked = true;
+            return QString();
+        };
+        a->trigger();
+        QCOMPARE(shell.window()->screen()->currentPage(), QString("share"));
+        QVERIFY(shell.window()->isVisible());
+        // (no drive is running here, so the page says so and no file is asked for)
+        QVERIFY(!asked);
+        QVERIFY(shell.window()->findChild<jd::SharePage *>()->findChild<QLabel *>("notConnected")->isVisibleTo(shell.window()));
+    }
+
+    void theShareModelFollowsTheDrive()
+    {
+        Rig rig;
+        QVERIFY(!rig.shell->shareModel());   // (nothing is running yet)
+        rig.run();
+        QPointer<jd::ShareModel> first = rig.shell->shareModel();
+        QVERIFY(first);
+        QCOMPARE(first->config().folder, rig.folder);
+        // a failed disconnect starts the drive again: a new model, and the old one is gone
+        rig.secrets->MemorySecretStore::remove("drive/driveKey");
+        rig.driveSettings->sync();
+        QFile::setPermissions(rig.cfg, QFileDevice::Permissions(0500));
+        if (QFileInfo(rig.cfg).isWritable()) QSKIP("this account can write to a read-only folder");
+        QSignalSpy failed(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.shell->disconnectDrive();
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
+        QVERIFY(!failed.at(0).at(0).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.shell->bridge() && rig.shell->shareModel(), kWait);
+        QVERIFY(!first);
+        QVERIFY(rig.shell->shareModel());
+        // the page was given the new one
+        rig.shell->window()->show();
+        rig.shell->window()->showPage("share");
+        QVERIFY(rig.shell->window()->findChild<jd::SharePage *>()->findChild<QPushButton *>("shareFile")->isEnabled());
+    }
+    void disconnectingDropsTheShareModelAndThePageSaysSo()
+    {
+        Rig rig;
+        rig.run();
+        QVERIFY(rig.shell->shareModel());
+        rig.shell->window()->show();
+        rig.shell->window()->showPage("share");
+        auto *page = rig.shell->window()->findChild<jd::SharePage *>();
+        QPointer<jd::ShareModel> model = rig.shell->shareModel();
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        rig.shell->disconnectDrive();
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QVERIFY(!model);
+        QVERIFY(!rig.shell->shareModel());
+        QVERIFY(page->findChild<QLabel *>("notConnected")->isVisibleTo(page));
+        QVERIFY(!page->findChild<QPushButton *>("shareFile")->isEnabled());
     }
     void theRunnerIsStoppedBeforeAnyKeyIsRemoved()
     {

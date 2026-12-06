@@ -59,6 +59,12 @@ void TrayMenu::rebuild()
     connect(folder, &QAction::triggered, this, &TrayMenu::openFolderRequested);
     connect(m->addAction(QCoreApplication::translate("jd::TrayMenu", "Open JeffDrive")), &QAction::triggered, this, &TrayMenu::openWindowRequested);
 
+    if (on) {
+        QAction *share = m->addAction(QCoreApplication::translate("jd::TrayMenu", "Share a File\u2026"));
+        share->setObjectName(QStringLiteral("shareFile"));
+        connect(share, &QAction::triggered, this, &TrayMenu::shareFileRequested);
+    }
+
     QMenu *recent = m->addMenu(QCoreApplication::translate("jd::TrayMenu", "Recently Changed"));
     recent->setEnabled(on);
     const QStringList files = m_controller->recentFiles();

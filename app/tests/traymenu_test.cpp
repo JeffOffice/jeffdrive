@@ -49,7 +49,7 @@ SyncStatus make(S state)
 QStringList common(const QString &status, const QString &pauseLine, bool statusOn = false)
 {
     QStringList l;
-    l << status + (statusOn ? "" : " (off)") << "-" << "Open JeffDrive Folder" << "Open JeffDrive" << "Recently Changed" << "    Nothing yet (off)" << "-";
+    l << status + (statusOn ? "" : " (off)") << "-" << "Open JeffDrive Folder" << "Open JeffDrive" << "Share a File\u2026" << "Recently Changed" << "    Nothing yet (off)" << "-";
     if (pauseLine.isEmpty()) l << "Pause Syncing" << "    For 1 Hour" << "    Until Tomorrow" << "    Until I Resume";
     else l << pauseLine;
     l << "Settings" << "-" << "Quit JeffDrive";

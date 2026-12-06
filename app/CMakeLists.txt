@@ -22,6 +22,7 @@ add_library(jdapp STATIC
   pagekit.cpp
   runnerbridge.cpp
   sharemodel.cpp
+  sharepage.cpp
   secretstore.cpp
   secretedit.cpp
   setupscreens.cpp
@@ -111,6 +112,8 @@ add_executable(jeffdriveapptests
   tests/historyscreens_test.cpp
   tests/exportpage_test.cpp
   tests/sharemodel_test.cpp
+  tests/sharepage_test.cpp
+  tests/shareshots_test.cpp
   tests/appsettings_test.cpp
   tests/autostart_test.cpp
   tests/conflictnotice_test.cpp

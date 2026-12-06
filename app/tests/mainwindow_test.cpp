@@ -45,7 +45,7 @@ private Q_SLOTS:
         SyncController c;
         MainWindow w(&c, true);
         w.show();
-        QCOMPARE(entryLabels(w.screen()), QStringList({"Status", "Version History", "Deleted Files", "Restore to a Day", "Export", "Settings", "About"}));
+        QCOMPARE(entryLabels(w.screen()), QStringList({"Status", "Version History", "Deleted Files", "Restore to a Day", "Export", "Share Links", "Settings", "About"}));
         const QStringList texts = visibleTexts(&w);
         QVERIFY(texts.contains("JeffDrive"));
         QVERIFY(texts.contains("THIS COMPUTER", Qt::CaseInsensitive));   // (the style shows headings in capitals)
@@ -70,7 +70,7 @@ private Q_SLOTS:
             w.showPage(e.key);
             QCOMPARE(w.screen()->currentPage(), e.key);
             QCOMPARE(visibleTexts(w.screen()).filter(e.label).size() >= 1, true);
-            if (e.key == "history" || e.key == "deleted" || e.key == "restore" || e.key == "export" || e.key == "about") continue;   // (these have their own pages now)
+            if (e.key == "history" || e.key == "deleted" || e.key == "restore" || e.key == "export" || e.key == "share" || e.key == "about") continue;   // (these have their own pages now)
             for (QPushButton *b : w.screen()->findChildren<QPushButton *>()) QVERIFY(!b->isVisibleTo(&w));
         }
     }

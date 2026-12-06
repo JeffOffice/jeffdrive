@@ -22,6 +22,7 @@ public:
 Q_SIGNALS:
     void openFolderRequested();
     void openWindowRequested();
+    void shareFileRequested();    // "Share a File…" (offered while a drive is set up)
     void showStatusRequested();   // the problem line
     void showSettingsRequested();
     void setUpRequested();         // "Set Up JeffDrive..." (offered while there is no drive)

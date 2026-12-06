@@ -12,6 +12,7 @@
 #include "runnerbridge.h"
 #include "setupmodel.h"
 #include "setupwindow.h"
+#include "sharemodel.h"
 #include "synccontroller.h"
 #include "traymenu.h"
 
@@ -37,6 +38,7 @@ public:
     SyncController *controller() { return &m_controller; }
     MainWindow *window() { return &m_window; }
     TrayMenu *trayMenu() { return &m_menu; }
+    ShareModel *shareModel() { return m_share.get(); }
     QSystemTrayIcon *tray() { return m_tray; }
     // Starts syncing the drive the settings name, and returns at once: the settings are read here, the keys come from the
     // password store on a thread of their own (one conversation, so at most one prompt), and the drive starts when they
@@ -106,6 +108,7 @@ private:
     std::unique_ptr<RunnerBridge> m_bridge;
     std::shared_ptr<ConnectionRecord> m_connection;   // how the drive's last connection is protected (a new one for each start)
     std::unique_ptr<HistoryModel> m_history;
+    std::unique_ptr<ShareModel> m_share;   // (one for each drive configuration: made when the drive starts, gone when it stops)
     std::unique_ptr<ExportModel> m_export;   // (after the history model, which it asks: gone first)   // (after the bridge: gone first, because it uses the runner)
     ConflictNotice m_conflicts;
     AppSettings *m_app = nullptr;
