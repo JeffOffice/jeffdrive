@@ -9,7 +9,72 @@
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QSettings>
 #include <QTest>
+#include <QUuid>
+
+#ifdef JD_AUTOSTART_REGISTRY
+#include <windows.h>
+
+#include <string>
+#endif
+
+
+// The text and bytes Windows keeps for the sign-in start, tested on every system (the registry code that uses them is Windows only).
+class AutostartRunValueTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void theCommandQuotesTheWholePathWithBackslashes()
+    {
+        QCOMPARE(jd::runCommand("C:/Program Files/Jeff Drive/JeffDrive.exe"), QString("\"C:\\Program Files\\Jeff Drive\\JeffDrive.exe\" --background"));
+        QCOMPARE(jd::runCommand("C:\\plain\\JeffDrive.exe"), QString("\"C:\\plain\\JeffDrive.exe\" --background"));   // (quoted even when it need not be)
+        for (const QString &p : QStringList({"C:/Users/o'brien/AppData/Local/Programs/JeffDrive/JeffDrive.exe", "D:/100% real/a;b&c/JeffDrive.exe"}))
+            QCOMPARE(jd::runCommandWords(jd::runCommand(p)), QStringList({QString(p).replace('/', '\\'), "--background"}));
+    }
+    void wordsAreSplitTheWayTheSystemSplitsThem()
+    {
+        QCOMPARE(jd::runCommandWords("\"C:\\a b\\x.exe\" --background --extra"), QStringList({"C:\\a b\\x.exe", "--background", "--extra"}));
+        QCOMPARE(jd::runCommandWords("C:\\x.exe   --background"), QStringList({"C:\\x.exe", "--background"}));
+        QCOMPARE(jd::runCommandWords("\"\"  x"), QStringList({"", "x"}));
+        QVERIFY(jd::runCommandWords("\"C:\\unclosed.exe --background").isEmpty());
+        QVERIFY(jd::runCommandWords(QString()).isEmpty());
+        QVERIFY(jd::runCommandWords("   ").isEmpty());
+    }
+    void aMendedCommandChangesOnlyTheProgram()
+    {
+        const QString program = "C:/Apps/Jeff Drive/JeffDrive.exe";
+        const QString right = jd::runCommand(program);
+        QCOMPARE(jd::mendedRunCommand(right, program), right);
+        QCOMPARE(jd::mendedRunCommand("\"C:\\gone\\JeffDrive.exe\" --background --extra", program), QString("\"C:\\Apps\\Jeff Drive\\JeffDrive.exe\" --background --extra"));
+        QCOMPARE(jd::mendedRunCommand("C:\\gone\\JeffDrive.exe", program), QString("\"C:\\Apps\\Jeff Drive\\JeffDrive.exe\""));   // (no argument was there: none is added)
+        // the same file written another way is the same program: left as found
+        const QString other = "\"c:\\APPS\\jeff drive\\jeffdrive.EXE\" --background";
+        QCOMPARE(jd::mendedRunCommand(other, program), other);
+        const QString forward = "\"C:/Apps/Jeff Drive/JeffDrive.exe\" --background";
+        QCOMPARE(jd::mendedRunCommand(forward, program), forward);
+        // nothing to keep: a whole command
+        QCOMPARE(jd::mendedRunCommand(QString(), program), right);
+        QCOMPARE(jd::mendedRunCommand("\"unclosed", program), right);
+    }
+    void theStartupAppsMarkIsReadFromTheFirstByte()
+    {
+        const auto value = [](int first) {
+            QByteArray v(12, '\0');
+            v[0] = char(first);
+            return v;
+        };
+        for (const int on : {2, 6, 10}) QVERIFY2(!jd::startupApprovedOff(value(on)), qPrintable(QString::number(on)));
+        for (const int off : {1, 3, 7}) QVERIFY2(jd::startupApprovedOff(value(off)), qPrintable(QString::number(off)));
+        QByteArray stamped = QByteArray::fromHex("03000000f0a7f4b8b053d701");   // (as Task Manager wrote it: 3, then the time it was turned off)
+        QVERIFY(jd::startupApprovedOff(stamped));
+        QVERIFY(!jd::startupApprovedOff(QByteArray()));   // (too short to say: not off)
+        QVERIFY(!jd::startupApprovedOff(QByteArray(3, '\x03')));
+        QCOMPARE(jd::startupApprovedOn(), QByteArray::fromHex("020000000000000000000000"));
+        QVERIFY(!jd::startupApprovedOff(jd::startupApprovedOn()));
+    }
+};
+
+JD_TEST(AutostartRunValueTests);
 
 #ifdef JD_AUTOSTART_DESKTOP_ENTRY
 
@@ -319,6 +384,199 @@ private Q_SLOTS:
         QVERIFY(a->setEnabled(false));
         EnvGuard none("XDG_CONFIG_HOME", QByteArray());   // (empty counts as not set)
         QCOMPARE(jd::defaultAutostartFolder(), tmp.filePath("home/.config/autostart"));
+    }
+};
+
+JD_TEST(AutostartTests);
+
+#elif defined(JD_AUTOSTART_REGISTRY)
+
+namespace {
+
+const QString kRunKey = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t kApprovedSubKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+// The off switch's value is binary, which QSettings cannot write as the bytes it is given: these go to the registry by the system's own calls.
+bool setApprovedBytes(const QString &name, const QByteArray &bytes)
+{
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kApprovedSubKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    const bool ok = RegSetValueExW(k, name.toStdWString().c_str(), 0, REG_BINARY, reinterpret_cast<const BYTE *>(bytes.constData()), DWORD(bytes.size())) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    return ok;
+}
+// The bytes of the value and whether it is a binary one; false when it is not there.
+bool getApprovedBytes(const QString &name, QByteArray *bytes)
+{
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kApprovedSubKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k) != ERROR_SUCCESS) return false;
+    DWORD type = 0, size = 0;
+    const std::wstring n = name.toStdWString();
+    bool ok = RegQueryValueExW(k, n.c_str(), nullptr, &type, nullptr, &size) == ERROR_SUCCESS && type == REG_BINARY;
+    if (ok) {
+        bytes->resize(qsizetype(size));
+        ok = RegQueryValueExW(k, n.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(bytes->data()), &size) == ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return ok;
+}
+void removeApproved(const QString &name)
+{
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kApprovedSubKey, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    RegDeleteValueW(k, name.toStdWString().c_str());
+    RegCloseKey(k);
+}
+
+// A value name of this test's own, never "JeffDrive": the person's real sign-in entry and off switch are never read or written. Whatever
+// the test leaves behind (even when it fails half way) is removed when the object goes.
+struct TestName {
+    QString name = "JeffDrive-test-" + QUuid::createUuid().toString(QUuid::Id128);
+    ~TestName()
+    {
+        QSettings(kRunKey, QSettings::NativeFormat).remove(name);
+        removeApproved(name);
+    }
+    QVariant run() const { return QSettings(kRunKey, QSettings::NativeFormat).value(name); }
+    void setRun(const QString &text) const { QSettings(kRunKey, QSettings::NativeFormat).setValue(name, text); }
+    bool hasApproved() const
+    {
+        QByteArray b;
+        return getApprovedBytes(name, &b);
+    }
+    QByteArray approved() const
+    {
+        QByteArray b;
+        getApprovedBytes(name, &b);
+        return b;
+    }
+    void setApproved(const QByteArray &bytes) const { QVERIFY(setApprovedBytes(name, bytes)); }
+};
+
+} // namespace
+
+class AutostartTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void theValueIsWrittenAndRemoved()
+    {
+        TestName t;
+        const QString program = "C:/Program Files/Jeff Drive/JeffDrive.exe";
+        auto a = jd::makeRegistryAutostart(t.name, program);
+        QVERIFY(a->available());
+        QVERIFY(!a->enabled());
+        QVERIFY(!t.run().isValid());
+        QString error;
+        QVERIFY2(a->setEnabled(true, &error), qPrintable(error));
+        QVERIFY(a->enabled());
+        // one string value: the whole path in quotes, and the argument that keeps the window shut
+        QCOMPARE(t.run().metaType().id(), int(QMetaType::QString));
+        QCOMPARE(t.run().toString(), QString("\"C:\\Program Files\\Jeff Drive\\JeffDrive.exe\" --background"));
+        QVERIFY(!t.hasApproved());   // (nothing is written in the person's startup list when the person never switched it)
+        QVERIFY(a->setEnabled(true, &error));   // (again: no change)
+        QCOMPARE(t.run().toString(), jd::runCommand(program));
+        QVERIFY(a->setEnabled(false, &error));
+        QVERIFY(!a->enabled());
+        QVERIFY(!t.run().isValid());
+        QVERIFY(a->setEnabled(false, &error));   // (already gone is not an error)
+    }
+    void theCheckFollowsTheRegistryAsItIsNow()
+    {
+        TestName t;
+        auto a = jd::makeRegistryAutostart(t.name, "C:/jd/JeffDrive.exe");
+        QVERIFY(!a->enabled());
+        t.setRun("\"C:\\elsewhere\\JeffDrive.exe\"");   // put there by something else
+        QVERIFY(a->enabled());
+        QSettings(kRunKey, QSettings::NativeFormat).remove(t.name);   // removed by something else
+        QVERIFY(!a->enabled());
+    }
+    void anItemTheUserSwitchedOffReadsAsOffAndTurningItOnTurnsItOnThere()
+    {
+        TestName t;
+        const QString program = "C:/jd/JeffDrive.exe";
+        auto a = jd::makeRegistryAutostart(t.name, program);
+        const QList<QPair<QByteArray, bool>> cases = {{QByteArray::fromHex("03000000f0a7f4b8b053d701"), false},
+                                                      {QByteArray::fromHex("010000000000000000000000"), false},
+                                                      {QByteArray::fromHex("020000000000000000000000"), true},
+                                                      {QByteArray::fromHex("060000000000000000000000"), true}};
+        for (const auto &c : cases) {
+            t.setRun("\"C:\\gone\\JeffDrive.exe\" --background");
+            t.setApproved(c.first);
+            QCOMPARE(a->enabled(), c.second);
+            QVERIFY(a->setEnabled(true));
+            QVERIFY(a->enabled());
+            QCOMPARE(t.run().toString(), jd::runCommand(program));
+            QVERIFY(!jd::startupApprovedOff(t.approved()));
+            if (c.second) QCOMPARE(t.approved(), c.first);   // (a mark that says on is left as found)
+            else QCOMPARE(t.approved(), jd::startupApprovedOn());
+        }
+        // the list gone entirely (or its value): on, as Windows reads a missing value
+        removeApproved(t.name);
+        QVERIFY(a->enabled());
+    }
+    void anOffSwitchWithNoRunValueIsNotAnEntry()
+    {
+        TestName t;
+        auto a = jd::makeRegistryAutostart(t.name, "C:/jd/JeffDrive.exe");
+        t.setApproved(QByteArray::fromHex("03000000f0a7f4b8b053d701"));
+        QVERIFY(!a->enabled());
+        QVERIFY(a->setEnabled(true));   // (turning it on there too: the value comes back and the mark is cleared)
+        QVERIFY(a->enabled());
+        QVERIFY(!jd::startupApprovedOff(t.approved()));
+    }
+    void refreshRepairsOnlyTheProgramAndKeepsTheUsersChoices()
+    {
+        TestName t;
+        const QString program = "C:/Apps/Jeff Drive/JeffDrive.exe";
+        auto a = jd::makeRegistryAutostart(t.name, program);
+        const QByteArray off = QByteArray::fromHex("03000000f0a7f4b8b053d701");
+        t.setRun("\"C:\\gone\\JeffDrive.exe\" --background --extra");
+        t.setApproved(off);
+        a->refresh();
+        QCOMPARE(t.run().toString(), QString("\"C:\\Apps\\Jeff Drive\\JeffDrive.exe\" --background --extra"));
+        QCOMPARE(t.approved(), off);   // (the person's off switch is not overridden)
+        QVERIFY(!a->enabled());
+        // already right (the same file, written another way): not rewritten
+        const QString other = "\"c:\\apps\\JEFF DRIVE\\jeffdrive.exe\" --background";
+        t.setRun(other);
+        a->refresh();
+        QCOMPARE(t.run().toString(), other);
+        // an unreadable one is made whole
+        t.setRun("\"C:\\gone\\JeffDrive.exe --background");
+        a->refresh();
+        QCOMPARE(t.run().toString(), jd::runCommand(program));
+        // no value: refresh makes none (the person has it off)
+        QVERIFY(a->setEnabled(false));
+        a->refresh();
+        QVERIFY(!t.run().isValid());
+        QVERIFY(!t.hasApproved());
+    }
+    void turningItOffRemovesTheValueWhateverPathItHoldsAndTheOffSwitchWithIt()
+    {
+        TestName t;
+        auto a = jd::makeRegistryAutostart(t.name, "C:/jd/JeffDrive.exe");
+        t.setRun("\"C:\\gone\\Old Place\\JeffDrive.exe\" --background");
+        t.setApproved(QByteArray::fromHex("03000000f0a7f4b8b053d701"));
+        QVERIFY(a->setEnabled(false));
+        QVERIFY(!t.run().isValid());
+        QVERIFY(!t.hasApproved());
+    }
+    void aValueOfAnotherNameIsNeverTouched()
+    {
+        TestName mine, theirs;
+        mine.setRun("\"C:\\x\\a.exe\"");
+        theirs.setRun("\"C:\\x\\b.exe\"");
+        theirs.setApproved(QByteArray::fromHex("03000000f0a7f4b8b053d701"));
+        auto a = jd::makeRegistryAutostart(mine.name, "C:/jd/JeffDrive.exe");
+        a->refresh();
+        QVERIFY(a->setEnabled(false));
+        QCOMPARE(theirs.run().toString(), QString("\"C:\\x\\b.exe\""));
+        QVERIFY(theirs.hasApproved());
+    }
+    void theSystemOneIsAvailableAndNamedForTheProgram()
+    {
+        auto a = jd::makeSystemAutostart();
+        QVERIFY(a->available());   // (nothing else is asked of it: its value belongs to the person)
     }
 };
 

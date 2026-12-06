@@ -6,6 +6,12 @@
 #include <QFileInfo>
 #include <QSaveFile>
 
+#ifdef JD_AUTOSTART_REGISTRY
+#include <windows.h>
+
+#include <string>
+#endif
+
 namespace jd {
 
 namespace {
@@ -25,6 +31,73 @@ public:
 };
 
 } // namespace
+
+namespace {
+
+// A program's path as Windows writes it: backslashes.
+QString windowsPath(const QString &path)
+{
+    QString p = path;
+    p.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    return p;
+}
+
+// The same program, whatever the case of its letters or the direction of its slashes.
+bool sameProgram(const QString &a, const QString &b) { return windowsPath(a).compare(windowsPath(b), Qt::CaseInsensitive) == 0; }
+
+// A word of a command line as it is written: in quotes (the path has no quote in it, nothing else is escaped).
+QString quoted(const QString &word) { return QLatin1Char('"') + word + QLatin1Char('"'); }
+
+} // namespace
+
+// The words of a Windows command line, split the way the system splits one: a quoted part is one piece, with its quotes taken off.
+QStringList runCommandWords(const QString &command)
+{
+    QStringList words;
+    QString cur;
+    bool inWord = false, inQuotes = false;
+    for (const QChar c : command) {
+        if (c == QLatin1Char('"')) {
+            inQuotes = !inQuotes;
+            inWord = true;
+        } else if (!inQuotes && (c == QLatin1Char(' ') || c == QLatin1Char('\t'))) {
+            if (inWord) words << cur;
+            cur.clear();
+            inWord = false;
+        } else {
+            cur += c;
+            inWord = true;
+        }
+    }
+    if (inQuotes) return {};
+    if (inWord) words << cur;
+    return words;
+}
+
+QString runCommand(const QString &program) { return quoted(windowsPath(program)) + QLatin1String(" --background"); }
+
+QString mendedRunCommand(const QString &command, const QString &program)
+{
+    const QStringList words = runCommandWords(command);
+    if (words.isEmpty()) return runCommand(program);
+    if (sameProgram(words.first(), program)) return command;
+    // (the other words stay as they are; they are written with quotes when they need them)
+    QString out = quoted(windowsPath(program));
+    for (int i = 1; i < words.size(); ++i) {
+        const bool plain = !words[i].isEmpty() && !words[i].contains(QLatin1Char(' ')) && !words[i].contains(QLatin1Char('\t'));
+        out += QLatin1Char(' ') + (plain ? words[i] : quoted(words[i]));
+    }
+    return out;
+}
+
+bool startupApprovedOff(const QByteArray &value) { return value.size() >= 4 && (static_cast<unsigned char>(value[0]) & 1) != 0; }
+
+QByteArray startupApprovedOn()
+{
+    QByteArray v(12, '\0');
+    v[0] = 2;
+    return v;
+}
 
 #ifdef JD_AUTOSTART_DESKTOP_ENTRY
 
@@ -291,7 +364,133 @@ std::unique_ptr<Autostart> makeTestAutostart(const QString &folder, const QStrin
 
 #else
 
+#ifdef JD_AUTOSTART_REGISTRY
+
+namespace {
+
+const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t kApprovedKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+// One value of the person's own part of the registry (HKCU). A missing key or value is "not there", never an error.
+class Value {
+public:
+    Value(const wchar_t *key, const QString &name) : m_key(key), m_name(name.toStdWString()) {}
+    bool readString(QString *out) const
+    {
+        QByteArray raw;
+        DWORD type = 0;
+        if (!read(&raw, &type) || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
+        *out = QString::fromWCharArray(reinterpret_cast<const wchar_t *>(raw.constData()), int(raw.size() / sizeof(wchar_t)));
+        while (out->endsWith(QChar(0))) out->chop(1);
+        return true;
+    }
+    bool readBinary(QByteArray *out) const
+    {
+        DWORD type = 0;
+        return read(out, &type) && type == REG_BINARY;
+    }
+    bool writeString(const QString &text) const
+    {
+        const std::wstring w = text.toStdWString();
+        return write(REG_SZ, reinterpret_cast<const BYTE *>(w.c_str()), DWORD((w.size() + 1) * sizeof(wchar_t)));
+    }
+    bool writeBinary(const QByteArray &bytes) const { return write(REG_BINARY, reinterpret_cast<const BYTE *>(bytes.constData()), DWORD(bytes.size())); }
+    // True when the value is gone afterwards (it was never there, or it was removed).
+    bool remove() const
+    {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, m_key, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return true;   // (no key: no value)
+        const LONG r = RegDeleteValueW(k, m_name.c_str());
+        RegCloseKey(k);
+        return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
+    }
+
+private:
+    bool read(QByteArray *out, DWORD *type) const
+    {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, m_key, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return false;
+        DWORD size = 0;
+        bool ok = RegQueryValueExW(k, m_name.c_str(), nullptr, type, nullptr, &size) == ERROR_SUCCESS;
+        if (ok) {
+            out->resize(qsizetype(size) + 2);   // (room for a terminator a string value may lack)
+            out->fill('\0');
+            ok = RegQueryValueExW(k, m_name.c_str(), nullptr, type, reinterpret_cast<BYTE *>(out->data()), &size) == ERROR_SUCCESS;
+            if (ok) out->resize(qsizetype(size));
+        }
+        RegCloseKey(k);
+        return ok;
+    }
+    bool write(DWORD type, const BYTE *data, DWORD size) const
+    {
+        HKEY k = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, m_key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+        const bool ok = RegSetValueExW(k, m_name.c_str(), 0, type, data, size) == ERROR_SUCCESS;
+        RegCloseKey(k);
+        return ok;
+    }
+    const wchar_t *m_key;
+    std::wstring m_name;
+};
+
+class RegistryAutostart : public Autostart {
+public:
+    RegistryAutostart(const QString &name, QString program) : m_run(kRunKey, name), m_approved(kApprovedKey, name), m_program(std::move(program)) {}
+    bool available() const override { return true; }
+    bool enabled() const override
+    {
+        QString command;
+        if (!m_run.readString(&command)) return false;
+        QByteArray mark;
+        return !(m_approved.readBinary(&mark) && startupApprovedOff(mark));   // (switched off by the person in Task Manager or Settings: not on)
+    }
+    bool setEnabled(bool on, QString *error) override
+    {
+        if (!on) {
+            if (!m_run.remove() || !m_approved.remove()) {
+                if (error) *error = say("The sign-in entry could not be removed.");
+                return false;
+            }
+            return true;
+        }
+        QString old;
+        const bool had = m_run.readString(&old);
+        const QString mended = mendedRunCommand(had ? old : QString(), m_program);
+        if ((!had || mended != old) && !m_run.writeString(mended)) {
+            if (error) *error = say("The sign-in entry could not be saved.");
+            return false;
+        }
+        QByteArray mark;
+        if (m_approved.readBinary(&mark) && startupApprovedOff(mark) && !m_approved.writeBinary(startupApprovedOn())) {   // (turned on there too)
+            if (error) *error = say("The sign-in entry could not be saved.");
+            return false;
+        }
+        return true;
+    }
+    void refresh() override
+    {
+        QString old;
+        if (!m_run.readString(&old)) return;
+        const QString mended = mendedRunCommand(old, m_program);   // (only the program: the person's off switch is not looked at)
+        if (mended != old) m_run.writeString(mended);
+    }
+
+private:
+    Value m_run, m_approved;
+    QString m_program;
+};
+
+} // namespace
+
+std::unique_ptr<Autostart> makeRegistryAutostart(const QString &valueName, const QString &program)
+{
+    return std::make_unique<RegistryAutostart>(valueName, program);
+}
+
+std::unique_ptr<Autostart> makeSystemAutostart() { return makeRegistryAutostart(QStringLiteral("JeffDrive"), QCoreApplication::applicationFilePath()); }
+#else
 std::unique_ptr<Autostart> makeSystemAutostart() { return std::make_unique<Unavailable>(); }
+#endif
 
 namespace {
 class MemoryAutostart : public Autostart {

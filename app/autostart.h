@@ -1,7 +1,9 @@
 #pragma once
 // "Start JeffDrive when I sign in", behind one small interface. Linux writes and removes an autostart entry of the desktop's standard
-// kind; the other systems have no code here yet and say so (available() is false, and the page hides the choice).
+// kind, and Windows a value in the sign-in list of the person's registry; macOS has no code here yet and says so (available() is false,
+// and the page hides the choice).
 
+#include <QByteArray>
 #include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
@@ -9,6 +11,9 @@
 
 #if defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)
 #define JD_AUTOSTART_DESKTOP_ENTRY 1
+#endif
+#if defined(Q_OS_WIN)
+#define JD_AUTOSTART_REGISTRY 1
 #endif
 
 namespace jd {
@@ -33,6 +38,27 @@ std::unique_ptr<Autostart> makeSystemAutostart();
 // For tests, on every system: where the entry is a file (Linux), the desktop-entry one over `folder`; elsewhere a small in-memory one that
 // is available and holds its state in the object (`folder` and `program` are unused there).
 std::unique_ptr<Autostart> makeTestAutostart(const QString &folder, const QString &program = QStringLiteral("/opt/jd/jeffdrive"));
+
+// What Windows keeps for the sign-in start (the code is plain text and bytes, so it is here on every system and the tests run everywhere).
+// The command of the Run value: the program's whole path, in quotes with backslashes, and "--background" after it.
+QString runCommand(const QString &program);
+// The words of a command line, with the quotes taken off; empty if it is not well formed (a quote is left open).
+QStringList runCommandWords(const QString &command);
+// The command with only a stale program put right: the first word is `program` (the other words stay); an empty or unreadable command
+// becomes runCommand(program).
+QString mendedRunCommand(const QString &command, const QString &program);
+// Whether the 12 bytes Windows keeps for a startup item (Task Manager > Startup apps; Settings > Apps > Startup) say the person turned
+// it off: the first byte is 2 or 6 when it is on and 3 or 1 when it is off (its lowest bit is the "off" mark), and the 8 bytes after the
+// first four are the time it was turned off. A value too short to say is not off.
+bool startupApprovedOff(const QByteArray &value);
+// What Task Manager writes when the person turns an item on again: 2, then zeros.
+QByteArray startupApprovedOn();
+
+#ifdef JD_AUTOSTART_REGISTRY
+// The Windows one: `valueName` under HKCU\Software\Microsoft\Windows\CurrentVersion\Run, and the person's own off switch under
+// ...\Explorer\StartupApproved\Run. `program` is the path of the program to start. (The system one is named "JeffDrive"; tests give a name of their own.)
+std::unique_ptr<Autostart> makeRegistryAutostart(const QString &valueName, const QString &program);
+#endif
 
 #ifdef JD_AUTOSTART_DESKTOP_ENTRY
 // The Linux one over a folder of the caller's choosing (tests give theirs): `program` is the path of the program to start, and the
