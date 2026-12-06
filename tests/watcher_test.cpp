@@ -661,6 +661,34 @@ TEST(watcher_scanning_waits_for_a_growing_file_to_stop) {
     CHECK(w->take().covers("old.txt"));
 }
 
+// A publish walk reads every file, and tells the watcher of a young one too, though the walk may not publish it. The watcher's own
+// look must still lead to its report: a told fact only ever adds a report, it never stands for "published".
+TEST(watcher_scanning_still_reports_a_young_file_the_walk_told_of_once_it_has_settled) {
+    for (int existing = 0; existing < 2; ++existing) {
+        const fs::path root = watchDir(existing ? "w_scan_told_young_b" : "w_scan_told_young_a");
+        if (existing) {
+            put(root / "doc.txt", "old");
+            fs::last_write_time(root / "doc.txt", fs::file_time_type::clock::now() - std::chrono::hours(1));
+        }
+        WatchOptions o = optionsFor(root);
+        o.scanPeriodMs = 1000;
+        o.settleMs = 1000;
+        auto w = makeScanningWatcher(o);
+        CHECK(w->start());
+        w->service(0);
+        const std::string rel = existing ? "doc.txt" : "new.txt";
+        put(root / rel, "young");   // (new by the real wall clock)
+        w->seen(rel, fileFacts(root / rel));
+        w->service(1000);   // the scan: held back
+        CHECK(!w->pending());
+        w->seen(rel, fileFacts(root / rel));   // a later walk reads it again
+        w->service(2000);
+        w->service(3000);
+        WatchChanges c = w->take();
+        CHECK(c.covers(rel));
+    }
+}
+
 // A file that is new and still young is held back, and is in no signature yet. If it is removed meanwhile, the scanning watcher
 // still has to say so: the file may have arrived through a pull, and the drive has it (found on macOS, where this is the only
 // watcher: a restore removed a file that had arrived a moment before, and the deletion was never published).
