@@ -150,6 +150,48 @@ void verifyNothingCut(QWidget &page, const QString &where)
     }
 }
 
+// A file going up that waits at its first part until released, and then (if asked) fails every part.
+struct Hold {
+    std::atomic<bool> atPart{false}, release{false}, fail{false};
+    void install(Rig &r)
+    {
+        r.fake.intercept = [this](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (req.url.find("partNumber=") == std::string::npos) return std::nullopt;
+            if (!atPart.exchange(true))
+                for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (fail) return jdtest::reply(503);
+            return std::nullopt;
+        };
+    }
+};
+
+// The main window with the page in it (made new each time it is shown) over one model.
+struct Win {
+    Rig r;
+    std::unique_ptr<ShareModel> m;
+    jd::SyncController c;
+    jd::MainWindow w;
+    QString choice;
+    Win() : w(&c, true)
+    {
+        m = std::make_unique<ShareModel>(r.opts());
+        w.shareFileChooser = [this](const QString &) { return choice; };
+        w.setShareModel(m.get());
+        w.resize(900, 700);
+        w.show();
+        w.showPage("share");
+    }
+    ~Win() { w.setShareModel(nullptr); }
+    SharePage *page() { return pageOf(w); }
+    // Reads the list again (the page read it once when it was made, before the test put its shares in the bucket).
+    void waitLoaded()
+    {
+        QTRY_VERIFY_WITH_TIMEOUT(!m->loading(), kWait);
+        m->refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m->loaded() && !m->loading(), kWait);
+    }
+};
+
 }   // namespace
 
 class SharePageTests : public QObject {
@@ -256,7 +298,7 @@ private Q_SLOTS:
         QGuiApplication::clipboard()->clear();
         click(f.page, "copyReadyLink");
         QCOMPARE(QGuiApplication::clipboard()->text(), field->text());
-        QCOMPARE(label(f.page, "readyCopied")->text(), QString("Link copied."));
+        QCOMPARE(label(f.page, "readyCopied")->text(), QString("Link copied to the clipboard."));
         QVERIFY(label(f.page, "readyCopied")->isVisible());
         // Done forgets the link
         click(f.page, "doneShare");
@@ -294,7 +336,7 @@ private Q_SLOTS:
         click(f.page, "cancelShare");
         release = true;
         QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Idle, kWait);
-        QCOMPARE(label(f.page, "listMessage")->text(), QString("Canceled. No link was made."));
+        QCOMPARE(label(f.page, "listMessage")->text(), QString("Canceled. No link was generated, and nothing was shared."));
         QCOMPARE(f.r.sharedNames().size(), 0);
         QVERIFY(f.r.fake.uploads.empty());
         QTRY_VERIFY(button(f.page, "shareFile")->isEnabled());
@@ -358,7 +400,9 @@ private Q_SLOTS:
             QVERIFY(rows[i]->findChild<QLabel *>("rowExpires")->text().startsWith("expires in"));
             QCOMPARE(rows[i]->findChild<QLabel *>("rowExpires")->text(), f.m->rows()[i].expiresText);
         }
-        QVERIFY(rows[1]->findChild<QPushButton *>("copyLink")->accessibleName().contains("b-live.txt"));
+        QCOMPARE(rows[1]->findChild<QPushButton *>("copyLink")->accessibleName(), QString("Copy Link, b-live.txt"));   // (begins with the visible text, for voice control)
+        QCOMPARE(rows[1]->findChild<QPushButton *>("stopSharing")->accessibleName(), QString("Stop Sharing, b-live.txt"));
+        QCOMPARE(rows[1]->findChild<QPushButton *>("copyLink")->text(), QString("Copy Link"));
         QVERIFY(!label(f.page, "emptyList")->isVisible());
     }
 
@@ -367,7 +411,7 @@ private Q_SLOTS:
         Fix f;
         f.waitLoaded();
         QTRY_VERIFY(label(f.page, "emptyList")->isVisible());
-        QCOMPARE(label(f.page, "emptyList")->text(), QString("No links yet. Choose Share a File to make one."));
+        QCOMPARE(label(f.page, "emptyList")->text(), QString("You are not sharing any files."));
         QVERIFY(!label(f.page, "loadingList")->isVisible());
         QVERIFY(!f.page.findChild<QWidget *>("rowsCard")->isVisible());
         QVERIFY(!label(f.page, "listNote")->isVisible());
@@ -398,7 +442,7 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(m->loaded() && !m->loading(), kWait);
         QTRY_VERIFY(label(page, "listNote")->isVisible());
         QVERIFY(m->truncated());
-        QCOMPARE(label(page, "listNote")->text(), QString("Some links are not shown. Some other files in the shared area were left alone."));
+        QCOMPARE(label(page, "listNote")->text(), QString("Only the first 2 links are shown. Some other files in the shared area were left alone."));
         QCOMPARE(rowsOf(page).size(), 2);
     }
 
@@ -415,7 +459,7 @@ private Q_SLOTS:
         const QString link = qvariant_cast<jd::ShareReady>(ready.at(0).at(0)).link;
         QVERIFY(link.startsWith("https://"));
         QTRY_COMPARE(QGuiApplication::clipboard()->text(), link);
-        QCOMPARE(label(f.page, "listMessage")->text(), QString("Link copied."));
+        QCOMPARE(label(f.page, "listMessage")->text(), QString("Link copied to the clipboard."));
         QVERIFY(label(f.page, "listMessage")->isVisible());
     }
 
@@ -461,7 +505,7 @@ private Q_SLOTS:
         QCOMPARE(stopped.at(0).at(0).toString(), QString("chosen.txt"));
         QCOMPARE(f.r.sharedNames(), QStringList({"newcomer.txt", "other.txt"}));
         QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 2, kWait);
-        QCOMPARE(label(f.page, "listMessage")->text(), QString::fromUtf8("Stopped sharing “chosen.txt”."));
+        QCOMPARE(label(f.page, "listMessage")->text(), QString::fromUtf8("Stopped sharing “chosen.txt”. Its link no longer works."));
     }
 
     void cancelingTheStopQuestionStopsNothing()
@@ -475,7 +519,11 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT((box = f.page.findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
         box->findChild<QPushButton *>("stopCancel")->click();
         QTRY_VERIFY_WITH_TIMEOUT(!f.page.findChild<QMessageBox *>("stopQuestion"), kWait);
-        QTest::qWait(30);
+        // (any stop would have been asked of the store before a list read made now is answered: the model's other thread keeps its order)
+        const int before = f.r.fake.requestCount();
+        f.m->refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(f.r.fake.requestCount() > before && f.m->loaded() && !f.m->loading(), kWait);
+        for (const std::string &m : f.r.fake.methodsSeen) QVERIFY2(m.compare(0, 6, "DELETE") != 0, m.c_str());
         QCOMPARE(f.r.sharedNames(), QStringList({"keep.txt"}));
         QCOMPARE(rowsOf(f.page).size(), 1);
     }
@@ -539,7 +587,7 @@ private Q_SLOTS:
         QVERIFY(!page.findChild<QWidget *>("createCard")->isVisible());
     }
 
-    void theLinkIsNeverReadAsMarkupAndTheFileNameIsPlain()
+    void aFileNameThatLooksLikeMarkupIsShownAsPlainTextInEveryPlace()
     {
         Fix f;
         f.r.putShare(kNow + 3600, "&lt;b&gt;bold.txt");
@@ -549,6 +597,32 @@ private Q_SLOTS:
         QCOMPARE(name->text(), QString("&lt;b&gt;bold.txt"));
         QCOMPARE(name->textFormat(), Qt::PlainText);
         QCOMPARE(label(f.page, "shareWarning")->textFormat(), Qt::PlainText);
+        // the panel, the progress card, and the ready card name the file the same way
+        f.shareFile(f.r.put("&lt;i&gt;it.txt", "x"));
+        for (const char *n : {"createFileName", "sendFileName", "readyFileName"}) {
+            auto *l = f.page.findChild<QLabel *>(n);
+            QVERIFY2(l, n);
+            QCOMPARE(l->textFormat(), Qt::PlainText);
+        }
+        QCOMPARE(f.page.findChild<QLabel *>("createFileName")->text(), QString("&lt;i&gt;it.txt"));
+        for (const char *n : {"createProblem", "listProblem", "listMessage", "readyCopied", "readyExpires", "listNote"}) QCOMPARE(label(f.page, n)->textFormat(), Qt::PlainText);
+    }
+
+    void theLinkFieldHoldsTheLinkAsPlainTextThatCannotBeEditedOrReadAsMarkup()
+    {
+        Fix f;
+        f.shareFile(f.r.put("&lt;b&gt;x.txt", "x"));
+        click(f.page, "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
+        auto *field = f.page.findChild<QLineEdit *>("shareLink");
+        QVERIFY(field);   // (a line edit shows its text as it is: it has no rich text)
+        QVERIFY(field->isReadOnly());
+        QVERIFY(field->text().startsWith("https://"));
+        QVERIFY2(!field->text().contains('<') && !field->text().contains('>') && !field->text().contains(' '), qPrintable(field->text()));
+                QGuiApplication::clipboard()->clear();
+        click(f.page, "copyReadyLink");
+        QCOMPARE(QGuiApplication::clipboard()->text(), field->text());   // (the text pasted is the text shown)
+        QCOMPARE(label(f.page, "readyCopied")->textFormat(), Qt::PlainText);
     }
 
     void theFlowIsReachableByKeyboard()
@@ -563,6 +637,451 @@ private Q_SLOTS:
         QCOMPARE(f.page.findChild<QPushButton *>("createLink")->focusPolicy() != Qt::NoFocus, true);
         QTest::keyClick(&f.page, Qt::Key_Escape);   // Escape leaves the panel
         QCOMPARE(f.page.step(), Step::Idle);
+    }
+
+    void aRowsButtonsAreReachedWithTabAndPressedWithTheSpaceKey()
+    {
+        Fix f;
+        f.r.putShare(kNow + 3600, "memo.txt");
+        f.waitLoaded();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 1, kWait);
+        QPushButton *copy = rowsOf(f.page)[0]->findChild<QPushButton *>("copyLink");
+        QPushButton *stop = rowsOf(f.page)[0]->findChild<QPushButton *>("stopSharing");
+        QVERIFY(copy->focusPolicy() & Qt::TabFocus);
+        QVERIFY(stop->focusPolicy() & Qt::TabFocus);
+        button(f.page, "shareFile")->setFocus();
+        QVERIFY(f.page.focusWidget());
+        QWidget *seen = nullptr;
+        for (int i = 0; i < 12 && f.page.focusWidget() != copy; ++i) {
+            QTest::keyClick(f.page.focusWidget(), Qt::Key_Tab);
+            seen = f.page.focusWidget();
+        }
+        QVERIFY2(f.page.focusWidget() == copy, seen ? qPrintable(seen->objectName()) : "no focus");
+        QSignalSpy ready(f.m.get(), &ShareModel::linkReady);
+        QGuiApplication::clipboard()->clear();
+        QTest::keyClick(copy, Qt::Key_Space);
+        QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(QGuiApplication::clipboard()->text(), qvariant_cast<jd::ShareReady>(ready.at(0).at(0)).link, kWait);
+        // one more Tab reaches Stop Sharing, and Space asks the question
+        QTest::keyClick(f.page.focusWidget(), Qt::Key_Tab);
+        QCOMPARE(f.page.focusWidget(), static_cast<QWidget *>(stop));
+        QTest::keyClick(stop, Qt::Key_Space);
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = f.page.findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
+        box->findChild<QPushButton *>("stopCancel")->click();
+    }
+
+    void aFileWithANonLatinNameIsSharedAndShownWhole()
+    {
+        Fix f;
+        const QString name = QString::fromUtf8("履歴書 Résumé Ωmega.txt");
+        f.shareFile(f.r.put(name, "x"));
+        QCOMPARE(f.page.findChild<QLabel *>("createFileName")->text(), name);
+        click(f.page, "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
+        QCOMPARE(f.page.findChild<QLabel *>("readyFileName")->text(), name);
+        QVERIFY(f.page.findChild<QLineEdit *>("shareLink")->text().startsWith("https://"));
+        QCOMPARE(f.r.sharedNames().size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 1, kWait);
+        QCOMPARE(nameOfRow(rowsOf(f.page).first()), name);
+    }
+
+    // ---- a page that is made again keeps the flow
+    void aPageMadeAgainDuringTheSendShowsTheFileAndStillEndsReady()
+    {
+        Hold h;
+        Win x;
+        x.choice = x.r.put("big.bin", QByteArray(12 << 20, 'z'));
+        h.install(x.r);
+        x.w.startShare();
+        const QPointer<SharePage> first = x.page();
+        QVERIFY(first);
+        QCOMPARE(first->step(), Step::Create);
+        click(*first, "createLink");
+        QTRY_VERIFY_WITH_TIMEOUT(h.atPart.load(), kWait);
+        x.w.showPage("share");   // (the File screen makes the page new each time it is shown)
+        SharePage *second = x.page();
+        QVERIFY(second);
+        QVERIFY(second != first.data());
+        QCOMPARE(second->step(), Step::Sending);
+        QCOMPARE(second->findChild<QLabel *>("sendFileName")->text(), QString("big.bin"));
+        QVERIFY(!button(*second, "shareFile")->isEnabled());
+        h.release = true;
+        QTRY_COMPARE_WITH_TIMEOUT(second->step(), Step::Ready, kWait);
+        QCOMPARE(second->findChild<QLabel *>("readyFileName")->text(), QString("big.bin"));
+        QVERIFY(second->findChild<QLineEdit *>("shareLink")->text().startsWith("https://"));
+    }
+
+    void aLinkThatIsReadyWhileNoPageIsShowingIsThereWhenThePageComesBack()
+    {
+        Hold h;
+        Win x;
+        x.choice = x.r.put("big.bin", QByteArray(12 << 20, 'z'));
+        h.install(x.r);
+        x.w.startShare();
+        click(*x.page(), "createLink");
+        QTRY_VERIFY_WITH_TIMEOUT(h.atPart.load(), kWait);
+        x.w.showPage("status");   // (the Share Links page is left, and the file goes on up)
+        h.release = true;
+        QTRY_VERIFY_WITH_TIMEOUT(!x.m->sharing(), kWait);
+        x.w.showPage("share");
+        QCOMPARE(x.page()->step(), Step::Ready);
+        QVERIFY(x.page()->findChild<QLineEdit *>("shareLink")->text().startsWith("https://"));
+    }
+
+    void aPageMadeAgainWhileTheLinkIsReadyShowsItWithItsOwnExpiry()
+    {
+        Win x;
+        x.choice = x.r.put("Memo.txt", "hello");
+        x.w.startShare();
+        x.page()->findChild<QComboBox *>("lifetimeBox")->setCurrentIndex(0);   // 1 hour
+        click(*x.page(), "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(x.page()->step(), Step::Ready, kWait);
+        QCOMPARE(label(*x.page(), "readyExpires")->text(), QString("expires in 1 hour"));
+        const QString link = x.page()->findChild<QLineEdit *>("shareLink")->text();
+        QVERIFY(link.startsWith("https://"));
+        x.w.showPage("share");
+        SharePage *page = x.page();
+        QCOMPARE(page->step(), Step::Ready);
+        QCOMPARE(page->findChild<QLineEdit *>("shareLink")->text(), link);
+        QCOMPARE(page->findChild<QLabel *>("readyFileName")->text(), QString("Memo.txt"));
+        QCOMPARE(label(*page, "readyExpires")->text(), QString("expires in 1 hour"));   // (not the 7 days of a page that never saw the choice)
+        QCOMPARE(page->window()->focusWidget(), static_cast<QWidget *>(button(*page, "copyReadyLink")));
+        QVERIFY(label(*page, "readyCopied") && !label(*page, "readyCopied")->isVisible());
+        click(*page, "copyReadyLink");
+        x.w.showPage("share");
+        QVERIFY(label(*x.page(), "readyCopied")->isVisible());   // (and that it was copied)
+    }
+
+    void aPageMadeAgainKeepsTheChosenFileAndLifetimeOnThePanel()
+    {
+        Win x;
+        x.choice = x.r.put("Letters/Zoning appeal.docx", "hello");
+        x.w.startShare();
+        x.page()->findChild<QComboBox *>("lifetimeBox")->setCurrentIndex(2);   // 3 days
+        x.w.showPage("share");
+        SharePage *page = x.page();
+        QCOMPARE(page->step(), Step::Create);
+        QCOMPARE(page->findChild<QLabel *>("createFileName")->text(), QString("Zoning appeal.docx"));
+        QCOMPARE(page->findChild<QComboBox *>("lifetimeBox")->currentText(), QString("3 days"));
+        click(*page, "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(page->step(), Step::Ready, kWait);
+        QCOMPARE(x.m->rows().isEmpty() ? QDateTime::fromSecsSinceEpoch(kNow + 3 * 86400) : x.m->rows().first().expiry, QDateTime::fromSecsSinceEpoch(kNow + 3 * 86400));
+        QCOMPARE(label(*page, "readyExpires")->text(), QString("expires in 3 days"));
+    }
+
+    void aPageMadeAgainKeepsTheMessageAndAnOpenStopQuestion()
+    {
+        Win x;
+        x.r.putShare(kNow + 3600, "keep.txt");
+        x.waitLoaded();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(*x.page()).size(), 1, kWait);
+        QSignalSpy ready(x.m.get(), &ShareModel::linkReady);
+        QTest::mouseClick(rowsOf(*x.page())[0]->findChild<QPushButton *>("copyLink"), Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, kWait);
+        QTRY_VERIFY(label(*x.page(), "listMessage")->isVisible());
+        QTest::mouseClick(rowsOf(*x.page())[0]->findChild<QPushButton *>("stopSharing"), Qt::LeftButton);
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = x.page()->findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
+        x.w.showPage("share");
+        SharePage *page = x.page();
+        QTRY_VERIFY_WITH_TIMEOUT((box = page->findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
+        QVERIFY(box->text().contains("keep.txt"));
+        QCOMPARE(label(*page, "listMessage")->text(), QString("Link copied to the clipboard."));
+        // the answer is the same, and a question that was answered is not asked again
+        box->findChild<QPushButton *>("stopCancel")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!page->findChild<QMessageBox *>("stopQuestion"), kWait);
+        x.w.showPage("share");
+        QVERIFY(!x.page()->findChild<QMessageBox *>("stopQuestion"));
+        QCOMPARE(x.r.sharedNames(), QStringList({"keep.txt"}));
+    }
+
+    void aNewModelForgetsTheLinkTheFileTheMessageAndTheQuestion()
+    {
+        Win x;
+        x.r.putShare(kNow + 7200, "listed.txt");
+        x.waitLoaded();
+        x.choice = x.r.put("Memo.txt", "hello");
+        x.w.startShare();
+        click(*x.page(), "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(x.page()->step(), Step::Ready, kWait);
+        QVERIFY(!x.page()->findChild<QLineEdit *>("shareLink")->text().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(rowsOf(*x.page()).size() == 2, kWait);
+        QTest::mouseClick(rowsOf(*x.page())[1]->findChild<QPushButton *>("stopSharing"), Qt::LeftButton);
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = x.page()->findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
+        const QPointer<QMessageBox> asked = box;
+        auto m2 = std::make_unique<ShareModel>(x.r.opts());
+        x.w.setShareModel(m2.get());
+        SharePage *page = x.page();
+        QCOMPARE(page->step(), Step::Idle);
+        QVERIFY(page->findChild<QLineEdit *>("shareLink")->text().isEmpty());
+        QVERIFY(!page->findChild<QWidget *>("readyCard")->isVisible());
+        QVERIFY(!label(*page, "listMessage")->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!asked, kWait);   // (the question was about a row of the old drive)
+        x.w.showPage("share");   // and a page made again has nothing of it
+        QCOMPARE(x.page()->step(), Step::Idle);
+        QVERIFY(x.page()->findChild<QLineEdit *>("shareLink")->text().isEmpty());
+        QVERIFY(!x.page()->findChild<QMessageBox *>("stopQuestion"));
+        // the drive going away forgets as well
+        x.choice = x.r.put("Again.txt", "x");
+        x.w.startShare();
+        QCOMPARE(x.page()->step(), Step::Create);
+        x.w.setShareModel(nullptr);
+        x.w.showPage("share");
+        QCOMPARE(x.page()->step(), Step::Idle);
+        QVERIFY(label(*x.page(), "notConnected")->isVisible());
+        x.w.setShareModel(m2.get());
+        x.w.showPage("share");
+        QCOMPARE(x.page()->step(), Step::Idle);
+        x.w.setShareModel(nullptr);
+    }
+
+    void shareAFileFromTheTrayDoesNotMakeThePageThatIsShowingAgain()
+    {
+        Win x;
+        x.choice = x.r.put("Memo.txt", "hello");
+        const QPointer<SharePage> showing = x.page();
+        QVERIFY(showing);
+        x.w.startShare();
+        QCOMPARE(x.page(), showing.data());
+        QCOMPARE(showing->step(), Step::Create);
+        // a lifetime chosen on the panel stays when the tray entry is used again with no file chosen
+        showing->findChild<QComboBox *>("lifetimeBox")->setCurrentIndex(1);
+        x.choice.clear();
+        x.w.startShare();
+        QCOMPARE(x.page(), showing.data());
+        QCOMPARE(showing->step(), Step::Create);
+        QCOMPARE(showing->findChild<QComboBox *>("lifetimeBox")->currentText(), QString("1 day"));
+        QCOMPARE(showing->findChild<QLabel *>("createFileName")->text(), QString("Memo.txt"));
+    }
+
+    // ---- a failure on a page made again, and a file picked in a loop of its own
+    void aSendThatFailsOnAPageMadeAgainStillNamesTheFile()
+    {
+        Hold h;
+        Win x;
+        x.choice = x.r.put("big.bin", QByteArray(12 << 20, 'z'));
+        h.fail = true;
+        h.install(x.r);
+        x.w.startShare();
+        click(*x.page(), "createLink");
+        QTRY_VERIFY_WITH_TIMEOUT(h.atPart.load(), kWait);
+        x.w.showPage("share");
+        h.release = true;
+        SharePage *page = x.page();
+        QTRY_COMPARE_WITH_TIMEOUT(page->step(), Step::Create, kWait);
+        QCOMPARE(page->findChild<QLabel *>("createFileName")->text(), QString("big.bin"));
+        QCOMPARE(label(*page, "createProblem")->text(), ShareModel::problemSentence(Kind::Unreachable));
+        QVERIFY(button(*page, "createLink")->isEnabled());
+    }
+
+    void createLinkIsOffWhenNoFileIsChosen()
+    {
+        Fix f;
+        Q_EMIT f.m->shareFailed(jd::ShareProblem{Kind::Failed, ShareModel::problemSentence(Kind::Failed)});   // (an answer that finds no file)
+        QCOMPARE(f.page.step(), Step::Create);
+        QVERIFY(f.page.findChild<QLabel *>("createFileName")->text().isEmpty());
+        QVERIFY(!button(f.page, "createLink")->isEnabled());
+        QCOMPARE(label(f.page, "createProblem")->text(), ShareModel::problemSentence(Kind::Failed));
+        const int before = f.r.fake.requestCount();
+        QTest::keyClick(button(f.page, "createLink"), Qt::Key_Space);
+        QVERIFY(!f.m->sharing());
+        QCOMPARE(f.page.step(), Step::Create);
+        QCOMPARE(f.r.fake.requestCount(), before);
+        QVERIFY(f.r.sharedNames().isEmpty());
+    }
+
+    void aFileChosenWhileThePageIsMadeAgainIsNotLost()
+    {
+        Win x;
+        const QString path = x.r.put("Picked.txt", "hello");
+        x.w.shareFileChooser = [&](const QString &) {
+            x.w.showPage("share");   // (the picker is a loop of its own: the page is made again while it is open)
+            return path;
+        };
+        x.w.showPage("share");
+        x.w.startShare();
+        SharePage *page = x.page();
+        QVERIFY(page);
+        QCOMPARE(page->step(), Step::Create);
+        QCOMPARE(page->findChild<QLabel *>("createFileName")->text(), QString("Picked.txt"));
+    }
+
+    void aFileChosenWhileTheDriveIsReplacedIsDropped()
+    {
+        Win x;
+        const QString path = x.r.put("Picked.txt", "hello");
+        auto m2 = std::make_unique<ShareModel>(x.r.opts());
+        x.w.shareFileChooser = [&](const QString &) {
+            x.w.setShareModel(m2.get());   // (the drive was connected again while the picker was open)
+            return path;
+        };
+        x.w.showPage("share");
+        x.w.startShare();
+        QCOMPARE(x.page()->step(), Step::Idle);
+        QVERIFY(!x.page()->findChild<QWidget *>("createCard")->isVisible());
+        x.w.setShareModel(nullptr);
+        // and one that is dropped while no model is left at all
+        auto m3 = std::make_unique<ShareModel>(x.r.opts());
+        SharePage page;
+        page.setModel(m3.get());
+        page.chooseFile = [&](const QString &) {
+            page.setModel(nullptr);
+            m3.reset();
+            return path;
+        };
+        page.startShare();
+        QCOMPARE(page.step(), Step::Idle);
+    }
+
+    // ---- where the keyboard focus goes
+    void focusGoesToShareAFileWhenTheCreateStepOrTheLinkStepEnds()
+    {
+        Fix f;
+        f.shareFile(f.r.put("a.txt", "x"));
+        click(f.page, "cancelCreate");
+        QCOMPARE(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "shareFile")));
+        f.shareFile(f.r.put("b.txt", "y"));
+        click(f.page, "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
+        QCOMPARE(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "copyReadyLink")));
+        click(f.page, "doneShare");
+        QCOMPARE(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "shareFile")));
+        // Escape on the link step is Done
+        f.shareFile(f.r.put("c.txt", "z"));
+        click(f.page, "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
+        QTest::keyClick(f.page.focusWidget(), Qt::Key_Escape);
+        QCOMPARE(f.page.step(), Step::Idle);
+        QVERIFY(f.page.findChild<QLineEdit *>("shareLink")->text().isEmpty());
+        QCOMPARE(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "shareFile")));
+    }
+
+    void focusGoesToShareAFileWhenASendIsCanceled()
+    {
+        Hold h;
+        Fix f;
+        f.shareFile(f.r.put("big.bin", QByteArray(12 << 20, 'z')));
+        h.install(f.r);
+        click(f.page, "createLink");
+        QTRY_VERIFY_WITH_TIMEOUT(h.atPart.load(), kWait);
+        QCOMPARE(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "cancelShare")));
+        click(f.page, "cancelShare");
+        h.release = true;
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Idle, kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "shareFile")), kWait);
+    }
+
+    void focusGoesBackToTheRowsButtonWhenTheStopQuestionCloses()
+    {
+        Fix f;
+        f.r.putShare(kNow + 3600, "one.txt", "11111111111111111111111111111111");
+        f.r.putShare(kNow + 7200, "two.txt", "22222222222222222222222222222222");
+        f.waitLoaded();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 2, kWait);
+        QPushButton *stop = rowsOf(f.page)[1]->findChild<QPushButton *>("stopSharing");
+        QTest::mouseClick(stop, Qt::LeftButton);
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = f.page.findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
+        button(f.page, "shareFile")->setFocus();   // (the dialog took the focus away from the page)
+        box->findChild<QPushButton *>("stopCancel")->click();
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.focusWidget(), static_cast<QWidget *>(stop), kWait);
+    }
+
+    void aRowsRebuildKeepsTheFocusOnTheSameSharesButtonOrMovesItToShareAFile()
+    {
+        Fix f;
+        f.r.putShare(kNow + 3600, "one.txt", "11111111111111111111111111111111");
+        f.r.putShare(kNow + 7200, "two.txt", "22222222222222222222222222222222");
+        f.waitLoaded();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 2, kWait);
+        rowsOf(f.page)[1]->findChild<QPushButton *>("copyLink")->setFocus();
+        QCOMPARE(f.page.focusWidget()->objectName(), QString("copyLink"));
+        // a share comes in before the two: the rows are made again, and the focus is on "two.txt"'s Copy Link still
+        f.r.putShare(kNow + 1800, "new.txt", "00000000000000000000000000000000");
+        f.m->refresh();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 3, kWait);
+        QWidget *now = f.page.focusWidget();
+        QVERIFY(now);
+        QCOMPARE(now->objectName(), QString("copyLink"));
+        QCOMPARE(nameOfRow(qobject_cast<QWidget *>(now->parent())), QString("two.txt"));
+        // that share is stopped elsewhere: its button is gone, and the focus goes to Share a File
+        f.r.fake.objects.erase(keyAt(kNow + 7200, "two.txt", "22222222222222222222222222222222").toStdString());
+        f.m->refresh();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 2, kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "shareFile")), kWait);
+    }
+
+    // ---- the approved sentences
+    void everyPageSentenceIsTheApprovedOne()
+    {
+        Fix f;
+        QVERIFY(jd::SharePage::kMaxRows == 200);
+        // the page's name, the intro, the labels, and the buttons
+        bool titled = false;
+        for (QLabel *l : f.page.findChildren<QLabel *>()) titled = titled || l->text() == "Share Links";
+        QVERIFY(titled);
+        const QString dots = QString::fromUtf8("…");
+        const QList<QPair<const char *, QString>> labels = {
+            {"shareIntro", "Send someone a link to a file in your JeffDrive folder."},
+            {"lifetimeLabel", "Link expires in"},
+            {"shareWarning", "Anyone who has the link can open this file until the link expires. The shared copy is not encrypted. Your other files stay encrypted."},
+            {"shareHeadline", "Generating the link" + dots},
+            {"readyHeadline", "Your link is ready."},
+            {"linksHeading", "Shared files"},
+            {"loadingList", "Loading your shared files" + dots},
+            {"emptyList", "You are not sharing any files."},
+            {"notConnected", ShareModel::problemSentence(Kind::NotConnected)},
+        };
+        for (const auto &p : labels) {
+            QLabel *l = label(f.page, p.first);
+            QVERIFY2(l, p.first);
+            QCOMPARE(l->text(), p.second);
+        }
+        QCOMPARE(f.page.findChild<QProgressBar *>("shareProgress")->accessibleName(), QString("Generating the link" + dots));
+        const QList<QPair<const char *, QString>> buttons = {
+            {"shareFile", "Share a File"}, {"refreshShares", "Refresh"}, {"createLink", "Create Link"}, {"cancelCreate", "Cancel"},
+            {"cancelShare", "Cancel"}, {"copyReadyLink", "Copy Link"}, {"doneShare", "Done"},
+        };
+        for (const auto &p : buttons) {
+            QVERIFY2(button(f.page, p.first), p.first);
+            QCOMPARE(button(f.page, p.first)->text(), p.second);
+        }
+        QCOMPARE(jd::SharePage::pickerTitle(), QString("Choose a File to Share"));
+        // a link was copied from the ready step, and a row's
+        f.r.putShare(kNow + 3600, "memo.txt");
+        f.waitLoaded();
+        QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 1, kWait);
+        QCOMPARE(rowsOf(f.page)[0]->findChild<QPushButton *>("copyLink")->text(), QString("Copy Link"));
+        QCOMPARE(rowsOf(f.page)[0]->findChild<QPushButton *>("stopSharing")->text(), QString("Stop Sharing"));
+        QTest::mouseClick(rowsOf(f.page)[0]->findChild<QPushButton *>("stopSharing"), Qt::LeftButton);
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = f.page.findChild<QMessageBox *>("stopQuestion")) != nullptr, kWait);
+        QCOMPARE(box->text(), QString::fromUtf8("Stop sharing “memo.txt”? Its link will stop working right away. The file in your JeffDrive folder is not changed."));
+        QSignalSpy stopped(f.m.get(), &ShareModel::stopped);
+        box->findChild<QPushButton *>("stopConfirm")->click();
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
+        QCOMPARE(label(f.page, "listMessage")->text(), QString::fromUtf8("Stopped sharing “memo.txt”. Its link no longer works."));
+        f.shareFile(f.r.put("x.txt", "x"));
+        click(f.page, "createLink");
+        QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
+        click(f.page, "copyReadyLink");
+        QCOMPARE(label(f.page, "readyCopied")->text(), QString("Link copied to the clipboard."));
+    }
+
+    void moreSharesThanTheCapGetTheApprovedLineWithTheRealCap()
+    {
+        Rig r;
+        for (int i = 0; i < jd::SharePage::kMaxRows + 1; ++i) r.putShare(kNow + 1000 + i, "f.txt", QString("%1").arg(i, 32, 10, QLatin1Char('0')));
+        auto m = std::make_unique<ShareModel>(r.opts());
+        SharePage page;
+        page.setModel(m.get());
+        page.show();
+        QTRY_VERIFY_WITH_TIMEOUT(m->loaded() && !m->loading(), kWait);
+        QTRY_VERIFY(label(page, "listNote")->isVisible());
+        QCOMPARE(label(page, "listNote")->text(), QString("Only the first 200 links are shown."));
+        QCOMPARE(rowsOf(page).size(), 200);
     }
 
     void nothingIsCutOffAtTheWindowsSmallestSize()
@@ -602,7 +1121,7 @@ private Q_SLOTS:
         // sending, and the link
         QTest::mouseClick(button(*page, "createLink"), Qt::LeftButton);
         QTRY_COMPARE_WITH_TIMEOUT(page->step(), Step::Ready, kWait);
-        label(*page, "readyCopied")->setText("Link copied.");
+        label(*page, "readyCopied")->setText("Link copied to the clipboard.");
         label(*page, "readyCopied")->show();
         label(*page, "listProblem")->setText(ShareModel::problemSentence(Kind::Gone));
         label(*page, "listProblem")->show();

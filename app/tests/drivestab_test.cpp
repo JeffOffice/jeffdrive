@@ -96,16 +96,7 @@ struct Rig {
         write(folder + "/a.txt", "alpha");
         write(folder + "/notes/b.bin", QByteArray(5000, '\x07'));
         driveSettings = std::make_unique<QSettings>(cfg + "/drive.ini", QSettings::IniFormat);
-        driveSettings->setValue("drive/folder", folder);
-        driveSettings->setValue("drive/endpoint", "file://" + bucket);
-        driveSettings->setValue("drive/region", "garage");
-        driveSettings->setValue("drive/bucket", "b");
-        driveSettings->setValue("drive/prefix", "jeffdrive/");
-        driveSettings->setValue("drive/pathStyle", false);
-        driveSettings->setValue("drive/computerName", "Desk");
-        driveSettings->sync();
-        secrets->write("drive/accessKey", "AK");
-        secrets->write("drive/secretKey", "SK");
+        saveDrive();
         appStore = std::make_unique<QSettings>(cfg + "/app.ini", QSettings::IniFormat);
         appSettings = std::make_unique<jd::AppSettings>(appStore.get(), secrets);
         shell = std::make_unique<jd::AppShell>(tray);
@@ -120,6 +111,20 @@ struct Rig {
             s.hostName = "desk";
             return s;
         });
+    }
+    // What setup saves for a drive (again, when a test connects the drive once more after a disconnect).
+    void saveDrive()
+    {
+        driveSettings->setValue("drive/folder", folder);
+        driveSettings->setValue("drive/endpoint", "file://" + bucket);
+        driveSettings->setValue("drive/region", "garage");
+        driveSettings->setValue("drive/bucket", "b");
+        driveSettings->setValue("drive/prefix", "jeffdrive/");
+        driveSettings->setValue("drive/pathStyle", false);
+        driveSettings->setValue("drive/computerName", "Desk");
+        driveSettings->sync();
+        secrets->write("drive/accessKey", "AK");
+        secrets->write("drive/secretKey", "SK");
     }
     ~Rig()
     {
@@ -476,18 +481,17 @@ private Q_SLOTS:
         QPointer<jd::ShareModel> first = rig.shell->shareModel();
         QVERIFY(first);
         QCOMPARE(first->config().folder, rig.folder);
-        // a failed disconnect starts the drive again: a new model, and the old one is gone
-        rig.secrets->MemorySecretStore::remove("drive/driveKey");
-        rig.driveSettings->sync();
-        QFile::setPermissions(rig.cfg, QFileDevice::Permissions(0500));
-        if (QFileInfo(rig.cfg).isWritable()) QSKIP("this account can write to a read-only folder");
-        QSignalSpy failed(rig.shell.get(), &jd::AppShell::disconnectFinished);
+        // the drive is disconnected, and then connected again: a new model, and the old one is gone
+        QSignalSpy done(rig.shell.get(), &jd::AppShell::disconnectFinished);
         rig.shell->disconnectDrive();
-        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
-        QVERIFY(!failed.at(0).at(0).toBool());
-        QTRY_VERIFY_WITH_TIMEOUT(rig.shell->bridge() && rig.shell->shareModel(), kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QVERIFY(done.at(0).at(0).toBool());
         QVERIFY(!first);
+        QVERIFY(!rig.shell->shareModel());
+        rig.saveDrive();
+        rig.run();
         QVERIFY(rig.shell->shareModel());
+        QCOMPARE(rig.shell->shareModel()->config().folder, rig.folder);
         // the page was given the new one
         rig.shell->window()->show();
         rig.shell->window()->showPage("share");

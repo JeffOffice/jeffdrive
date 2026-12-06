@@ -7,6 +7,7 @@
 #include "sharemodel.h"
 
 #include <QHash>
+#include <QObject>
 #include <QPointer>
 #include <QString>
 #include <QWidget>
@@ -14,6 +15,7 @@
 
 class QComboBox;
 class QKeyEvent;
+class QShowEvent;
 class QLabel;
 class QLineEdit;
 class QMessageBox;
@@ -26,21 +28,73 @@ namespace jd {
 class Card;
 class ElidedLabel;
 
+enum class ShareStep { Idle, Create, Sending, Ready };
+
+// Where a person is in making a link, kept apart from the page: the File screen builds a new page each time it is shown, and a flow
+// that was half done (the file chosen, the file going up, the link ready, a question open) goes on in the new one. It follows the
+// model's answers itself, so one that comes while no page is showing is not lost. It belongs to one model: a different model (the drive
+// was disconnected, or its keys were typed again) forgets all of it, so a link never outlives its drive. The link is held here only
+// while it is shown, and is never logged.
+class ShareFlow : public QObject {
+    Q_OBJECT
+public:
+    struct State {
+        ShareStep step = ShareStep::Idle;
+        QString path;                                          // the file chosen
+        ShareLifetime lifetime = ShareModel::defaultLifetime();
+        ShareReady ready;                                      // the link, while step is Ready
+        bool copied = false;                                   // Copy Link was pressed on the ready link
+        ShareProgress progress;
+        QString createProblem, listProblem, message;           // sentences ("" for none)
+        QString stopKey, stopName;                             // a question about stopping a share that is open
+    };
+    explicit ShareFlow(QObject *parent = nullptr);
+    void setModel(ShareModel *model);   // forgets the flow
+    ShareModel *model() const { return m_model; }
+    const State &state() const { return m_s; }
+    // The page's own steps
+    void choose(const QString &path);
+    void setLifetime(ShareLifetime l);
+    void sendingBegan();
+    void cancelCreate();
+    void done();
+    void noteCopied();
+    void setCreateProblem(const QString &sentence);
+    void setListProblem(const QString &sentence);
+    void setMessage(const QString &text);
+    void askToStop(const QString &key, const QString &name);
+    void clearStop();
+
+Q_SIGNALS:
+    void changed();
+    void modelReplaced();
+
+private:
+    void reset();
+    QPointer<ShareModel> m_model;
+    State m_s;
+};
+
 class SharePage : public QWidget {
     Q_OBJECT
 public:
     explicit SharePage(QWidget *parent = nullptr);
-    // What the page asks (null: no drive is set up or connected here; the page says so with the model's sentence). Not owned.
+    ~SharePage() override;
+    using Step = ShareStep;
+    // What the page asks (null: no drive is set up or connected here; the page says so with the model's sentence). Not owned. Sets it on
+    // the page's flow.
     void setModel(ShareModel *model);
+    // The flow the page shows and changes (null: a flow of the page's own). Not owned; it must outlive the page.
+    void setFlow(ShareFlow *flow);
     // The folder the drive is kept in on this computer: the file picker opens there.
     void setDriveFolder(const QString &folder);
     // "Share a File": the file picker, then the panel with the lifetime and the warning. Does nothing while no drive is connected or a
     // file is going up.
     void startShare();
-    enum class Step { Idle, Create, Sending, Ready };
-    Step step() const { return m_step; }
+    Step step() const { return m_flow->model() ? m_flow->state().step : Step::Idle; }
     // Rows are drawn at most this many (the model's own limit is higher); the page then says some are not shown.
     static constexpr int kMaxRows = 200;
+    static QString pickerTitle();
 
     // Test hooks: how the file is chosen (gets the folder to start in; null: a file dialog).
     std::function<QString(const QString &)> chooseFile;
@@ -48,6 +102,7 @@ public:
 protected:
     void changeEvent(QEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
+    void showEvent(QShowEvent *e) override;
 
 private:
     struct RowWidgets {
@@ -58,26 +113,23 @@ private:
         QLabel *expires = nullptr;
         QPushButton *copy = nullptr, *stop = nullptr;
     };
-    void showStep(Step step);
-    void sync();
+    void apply();
+    void focusStep(Step step);
+    void bindModel();
     void syncRows();
     void syncList();
     void createLink();
-    void cancelCreate();
-    void askToStop(const QString &key, const QString &name);
-    void showReady(const ShareReady &made);
+    void openQuestion();
+    void focusRow(const QString &key, const char *button);
     void copyToClipboard(const QString &link);
-    void forgetLink();
-    void clearMessages();
-    void setProblem(QLabel *l, const ShareProblem &p);
     void addMuted(QLabel *l);
     void addDanger(QLabel *l);
     void recolor();
     void recolorParts();
-    QPointer<ShareModel> m_model;
-    QString m_driveFolder, m_path, m_link;
-    Step m_step = Step::Idle;
-    ShareLifetime m_lifetime = ShareLifetime::SevenDays;
+    QPointer<ShareFlow> m_flow, m_ownFlow;
+    QPointer<ShareModel> m_bound;
+    QString m_driveFolder;
+    Step m_shownStep = Step::Idle;
     bool m_applying = false, m_built = false;
 
     QPushButton *m_share, *m_refresh, *m_create, *m_cancelCreate, *m_cancelShare, *m_copyReady, *m_done;

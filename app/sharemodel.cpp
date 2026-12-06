@@ -249,16 +249,16 @@ QString ShareModel::problemSentence(ShareProblemKind kind)
     case ShareProblemKind::NotAFile: return tr("Only a single file can be shared, not a folder. To share several files, put them in one zip file and share that.");
     case ShareProblemKind::Missing: return tr("That file could not be found. It may have been moved, renamed, or deleted. Choose the file again.");
     case ShareProblemKind::NameNotAllowed: return tr("This file's name is too long or has characters that cannot be used in a link. Rename the file and try again.");
-    case ShareProblemKind::Busy: return tr("JeffDrive is still making another link. Wait for it to finish, or cancel it first.");
+    case ShareProblemKind::Busy: return tr("JeffDrive is still generating another link. Wait for it to finish, or cancel it first.");
     case ShareProblemKind::ClockDisagrees:
         return tr("This computer's clock is off by more than 15 minutes. Set the clock to the right time, then try again.");
     case ShareProblemKind::AccessDenied: return tr("Your storage service turned down JeffDrive's access keys. Open the Status page and choose Enter the Keys Again.");
     case ShareProblemKind::Unreachable: return tr("JeffDrive could not reach the storage service. Check the connection and try again.");
     case ShareProblemKind::FileChanged: return tr("The file changed or could not be read while JeffDrive was sending it. Close the file in other programs, then try again.");
     case ShareProblemKind::TookTooLong: return tr("The file took longer to send than the link would last. Choose a longer time, or try again.");
-    case ShareProblemKind::Expired: return tr("This link has expired. To share the file again, make a new link.");
-    case ShareProblemKind::Gone: return tr("This file is no longer shared. To share it again, make a new link.");
-    case ShareProblemKind::NoSuchRow: return tr("This file is no longer shared. To share it again, make a new link.");
+    case ShareProblemKind::Expired: return tr("This link has expired. To share the file again, generate a new link.");
+    case ShareProblemKind::Gone: return tr("This file is no longer shared. To share it again, generate a new link.");
+    case ShareProblemKind::NoSuchRow: return tr("This file is no longer shared. To share it again, generate a new link.");
     case ShareProblemKind::Failed: return tr("JeffDrive ran into a problem and could not finish. Try again.");
     }
     return QString();

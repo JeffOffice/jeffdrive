@@ -179,6 +179,8 @@ public:
     // ---- Words
     static QString expiresText(const QDateTime &expiry, const QDateTime &now);   // "expires in 3 days", or "expired"
     static QString problemSentence(ShareProblemKind kind);
+    // This computer's clock, moved by what the service was last seen to differ by: the "now" the rows' words are made from.
+    QDateTime serviceTime() const { return serviceNow(); }
 
 Q_SIGNALS:
     void shareStarted();

@@ -247,6 +247,10 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
 {
     m_controller.setFolder(config.folder);
     m_bridge = RunnerBridge::open(&m_controller, config, m_stateFolder, tuning);
+    if (!m_bridge) {   // (no drive is running: no link of an older one is kept)
+        m_window.setShareModel(nullptr);
+        m_share.reset();
+    }
     if (m_bridge) {
         connect(m_bridge.get(), &RunnerBridge::conflictCopiesKept, &m_conflicts, &ConflictNotice::add);
         m_bridge->start();
@@ -258,6 +262,7 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
         m_window.setExportModel(m_export.get());
         // The links of this drive configuration: a new model for each start (the drive was disconnected, reconnected, or its keys typed again).
         m_window.setShareModel(nullptr);
+        if (m_share) m_share->cancelShare();
         m_share.reset();
         ShareModel::Options so;
         so.config = config;
@@ -289,7 +294,8 @@ void AppShell::shutDown()
         w->deleteLater();
     }
     m_window.setShareModel(nullptr);
-    m_share.reset();   // (it stops a send at its next part)
+    if (m_share) m_share->cancelShare();
+    m_share.reset();   // (it stops a send at its next part; dropping it may wait up to the model's quitWaitMs, 2 seconds, on this thread)
     m_window.setExportModel(nullptr);
     m_export.reset();   // (it stops an export at the end of its round, and lets go of the runner)
     m_window.setHistoryModel(nullptr);
@@ -315,7 +321,8 @@ QString listed(const QStringList &items)
 void AppShell::stopDrive()
 {
     m_window.setShareModel(nullptr);
-    m_share.reset();
+    if (m_share) m_share->cancelShare();
+    m_share.reset();   // (dropping it may wait up to the model's quitWaitMs, 2 seconds, on this thread)
     m_window.setExportModel(nullptr);
     m_export.reset();
     m_window.setHistoryModel(nullptr);

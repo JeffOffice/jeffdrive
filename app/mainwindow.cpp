@@ -53,6 +53,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
     auto *h = new QHBoxLayout(this);
     h->setContentsMargins(0, 0, 0, 0);
     h->addWidget(m_screen);
+    m_flow = new ShareFlow(this);
 
     // (the File screen's "back" button leaves a document; this window has none)
     for (QAbstractButton *b : m_screen->findChildren<QAbstractButton *>())
@@ -120,7 +121,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
         if (key == QLatin1String("share")) {
             auto *page = new SharePage;
             page->setDriveFolder(m_controller->folder());
-            page->setModel(m_share);
+            page->setFlow(m_flow);
             page->chooseFile = shareFileChooser;
             m_sharePage = page;
             return page;
@@ -163,14 +164,16 @@ void MainWindow::setExportModel(ExportModel *model)
 
 void MainWindow::setShareModel(ShareModel *model)
 {
-    m_share = model;
-    if (m_sharePage) m_sharePage->setModel(model);
+    m_flow->setModel(model);   // (forgets the link and the rest: they belong to the drive they were made for)
 }
 
 void MainWindow::startShare()
 {
-    m_screen->showPage(QStringLiteral("share"));
-    if (m_sharePage) m_sharePage->startShare();
+    // (a page that is showing is not made again: what is on it stays)
+    if (m_screen->currentPage() != QLatin1String("share") || !m_sharePage) m_screen->showPage(QStringLiteral("share"));
+    if (!m_sharePage) return;
+    m_sharePage->chooseFile = shareFileChooser;   // (a hook set after the page was made counts)
+    m_sharePage->startShare();
 }
 
 void MainWindow::setSettings(AppSettings *settings, Autostart *autostart)

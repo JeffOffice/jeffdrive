@@ -30,6 +30,7 @@ class HistoryModel;
 class RestoreDayPage;
 class SettingsPage;
 class SharePage;
+class ShareFlow;
 class ShareModel;
 class VersionHistoryPage;
 
@@ -92,7 +93,7 @@ private:
     QPointer<HistoryModel> m_history;
     QPointer<ExportModel> m_export;
     QPointer<ExportPage> m_exportPage;
-    QPointer<ShareModel> m_share;
+    ShareFlow *m_flow = nullptr;   // (where the Share Links page is in making a link: it outlives the page, which is made new each time it is shown)
     QPointer<SharePage> m_sharePage;
     std::function<std::optional<DriveConfig>()> m_driveSource;
     std::function<std::optional<ConnectionInfo>()> m_connectionSource;
