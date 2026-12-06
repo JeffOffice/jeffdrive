@@ -324,6 +324,55 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The snap, from the SAME build tree as the .deb and the AppImage (so it holds the tested binaries): packaging/linux/build-snap.sh stages
+      # the project (snap/snapcraft.yaml and snap-tree/), snapcore/action-build (the pin JeffOffice's snap.yml uses) runs snapcraft on it, and
+      # tools/check_snap.sh checks the file. Nothing talks to the Snap Store: no login, no upload, no secret.
+      - name: Snap (stage)
+        id: snapstage
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          mkdir -p logs snap-out
+          code=0
+          JD_SNAP_STAGE_ONLY=1 bash packaging/linux/build-snap.sh build snap-out > logs/snap.log 2>&1 || code=$?
+          cat logs/snap.log
+          exit $code
+
+      - name: Snap (snapcraft)
+        id: snapbuild
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.snapstage.outcome == 'success' }}
+        uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1.3.0
+        with:
+          path: snap-out/project
+
+      - name: Snap (check, install, and run confined)
+        id: snap
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.snapbuild.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 20
+        env:
+          SNAP_FILE: ${{ steps.snapbuild.outputs.snap }}
+        # check_snap.sh unpacks the file (plugs, licenses, no build paths, starts outside confinement); check_snap_installed.sh installs it
+        # with snapd (--dangerous, a local file), shows the connections, starts it under AppArmor, tries files in and outside the real home,
+        # checks the license set in the installed snap, and removes it. A failure prints the program's output and the denials.
+        run: |
+          code=0
+          ls -la "$SNAP_FILE" >> logs/snap.log 2>&1
+          bash tools/check_snap.sh "$SNAP_FILE" >> logs/snap.log 2>&1 || code=$?
+          if [ $code -eq 0 ]; then bash tools/check_snap_installed.sh "$SNAP_FILE" >> logs/snap.log 2>&1 || code=$?; fi
+          cat logs/snap.log
+          exit $code
+
+      - name: Snap (artifact)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.snapbuild.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jeffdrive-snap
+          path: ${{ steps.snapbuild.outputs.snap }}
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Summary
         if: ${{ !cancelled() }}
         shell: bash
@@ -358,6 +407,13 @@ jobs:
             l=$(tail -n 1 logs/appimage.log)
             echo "${{ matrix.name }}: $l"
             echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The snap's check lines (Linux only): the file check and the confined run.
+          if [ -s logs/snap.log ]; then
+            grep -h "^snap: " logs/snap.log | while IFS= read -r l; do
+              echo "${{ matrix.name }}: $l"
+              echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+            done || true
           fi
           # A test class that crashed, hung, or did not start (the runner prints "CLASS FAILED: <name> <why>"): named, not only missing from the count.
           grep -h "^CLASS FAILED" logs/apptests.log 2>/dev/null | while IFS= read -r l; do
