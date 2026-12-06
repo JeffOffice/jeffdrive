@@ -66,7 +66,7 @@ public:
         std::shared_ptr<SecretStore> secrets;   // the password store (required)
         QSettings *settings = nullptr;          // where the drive's settings go at the end (required, not owned)
         QString stateFolder;                    // this computer's record of the drive; DriveConfig::defaultStateFolder() when empty
-        QString homeFolder;                     // the person's home folder; QDir::homePath() when empty
+        QString homeFolder;                     // the person's home folder; realHomeFolder() when empty
         QString hostName;                       // the computer's own name; the system's when empty
         QStringList otherDriveFolders;          // folders of drives this computer already syncs
         PassphraseParams passphraseParams;      // the cost of the passphrase key (the default is the real one)

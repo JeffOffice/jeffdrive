@@ -1,5 +1,7 @@
 #include "synccontroller.h"
 
+#include "realhome.h"
+
 #include <QDir>
 #include <QTime>
 #include <QTimer>
@@ -88,7 +90,7 @@ bool SyncController::applyDemoState(const QString &name)
     else return false;
     m_beforePause = s;
     if (s.state == State::Paused) m_beforePause.state = State::UpToDate;
-    m_folder = QDir::homePath() + QStringLiteral("/JeffDrive");
+    m_folder = realHomeFolder() + QStringLiteral("/JeffDrive");
     setStatus(s);
     return true;
 }

@@ -5,6 +5,7 @@
 #include "drivekey.h"
 #include "drivestore.h"
 #include "journal.h"
+#include "realhome.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -378,7 +379,7 @@ SetupModel::SetupModel(Services services, QObject *parent) : QObject(parent), m_
             return BucketCheck::run(r, BucketHooks(), progress, cancelled);
         };
     if (m_s.stateFolder.isEmpty()) m_s.stateFolder = DriveConfig::defaultStateFolder();
-    if (m_s.homeFolder.isEmpty()) m_s.homeFolder = QDir::homePath();
+    if (m_s.homeFolder.isEmpty()) m_s.homeFolder = realHomeFolder();
     if (m_s.hostName.isEmpty()) m_s.hostName = QSysInfo::machineHostName();
     m_folder = defaultFolder();
     m_computerName = defaultComputerName(m_s.hostName);

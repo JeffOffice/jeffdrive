@@ -30,6 +30,7 @@ add_library(jdapp STATIC
   secretstore_system.cpp
   storagepresets.cpp
   mainwindow.cpp
+  realhome.cpp
   singleinstance.cpp
   statuscoalescer.h
   statusmodel.cpp
@@ -123,6 +124,7 @@ add_executable(jeffdriveapptests
   tests/mainwindow_test.cpp
   tests/quit_test.cpp
   tests/singleinstance_test.cpp
+  tests/realhome_test.cpp
   tests/look_test.cpp
   tests/secretstore_test.cpp
   tests/storagepresets_test.cpp

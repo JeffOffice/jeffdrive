@@ -1,5 +1,7 @@
 #include "setupwindow.h"
 
+#include "realhome.h"
+
 #include "setupscreens.h"
 
 #include <QAbstractButton>
@@ -53,7 +55,7 @@ SetupWindow::SetupWindow(SetupModel::Services services, QWidget *parent) : QDial
 
     // what a screen asks of the computer: the real thing, until a test says otherwise
     m_hooks.chooseSaveFile = [this](const QString &fileName) {
-        return QFileDialog::getSaveFileName(this, tr("Save Recovery Key"), QDir::home().filePath(fileName), tr("Text files (*.txt)"), nullptr, QFileDialog::DontConfirmOverwrite);
+        return QFileDialog::getSaveFileName(this, tr("Save Recovery Key"), QDir(jd::realHomeFolder()).filePath(fileName), tr("Text files (*.txt)"), nullptr, QFileDialog::DontConfirmOverwrite);
     };
     m_hooks.confirmReplace = [this](const QString &path) {
         QMessageBox box(QMessageBox::Question, tr("Replace File?"), tr("A file named %1 is already there. Replace it?").arg(QFileInfo(path).fileName()),
