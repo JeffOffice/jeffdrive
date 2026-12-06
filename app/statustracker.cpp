@@ -25,6 +25,7 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
         case ProblemKind::NameNotAllowedHere: i.kind = IssueKind::NameNotAllowed; i.path = text(p.path); break;
         case ProblemKind::FileInUse: i.kind = IssueKind::FileInUse; i.path = text(p.path); break;
         case ProblemKind::FileLocked: i.kind = IssueKind::FileLocked; i.path = text(p.path); break;
+        case ProblemKind::FileLockedIncoming: i.kind = IssueKind::FileLockedIncoming; i.path = text(p.path); break;
         case ProblemKind::FileNoPermission: i.kind = IssueKind::FileNoPermission; i.path = text(p.path); break;
         case ProblemKind::BucketGone: i.kind = IssueKind::BucketGone; break;
         case ProblemKind::StorageFull: i.kind = IssueKind::StorageFull; break;

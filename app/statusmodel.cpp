@@ -127,6 +127,10 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
                        : QCoreApplication::translate("jd::StatusModel", "JeffDrive will send them when the other program lets go of them.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
+    case IssueKind::FileLockedIncoming:   // (a change from the drive that could not be put there: JeffDrive does not send anything, so no advice is given)
+        r.sentence = one ? QCoreApplication::translate("jd::StatusModel", "A file is open in another program.") : QCoreApplication::translate("jd::StatusModel", "%1 files are open in another program.").arg(num);
+        r.actions = {button(RowAction::OpenFolder)};
+        break;
     case IssueKind::NameClash:
         r.sentence = QCoreApplication::translate("jd::StatusModel", "%1 files were not synced, because this computer cannot have two names in the same folder that differ only in capital letters.").arg(num);
         r.advice = QCoreApplication::translate("jd::StatusModel", "Nothing has been lost. Rename one of the files on a computer that has both.");
@@ -213,7 +217,7 @@ QString StatusModel::busyLabel() { return QCoreApplication::translate("jd::Statu
 
 bool StatusModel::needsThePerson(IssueKind kind)
 {
-    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::ConflictKept && kind != IssueKind::NameClash;
+    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::FileLockedIncoming && kind != IssueKind::ConflictKept && kind != IssueKind::NameClash;
 }
 
 QString StatusModel::whenText(const QDateTime &at, const QDateTime &now, const QLocale &locale)
@@ -306,7 +310,7 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
     v.headline = forHeadline(st, needYou).headline(locale);
     qint64 waiting = 0;   // files that are not sent (or fetched) yet: in use, or not readable
     for (const ProblemRow &r : v.problems)
-        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::CouldNotRead || r.kind == IssueKind::NameClash) waiting += r.count;
+        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::FileLockedIncoming || r.kind == IssueKind::CouldNotRead || r.kind == IssueKind::NameClash) waiting += r.count;
     if (st.setUp && st.state == State::UpToDate && waiting > 0) {   // (it is not "everything" while a file waits)
         const QString num = locale.toString(waiting);
         v.headline = waiting == 1 ? QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 file").arg(num)

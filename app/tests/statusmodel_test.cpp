@@ -512,6 +512,8 @@ private Q_SLOTS:
              "JeffDrive will send it when it has been still for a few seconds.", {openFolder}, false},
             {issue(IssueKind::FileLocked, "Budget 2026.xlsx"), "A file is open in another program.", "Budget 2026.xlsx",
              "JeffDrive will send it when the other program lets go of it.", {openFolder}, false},
+            {issue(IssueKind::FileLockedIncoming, "Budget 2026.xlsx"), "A file is open in another program.", "Budget 2026.xlsx",
+             QString(), {openFolder}, false},
             {issue(IssueKind::FileNoPermission, "Secret.txt"), "JeffDrive is not allowed to read it.", "Secret.txt",
              "Check the file's permissions. Everything else keeps syncing, and JeffDrive will keep trying.", {openFolder}, true},
             {issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx"), u8"Both versions of \u201cBudget 2026.xlsx\u201d were kept.",
@@ -532,11 +534,12 @@ private Q_SLOTS:
             // plain text: no leftover placeholder, ends with a period, no doubled spaces
             for (const QString &t : {r.sentence, r.advice}) {
                 QVERIFY2(!t.contains('%') && !t.contains("  "), qPrintable(t));
+                if (t.isEmpty() && c.in.kind == IssueKind::FileLockedIncoming && t == r.advice) continue;   // (no advice until its words are approved)
                 QVERIFY2(t.endsWith('.'), qPrintable(t));
             }
         }
-        QCOMPARE(cases.size(), 14);   // every IssueKind
-        QCOMPARE(int(IssueKind::ConflictKept) + 1, 14);
+        QCOMPARE(cases.size(), 15);   // every IssueKind
+        QCOMPARE(int(IssueKind::ConflictKept) + 1, 15);
     }
     void theActionsMeanWhatTheyDo()
     {
@@ -634,6 +637,35 @@ private Q_SLOTS:
         QCOMPARE(jd::StatusTracker::issuesFrom(st).at(0).kind, IssueKind::TooManyFiles);
         st.ranOutOfWatches = false;
         QVERIFY(jd::StatusTracker::issuesFrom(st).empty());
+    }
+    void aHeldFileThatCannotBeReplacedIsNotAHeldFileThatCannotBeSent()
+    {
+        // the engine tells them apart, and so does the app
+        jd::RunnerStatus st;
+        st.problems = {problem(jd::ProblemKind::FileLockedIncoming, "Mail.db", 1), problem(jd::ProblemKind::FileLocked, "Budget.xlsx", 1)};
+        const auto issues = jd::StatusTracker::issuesFrom(st);
+        QCOMPARE(issues.at(0).kind, IssueKind::FileLockedIncoming);
+        QCOMPARE(issues.at(0).path, QString("Mail.db"));
+        QCOMPARE(issues.at(1).kind, IssueKind::FileLocked);
+        QCOMPARE(jd::RunnerBridge::toStatus(st, 0, now).problemCount, 0);   // (neither needs the person)
+        // two rows, each with its own count and words; the headline counts both
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::FileLocked, "Budget.xlsx", 2), issue(IssueKind::FileLocked, "Notes.docx", 2),
+                    issue(IssueKind::FileLockedIncoming, "Mail.db", 5), issue(IssueKind::FileLockedIncoming, "Photos.db", 5)};
+        const auto rows = StatusModel::problemRows(s.issues, folder, en);
+        QCOMPARE(rows.size(), size_t(2));
+        QCOMPARE(rows[0].kind, IssueKind::FileLocked);
+        QCOMPARE(rows[0].sentence, QString("2 files are open in another program."));
+        QCOMPARE(rows[0].advice, QString("JeffDrive will send them when the other program lets go of them."));
+        QCOMPARE(rows[0].count, qint64(2));
+        QCOMPARE(rows[1].kind, IssueKind::FileLockedIncoming);
+        QCOMPARE(rows[1].sentence, QString("5 files are open in another program."));
+        QCOMPARE(rows[1].advice, QString());
+        QCOMPARE(rows[1].count, qint64(5));
+        QCOMPARE(view(s).headline, QString("Up to date, except 7 files"));
+        // one of each is two files, not one
+        s.issues = {issue(IssueKind::FileLocked, "Budget.xlsx", 1), issue(IssueKind::FileLockedIncoming, "Mail.db", 1)};
+        QCOMPARE(view(s).headline, QString("Up to date, except 2 files"));
     }
     void aFileTheEngineCannotReadForNoReasonItKnowsIsCouldNotRead()
     {

@@ -117,6 +117,26 @@ private Q_SLOTS:
         c.setStatus(s);
         QCOMPARE(cards(&page), 0);
     }
+    void aCardWithNoAdviceShowsNoAdviceLine()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::FileLockedIncoming, "Mail.db", 1)};
+        c.setStatus(s);
+        const auto cardList = page.findChildren<QWidget *>("problemCard");
+        QCOMPARE(cardList.size(), 1);
+        QCOMPARE(cardList[0]->findChild<QLabel *>("problemSentence")->text(), QString("A file is open in another program."));
+        QCOMPARE(cardList[0]->findChild<QLabel *>("problemFile")->text(), QString("Mail.db"));
+        QVERIFY(cardList[0]->findChild<QLabel *>("problemAdvice")->text().isEmpty());
+        QVERIFY(!cardList[0]->findChild<QLabel *>("problemAdvice")->isVisibleTo(&page));
+        // a card that has advice still shows it
+        s.issues = {issue(IssueKind::FileLocked, "Mail.db", 1)};
+        c.setStatus(s);
+        QVERIFY(page.findChildren<QWidget *>("problemCard").last()->findChild<QLabel *>("problemAdvice")->isVisibleTo(&page));
+    }
     void aNameClashCardShowsBothNamesAsPlainTextAndGoesWithTheClash()
     {
         SyncController c(fixedNow);

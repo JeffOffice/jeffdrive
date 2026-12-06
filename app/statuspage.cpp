@@ -440,6 +440,7 @@ void StatusPage::syncProblems(bool force)
         setTextIfChanged(w.file, r.file);
         w.file->setVisible(!r.file.isEmpty());
         setTextIfChanged(w.advice, r.advice);
+        w.advice->setVisible(!r.advice.isEmpty());   // (a row may have none)
     }
     applyRetryLook();
 }
