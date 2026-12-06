@@ -163,7 +163,7 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then CC=gcc CXX=g++; else CC=cc CXX=c++; fi
           EXTRA=""
-          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA="-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA="-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)"; fi
           LAUNCH=""
           if command -v ccache >/dev/null 2>&1; then LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; else echo "ccache is missing: building without it"; fi
           JO="$PWD/jeffoffice-src"
@@ -523,3 +523,162 @@ jobs:
         # Only the folder this run made (the compiler cache and the dependency cache are kept).
         run: |
           if ($env:JD_RUN_DIR -and (Test-Path $env:JD_RUN_DIR)) { Remove-Item -Recurse -Force $env:JD_RUN_DIR -ErrorAction SilentlyContinue }
+
+  # The macOS disk image (installer-plan job 8), made and checked on the owner's own Mac (label jd-mac), from a build of its own in a fresh folder.
+  # Only a push (main, ci/**) or a run by hand: never a pull request, whose code must not run on that machine (the `if` says so even if the
+  # triggers above change). It uses the tools that are on that machine already: JeffDrive's own Qt 6.8.3 in /Users/Shared/jd-qt (the version in
+  # packaging/windows/qt-version.txt, never JeffOffice's Qt in /Users/Shared/jo-qt), Homebrew's CMake, Ninja, ccache, and openssl@3 (linked in
+  # statically), and Apple's command line tools; it installs nothing and downloads no Qt. The app is ad-hoc signed, as JeffOffice's Mac build is
+  # today (job 12: the one place is packaging/macos/build-dmg.sh, SIGNING). The image is a workflow artifact only.
+  macos-dmg:
+    name: macOS disk image (our Mac)
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    runs-on: [self-hosted, jd-mac]
+    timeout-minutes: 90
+    env:
+      JD_CHECK_WORK: /Users/Shared/jd-dev/jd-dmg-check
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Tools on this machine
+        shell: bash
+        # JeffDrive's own Qt (/Users/Shared/jd-qt/<version in packaging/windows/qt-version.txt>/macos: an aqtinstall of Qt <version> for the Mac, desktop,
+        # clang_64, base modules only), CMake, Ninja, and openssl@3 with its static libraries (Homebrew, /opt/homebrew), and Apple's tools. A missing one stops the
+        # job here, by name; there is no fallback to another Qt and nothing is installed or downloaded.
+        run: |
+          qtv=$(tr -d ' \r\n' < packaging/windows/qt-version.txt)
+          qt="/Users/Shared/jd-qt/$qtv/macos"
+          brew=/opt/homebrew
+          ssl=$brew/opt/openssl@3
+          missing=""
+          for f in "$qt/bin/macdeployqt" "$qt/lib/QtCore.framework/QtCore" "$qt/plugins/platforms/libqcocoa.dylib" "$qt/plugins/platforms/libqoffscreen.dylib" \
+                   "$brew/bin/cmake" "$brew/bin/ninja" "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" /usr/bin/python3 /usr/bin/git /usr/bin/codesign /usr/bin/hdiutil \
+                   /usr/bin/iconutil /usr/bin/sips /usr/bin/otool /usr/bin/lipo /usr/bin/install_name_tool /usr/bin/strings /usr/libexec/PlistBuddy /usr/bin/ditto; do
+            [ -e "$f" ] || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "missing on this Mac:$missing"
+            echo "(Qt $qtv is expected at $qt; Homebrew's tools at $brew)"
+            exit 1
+          fi
+          # the command line tools must be the real ones (the /usr/bin names are stubs that ask to install them)
+          xcode-select -p > /dev/null 2>&1 || { echo "Apple's command line tools are not installed (xcode-select -p fails)"; exit 1; }
+          echo "$brew/bin" >> "$GITHUB_PATH"
+          echo "JD_QT_DIR=$qt" >> "$GITHUB_ENV"
+          echo "JD_OPENSSL_DIR=$ssl" >> "$GITHUB_ENV"
+
+      - name: Paths and the compiler cache
+        shell: bash
+        # (the build folder, _dmg in the workspace, is emptied and made again each run, so nothing of an earlier run is in it; ccache keeps compiled files in a
+        # folder of its own, and its base is the workspace so that the files hit from run to run)
+        run: |
+          rm -rf _dmg && mkdir -p _dmg /Users/Shared/jd-ccache
+          {
+            echo "JD_RUN_DIR=$GITHUB_WORKSPACE/_dmg"
+            echo "JD_DEPS_CACHE=$GITHUB_WORKSPACE/deps-cache"
+            echo "CCACHE_DIR=/Users/Shared/jd-ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPILERCHECK=content"
+          } >> "$GITHUB_ENV"
+
+      - name: Dependency tarballs (cache)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: deps-cache
+          key: deps-${{ hashFiles('cmake/libsodium.cmake', 'cmake/libcurl.cmake') }}
+
+      - name: JeffOffice commit
+        id: jo
+        shell: bash
+        # The commit of JeffOffice's source that cmake/jdlook.cmake pins.
+        run: |
+          sha=$(sed -n 's/^set(JD_JEFFOFFICE_SHA \([0-9a-f]\{40\}\)).*/\1/p' cmake/jdlook.cmake)
+          [ -n "$sha" ] || { echo "no JD_JEFFOFFICE_SHA in cmake/jdlook.cmake"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: JeffOffice source (cache)
+        id: jocache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: jeffoffice-src
+          key: jeffoffice-src-${{ steps.jo.outputs.sha }}
+
+      - name: JeffOffice source (fetch)
+        if: steps.jocache.outputs.cache-hit != 'true'
+        shell: bash
+        # One shallow fetch of the pinned commit (the public repository); git checks that the commit is the one asked for.
+        run: |
+          rm -rf jeffoffice-src && mkdir jeffoffice-src && cd jeffoffice-src
+          git init -q
+          git remote add origin https://github.com/JeffOffice/jeffoffice
+          git fetch -q --depth 1 origin "${{ steps.jo.outputs.sha }}"
+          git checkout -q FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "${{ steps.jo.outputs.sha }}" ]
+          rm -rf .git
+
+      - name: Build the program
+        shell: bash
+        timeout-minutes: 60
+        # Configure and build only the program (the tests are the build job's); at most 8 compile jobs, as this is the owner's own computer. The system
+        # version it needs is macOS 13 (the Info.plist says so; the packaging check fails on anything newer), and OpenSSL is Homebrew's, linked in statically.
+        run: |
+          LAUNCH=""
+          if command -v ccache >/dev/null 2>&1; then LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; else echo "ccache is missing: building without it"; fi
+          cmake -S . -B "$JD_RUN_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release $LAUNCH "-DCMAKE_PREFIX_PATH=$JD_QT_DIR" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            "-DOPENSSL_ROOT_DIR=$JD_OPENSSL_DIR" "-DJD_JEFFOFFICE_DIR=$PWD/jeffoffice-src"
+          grep -q "^Qt6_DIR:PATH=$JD_QT_DIR/" "$JD_RUN_DIR/build/CMakeCache.txt" || { echo "CMake found a Qt that is not in $JD_QT_DIR"; exit 1; }
+          cmake --build "$JD_RUN_DIR/build" --target jeffdrive -- -j8
+          ccache -s 2>/dev/null | head -n 8 || true
+
+      - name: Disk image, and its check
+        id: dmg
+        shell: bash
+        timeout-minutes: 20
+        # Makes JeffDrive-<version>.dmg from the build (macdeployqt with only the allowed plugins, the license texts, an ad-hoc signature, hdiutil), then
+        # mounts it read-only and hidden, checks the copy of the app (signature, Info.plist, every library, license texts), and starts it offscreen with
+        # its settings kept apart (no window, no keychain). The last line is the summary.
+        run: |
+          mkdir -p logs
+          code=0
+          python3 -I tools/test_macho_deps.py > logs/dmg.log 2>&1 || { code=1; echo "dmg: FAILED; tools/test_macho_deps.py fails" >> logs/dmg.log; }
+          if [ $code -eq 0 ]; then bash packaging/macos/build-dmg.sh "$JD_RUN_DIR/build" "$JD_RUN_DIR/dist" >> logs/dmg.log 2>&1 || { code=1; echo "dmg: FAILED; the disk image was not made" >> logs/dmg.log; }; fi
+          if [ $code -eq 0 ]; then bash tools/check_dmg.sh "$JD_RUN_DIR"/dist/JeffDrive-*.dmg >> logs/dmg.log 2>&1 || code=1; fi
+          tail -n 6 logs/dmg.log
+          exit $code
+
+      - name: Disk image (artifact)
+        if: ${{ !cancelled() && steps.dmg.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jeffdrive-macos-dmg
+          path: ${{ env.JD_RUN_DIR }}/dist/JeffDrive-*.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          l="dmg: not run"
+          [ -f logs/dmg.log ] && l=$(tail -n 1 logs/dmg.log)
+          echo "$l"
+          echo "$l" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs
+        if: ${{ !cancelled() && (steps.dmg.outcome == 'failure' || job.status == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: logs-macos-dmg
+          path: logs/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove this run's folder
+        if: ${{ always() }}
+        shell: bash
+        # Only the folder this run made (the compiler cache and the dependency cache are kept; the check removes its own folder and detaches its image).
+        run: |
+          if [ -n "$JD_RUN_DIR" ] && [ -d "$JD_RUN_DIR" ]; then rm -rf "$JD_RUN_DIR"; fi

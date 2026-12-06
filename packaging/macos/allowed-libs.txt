@@ -1,0 +1,23 @@
+# Every program and library a JeffDrive.app may hold, by path from the bundle's Contents folder (one per line; # starts a comment).
+# packaging/macos/build-dmg.sh copies exactly the PlugIns lines from Qt and lets macdeployqt add what they and the program load; then
+# tools/macho_deps.py fails on any Mach-O file that is not here (a Qt plugin nothing uses, a stray library) and on any listed file that is missing.
+# tools/check_dmg.sh runs the same rule on the finished disk image.
+# (Written from a trial build with Qt 6.11.3; the Qt 6.8.3 frameworks have the same names, but the first run with 6.8.3 must confirm the list.)
+# the program
+MacOS/JeffDrive
+# Qt libraries the program links, and QtDBus, which the Cocoa platform plugin loads
+Frameworks/QtCore.framework/Versions/A/QtCore
+Frameworks/QtDBus.framework/Versions/A/QtDBus
+Frameworks/QtGui.framework/Versions/A/QtGui
+Frameworks/QtNetwork.framework/Versions/A/QtNetwork
+Frameworks/QtPrintSupport.framework/Versions/A/QtPrintSupport
+Frameworks/QtSvg.framework/Versions/A/QtSvg
+Frameworks/QtWidgets.framework/Versions/A/QtWidgets
+# plugins: the window system, the look, the SVG pictures the style sheet names (the program loads no JPEG, GIF, TIFF, or WebP file), and
+# the two TLS backends (the Mac's own, and the one that only reads certificates)
+PlugIns/platforms/libqcocoa.dylib
+PlugIns/styles/libqmacstyle.dylib
+PlugIns/imageformats/libqsvg.dylib
+PlugIns/iconengines/libqsvgicon.dylib
+PlugIns/tls/libqsecuretransportbackend.dylib
+PlugIns/tls/libqcertonlybackend.dylib

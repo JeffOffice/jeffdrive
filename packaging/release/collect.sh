@@ -60,9 +60,11 @@ check_names() {
       JeffDrive-"$ver"-x86_64.AppImage) nimg=$((nimg + 1)) ;;
       # (the Windows installer: the updater takes the asset whose name ends in Setup.exe; build.yml's windows-installer job makes it)
       JeffDrive-"$ver"-Setup.exe) nwin=$((nwin + 1)) ;;
-      # MACOS (job 8, not built yet): JeffDrive-"$ver".dmg. Add it here with the same two steps.
-      jeffdrive_*.deb|JeffDrive-*.AppImage|JeffDrive-*-Setup.exe) refuse "$b carries another version than $ver (the tag's)" ;;
-      *) refuse "$b is not a file a release may carry (expected jeffdrive_${ver}_<arch>.deb, JeffDrive-${ver}-x86_64.AppImage, and JeffDrive-${ver}-Setup.exe)" ;;
+      # (the macOS disk image: build.yml's macos-dmg job makes it. It is allowed, but not required yet: the beta may go out without it, and
+      # the release workflow does not download that artifact yet)
+      JeffDrive-"$ver".dmg) ;;
+      jeffdrive_*.deb|JeffDrive-*.AppImage|JeffDrive-*-Setup.exe|JeffDrive-*.dmg) refuse "$b carries another version than $ver (the tag's)" ;;
+      *) refuse "$b is not a file a release may carry (expected jeffdrive_${ver}_<arch>.deb, JeffDrive-${ver}-x86_64.AppImage, JeffDrive-${ver}-Setup.exe, and optionally JeffDrive-${ver}.dmg)" ;;
     esac
   done
   [ $ndeb -ge 1 ] || refuse "no jeffdrive_${ver}_<arch>.deb in $d"

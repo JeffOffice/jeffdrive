@@ -98,6 +98,11 @@ mkset; echo x > "$W/in/jeffdrive-deb/jeffdrive_${other}_amd64.deb"
 run "a deb of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; echo x > "$W/in/jeffdrive-appimage/JeffDrive-${other}-x86_64.AppImage"
 run "an AppImage of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
+mkset; mkdir "$W/in/jeffdrive-macos-dmg"; echo "fake image" > "$W/in/jeffdrive-macos-dmg/JeffDrive-${ver}.dmg"
+run "a macOS disk image is accepted" ok "" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
+case $LAST in *"JeffDrive-${ver}.dmg"*) ;; *) fail "the list does not show the disk image" ;; esac
+mkset; mkdir "$W/in/jeffdrive-macos-dmg"; echo x > "$W/in/jeffdrive-macos-dmg/JeffDrive-${other}.dmg"
+run "a disk image of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; echo x > "$W/in/jeffdrive-windows-installer/JeffDrive-${other}-Setup.exe"
 run "an installer of another version" refused "carries another version" --tag "v$ver" --in "$W/in" --out "$W/out" --dry
 mkset; mv "$W/in/jeffdrive-deb/jeffdrive_${ver}_amd64.deb" "$W/in/jeffdrive-deb/jeffdrive_${ver}0_amd64.deb"
