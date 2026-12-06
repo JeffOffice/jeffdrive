@@ -526,9 +526,11 @@ jobs:
   # The macOS disk image (installer-plan job 8), made and checked on the owner's own Mac (label jd-mac), from a build of its own in a fresh folder.
   # Only a push (main, ci/**) or a run by hand: never a pull request, whose code must not run on that machine (the `if` says so even if the
   # triggers above change). It uses the tools that are on that machine already: JeffDrive's own Qt 6.8.3 in /Users/Shared/jd-qt (the version in
-  # packaging/windows/qt-version.txt, never JeffOffice's Qt in /Users/Shared/jo-qt), Homebrew's CMake, Ninja, and ccache, and Apple's command line
+  # packaging/windows/qt-version.txt, never JeffOffice's Qt in /Users/Shared/jo-qt), Homebrew's CMake and Ninja, and Apple's command line
   # tools; it installs nothing and downloads no Qt. OpenSSL is built from source by cmake/openssl.cmake (never Homebrew's, which is made for the newest macOS
-  # and not for 13), linked in statically; its folder, with the other dependencies' tarballs, is the agent's own HOME (the agent runs as jeff). The app is ad-hoc signed, as JeffOffice's Mac build is
+  # and not for 13), linked in statically. A disk image may go to people, so everything in it is built in this run's own folder: OpenSSL, libcurl, and libsodium from source, the program without a compiler cache. Only the dependencies' source
+  # tarballs are taken from the shared folder, /Users/Shared/jd-ci-home/jd-deps-cache (writable by every run, of any ci/** branch), and each is checked against its pinned SHA-256 by CMake every time it is used
+  # (curl and libsodium by FetchContent's URL_HASH, OpenSSL by cmake/openssl.cmake). The app is ad-hoc signed, as JeffOffice's Mac build is
   # today (job 12: the one place is packaging/macos/build-dmg.sh, SIGNING). The image is a workflow artifact only.
   macos-dmg:
     name: macOS disk image (our Mac)
@@ -569,19 +571,20 @@ jobs:
           # (perl and make build OpenSSL; both are Apple's)
           for f in /usr/bin/perl /usr/bin/make; do [ -x "$f" ] || { echo "missing on this Mac: $f"; exit 1; }; done
 
-      - name: Paths and the compiler cache
+      - name: Paths and the source tarballs
         shell: bash
-        # (the build folder, _dmg in the workspace, is emptied and made again each run, so nothing of an earlier run is in it; ccache keeps compiled files in a
-        # folder of its own, and its base is the workspace so that the files hit from run to run)
+        # (the build folder, _dmg in the workspace, is emptied and made again each run, so nothing of an earlier run is in it: no compiler cache and no built
+        # library is reused, because an earlier run of any ci/** branch could have left a changed one that would go into an image made from main)
         run: |
-          rm -rf _dmg && mkdir -p _dmg /Users/Shared/jd-ccache /Users/Shared/jd-ci-home/jd-deps-cache
+          shared=/Users/Shared/jd-ci-home/jd-deps-cache
+          rm -rf _dmg && mkdir -p _dmg/deps "$shared"
+          # Only source tarballs come from the shared folder (never a built library, never a folder): one that is not the pinned file fails its SHA-256
+          # check in the configure (CMake downloads the right one in its place, or stops).
+          for f in "$shared"/*.tar.gz "$shared"/*.tar.xz; do if [ -f "$f" ] && [ ! -L "$f" ]; then cp "$f" _dmg/deps/; fi; done
           {
             echo "JD_RUN_DIR=$GITHUB_WORKSPACE/_dmg"
-            echo "JD_DEPS_CACHE=/Users/Shared/jd-ci-home/jd-deps-cache"
-            echo "CCACHE_DIR=/Users/Shared/jd-ccache"
-            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
-            echo "CCACHE_MAXSIZE=2G"
-            echo "CCACHE_COMPILERCHECK=content"
+            echo "JD_DEPS_CACHE=$GITHUB_WORKSPACE/_dmg/deps"
+            echo "JD_SHARED_TARBALLS=$shared"
           } >> "$GITHUB_ENV"
 
       - name: JeffOffice commit
@@ -618,15 +621,12 @@ jobs:
         timeout-minutes: 60
         # Configure and build only the program (the tests are the build job's); at most 8 compile jobs, as this is the owner's own computer. The system
         # version it needs is macOS 13 (the Info.plist says so; the packaging check fails on anything newer), and OpenSSL is built from source for it in the first
-        # configure (about a minute the first time, none after: it is kept in JD_DEPS_CACHE with the dependencies' tarballs).
+        # configure (about half a minute, every run: it is built in JD_DEPS_CACHE, this run's own folder).
         run: |
-          LAUNCH=""
-          if command -v ccache >/dev/null 2>&1; then LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"; else echo "ccache is missing: building without it"; fi
-          cmake -S . -B "$JD_RUN_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release $LAUNCH "-DCMAKE_PREFIX_PATH=$JD_QT_DIR" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+          cmake -S . -B "$JD_RUN_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$JD_QT_DIR" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             "-DJD_JEFFOFFICE_DIR=$PWD/jeffoffice-src"
           grep -q "^Qt6_DIR:PATH=$JD_QT_DIR/" "$JD_RUN_DIR/build/CMakeCache.txt" || { echo "CMake found a Qt that is not in $JD_QT_DIR"; exit 1; }
           cmake --build "$JD_RUN_DIR/build" --target jeffdrive -- -j8
-          ccache -s 2>/dev/null | head -n 8 || true
 
       - name: Disk image, and its check
         id: dmg
@@ -671,9 +671,17 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Keep the source tarballs
+        if: ${{ steps.dmg.outcome == 'success' }}
+        shell: bash
+        # After a good run only: the tarballs in this run's folder were each checked against their pinned SHA-256 by the build, so they go back to the shared
+        # folder (over what is there, which also replaces a file that was not the pinned one).
+        run: |
+          for f in "$JD_RUN_DIR"/deps/*.tar.gz "$JD_RUN_DIR"/deps/*.tar.xz; do if [ -f "$f" ] && [ ! -L "$f" ]; then cp -f "$f" "$JD_SHARED_TARBALLS"/; fi; done
+
       - name: Remove this run's folder
         if: ${{ always() }}
         shell: bash
-        # Only the folder this run made (the compiler cache and the dependency cache are kept; the check removes its own folder and detaches its image).
+        # Only the folder this run made (the shared tarballs are kept; the check removes its own folder and detaches its image).
         run: |
           if [ -n "$JD_RUN_DIR" ] && [ -d "$JD_RUN_DIR" ]; then rm -rf "$JD_RUN_DIR"; fi
