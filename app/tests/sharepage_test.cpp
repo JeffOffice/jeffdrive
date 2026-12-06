@@ -679,11 +679,13 @@ private Q_SLOTS:
         QCOMPARE(f.page.findChild<QLabel *>("createFileName")->text(), name);
         click(f.page, "createLink");
         QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
-        QCOMPARE(f.page.findChild<QLabel *>("readyFileName")->text(), name);
+        // macOS hands file names back decomposed, so compare the names that went through the disk as NFC
+        const auto nfc = [](const QString &s) { return s.normalized(QString::NormalizationForm_C); };
+        QCOMPARE(nfc(f.page.findChild<QLabel *>("readyFileName")->text()), nfc(name));
         QVERIFY(f.page.findChild<QLineEdit *>("shareLink")->text().startsWith("https://"));
         QCOMPARE(f.r.sharedNames().size(), 1);
         QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 1, kWait);
-        QCOMPARE(nameOfRow(rowsOf(f.page).first()), name);
+        QCOMPARE(nfc(nameOfRow(rowsOf(f.page).first())), nfc(name));
     }
 
     // ---- a page that is made again keeps the flow
