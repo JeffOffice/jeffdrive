@@ -1,0 +1,14 @@
+# Which manifest parts (resources/licenses/manifest.json) cover each Mach-O file of the app, by path from the bundle's Contents folder (one "pattern|part id" per
+# line; # starts a comment). A file may match several lines: every part named is one of its parts. tools/check_dmg.sh fails when a Mach-O file in the
+# finished bundle matches no line, or when a part it names does not ship on macOS or its text is not in Contents/Resources/licenses; the About page test
+# checks every file of allowed-libs.txt against this list, and that every part that ships on macOS and is not a piece of another part is named here.
+# A pattern is a shell wildcard (* also matches /). The parts inside Qt (the "partOf": "qt" ones) are covered by the Qt line: their texts all ship with Qt.
+# The program holds libcurl, libsodium, and OpenSSL linked in (no library file for them), the JeffOffice code, and the Lucide icons.
+MacOS/JeffDrive|libcurl
+MacOS/JeffDrive|libsodium
+MacOS/JeffDrive|openssl
+MacOS/JeffDrive|jeffoffice
+MacOS/JeffDrive|lucide
+MacOS/JeffDrive|qt
+Frameworks/Qt*.framework/*|qt
+PlugIns/*|qt

@@ -37,6 +37,8 @@
     <file alias="licenses/qtbase_src_3rdparty_xcb_LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_xcb_LICENSE.txt</file>
     <file alias="licenses/qtbase_LICENSES_Apache-2.0.txt">../resources/licenses/qtbase_LICENSES_Apache-2.0.txt</file>
     <file alias="licenses/qtbase_LICENSES_Unicode-3.0.txt">../resources/licenses/qtbase_LICENSES_Unicode-3.0.txt</file>
+    <file alias="licenses/qtbase_src_corelib_kernel_QEVENTDISPATCHER_CF_LICENSE.txt">../resources/licenses/qtbase_src_corelib_kernel_QEVENTDISPATCHER_CF_LICENSE.txt</file>
+    <file alias="licenses/qtbase_src_plugins_platforms_cocoa_COCOA_LICENSE.txt">../resources/licenses/qtbase_src_plugins_platforms_cocoa_COCOA_LICENSE.txt</file>
     <file alias="licenses/qtbase_src_dbus_LIBDBUS-1-LICENSE.txt">../resources/licenses/qtbase_src_dbus_LIBDBUS-1-LICENSE.txt</file>
     <file alias="licenses/qtbase_src_gui_opengl_KHRONOS_LICENSE.txt">../resources/licenses/qtbase_src_gui_opengl_KHRONOS_LICENSE.txt</file>
     <file alias="licenses/qtbase_src_3rdparty_freetype_LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_freetype_LICENSE.txt</file>

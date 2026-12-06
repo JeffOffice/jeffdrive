@@ -344,15 +344,27 @@ private Q_SLOTS:
                                "qt-qtbase-d3d12memoryallocator", "gcc-runtime", "mingw-winpthreads"})
             QVERIFY2(has("windows", id), id);
         // ... and none of what its files do not hold: no Wayland, no XCB, no D-Bus, no ICU, no OpenSSL, no JPEG (the qjpeg plugin is not shipped)
-        for (const char *id : {"icu", "openssl", "qt-qtbase-libjpeg", "qt-qtbase-xcb-xinput", "qt-qtbase-libdbus-1-headers", "qt-qtbase-pixman", "qt-qtbase-forkfd"})
+        for (const char *id : {"icu", "openssl", "qt-qtbase-libjpeg", "qt-qtbase-xcb-xinput", "qt-qtbase-libdbus-1-headers", "qt-qtbase-pixman", "qt-qtbase-forkfd",
+                               "qt-qtbase-qeventdispatcher-cf", "qt-qtbase-cocoa-platform-plugin"})
             QVERIFY2(!has("windows", id), id);
         for (const Component &c : all)
             if (c.id.startsWith(QLatin1String("qt-qtwayland-"))) QVERIFY2(!c.shipsOn(QStringLiteral("windows")) && !c.shipsOn(QStringLiteral("macos")) && c.shipsOn(QStringLiteral("linux")), qPrintable(c.id));
         // Linux does not show or ship what only Windows has
-        for (const char *id : {"qt-qtbase-freetype", "qt-qtbase-freetype-zlib", "qt-qtbase-freetype-bdf", "qt-qtbase-freetype-pcf", "qt-qtbase-zlib",
-                               "qt-qtbase-d3d12memoryallocator", "gcc-runtime", "mingw-winpthreads"})
+        for (const char *id : {"qt-qtbase-zlib", "qt-qtbase-d3d12memoryallocator", "gcc-runtime", "mingw-winpthreads"})
             QVERIFY2(!has("linux", id) && !has("macos", id), id);
+        for (const char *id : {"qt-qtbase-freetype", "qt-qtbase-freetype-zlib", "qt-qtbase-freetype-bdf", "qt-qtbase-freetype-pcf"}) QVERIFY2(!has("linux", id), id);
         for (const char *id : {"icu", "openssl", "qt-qtbase-libjpeg", "qt-qtbase-xcb-xinput", "qt-qtwayland-wayland-protocol"}) QVERIFY2(has("linux", id), id);
+        // macOS (Qt 6.8.3's own SBOM for the seven frameworks and six plugins it ships): OpenSSL linked into the program, forkfd and the D-Bus headers (QtCore
+        // and QtDBus), FreeType (QtGui) with its three notices, and the two Apple-made parts; no ICU, JPEG, Pixman, XCB, Wayland, zlib (the system's is used),
+        // Vulkan registry, D3D12, or MinGW parts, and the two macOS-only parts are in no other package
+        for (const char *id : {"openssl", "qt-qtbase-forkfd", "qt-qtbase-libdbus-1-headers", "qt-qtbase-freetype", "qt-qtbase-freetype-zlib", "qt-qtbase-freetype-bdf",
+                               "qt-qtbase-freetype-pcf", "qt-qtbase-qeventdispatcher-cf", "qt-qtbase-cocoa-platform-plugin"})
+            QVERIFY2(has("macos", id), id);
+        for (const char *id : {"icu", "qt-qtbase-libjpeg", "qt-qtbase-pixman", "qt-qtbase-xcb-xinput", "qt-qtbase-zlib", "qt-qtbase-vulkan-xml-spec",
+                               "qt-qtbase-d3d12memoryallocator", "gcc-runtime", "mingw-winpthreads"})
+            QVERIFY2(!has("macos", id), id);
+        for (const char *id : {"qt-qtbase-qeventdispatcher-cf", "qt-qtbase-cocoa-platform-plugin"}) QVERIFY2(!has("linux", id) && !has("windows", id), id);
+        for (const char *id : {"qt-qtbase-vulkan-xml-spec"}) QVERIFY2(has("linux", id) && has("windows", id), id);
         // the page lists exactly this system's parts
         AboutPage page;
         auto *t = page.findChild<QTableView *>(QStringLiteral("aboutParts"));
@@ -360,6 +372,44 @@ private Q_SLOTS:
         int here = 0;
         for (const Component &c : all) here += c.shipsHere() ? 1 : 0;
         QCOMPARE(t->model()->rowCount(), here);
+    }
+    void everyMachOFileOfTheMacPackageHasAPartThatShipsOnMacos()
+    {
+        // packaging/macos/macho-owners.txt is read by tools/check_dmg.sh too (on a Mac): every file of allowed-libs.txt matches a line, and each part a line names
+        // ships on macOS with its text
+        auto lines = [](const QString &file) {
+            QStringList out;
+            for (const QString &l : fileText(sourcePath("packaging/macos/") + file).split(QLatin1Char('\n'))) {
+                const QString t = l.trimmed();
+                if (!t.isEmpty() && !t.startsWith(QLatin1Char('#'))) out << t;
+            }
+            return out;
+        };
+        const QStringList allowed = lines(QStringLiteral("allowed-libs.txt")), owners = lines(QStringLiteral("macho-owners.txt"));
+        QVERIFY(allowed.size() == 14 && owners.size() >= 3);
+        const QList<Component> all = jd::aboutComponents();
+        QMap<QString, Component> byId;
+        for (const Component &c : all) byId.insert(c.id, c);
+        QSet<QString> used;
+        for (const QString &file : allowed) {
+            bool matched = false;
+            for (const QString &o : owners) {
+                const int bar = o.indexOf(QLatin1Char('|'));
+                QVERIFY2(bar > 0, qPrintable(o));
+                if (!QRegularExpression(QRegularExpression::anchoredPattern(QRegularExpression::wildcardToRegularExpression(o.left(bar), QRegularExpression::NonPathWildcardConversion))).match(file).hasMatch()) continue;
+                matched = true;
+                const QString owner = o.mid(bar + 1);
+                used.insert(owner);
+                QVERIFY2(byId.contains(owner), qPrintable(owner + QStringLiteral(" (macho-owners.txt) is not a part of the manifest")));
+                QVERIFY2(byId.value(owner).shipsOn(QStringLiteral("macos")), qPrintable(file + QStringLiteral(" is covered by ") + owner + QStringLiteral(", which does not ship on macOS")));
+                QVERIFY2(!jd::componentText(byId.value(owner)).trimmed().isEmpty(), qPrintable(owner));
+            }
+            QVERIFY2(matched, qPrintable(file + QStringLiteral(" matches no line of macho-owners.txt")));
+        }
+        for (const QString &o : owners) QVERIFY2(used.contains(o.mid(o.indexOf(QLatin1Char('|')) + 1)), qPrintable(o));
+        // every part that ships on macOS is either named there or a piece of another part (Qt's)
+        for (const Component &c : all)
+            if (c.shipsOn(QStringLiteral("macos")) && c.partOf.isEmpty()) QVERIFY2(used.contains(c.id), qPrintable(c.id + QStringLiteral(" ships on macOS but covers no file of macho-owners.txt")));
     }
     void everyDllOfTheWindowsPackageHasAPartThatShipsOnWindows()
     {

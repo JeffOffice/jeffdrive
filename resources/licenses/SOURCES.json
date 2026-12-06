@@ -298,5 +298,17 @@
   "package": "Qt Tools mingw1310_64 (GCC 13.1.0, mingw-w64 11.0.1), the toolchain the Windows package's compiler DLLs come from",
   "path": "licenses/winpthreads/COPYING",
   "sha256": "1c8d23063c3772b9435831410b31b51fef3d9cf2138a442dc367ef5d72239f67"
+ },
+ {
+  "text": "qtbase_src_corelib_kernel_QEVENTDISPATCHER_CF_LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/corelib/kernel/QEVENTDISPATCHER_CF_LICENSE.txt",
+  "sha256": "e9e5b9f66d21c0e88a4179525ab39cd8d7eac9af78a8404f322c32b0874783d5"
+ },
+ {
+  "text": "qtbase_src_plugins_platforms_cocoa_COCOA_LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/plugins/platforms/cocoa/COCOA_LICENSE.txt",
+  "sha256": "e9e5b9f66d21c0e88a4179525ab39cd8d7eac9af78a8404f322c32b0874783d5"
  }
 ]

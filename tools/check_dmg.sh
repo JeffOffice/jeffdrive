@@ -13,7 +13,8 @@
 #  4. tools/macho_deps.py: every Mach-O file is on packaging/macos/allowed-libs.txt, loads only the system's libraries or the bundle's own (otool -L),
 #     has only run paths inside the bundle, and needs no newer macOS than 13.0; lipo -archs is the same for all files;
 #  5. no OpenSSL file in the bundle, and the OpenSSL inside the program is the version the manifest names, built by cmake/openssl.cmake (not Homebrew's);
-#  6. the license files and every text the manifest names for macOS are byte-identical to the repository's, and nothing else is in Resources;
+#  6. the license files and every text the manifest names for macOS are byte-identical to the repository's, and nothing else is in Resources; every Mach-O
+#     file has a part marked for macOS (packaging/macos/macho-owners.txt) whose texts are there;
 #  7. starts the program ONLY with its settings kept apart: HOME and TMPDIR in <Work>, JP_SETTINGS_FOLDER, JD_DEMO_STATE=uptodate (the real drive is not
 #     started: no network, no password-store call, so the login keychain is never asked), JD_QUIT_AFTER_MS, QT_QPA_PLATFORM=offscreen (no window or
 #     menu bar item appears on anyone's desktop). It is never asked to start at sign-in. A second copy must hand over to the first and end 0, the first
@@ -157,6 +158,18 @@ main() {
   texts=$(python3 -I "$root/tools/manifest_texts.py" "$manifest" macos)
   [ -n "$texts" ] || note "no license texts in the manifest"
   while IFS= read -r t; do [ -z "$t" ] || cmp -s "$r/licenses/$t" "$root/resources/licenses/$t" || note "license text $t differs or is missing"; done <<< "$texts"
+  # every Mach-O file in the bundle has a part of the manifest marked for macOS (packaging/macos/macho-owners.txt names it), and that part's texts are in Resources
+  local ownerOut nowned=0
+  while IFS= read -r f; do
+    file -b "$f" | grep -q 'Mach-O' || continue
+    nowned=$((nowned + 1))
+    if ownerOut=$(python3 -I "$root/tools/manifest_texts.py" "$manifest" macos --owners "$root/packaging/macos/macho-owners.txt" "${f#"$c"/}" 2>&1); then
+      while IFS= read -r t; do [ -z "$t" ] || [ -f "$r/licenses/$t" ] || note "${f#"$c"/} is covered by $t, which is not in Resources/licenses"; done <<< "$ownerOut"
+    else
+      note "${ownerOut#manifest_texts: }"
+    fi
+  done < <(find "$c" -type f | LC_ALL=C sort)
+  [ "$nowned" -ge 14 ] || note "only $nowned Mach-O files were found to check against the manifest (14 expected)"
   [ "$(shasum -a 256 "$r/licenses/QT-NOTICE.txt" 2> /dev/null | cut -d' ' -f1)" = 649181886ace8dad211acb839f243f60fe9e89d60378d39bc6ffd8ad1667b54b ] || note "licenses/QT-NOTICE.txt is not the approved text"
   for f in "$r"/licenses/*; do
     t=$(basename "$f")
