@@ -490,6 +490,8 @@ std::unique_ptr<Autostart> makeRegistryAutostart(const QString &valueName, const
 }
 
 std::unique_ptr<Autostart> makeSystemAutostart() { return makeRegistryAutostart(QStringLiteral("JeffDrive"), QCoreApplication::applicationFilePath()); }
+#elif defined(JD_AUTOSTART_LOGIN_ITEM)
+std::unique_ptr<Autostart> makeSystemAutostart() { return makeLoginItemAutostart(makeSystemLoginItemService()); }
 #else
 std::unique_ptr<Autostart> makeSystemAutostart() { return std::make_unique<Unavailable>(); }
 #endif
@@ -511,6 +513,47 @@ std::unique_ptr<Autostart> makeTestAutostart(const QString &, const QString &) {
 #endif
 
 namespace {
+class LoginItemAutostart : public Autostart {
+public:
+    explicit LoginItemAutostart(std::unique_ptr<LoginItemService> service) : m_service(std::move(service)) {}
+    bool available() const override { return m_service->available(); }
+    bool enabled() const override { return m_service->status() == LoginItemStatus::Enabled; }
+    bool setEnabled(bool on, QString *error) override
+    {
+        if (!on) {
+            const LoginItemStatus now = m_service->status();
+            if (now == LoginItemStatus::NotRegistered || now == LoginItemStatus::NotFound) return true;   // (nothing is there to take away)
+            QString why;
+            if (!m_service->unregisterItem(&why)) {
+                qWarning("login item: %s", qPrintable(why));
+                if (error) *error = say("The sign-in entry could not be removed.");
+                return false;
+            }
+            return true;
+        }
+        if (m_service->status() == LoginItemStatus::Enabled) return true;
+        // (a refusal, and also a request the system holds until the person allows it in System Settings, are both "not saved": the
+        // box then shows what is really there, which is off)
+        QString why;
+        if (!m_service->registerItem(&why) || m_service->status() != LoginItemStatus::Enabled) {
+            if (!why.isEmpty()) qWarning("login item: %s", qPrintable(why));
+            if (error) *error = say("The sign-in entry could not be saved.");
+            return false;
+        }
+        return true;
+    }
+
+private:
+    std::unique_ptr<LoginItemService> m_service;
+};
+} // namespace
+
+std::unique_ptr<Autostart> makeLoginItemAutostart(std::unique_ptr<LoginItemService> service)
+{
+    return std::make_unique<LoginItemAutostart>(std::move(service));
+}
+
+namespace {
 // What a run with its settings kept apart gets: it holds its state in the object and reads and writes nothing of the system's.
 class ApartAutostart : public Autostart {
 public:
@@ -523,10 +566,12 @@ private:
 };
 } // namespace
 
-std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart)
+std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart, const std::function<std::unique_ptr<Autostart>()> &makeSystem)
 {
     if (settingsKeptApart) return std::make_unique<ApartAutostart>();
-    return makeSystemAutostart();
+    return makeSystem();
 }
+
+std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart) { return makeAutostartForRun(settingsKeptApart, makeSystemAutostart); }
 
 } // namespace jd

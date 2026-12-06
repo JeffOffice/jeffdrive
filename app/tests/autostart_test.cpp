@@ -626,6 +626,32 @@ private Q_SLOTS:
 
 JD_TEST(AutostartTests);
 
+#elif defined(JD_AUTOSTART_LOGIN_ITEM)
+
+class AutostartTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void theSystemOneIsMadeAndOnlyAsked()
+    {
+        auto a = jd::makeSystemAutostart();   // (only the status is read: the person's list is never changed by a test)
+        a->refresh();
+        const bool on = a->enabled();
+        QVERIFY(on || !on);
+    }
+    void aRunKeptApartNeverReachesTheService()
+    {
+        auto a = jd::makeAutostartForRun(true);
+        QVERIFY(a->available());
+        QVERIFY(!a->enabled());
+        QVERIFY(a->setEnabled(true));
+        QVERIFY(a->enabled());
+        QVERIFY(a->setEnabled(false));
+        QVERIFY(!a->enabled());
+    }
+};
+
+JD_TEST(AutostartTests);
+
 #else
 
 class AutostartTests : public QObject {
@@ -645,5 +671,166 @@ private Q_SLOTS:
 JD_TEST(AutostartTests);
 
 #endif
+
+// The Mac's rules over the system's login-item service, tested on every system with a service of the test's own.
+namespace {
+class FakeLoginItems : public jd::LoginItemService {
+public:
+    bool available() const override { return usable; }
+    jd::LoginItemStatus status() const override { return state; }
+    bool registerItem(QString *why) override
+    {
+        ++registers;
+        if (refuse) {
+            if (why) *why = QStringLiteral("Operation not permitted");
+            return false;
+        }
+        if (state == jd::LoginItemStatus::NotRegistered || state == jd::LoginItemStatus::NotFound) state = afterRegister;
+        return true;
+    }
+    bool unregisterItem(QString *why) override
+    {
+        ++unregisters;
+        if (refuse) {
+            if (why) *why = QStringLiteral("Operation not permitted");
+            return false;
+        }
+        state = jd::LoginItemStatus::NotRegistered;
+        return true;
+    }
+    bool usable = true, refuse = false;
+    jd::LoginItemStatus state = jd::LoginItemStatus::NotRegistered, afterRegister = jd::LoginItemStatus::Enabled;
+    int registers = 0, unregisters = 0;
+};
+// A service the test keeps hold of (the one the program's object owns is a pointer into it).
+class ForwardingItems : public jd::LoginItemService {
+public:
+    explicit ForwardingItems(FakeLoginItems *f) : m_f(f) {}
+    bool available() const override { return m_f->available(); }
+    jd::LoginItemStatus status() const override { return m_f->status(); }
+    bool registerItem(QString *w) override { return m_f->registerItem(w); }
+    bool unregisterItem(QString *w) override { return m_f->unregisterItem(w); }
+
+private:
+    FakeLoginItems *m_f;
+};
+} // namespace
+
+class LoginItemAutostartTests : public QObject {
+    Q_OBJECT
+private Q_SLOTS:
+    void onlyEnabledReadsAsOn()
+    {
+        FakeLoginItems f;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        for (const auto s : {jd::LoginItemStatus::NotRegistered, jd::LoginItemStatus::RequiresApproval, jd::LoginItemStatus::NotFound}) {
+            f.state = s;
+            QVERIFY(!a->enabled());   // (the person's own off switch is RequiresApproval: off)
+        }
+        f.state = jd::LoginItemStatus::Enabled;
+        QVERIFY(a->enabled());
+    }
+    void availabilityIsTheServices()
+    {
+        FakeLoginItems f;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        QVERIFY(a->available());
+        f.usable = false;
+        QVERIFY(!a->available());
+    }
+    void turningOnRegistersAndTurningOffUnregisters()
+    {
+        FakeLoginItems f;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        QString error;
+        QVERIFY(a->setEnabled(true, &error));
+        QVERIFY(error.isEmpty());
+        QCOMPARE(f.registers, 1);
+        QVERIFY(a->enabled());
+        QVERIFY(a->setEnabled(true));   // (already on: nothing is asked of the system again)
+        QCOMPARE(f.registers, 1);
+        QVERIFY(a->setEnabled(false, &error));
+        QCOMPARE(f.unregisters, 1);
+        QVERIFY(!a->enabled());
+        QVERIFY(a->setEnabled(false));   // (nothing there: nothing to take away)
+        QCOMPARE(f.unregisters, 1);
+    }
+    void aRefusalIsTheSavedOrRemovedFailure()
+    {
+        FakeLoginItems f;
+        f.refuse = true;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        QString error;
+        QVERIFY(!a->setEnabled(true, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!a->enabled());
+        f.state = jd::LoginItemStatus::Enabled;
+        error.clear();
+        QVERIFY(!a->setEnabled(false, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(a->enabled());   // (still what the system says)
+    }
+    void aRequestWaitingForTheSystemsApprovalIsAFailureAndNotOn()
+    {
+        FakeLoginItems f;
+        f.afterRegister = jd::LoginItemStatus::RequiresApproval;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        QString error;
+        QVERIFY(!a->setEnabled(true, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!a->enabled());
+        // (the person switched it off in Login Items: turning it on here asks the system, which still holds it off)
+        f.state = jd::LoginItemStatus::RequiresApproval;
+        const int before = f.registers;
+        error.clear();
+        QVERIFY(!a->setEnabled(true, &error));
+        QCOMPARE(f.registers, before + 1);
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!a->enabled());
+        QVERIFY(a->setEnabled(false));   // (and it can be taken out of the list)
+        QCOMPARE(f.state, jd::LoginItemStatus::NotRegistered);
+    }
+    void aProgramTheSystemCannotFindStaysOff()
+    {
+        FakeLoginItems f;
+        f.state = jd::LoginItemStatus::NotFound;
+        f.afterRegister = jd::LoginItemStatus::NotFound;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        QVERIFY(!a->enabled());
+        QString error;
+        QVERIFY(!a->setEnabled(true, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(a->setEnabled(false));
+        QCOMPARE(f.unregisters, 0);
+    }
+    void refreshAsksTheSystemNothing()
+    {
+        FakeLoginItems f;
+        f.state = jd::LoginItemStatus::Enabled;
+        auto a = jd::makeLoginItemAutostart(std::make_unique<ForwardingItems>(&f));
+        a->refresh();
+        QCOMPARE(f.registers, 0);
+        QCOMPARE(f.unregisters, 0);
+        QVERIFY(a->enabled());
+    }
+    void aRunKeptApartNeverAsksForTheSystemsOne()
+    {
+        int made = 0;
+        const auto maker = [&made]() -> std::unique_ptr<jd::Autostart> {
+            ++made;
+            return jd::makeAutostartForRun(true);
+        };
+        auto a = jd::makeAutostartForRun(true, maker);
+        a->refresh();
+        QVERIFY(a->setEnabled(true));
+        QVERIFY(a->enabled());
+        QVERIFY(a->setEnabled(false));
+        QCOMPARE(made, 0);
+        auto b = jd::makeAutostartForRun(false, maker);
+        QCOMPARE(made, 1);
+    }
+};
+
+JD_TEST(LoginItemAutostartTests);
 
 #include "autostart_test.moc"

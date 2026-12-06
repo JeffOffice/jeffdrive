@@ -1,12 +1,13 @@
 #pragma once
 // "Start JeffDrive when I sign in", behind one small interface. Linux writes and removes an autostart entry of the desktop's standard
-// kind, and Windows a value in the sign-in list of the person's registry; macOS has no code here yet and says so (available() is false,
-// and the page hides the choice).
+// kind, and Windows a value in the sign-in list of the person's registry; macOS asks the system's own login-item service (System Settings > General
+// > Login Items), which keeps the record itself.
 
 #include <QByteArray>
 #include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
+#include <functional>
 #include <memory>
 
 #if defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)
@@ -14,6 +15,9 @@
 #endif
 #if defined(Q_OS_WIN)
 #define JD_AUTOSTART_REGISTRY 1
+#endif
+#if defined(Q_OS_DARWIN)
+#define JD_AUTOSTART_LOGIN_ITEM 1
 #endif
 
 namespace jd {
@@ -38,6 +42,8 @@ std::unique_ptr<Autostart> makeSystemAutostart();
 // The one the program uses for this run: the system's, or, when the run keeps its settings apart (jp::settingsKeptApart(): the package checks, the
 // tests, a developer's copy), one that lives in memory and never reads or writes the person's real entry (so no start can repoint it).
 std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart);
+// The same, with the maker of the system's one given (the tests count whether it is asked for; it is not called for a run kept apart).
+std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart, const std::function<std::unique_ptr<Autostart>()> &makeSystem);
 
 // For tests, on every system: where the entry is a file (Linux), the desktop-entry one over `folder`; elsewhere a small in-memory one that
 // is available and holds its state in the object (`folder` and `program` are unused there).
@@ -57,6 +63,38 @@ QString mendedRunCommand(const QString &command, const QString &program);
 bool startupApprovedOff(const QByteArray &value);
 // What Task Manager writes when the person turns an item on again: 2, then zeros.
 QByteArray startupApprovedOn();
+
+// What the Mac's login-item service says about this program (the system's own words: SMAppService.Status), and the three calls the
+// Mac one makes of it. The logic over them is plain code, here on every system, and the tests give it a service of their own; the real
+// service is in autostart_mac.mm and exists only on Apple systems.
+enum class LoginItemStatus {
+    NotRegistered,      // not in the list
+    Enabled,            // in the list and on
+    RequiresApproval,   // in the list, but the person has it off in System Settings (or has not yet allowed it there)
+    NotFound            // the system cannot find this program to start (not an application bundle, or moved away)
+};
+class LoginItemService {
+public:
+    virtual ~LoginItemService() = default;
+    // Whether this run can use the service at all (false: not a bundle, or a system too old).
+    virtual bool available() const = 0;
+    virtual LoginItemStatus status() const = 0;
+    // False, with the system's own words in `why` (for the log; never shown), when the system refused.
+    virtual bool registerItem(QString *why) = 0;
+    virtual bool unregisterItem(QString *why) = 0;
+};
+// The Mac's rules over a service: on only when the status is Enabled (the person's own off switch reads as off, and so does a
+// request still waiting to be allowed); turning on registers and then looks again; turning off unregisters; refresh() does nothing,
+// because the system tracks the program itself.
+std::unique_ptr<Autostart> makeLoginItemAutostart(std::unique_ptr<LoginItemService> service);
+
+#ifdef JD_AUTOSTART_LOGIN_ITEM
+// The real one: SMAppService.mainApp (macOS 13 and newer).
+std::unique_ptr<LoginItemService> makeSystemLoginItemService();
+// Whether the system started this run as a login item, known only once the program has finished launching: calls `then` once, at
+// that moment (with false when it cannot tell, or when no word has come within two seconds).
+void whenLaunchedAtLogin(const std::function<void(bool)> &then);
+#endif
 
 #ifdef JD_AUTOSTART_REGISTRY
 // The Windows one: `valueName` under HKCU\Software\Microsoft\Windows\CurrentVersion\Run, and the person's own off switch under

@@ -89,6 +89,12 @@ int main(int argc, char *argv[])
         qWarning("JD_SET_AUTOSTART: the entry could not be changed");
 
     if (demo.isEmpty()) jd::startUpdateChecks(shell.window());   // (the check waits a moment, and is quiet unless a new version is out)
+#ifdef JD_AUTOSTART_LOGIN_ITEM
+    // The Mac's login item starts the program with no argument; the system says so with the launch event, which comes once the program
+    // has finished launching, so the window is shown then (and at once when the system says nothing).
+    if (!background) jd::whenLaunchedAtLogin([&shell](bool atLogin) { if (!atLogin && !shell.needsSetup()) shell.window()->show(); });
+#else
     if (!background && !shell.needsSetup()) shell.window()->show();   // (with no drive, the setup window is what shows)
+#endif
     return app.exec();
 }
