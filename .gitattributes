@@ -2,3 +2,5 @@
 LICENSE text eol=lf
 ADDITIONAL-TERMS.md text eol=lf
 resources/licenses/* text eol=lf
+# The two texts copied from the Windows toolchain's own licenses folder keep that file's CRLF line ends (they are the toolchain's bytes).
+resources/licenses/mingw1310_64_* -text

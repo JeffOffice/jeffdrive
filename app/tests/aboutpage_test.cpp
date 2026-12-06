@@ -22,6 +22,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSysInfo>
+#include <QTextDocument>
 #include <QTest>
 #include <QFontMetrics>
 #include <QHeaderView>
@@ -226,7 +227,7 @@ private Q_SLOTS:
             for (const Component &c : jd::aboutComponents())
                 if (c.name == name) found = c;
             QVERIFY2(!found.id.isEmpty(), qPrintable(name));
-            QCOMPARE(text->toPlainText(), jd::componentText(found));
+            QCOMPARE(text->toPlainText(), QString(jd::componentText(found)).remove(QLatin1Char('\r')));   // (two Windows texts keep their toolchain's CR LF line ends)
             QVERIFY(!text->toPlainText().isEmpty());
         }
         // and a text that looks like markup stays what it is
@@ -286,6 +287,93 @@ private Q_SLOTS:
             QVERIFY2(ids.contains(QLatin1String(id)), id);
         AboutPage page;
         QVERIFY(!page.findChild<QLabel *>(QStringLiteral("aboutNotices")));
+    }
+    void eachSystemListsThePartsItsPackageShips()
+    {
+        const QList<Component> all = jd::aboutComponents();
+        const QStringList systems{QStringLiteral("linux"), QStringLiteral("windows"), QStringLiteral("macos")};
+        QMap<QString, QSet<QString>> ships;
+        for (const Component &c : all) {
+            for (const QString &p : c.platforms) QVERIFY2(systems.contains(p), qPrintable(c.id + QStringLiteral(" names the system ") + p));
+            for (const QString &sys : systems) {
+                if (!c.shipsOn(sys)) continue;
+                ships[sys].insert(c.id);
+                // a part that ships on a system has its text
+                QVERIFY2(!jd::componentText(c).trimmed().isEmpty(), qPrintable(c.id));
+            }
+        }
+        for (const QString &sys : systems) QVERIFY2(ships[sys].size() >= 10, qPrintable(sys));
+        auto has = [&](const char *sys, const char *id) { return ships[QLatin1String(sys)].contains(QLatin1String(id)); };
+        // what every package ships: the program's own code and the libraries inside its one file, and Qt's own entry
+        for (const char *id : {"qt", "libsodium", "libcurl", "jeffoffice", "lucide", "qt-qtbase-harfbuzz-ng", "qt-qtbase-libpng", "qt-qtbase-pcre2", "qt-qtsvg-xsvg"})
+            for (const char *sys : {"linux", "windows", "macos"}) QVERIFY2(has(sys, id), id);
+        // Windows: the parts only its Qt has, and its compiler's runtime DLLs ...
+        for (const char *id : {"qt-qtbase-freetype", "qt-qtbase-freetype-zlib", "qt-qtbase-freetype-bdf", "qt-qtbase-freetype-pcf", "qt-qtbase-zlib",
+                               "qt-qtbase-d3d12memoryallocator", "gcc-runtime", "mingw-winpthreads"})
+            QVERIFY2(has("windows", id), id);
+        // ... and none of what its files do not hold: no Wayland, no XCB, no D-Bus, no ICU, no OpenSSL, no JPEG (the qjpeg plugin is not shipped)
+        for (const char *id : {"icu", "openssl", "qt-qtbase-libjpeg", "qt-qtbase-xcb-xinput", "qt-qtbase-libdbus-1-headers", "qt-qtbase-pixman", "qt-qtbase-forkfd"})
+            QVERIFY2(!has("windows", id), id);
+        for (const Component &c : all)
+            if (c.id.startsWith(QLatin1String("qt-qtwayland-"))) QVERIFY2(!c.shipsOn(QStringLiteral("windows")) && !c.shipsOn(QStringLiteral("macos")) && c.shipsOn(QStringLiteral("linux")), qPrintable(c.id));
+        // Linux does not show or ship what only Windows has
+        for (const char *id : {"qt-qtbase-freetype", "qt-qtbase-freetype-zlib", "qt-qtbase-freetype-bdf", "qt-qtbase-freetype-pcf", "qt-qtbase-zlib",
+                               "qt-qtbase-d3d12memoryallocator", "gcc-runtime", "mingw-winpthreads"})
+            QVERIFY2(!has("linux", id) && !has("macos", id), id);
+        for (const char *id : {"icu", "openssl", "qt-qtbase-libjpeg", "qt-qtbase-xcb-xinput", "qt-qtwayland-wayland-protocol"}) QVERIFY2(has("linux", id), id);
+        // the page lists exactly this system's parts
+        AboutPage page;
+        auto *t = page.findChild<QTableView *>(QStringLiteral("aboutParts"));
+        QVERIFY(t);
+        int here = 0;
+        for (const Component &c : all) here += c.shipsHere() ? 1 : 0;
+        QCOMPARE(t->model()->rowCount(), here);
+    }
+    void everyDllOfTheWindowsPackageHasAPartThatShipsOnWindows()
+    {
+        // packaging/windows/dll-owners.txt is read by the Windows installer check too: every file of allowed-dlls.txt matches a line, and the part it names ships
+        // on Windows with its text
+        auto lines = [](const QString &file) {
+            QStringList out;
+            for (const QString &l : fileText(sourcePath("packaging/windows/") + file).split(QLatin1Char('\n'))) {
+                const QString t = l.trimmed();
+                if (!t.isEmpty() && !t.startsWith(QLatin1Char('#'))) out << t;
+            }
+            return out;
+        };
+        const QStringList allowed = lines(QStringLiteral("allowed-dlls.txt")), owners = lines(QStringLiteral("dll-owners.txt"));
+        QVERIFY(allowed.size() >= 15 && owners.size() >= 3);
+        const QList<Component> all = jd::aboutComponents();
+        QSet<QString> used;
+        for (const QString &dll : allowed) {
+            QString owner;
+            for (const QString &o : owners) {
+                const int bar = o.indexOf(QLatin1Char('|'));
+                QVERIFY2(bar > 0, qPrintable(o));
+                const QRegularExpression re(QRegularExpression::wildcardToRegularExpression(QString(o.left(bar)).replace(QLatin1Char('\\'), QLatin1Char('/'))),
+                                            QRegularExpression::CaseInsensitiveOption);
+                if (re.match(QString(dll).replace(QLatin1Char('\\'), QLatin1Char('/'))).hasMatch()) { owner = o.mid(bar + 1); break; }
+            }
+            QVERIFY2(!owner.isEmpty(), qPrintable(dll + QStringLiteral(" matches no line of dll-owners.txt")));
+            used.insert(owner);
+            bool found = false;
+            for (const Component &c : all)
+                if (c.id == owner) {
+                    found = true;
+                    QVERIFY2(c.shipsOn(QStringLiteral("windows")), qPrintable(dll + QStringLiteral(" is covered by ") + owner + QStringLiteral(", which does not ship on Windows")));
+                    QVERIFY2(!jd::componentText(c).trimmed().isEmpty(), qPrintable(owner));
+                }
+            QVERIFY2(found, qPrintable(owner + QStringLiteral(" (dll-owners.txt) is not a part of the manifest")));
+        }
+        // each part named there is used (no line is left over)
+        for (const QString &o : owners) QVERIFY2(used.contains(o.mid(o.indexOf(QLatin1Char('|')) + 1)), qPrintable(o));
+    }
+    void aTextWithWindowsLineEndsIsShownAsLines()
+    {
+        QPlainTextEdit e;
+        e.setPlainText(QStringLiteral("one\r\ntwo\r\n\r\nthree\r\n"));
+        QCOMPARE(e.toPlainText(), QStringLiteral("one\ntwo\n\nthree\n"));
+        QCOMPARE(e.document()->blockCount(), 5);
     }
     void theQtNoticeIsTheApprovedTextAndIsShownBeforeQtsLicense()
     {

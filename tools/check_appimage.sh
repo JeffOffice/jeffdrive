@@ -65,7 +65,7 @@ done
 man=$root/resources/licenses/manifest.json
 cmp -s "$man" "$doc/manifest.json" 2> /dev/null || note "manifest.json is missing or differs"
 n=0
-for t in $(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | grep -v '+'); do
+for t in $(awk '!/"platforms": *\[/ || /"platforms": *\[[^]]*"linux"/' "$man" | sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' | grep -v '+'); do
   n=$((n + 1))
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"
 done

@@ -145,7 +145,29 @@ foreach ($c in (Get-Content -Raw $manifestFile | ConvertFrom-Json).components) {
   if ($c.platforms -and ($c.platforms -notcontains 'windows')) { continue }
   foreach ($t in ($c.text -split '\+')) { if ($t -notin 'LICENSE', 'ADDITIONAL-TERMS.md') { $expect[$t] = $true } }
 }
-foreach ($t in $expect.Keys) { if ((Sha (Join-Path $app "licenses\$t")) -ne (Sha (Join-Path $root "resources/licenses/$t"))) { Fail "license text $t differs or is missing" } }
+foreach ($t in $expect.Keys) {
+  $want = Sha (Join-Path $root "resources/licenses/$t")
+  if ($want -eq 'missing' -or (Sha (Join-Path $app "licenses\$t")) -ne $want) { Fail "license text $t differs or is missing" }
+}
+# Every installed DLL is covered by a manifest part that ships on Windows (packaging/windows/dll-owners.txt says which part covers which file), and that
+# part's texts are installed: a new DLL with no part, or a part left out of the Windows list, fails here (the Debian check does the same for its libraries).
+$onWindows = @{}
+foreach ($c in (Get-Content -Raw $manifestFile | ConvertFrom-Json).components) { if (-not ($c.platforms -and ($c.platforms -notcontains 'windows'))) { $onWindows[$c.id] = $c } }
+$dllOwners = @(Get-Content (Join-Path $root 'packaging/windows/dll-owners.txt') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+$nOwned = 0
+foreach ($d in Get-ChildItem $app -Recurse -File -Filter *.dll) {
+  $rel = $d.FullName.Substring($appFull.Length)
+  $owner = $null
+  foreach ($line in $dllOwners) { $pat, $id = $line -split '\|', 2; if ($rel -like $pat) { $owner = $id; break } }
+  if (-not $owner) { Fail "$rel is installed but packaging/windows/dll-owners.txt names no manifest part for it"; continue }
+  if (-not $onWindows.ContainsKey($owner)) { Fail "$rel is covered by '$owner', which is not a part of the manifest that ships on Windows"; continue }
+  $nOwned++
+  foreach ($t in ($onWindows[$owner].text -split '\+')) {
+    if ($t -in 'LICENSE', 'ADDITIONAL-TERMS.md') { continue }
+    if (-not (Test-Path (Join-Path $app "licenses\$t"))) { Fail "$rel is covered by '$owner' but licenses\$t is not installed" }
+  }
+}
+if ($nOwned -lt $allowedDlls.Count) { Fail "only $nOwned of the $($allowedDlls.Count) DLLs on allowed-dlls.txt were found covered by a manifest part" }
 if ($expect.Count -lt 1) { Fail 'no license texts in the manifest' }
 # the owner-approved Qt notice (the same text and hash the Debian package check requires)
 if ((Sha (Join-Path $app 'licenses\QT-NOTICE.txt')) -ne '649181886ACE8DAD211ACB839F243F60FE9E89D60378D39BC6FFD8AD1667B54B') { Fail 'licenses\QT-NOTICE.txt is not the approved text' }
@@ -262,7 +284,7 @@ else {
 if ((KeyDump $runKey) -ne $runBefore) { Fail 'the Run list is not as it was at the start' }
 $sizeMb = [math]::Round((Get-Item $setup).Length / 1MB, 1)
 $nfiles = (Get-ChildItem $stage -Recurse -File).Count
-$script:okText = "$(Split-Path $setup -Leaf) ($sizeMb MB, $nfiles files): installed per user, license texts identical, program started and handed over to its first copy and ended 0, uninstalled clean, Run value removed, in $([int]$sw.Elapsed.TotalSeconds) s"
+$script:okText = "$(Split-Path $setup -Leaf) ($sizeMb MB, $nfiles files): installed per user, license texts identical and every DLL covered by a part, program started and handed over to its first copy and ended 0, uninstalled clean, Run value removed, in $([int]$sw.Elapsed.TotalSeconds) s"
 
 }
 

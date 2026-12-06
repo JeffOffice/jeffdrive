@@ -26,6 +26,7 @@ struct Component {
     QString textSource;      // where the bundled text came from
     QString partOf;          // the id of the component this part is inside of (a third-party part of Qt)
     bool shipsHere() const;  // in the program built for this system
+    bool shipsOn(const QString &system) const;   // in the package of "linux", "windows", or "macos"
 };
 
 // Every component of the manifest, or none (and `problem` says why) when it cannot be read.

@@ -50,5 +50,12 @@
     <file alias="licenses/qtwayland_src_3rdparty_protocol_MIT_LICENSE.txt">../resources/licenses/qtwayland_src_3rdparty_protocol_MIT_LICENSE.txt</file>
     <file alias="licenses/qtwayland_src_3rdparty_protocol_text-input_v2_HPND_LICENSE.txt">../resources/licenses/qtwayland_src_3rdparty_protocol_text-input_v2_HPND_LICENSE.txt</file>
     <file alias="licenses/icu-73.2-LICENSE.txt">../resources/licenses/icu-73.2-LICENSE.txt</file>
+    <file alias="licenses/mingw1310_64_licenses_gcc_COPYING.RUNTIME.txt">../resources/licenses/mingw1310_64_licenses_gcc_COPYING.RUNTIME.txt</file>
+    <file alias="licenses/mingw1310_64_licenses_winpthreads_COPYING.txt">../resources/licenses/mingw1310_64_licenses_winpthreads_COPYING.txt</file>
+    <file alias="licenses/qtbase_src_3rdparty_D3D12MemoryAllocator_LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_D3D12MemoryAllocator_LICENSE.txt</file>
+    <file alias="licenses/qtbase_src_3rdparty_freetype_BDF-LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_freetype_BDF-LICENSE.txt</file>
+    <file alias="licenses/qtbase_src_3rdparty_freetype_PCF-LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_freetype_PCF-LICENSE.txt</file>
+    <file alias="licenses/qtbase_src_3rdparty_freetype_ZLIB-LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_freetype_ZLIB-LICENSE.txt</file>
+    <file alias="licenses/qtbase_src_3rdparty_zlib_LICENSE.txt">../resources/licenses/qtbase_src_3rdparty_zlib_LICENSE.txt</file>
   </qresource>
 </RCC>

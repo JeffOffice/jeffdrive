@@ -60,7 +60,9 @@ QString thisSystem()
 
 } // namespace
 
-bool Component::shipsHere() const { return platforms.isEmpty() || platforms.contains(thisSystem()); }
+bool Component::shipsOn(const QString &system) const { return platforms.isEmpty() || platforms.contains(system); }
+
+bool Component::shipsHere() const { return shipsOn(thisSystem()); }
 
 QList<Component> aboutComponents(QString *problem)
 {

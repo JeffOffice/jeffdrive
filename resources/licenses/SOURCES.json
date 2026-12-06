@@ -256,5 +256,47 @@
   "package": "libsodium-1.0.22.tar.gz",
   "path": "libsodium-1.0.22/LICENSE",
   "sha256": "508a76d186356c0dd807a670ef510964f8724557024796a2c426c6c0e19ab683"
+ },
+ {
+  "text": "qtbase_src_3rdparty_freetype_ZLIB-LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/3rdparty/freetype/ZLIB-LICENSE.txt",
+  "sha256": "2b1f5d615382a151af3eb71462ad17d89e2efee8fa7664058d35d3d9237ebb19"
+ },
+ {
+  "text": "qtbase_src_3rdparty_freetype_BDF-LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/3rdparty/freetype/BDF-LICENSE.txt",
+  "sha256": "e4e792f29e66750f2e410fd7b50a567652c180f6ee15e1a4dfa0bb5cde524537"
+ },
+ {
+  "text": "qtbase_src_3rdparty_freetype_PCF-LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/3rdparty/freetype/PCF-LICENSE.txt",
+  "sha256": "6938597bfdeca0db191a8f9ede52eaf2482c2c71a0094c084747a1235f9958fe"
+ },
+ {
+  "text": "qtbase_src_3rdparty_zlib_LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/3rdparty/zlib/LICENSE",
+  "sha256": "d7e3139972874dc8abdbbfce27ec1e6f942b28279dd7d27453630a8b4610e080"
+ },
+ {
+  "text": "qtbase_src_3rdparty_D3D12MemoryAllocator_LICENSE.txt",
+  "package": "qtbase-everywhere-src-6.8.3.tar.xz",
+  "path": "qtbase-everywhere-src-6.8.3/src/3rdparty/D3D12MemoryAllocator/LICENSE.txt",
+  "sha256": "1b3941c52b26d42c510afbdf205a8b96a6d64f5a7b8ebff0287979fd91dfd52f"
+ },
+ {
+  "text": "mingw1310_64_licenses_gcc_COPYING.RUNTIME.txt",
+  "package": "Qt Tools mingw1310_64 (GCC 13.1.0, mingw-w64 11.0.1), the toolchain the Windows package's compiler DLLs come from",
+  "path": "licenses/gcc/COPYING.RUNTIME",
+  "sha256": "90077ba306ee9d8ed966cab1b4abd69b6e728acf08777283cc50283cd9503fa6"
+ },
+ {
+  "text": "mingw1310_64_licenses_winpthreads_COPYING.txt",
+  "package": "Qt Tools mingw1310_64 (GCC 13.1.0, mingw-w64 11.0.1), the toolchain the Windows package's compiler DLLs come from",
+  "path": "licenses/winpthreads/COPYING",
+  "sha256": "1c8d23063c3772b9435831410b31b51fef3d9cf2138a442dc367ef5d72239f67"
  }
 ]

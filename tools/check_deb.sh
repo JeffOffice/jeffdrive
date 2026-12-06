@@ -92,7 +92,7 @@ done
 man=$root/resources/licenses/manifest.json
 cmp -s "$man" "$doc/manifest.json" 2> /dev/null || note "manifest.json is missing or differs"
 n=0
-texts=$(sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' "$man" | tr '+' '\n' | grep -vx -e LICENSE -e ADDITIONAL-TERMS.md | sort -u)   # ("A+B" is two files)
+texts=$(awk '!/"platforms": *\[/ || /"platforms": *\[[^]]*"linux"/' "$man" | sed -n 's/.*"text": *"\([^"]*\)".*/\1/p' | tr '+' '\n' | grep -vx -e LICENSE -e ADDITIONAL-TERMS.md | sort -u)   # ("A+B" is two files)
 for t in $texts; do
   n=$((n + 1))
   cmp -s "$root/resources/licenses/$t" "$doc/$t" || note "license text $t is missing or differs"

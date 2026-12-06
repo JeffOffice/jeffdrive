@@ -1,0 +1,13 @@
+# Which manifest part's license covers each file in the package (resources/licenses/manifest.json; one "pattern|part id" per line, # starts a comment).
+# tools\check_installer_win.ps1 fails when an installed DLL matches no line, or when its part is not one that ships on Windows or has no
+# installed text; the About page test checks that every file of allowed-dlls.txt has a line here. The first matching line wins; a pattern is a
+# PowerShell -like pattern against the path from the program's folder.
+Qt6*.dll|qt
+platforms\*|qt
+styles\*|qt
+imageformats\*|qt
+iconengines\*|qt
+tls\*|qt
+libgcc_s_seh-1.dll|gcc-runtime
+libstdc++-6.dll|gcc-runtime
+libwinpthread-1.dll|mingw-winpthreads
