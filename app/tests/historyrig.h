@@ -72,9 +72,10 @@ struct Comp {
     std::shared_ptr<std::atomic<int>> getDelay = std::make_shared<std::atomic<int>>(0);
     std::unique_ptr<jd::RunnerBridge> bridge;
     QString folder;
+    QString bucket, name;
 
     // `scanning`: the watcher that only looks at the folder every so often (what macOS has), whatever this system offers.
-    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true, bool scanning = false) : folder(root + "/" + name + "/folder")
+    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true, bool scanning = false) : folder(root + "/" + name + "/folder"), bucket(bucket), name(name)
     {
         QDir().mkpath(folder);
         jd::DriveConfig cfg;
@@ -130,31 +131,35 @@ inline jd::HistoryModel::Options opts(int pageSize = 3)
 
 // Waits until the computer's first full sync is done. A file made before that can be published by it without the watcher
 // ever having seen it (the watcher's first look is taken when the runner starts), and a scanning watcher (macOS) then
-// misses its removal until its first scan: the file would stay on the other computer. (Gives up quietly after kWait.)
-inline void firstSyncDone(Comp &c)
+// misses its removal until its first scan: the file would stay on the other computer. A wait that runs out prints what both
+// computers were doing (the test then goes on, and its later check decides) and returns false.
+inline bool firstSyncDone(Comp &c, Comp &other)
 {
     QElapsedTimer t;
     t.start();
     for (;;) {
         const jd::RunnerStatus st = c.runner()->status();
         const bool working = st.state == jd::RunState::Starting || st.state == jd::RunState::Syncing;
-        if (st.pullPasses > 0 || !working || t.elapsed() >= jdtest::kWait) break;   // (the first full sync ends with its pull)
+        if (st.pullPasses > 0 || !working) return true;   // (the first full sync ends with its pull)
+        if (t.elapsed() >= jdtest::kWait) break;
         QTest::qWait(10);
     }
+    jdtest::reportWait("first sync", QString(), t.elapsed(), false, c, other);
+    return false;
 }
 
 // Writes `bytes` to `rel` on `from` and waits until `to` has them (so they are published, and one version).
 inline void put(Comp &from, Comp &to, const QString &rel, const QByteArray &bytes)
 {
-    firstSyncDone(from);
-    firstSyncDone(to);
+    bool gaveUp = !firstSyncDone(from, to);
+    gaveUp = !firstSyncDone(to, from) || gaveUp;
     jdtest::writeFile(from.file(rel), bytes);
-    QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), jdtest::kWait);
+    QVERIFY(jdtest::waitDiag([&] { return to.has(rel, bytes); }, "file to arrive", rel, gaveUp, from, to));
 }
 inline void gone(Comp &from, Comp &to, const QString &rel)
 {
     QVERIFY(QFile::remove(from.file(rel)));
-    QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(to.file(rel)), jdtest::kWait);
+    QVERIFY(jdtest::waitDiag([&] { return !QFile::exists(to.file(rel)); }, "file to leave", rel, false, from, to));
 }
 
 } // namespace histrig

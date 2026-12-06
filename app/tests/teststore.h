@@ -8,6 +8,8 @@
 #include "synccontroller.h"
 
 #include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
@@ -15,6 +17,7 @@
 #include <QThread>
 
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <random>
 #include <thread>
@@ -24,6 +27,61 @@ namespace jdtest {
 constexpr int kWait = 30000;   // generous: a slow machine is slower, never wrong
 
 using S = jd::SyncStatus::State;
+
+// One compact block for the test log when a wait for a file (or for a runner to go quiet) runs out: for each of the two
+// computers, what the runner says (its state, the counters, the problems, the kind of watcher), what the Status page says,
+// and whether the file is there; and which journal objects the shared bucket holds. `Comp` has `name`, `bucket`, `folder`,
+// `runner()`, `controller`, and `file()`.
+template <class C>
+QString compDiag(C &c, const QString &rel)
+{
+    static const char *const names[] = {"Starting", "UpToDate", "Syncing", "Paused", "NotConnected", "NeedsAttention", "Restoring"};
+    const jd::RunnerStatus st = c.runner()->status();
+    QString problems;
+    for (const jd::Problem &p : st.problems)
+        problems += QString(" [kind %1 %2 %3]").arg(int(p.kind)).arg(QString::fromStdString(p.path), QString::fromStdString(p.message));
+    const QFileInfo fi(c.file(rel));
+    return QString("%1: runner %2, page state %3 (%4 problems), publish %5 pull %6 poll %7, watcher %8, retryAt %9, problems:%10, file %11")
+        .arg(c.name, names[int(st.state)])
+        .arg(int(c.controller.status().state))
+        .arg(c.controller.status().problemCount)
+        .arg(st.publishPasses)
+        .arg(st.pullPasses)
+        .arg(st.pollPasses)
+        .arg(st.scanningWatcher ? "scanning" : "system")
+        .arg(st.retryAtMs)
+        .arg(problems.isEmpty() ? " none" : problems)
+        .arg(fi.exists() ? QString("%1 bytes").arg(fi.size()) : QString("absent"));
+}
+
+template <class C>
+void reportWait(const char *what, const QString &rel, qint64 elapsedMs, bool idleGaveUp, C &a, C &b)
+{
+    QStringList keys;
+    QDir bucketDir(a.bucket);
+    QDirIterator it(a.bucket, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString k = bucketDir.relativeFilePath(it.next());
+        if (k.startsWith("journal/")) keys << k;
+    }
+    keys.sort();
+    const int n = int(keys.size());
+    if (n > 12) keys = keys.mid(0, 12);
+    qWarning("WAIT TIMED OUT (%s '%s') after %lld ms; an earlier idle-wait gave up: %s\n  %s\n  %s\n  journal objects in the bucket: %d%s",
+             what, qPrintable(rel), elapsedMs, idleGaveUp ? "yes" : "no", qPrintable(compDiag(a, rel)), qPrintable(compDiag(b, rel)), n,
+             qPrintable(n ? QString(" (%1%2)").arg(keys.join(' '), n > 12 ? " ..." : "") : QString()));
+}
+
+// Waits up to kWait for `done()`; on a timeout prints the block above and returns false.
+template <class C, class F>
+bool waitDiag(F done, const char *what, const QString &rel, bool idleGaveUp, C &a, C &b)
+{
+    QElapsedTimer t;
+    t.start();
+    if (QTest::qWaitFor(done, kWait)) return true;
+    reportWait(what, rel, t.elapsed(), idleGaveUp, a, b);
+    return false;
+}
 
 // What a test does to its bucket while the runner is using it.
 struct Flags {

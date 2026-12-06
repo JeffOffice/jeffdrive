@@ -73,8 +73,9 @@ struct Comp {
     std::shared_ptr<std::atomic<int>> getDelay = std::make_shared<std::atomic<int>>(0);
     std::unique_ptr<jd::RunnerBridge> bridge;
     QString folder;
+    QString bucket, name;
 
-    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true, int64_t settleMs = 2000) : folder(root + "/" + name + "/folder")
+    Comp(const QString &root, const QString &name, const QString &bucket, bool start = true, int64_t settleMs = 2000) : folder(root + "/" + name + "/folder"), bucket(bucket), name(name)
     {
         QDir().mkpath(folder);
         jd::DriveConfig cfg;
@@ -138,35 +139,38 @@ class HistoryModelTests : public QObject {
     }
     QString root() { return m_dir.filePath(QString("r%1").arg(m_n)); }
 
-    // Waits until the computer's first full sync is done and its runner is idle (gives up quietly after kWait). A file made
+    // Waits until the computer's first full sync is done and its runner is idle. A file made
     // earlier is published by that first sync, and a pass still running when a test goes on (the tail of a pull, a retry
     // after a failed one that reads the whole drive again, as a restart does) would move the drive's generation in the
-    // quarter second a test then watches for quiet.
-    static void idle(Comp &c)
+    // quarter second a test then watches for quiet. A wait that runs out prints what both computers were doing, returns
+    // false, and the test goes on (its later check decides).
+    static bool idle(Comp &c, Comp &other)
     {
         QElapsedTimer t;
         t.start();
         for (;;) {
             const jd::RunnerStatus st = c.runner()->status();
-            if (st.pullPasses > 0 && st.state == jd::RunState::UpToDate) break;
+            if (st.pullPasses > 0 && st.state == jd::RunState::UpToDate) return true;
             if (t.elapsed() >= kWait) break;
             QTest::qWait(10);
         }
+        jdtest::reportWait("idle", QString(), t.elapsed(), false, c, other);
+        return false;
     }
 
     // Writes `bytes` to `rel` on `from` and waits until `to` has them (so they are published, and one version).
     void put(Comp &from, Comp &to, const QString &rel, const QByteArray &bytes)
     {
-        idle(from);
-        idle(to);
+        bool gaveUp = !idle(from, to);
+        gaveUp = !idle(to, from) || gaveUp;
         writeFile(from.file(rel), bytes);
-        QTRY_VERIFY_WITH_TIMEOUT(to.has(rel, bytes), kWait);
-        idle(to);
+        QVERIFY(jdtest::waitDiag([&] { return to.has(rel, bytes); }, "file to arrive", rel, gaveUp, from, to));
+        idle(to, from);
     }
     void gone(Comp &from, Comp &to, const QString &rel)
     {
         QVERIFY(QFile::remove(from.file(rel)));
-        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(to.file(rel)), kWait);
+        QVERIFY(jdtest::waitDiag([&] { return !QFile::exists(to.file(rel)); }, "file to leave", rel, false, from, to));
     }
     static void loaded(HistoryModel &m, int rows)
     {
