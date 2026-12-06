@@ -55,7 +55,7 @@ int main(int argc, char *argv[])
     // The program's own settings (the theme, the limits, the proxy, and the rest): the Settings page changes them and the shell follows.
     // Made before the shell, so that they are destroyed after it.
     jd::AppSettings appSettings(std::make_unique<SuiteStore>(), secrets);
-    std::unique_ptr<jd::Autostart> autostart = jd::makeSystemAutostart();
+    std::unique_ptr<jd::Autostart> autostart = jd::makeAutostartForRun(jp::settingsKeptApart());   // (a run kept apart gets one that touches nothing of the person's)
     autostart->refresh();   // (an entry from an older build, or one whose program moved, is made right again; none is made)
     jd::AppShell shell(QSystemTrayIcon::isSystemTrayAvailable());
     shell.setAppSettings(&appSettings, autostart.get());

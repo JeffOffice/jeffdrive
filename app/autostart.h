@@ -35,6 +35,10 @@ public:
 // This system's own: the entry in the sign-in folder of the person's configuration (Linux), or one that says it is not available.
 std::unique_ptr<Autostart> makeSystemAutostart();
 
+// The one the program uses for this run: the system's, or, when the run keeps its settings apart (jp::settingsKeptApart(): the package checks, the
+// tests, a developer's copy), one that lives in memory and never reads or writes the person's real entry (so no start can repoint it).
+std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart);
+
 // For tests, on every system: where the entry is a file (Linux), the desktop-entry one over `folder`; elsewhere a small in-memory one that
 // is available and holds its state in the object (`folder` and `program` are unused there).
 std::unique_ptr<Autostart> makeTestAutostart(const QString &folder, const QString &program = QStringLiteral("/opt/jd/jeffdrive"));

@@ -378,7 +378,7 @@ jobs:
   # The Windows installer (installer-plan jobs 5 to 7), made and checked on the owner's own Windows machine (label jd-ryzen), from a build
   # of its own in a fresh folder. Only a push (main, ci/**) or a run by hand: never a pull request, whose code must not run on that machine
   # (the `if` says so even if the triggers above change). It uses the Qt, MinGW, CMake, Ninja, and Inno Setup that are on that machine
-  # under C:\jo (Qt 6.11.3, the version JeffOffice's builds use; the build job above tests with 6.8.3), and installs nothing there. The
+  # under C:\jo (JeffDrive's own Qt 6.8.3 in C:\jo\jd-qt, the version the build job above tests with, never JeffOffice's Qt in C:\jo\Qt), and installs nothing there. The
   # installer is NOT signed (job 11: the one place is packaging/windows/build-installer.ps1, SIGNING). It is a workflow artifact only.
   windows-installer:
     name: windows installer (our Windows machine)
@@ -386,20 +386,27 @@ jobs:
     runs-on: [self-hosted, jd-ryzen]
     timeout-minutes: 90
     env:
-      JD_QT_DIR: C:/jo/Qt/6.11.3/mingw_64
+      JD_MINGW_DIR: C:\jo\Qt\Tools\mingw1310_64\bin
       JD_CHECK_WORK: C:/jo/jd-installer-check
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Tools on this machine
         shell: powershell
-        # The tools are on the machine already (C:\jo): Qt and MinGW (JeffOffice's), CMake and Ninja (pip's, in Python's Scripts folder), ccache,
-        # Inno Setup, PowerShell 7, and Git. Only this job's PATH is changed. A missing one stops the job here, by name.
+        # The tools are on the machine already (C:\jo): JeffDrive's own Qt (C:\jo\jd-qt\<version in packaging/windows/qt-version.txt>\mingw_64), the
+        # MinGW compiler (GCC 13.1, the one Qt 6.8.3 is built with, from JeffOffice's Qt installation: only its Tools folder is used, never its Qt),
+        # CMake and Ninja (pip's, in Python's Scripts folder), ccache, Inno Setup, PowerShell 7, and Git. Only this job's PATH is changed. A missing
+        # one stops the job here, by name; there is no fallback to another Qt.
         run: |
-          $dirs = 'C:\jo\Qt\6.11.3\mingw_64\bin', 'C:\jo\Qt\Tools\mingw1310_64\bin', 'C:\jo\python\Scripts', 'C:\jo\python', 'C:\jo\tools\ccache-4.14.2-windows-x86_64', 'C:\jo\tools\innosetup', 'C:\jo\tools\pwsh', 'C:\Program Files\Git\cmd'
-          $need = @{ 'windeployqt.exe' = 'C:\jo\Qt\6.11.3\mingw_64\bin'; 'g++.exe' = 'C:\jo\Qt\Tools\mingw1310_64\bin'; 'objdump.exe' = 'C:\jo\Qt\Tools\mingw1310_64\bin'; 'cmake.exe' = 'C:\jo\python\Scripts'; 'ninja.exe' = 'C:\jo\python\Scripts'; 'python.exe' = 'C:\jo\python'; 'ISCC.exe' = 'C:\jo\tools\innosetup'; 'pwsh.exe' = 'C:\jo\tools\pwsh'; 'git.exe' = 'C:\Program Files\Git\cmd' }
-          foreach ($k in $need.Keys) { if (-not (Test-Path (Join-Path $need[$k] $k))) { throw "$k is missing from $($need[$k])" } }
+          $qtv = (Get-Content -Raw packaging/windows/qt-version.txt).Trim()
+          $qt = "C:\jo\jd-qt\$qtv\mingw_64"
+          $dirs = "$qt\bin", $env:JD_MINGW_DIR, 'C:\jo\python\Scripts', 'C:\jo\python', 'C:\jo\tools\ccache-4.14.2-windows-x86_64', 'C:\jo\tools\innosetup', 'C:\jo\tools\pwsh', 'C:\Program Files\Git\cmd'
+          $need = @{ 'windeployqt.exe' = "$qt\bin"; 'Qt6Core.dll' = "$qt\bin"; 'g++.exe' = $env:JD_MINGW_DIR; 'objdump.exe' = $env:JD_MINGW_DIR; 'cmake.exe' = 'C:\jo\python\Scripts'; 'ninja.exe' = 'C:\jo\python\Scripts'; 'python.exe' = 'C:\jo\python'; 'ISCC.exe' = 'C:\jo\tools\innosetup'; 'pwsh.exe' = 'C:\jo\tools\pwsh'; 'git.exe' = 'C:\Program Files\Git\cmd' }
+          foreach ($k in $need.Keys) { if (-not (Test-Path (Join-Path $need[$k] $k))) { throw "$k is missing from $($need[$k]) (Qt $qtv is expected at $qt)" } }
           foreach ($d in $dirs) { [IO.File]::AppendAllText($env:GITHUB_PATH, "$d`n") }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "JD_QT_DIR=$($qt -replace '\\', '/')`n")
 
       - name: Paths and the compiler cache
         shell: pwsh
@@ -459,6 +466,8 @@ jobs:
           $jo = ((Resolve-Path jeffoffice-src).Path -replace '\\', '/')
           cmake -S . -B "$env:JD_RUN_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "-DCMAKE_PREFIX_PATH=$env:JD_QT_DIR" "-DJD_JEFFOFFICE_DIR=$jo"
           if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+          $q = (Select-String -Path "$env:JD_RUN_DIR/build/CMakeCache.txt" -Pattern '^Qt6_DIR:PATH=(.*)$').Matches[0].Groups[1].Value
+          if (-not $q.StartsWith($env:JD_QT_DIR)) { throw "CMake found Qt at $q, not in $env:JD_QT_DIR" }
           cmake --build "$env:JD_RUN_DIR/build" --target jeffdrive -- -j8
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
           ccache -s 2>$null | Select-Object -First 8

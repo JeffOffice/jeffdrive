@@ -385,6 +385,32 @@ private Q_SLOTS:
         EnvGuard none("XDG_CONFIG_HOME", QByteArray());   // (empty counts as not set)
         QCOMPARE(jd::defaultAutostartFolder(), tmp.filePath("home/.config/autostart"));
     }
+    void aRunKeptApartLeavesAnEntryWithAnotherPathAlone()
+    {
+        QTemporaryDir tmp;
+        EnvGuard config("XDG_CONFIG_HOME", tmp.filePath("xdg").toUtf8());
+        EnvGuard snap("SNAP", QByteArray());
+        EnvGuard app("APPIMAGE", QByteArray());
+        QVERIFY(QDir().mkpath(tmp.filePath("xdg/autostart")));
+        const QString file = tmp.filePath("xdg/autostart/jeffdrive.desktop");
+        const QByteArray other = jd::desktopEntryText("/elsewhere/jeffdrive").toUtf8();
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(other);
+        f.close();
+        auto a = jd::makeAutostartForRun(true);
+        a->refresh();
+        QVERIFY(a->available());
+        QVERIFY(!a->enabled());   // (the entry on disk is not read)
+        QVERIFY(a->setEnabled(true));
+        QVERIFY(a->enabled());
+        QVERIFY(a->setEnabled(false));
+        QCOMPARE(readAll(file), other);
+        // and a run that is not kept apart is the system's one, which does repair the path
+        auto real = jd::makeAutostartForRun(false);
+        real->refresh();
+        QVERIFY(readAll(file) != other);
+    }
 };
 
 JD_TEST(AutostartTests);
@@ -572,6 +598,24 @@ private Q_SLOTS:
         QVERIFY(a->setEnabled(false));
         QCOMPARE(theirs.run().toString(), QString("\"C:\\x\\b.exe\""));
         QVERIFY(theirs.hasApproved());
+    }
+    void aRunKeptApartTouchesNothingInTheSignInList()
+    {
+        const auto snapshot = [] {
+            QSettings s(kRunKey, QSettings::NativeFormat);   // (read only: the keys and values as they are, whatever they are)
+            QMap<QString, QVariant> all;
+            for (const QString &k : s.allKeys()) all.insert(k, s.value(k));
+            return all;
+        };
+        const auto before = snapshot();
+        auto a = jd::makeAutostartForRun(true);
+        a->refresh();
+        QVERIFY(a->available());
+        QVERIFY(a->setEnabled(true));
+        QVERIFY(a->enabled());
+        QVERIFY(a->setEnabled(false));
+        QVERIFY(!a->enabled());
+        QCOMPARE(snapshot(), before);
     }
     void theSystemOneIsAvailableAndNamedForTheProgram()
     {

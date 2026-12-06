@@ -395,11 +395,13 @@ public:
         return write(REG_SZ, reinterpret_cast<const BYTE *>(w.c_str()), DWORD((w.size() + 1) * sizeof(wchar_t)));
     }
     bool writeBinary(const QByteArray &bytes) const { return write(REG_BINARY, reinterpret_cast<const BYTE *>(bytes.constData()), DWORD(bytes.size())); }
-    // True when the value is gone afterwards (it was never there, or it was removed).
+    // True when the value is gone afterwards (it was never there, or it was removed); false when that is not known (the key could not be opened).
     bool remove() const
     {
         HKEY k = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, m_key, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return true;   // (no key: no value)
+        const LONG opened = RegOpenKeyExW(HKEY_CURRENT_USER, m_key, 0, KEY_SET_VALUE, &k);
+        if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return true;   // (no key: no value)
+        if (opened != ERROR_SUCCESS) return false;   // (access denied and the like: the value may well be there)
         const LONG r = RegDeleteValueW(k, m_name.c_str());
         RegCloseKey(k);
         return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
@@ -507,5 +509,24 @@ private:
 std::unique_ptr<Autostart> makeTestAutostart(const QString &, const QString &) { return std::make_unique<MemoryAutostart>(); }
 
 #endif
+
+namespace {
+// What a run with its settings kept apart gets: it holds its state in the object and reads and writes nothing of the system's.
+class ApartAutostart : public Autostart {
+public:
+    bool available() const override { return true; }
+    bool enabled() const override { return m_on; }
+    bool setEnabled(bool on, QString *) override { m_on = on; return true; }
+
+private:
+    bool m_on = false;
+};
+} // namespace
+
+std::unique_ptr<Autostart> makeAutostartForRun(bool settingsKeptApart)
+{
+    if (settingsKeptApart) return std::make_unique<ApartAutostart>();
+    return makeSystemAutostart();
+}
 
 } // namespace jd
