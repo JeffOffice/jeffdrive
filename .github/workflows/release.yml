@@ -1,0 +1,155 @@
+name: release
+
+# Publishes a release from a finished build's files. Run it by hand (Actions > release > Run workflow), from the commit the build ran on,
+# once a build run has passed. It starts as a DRY RUN (the `dry` input is true): it checks everything, prints the files, sizes, and
+# hashes it would publish, and stops, creating no tag and no release. Set `dry` to false to publish. GitHub's own workflow token
+# publishes, so the release is listed as made by github-actions. No secret is used anywhere in this file.
+#
+# What it publishes today: the Linux .deb and AppImage that build.yml's Linux job uploads (artifacts jeffdrive-deb and jeffdrive-appimage).
+# NOT HERE YET (installer-plan jobs 5, 6, 8, 11, 12): the Windows installer and the macOS dmg, and their signing. Each needs three edits:
+# build.yml makes and uploads the file, the `pattern` of the download step below lists its artifact, and packaging/release/collect.sh
+# names it (marked WINDOWS and MACOS there). Nothing here pretends to publish them.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag, v + the version at this commit (packaging/version.sh), e.g. v0.0.1"
+        required: true
+      run_id:
+        description: "The passed build run (build.yml, on this same commit) whose files to publish"
+        required: true
+      prerelease:
+        description: "Mark as a pre-release (the update check offers pre-releases only to people on the beta channel)"
+        type: boolean
+        default: true
+      dry:
+        description: "Dry run: check and list what would be published, publish nothing"
+        type: boolean
+        default: true
+      title:
+        description: "Release title (needed when dry is false)"
+        required: false
+      notes:
+        description: "Release notes, Markdown (needed when dry is false)"
+        required: false
+
+# No permissions by default; each job asks for its own.
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read   # the checkout
+      actions: read    # reading the build run and downloading its artifacts
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: The build run is ours, passed, and ran on this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$RUN_ID" in ''|*[!0-9]*) echo "::error::run_id must be a number"; exit 1 ;; esac
+          # The tag first, so a wrong tag fails before anything else is looked at (collect.sh checks it again with the files).
+          ver=$(sh packaging/version.sh)
+          if [ "$TAG" != "v$ver" ]; then echo "::error::tag $TAG does not match the version $ver at this commit; the tag must be v$ver"; exit 1; fi
+          gh api "repos/$REPO/actions/runs/$RUN_ID" > run.json
+          jq -r '"run \(.id): \(.name), event \(.event), status \(.status), conclusion \(.conclusion), commit \(.head_sha)"' run.json
+          fail() { echo "::error::build run $RUN_ID: $*"; exit 1; }
+          [ "$(jq -r '.repository.full_name' run.json)" = "$REPO" ] || fail "belongs to another repository"
+          [ "$(jq -r '.head_repository.full_name // ""' run.json)" = "$REPO" ] || fail "was built from another repository's code (a fork)"
+          case "$(jq -r '.path' run.json)" in .github/workflows/build.yml|.github/workflows/build.yml@*) ;; *) fail "is not a run of build.yml" ;; esac
+          case "$(jq -r '.event' run.json)" in push|workflow_dispatch) ;; *) fail "was started by '$(jq -r '.event' run.json)', not a push or a dispatch" ;; esac
+          [ "$(jq -r '.status' run.json)" = completed ] || fail "has not finished"
+          [ "$(jq -r '.conclusion' run.json)" = success ] || fail "did not pass (conclusion $(jq -r '.conclusion' run.json))"
+          sha=$(jq -r '.head_sha' run.json)
+          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || fail "has no commit id"
+          [ "$sha" = "$(git rev-parse HEAD)" ] || fail "ran on commit $sha, but this workflow was started on $(git rev-parse HEAD); start it from the build's own commit, the commit the tag will point at"
+          echo "ok: run $RUN_ID passed on $sha, this repository, this commit"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          # One folder per artifact under art/. Add the Windows and macOS installers' artifact names here when build.yml makes them.
+          pattern: jeffdrive-*
+          path: art
+
+      - name: Collect, name-check, and checksum
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          PRE: ${{ inputs.prerelease }}
+          DRY: ${{ inputs.dry }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NOTES" > notes.md
+          args=(--tag "$TAG" --in art --out out --prerelease "$PRE" --title "$TITLE" --notes-file notes.md --notes-source "the workflow input notes")
+          if [ "$DRY" = "true" ]; then args+=(--dry); fi
+          sh packaging/release/collect.sh "${args[@]}" | tee collect.txt
+          { echo '```'; cat collect.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY" = "true" ]; then echo "Dry run: no tag and no release was created. Run again with dry set to false to publish."; fi
+
+      - name: Keep the checked files for the publishing job
+        if: ${{ !inputs.dry }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    # Only when dry is false. The one job that can write to the repository.
+    needs: collect
+    if: ${{ !inputs.dry }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write   # creates the tag and the release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: out
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          PRE: ${{ inputs.prerelease }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          # The files are exactly what the first job checked: names, SHA256SUMS, nothing extra.
+          sh packaging/release/collect.sh --verify out --tag "$TAG"
+          # An existing release or tag is never replaced (a published release may have been downloaded already).
+          if gh release view "$TAG" -R "$REPO" > /dev/null 2>&1; then echo "::error::release $TAG already exists; delete it by hand first if it must be redone"; exit 1; fi
+          if gh api "repos/$REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then echo "::error::tag $TAG already exists; delete it by hand first if it must be redone"; exit 1; fi
+          printf '%s\n' "$NOTES" > notes.md
+          pre=()
+          if [ "$PRE" = "true" ]; then pre=(--prerelease); fi
+          # The tag is made on this workflow's own commit, the one the build ran on (checked in the first job).
+          gh release create "$TAG" -R "$REPO" --target "$SHA" "${pre[@]}" --title "$TITLE" --notes-file notes.md out/*

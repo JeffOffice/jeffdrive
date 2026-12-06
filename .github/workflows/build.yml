@@ -261,6 +261,19 @@ jobs:
           cat logs/install-layout.log
           exit $code
 
+      - name: Release collect (Linux)
+        id: relcollect
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        timeout-minutes: 5
+        # The release workflow's decisions (tag = version, file names, SHA256SUMS, the dry-run list) proved with fake files; builds nothing.
+        run: |
+          mkdir -p logs
+          code=0
+          sh tools/check_release_collect.sh > logs/release-collect.log 2>&1 || code=$?
+          cat logs/release-collect.log
+          exit $code
+
       - name: Debian package (Linux)
         id: deb
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
@@ -326,6 +339,12 @@ jobs:
           # The install layout check's one line (Linux only).
           if [ -s logs/install-layout.log ]; then
             l=$(tail -n 1 logs/install-layout.log)
+            echo "${{ matrix.name }}: $l"
+            echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The release script check's one line (Linux only).
+          if [ -s logs/release-collect.log ]; then
+            l=$(tail -n 1 logs/release-collect.log)
             echo "${{ matrix.name }}: $l"
             echo "${{ matrix.name }}: $l" >> "$GITHUB_STEP_SUMMARY"
           fi
