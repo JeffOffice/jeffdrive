@@ -24,6 +24,10 @@
 # Prints one line, "snap: OK ..." or "snap: FAILED; what is wrong"; exit status 1 when wrong.
 # Usage: tools/check_snap.sh <jeffdrive_version_amd64.snap>
 set -u
+# A script bug (an arithmetic error, an unset variable) must never look like a silent stop: whatever ends the script without a "snap:" verdict
+# line prints "snap: FAILED; the script stopped by itself near line N". (The DEBUG trap keeps the last two line numbers; the exit trap reads the earlier.)
+jd_at=0; jd_at2=0; jd_done=""
+trap 'jd_at2=$jd_at; jd_at=$LINENO' DEBUG
 root=$(cd "$(dirname "$0")/.." && pwd)
 want_plugs='desktop desktop-legacy home network password-manager-service removable-media unity7 wayland x11'
 
@@ -64,13 +68,13 @@ snap=$(cd "$(dirname "$snap")" && pwd)/$(basename "$snap")
 command -v unsquashfs > /dev/null 2>&1 || PATH=$PATH:$HOME/.local/bin
 command -v unsquashfs > /dev/null 2>&1 || { echo "snap: FAILED; unsquashfs is not installed"; exit 1; }
 T=$(mktemp -d /tmp/jds.XXXXXX) || exit 1
-trap 'rm -rf "$T"' EXIT
+trap 'rc=$? at=$jd_at2; trap - DEBUG; rm -rf "$T"; if [ "$rc" -ne 0 ] && [ -z "$jd_done" ]; then echo "snap: FAILED; the script stopped by itself near line $at (exit $rc)"; exit 1; fi' EXIT
 bad=""
 note() { bad="$bad; $*"; }
-fin() { echo "snap: FAILED$bad"; exit 1; }
-ver=$("$root/packaging/version.sh") || { echo "snap: FAILED; packaging/version.sh failed"; exit 1; }
+fin() { jd_done=1; echo "snap: FAILED$bad"; exit 1; }
+ver=$("$root/packaging/version.sh") || { jd_done=1; echo "snap: FAILED; packaging/version.sh failed"; exit 1; }
 x=$T/x
-unsquashfs -no-progress -d "$x" "$snap" > "$T/unpack.log" 2>&1 || { echo "snap: FAILED; unsquashfs: $(tail -n 2 "$T/unpack.log" | tr '\n' ' ')"; exit 1; }
+unsquashfs -no-progress -d "$x" "$snap" > "$T/unpack.log" 2>&1 || { jd_done=1; echo "snap: FAILED; unsquashfs: $(tail -n 2 "$T/unpack.log" | tr '\n' ' ')"; exit 1; }
 chmod -R u+rwX "$x"
 
 # 1. meta/snap.yaml
@@ -141,6 +145,7 @@ while IFS= read -r f; do
   elif ! printf '%s\n' "$ids" | grep -qx "$owner"; then note "bundled $rel is mapped to '$owner', which is not a component of the manifest"; fi
 done < <(find "$x/opt/jeffdrive" -type f \( -name '*.so' -o -name '*.so.*' \))
 [ "$nb" -ge 10 ] || note "only $nb bundled libraries found for the license map"
+# (The Debian copyright file of a package whose libraries were left out of the snap stays in usr/share/doc, so section 4c needs no exception.)
 # Libraries staged from Ubuntu's archive (not in the manifest, as the .deb leaves them to Depends): snapcraft must have listed their packages.
 ns=$(find "$x/usr/lib" -type f -name '*.so*' 2> /dev/null | wc -l)
 if [ "$ns" -gt 0 ] && ! grep -q 'stage-packages' "$x/snap/manifest.yaml" 2> /dev/null; then note "$ns staged libraries but no stage-packages list in snap/manifest.yaml"; fi
@@ -201,9 +206,9 @@ if [ ! -d "$core/usr/lib/x86_64-linux-gnu" ]; then
   echo "snap: info: no core24 at $core, so the unresolved-dependency check was not made"
 else
   : > "$T/have"; : > "$T/need"
-  for d in "$x/opt/jeffdrive/lib" "$x/usr/lib/x86_64-linux-gnu" "$x/usr/lib" "$x/lib/x86_64-linux-gnu" \
+  for dd in "$x/opt/jeffdrive/lib" "$x/usr/lib/x86_64-linux-gnu" "$x/usr/lib" "$x/lib/x86_64-linux-gnu" \
            "$core/lib/x86_64-linux-gnu/" "$core/usr/lib/x86_64-linux-gnu/" "$core/usr/lib/"; do
-    find "$d" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' 2> /dev/null >> "$T/have"
+    find "$dd" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' 2> /dev/null >> "$T/have"
   done
   sort -u -o "$T/have" "$T/have"
   declare -A needs=() realof=() hit=()
@@ -211,9 +216,9 @@ else
   while IFS= read -r f; do
     head -c 4 "$f" | grep -q 'ELF' || continue
     nl=$((nl + 1))
-    n=$(readelf -d "$f" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | tr '\n' ' ')
-    needs[$f]=$n
-    for sn in $n; do printf '%s %s\n' "$sn" "${f#$x/}" >> "$T/need"; done
+    dn=$(readelf -d "$f" 2> /dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | tr '\n' ' ')
+    needs[$f]=$dn
+    for sn in $dn; do printf '%s %s\n' "$sn" "${f#$x/}" >> "$T/need"; done
   done < <(find "$x/opt/jeffdrive" "$x/usr/lib" -type f)
   miss=$(awk 'NR == FNR {h[$1] = 1; next} !($1 in h) {m[$1] = m[$1] " " $2} END {for (k in m) print k " <- " substr(m[k], 1, 120)}' "$T/have" "$T/need" | sort)
   [ -z "$miss" ] || note "unresolved dependencies (not in the snap, not in core24): $(printf '%s' "$miss" | head -n 6 | tr '\n' ';')"
@@ -262,4 +267,4 @@ st=$(start_test "$x") || note "start-up: $st"
 [ -z "$bad" ] || fin
 size=$(du -k "$snap" | cut -f1)
 echo "snap: size $size KB; largest in the snap: $(du -k -d 3 "$x" 2> /dev/null | sort -rn | sed -n '2,11p' | awk '{printf "%s=%dK ", $2, $1}' | sed "s|$x/||g")"
-echo "snap: OK $(basename "$snap") ${size} KB, $(find "$x" -type f | wc -l) files, meta/snap.yaml (strict, 9 plugs), $((n + 3)) license files, desktop entry ($dfv), no build paths in $nelf binaries, started offscreen outside confinement"
+jd_done=1; echo "snap: OK $(basename "$snap") ${size} KB, $(find "$x" -type f | wc -l) files, meta/snap.yaml (strict, 9 plugs), $((n + 3)) license files, desktop entry ($dfv), no build paths in $nelf binaries, started offscreen outside confinement"

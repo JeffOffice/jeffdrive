@@ -112,6 +112,15 @@ parts:
       - -usr/lib/x86_64-linux-gnu/gbm
       - -usr/share/glvnd/egl_vendor.d/*mesa*
       - -usr/share/drirc.d
+      # Linked by nothing we ship (tools/check_snap.sh's walk named them) and opened by nothing: the system ICU 74 and libxml2 came in
+      # through LLVM (the snap's own Qt carries ICU 73 under opt/jeffdrive/lib), libvulkan and libdrm_intel through Mesa, libsensors
+      # through gallium. OpenSSL's own files (ossl-modules/legacy.so) are left alone: the program loads no OpenSSL provider by name,
+      # but libssl's package is whole and 128 KB is not worth being wrong.
+      - -usr/lib/x86_64-linux-gnu/libicu*
+      - -usr/lib/x86_64-linux-gnu/libxml2*
+      - -usr/lib/x86_64-linux-gnu/libvulkan*
+      - -usr/lib/x86_64-linux-gnu/libdrm_intel*
+      - -usr/lib/x86_64-linux-gnu/libsensors*
     override-pull: |
       craftctl default
       craftctl set version="$(sh "$CRAFT_PART_SRC/packaging/version.sh")"
