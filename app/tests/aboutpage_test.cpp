@@ -274,6 +274,23 @@ private Q_SLOTS:
         // and the three columns fill the card, with no sideways scroll
         QCOMPARE(t->columnWidth(0) + t->columnWidth(1) + t->columnWidth(2), t->viewport()->width());
     }
+    void everyPartsNameFitsTheNameColumnOnEverySystem()
+    {
+        AboutPage page;
+        page.resize(720, 800);
+        page.show();
+        auto *t = page.findChild<QTableView *>(QStringLiteral("aboutParts"));
+        QVERIFY(t);
+        QTRY_VERIFY(t->isVisible() && t->width() > 400);
+        const QFontMetrics fm(t->font());
+        const int pad = 20;   // (10 pixels each side, from the style sheet)
+        const int nameColumn = t->viewport()->width() - 200 - 200;   // (the narrowest it gets: the other two columns at their cap)
+        for (const Component &c : jd::aboutComponents()) {
+            if (!c.partOf.isEmpty() || c.id == QLatin1String("icu")) continue;   // (cut, with the whole text in the tip)
+            QVERIFY2(fm.horizontalAdvance(c.name) + pad <= nameColumn,
+                     qPrintable(QStringLiteral("name too wide: \"%1\" needs %2, the name column is %3").arg(c.name).arg(fm.horizontalAdvance(c.name) + pad).arg(nameColumn)));
+        }
+    }
     void theQtEntryHasItsThirdPartyNoticesBundled()
     {
         QStringList ids;
