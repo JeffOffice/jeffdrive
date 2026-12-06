@@ -513,7 +513,7 @@ private Q_SLOTS:
             {issue(IssueKind::FileLocked, "Budget 2026.xlsx"), "A file is open in another program.", "Budget 2026.xlsx",
              "JeffDrive will send it when the other program lets go of it.", {openFolder}, false},
             {issue(IssueKind::FileLockedIncoming, "Budget 2026.xlsx"), "A file is open in another program.", "Budget 2026.xlsx",
-             QString(), {openFolder}, false},
+             "A newer version is waiting. JeffDrive will bring it in when this file is closed.", {openFolder}, false},
             {issue(IssueKind::FileNoPermission, "Secret.txt"), "JeffDrive is not allowed to read it.", "Secret.txt",
              "Check the file's permissions. Everything else keeps syncing, and JeffDrive will keep trying.", {openFolder}, true},
             {issue(IssueKind::ConflictKept, "Budget 2026 (changed on Laptop).xlsx", 0, "Budget 2026.xlsx"), u8"Both versions of \u201cBudget 2026.xlsx\u201d were kept.",
@@ -534,7 +534,6 @@ private Q_SLOTS:
             // plain text: no leftover placeholder, ends with a period, no doubled spaces
             for (const QString &t : {r.sentence, r.advice}) {
                 QVERIFY2(!t.contains('%') && !t.contains("  "), qPrintable(t));
-                if (t.isEmpty() && c.in.kind == IssueKind::FileLockedIncoming && t == r.advice) continue;   // (no advice until its words are approved)
                 QVERIFY2(t.endsWith('.'), qPrintable(t));
             }
         }
@@ -660,7 +659,7 @@ private Q_SLOTS:
         QCOMPARE(rows[0].count, qint64(2));
         QCOMPARE(rows[1].kind, IssueKind::FileLockedIncoming);
         QCOMPARE(rows[1].sentence, QString("5 files are open in another program."));
-        QCOMPARE(rows[1].advice, QString());
+        QCOMPARE(rows[1].advice, QString("Newer versions are waiting. JeffDrive will bring them in when these files are closed."));
         QCOMPARE(rows[1].count, qint64(5));
         QCOMPARE(view(s).headline, QString("Up to date, except 7 files"));
         // one of each is two files, not one

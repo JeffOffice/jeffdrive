@@ -117,7 +117,7 @@ private Q_SLOTS:
         c.setStatus(s);
         QCOMPARE(cards(&page), 0);
     }
-    void aCardWithNoAdviceShowsNoAdviceLine()
+    void aHeldIncomingFileCardShowsItsAdvice()
     {
         SyncController c(fixedNow);
         c.setFolder(kFolder);
@@ -130,8 +130,12 @@ private Q_SLOTS:
         QCOMPARE(cardList.size(), 1);
         QCOMPARE(cardList[0]->findChild<QLabel *>("problemSentence")->text(), QString("A file is open in another program."));
         QCOMPARE(cardList[0]->findChild<QLabel *>("problemFile")->text(), QString("Mail.db"));
-        QVERIFY(cardList[0]->findChild<QLabel *>("problemAdvice")->text().isEmpty());
-        QVERIFY(!cardList[0]->findChild<QLabel *>("problemAdvice")->isVisibleTo(&page));
+        QCOMPARE(cardList[0]->findChild<QLabel *>("problemAdvice")->text(), QString("A newer version is waiting. JeffDrive will bring it in when this file is closed."));
+        QVERIFY(!cardList[0]->findChild<QLabel *>("problemAdvice")->isHidden());
+        s.issues = {issue(IssueKind::FileLockedIncoming, "Mail.db", 3)};
+        c.setStatus(s);
+        QCOMPARE(page.findChildren<QWidget *>("problemCard").last()->findChild<QLabel *>("problemAdvice")->text(),
+                 QString("Newer versions are waiting. JeffDrive will bring them in when these files are closed."));
         // a card that has advice still shows it
         s.issues = {issue(IssueKind::FileLocked, "Mail.db", 1)};
         c.setStatus(s);

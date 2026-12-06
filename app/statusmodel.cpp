@@ -127,8 +127,10 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
                        : QCoreApplication::translate("jd::StatusModel", "JeffDrive will send them when the other program lets go of them.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
-    case IssueKind::FileLockedIncoming:   // (a change from the drive that could not be put there: JeffDrive does not send anything, so no advice is given)
+    case IssueKind::FileLockedIncoming:   // (a change from the drive that could not be put there: the advice says it is waiting and will come in)
         r.sentence = one ? QCoreApplication::translate("jd::StatusModel", "A file is open in another program.") : QCoreApplication::translate("jd::StatusModel", "%1 files are open in another program.").arg(num);
+        r.advice = one ? QCoreApplication::translate("jd::StatusModel", "A newer version is waiting. JeffDrive will bring it in when this file is closed.")
+                       : QCoreApplication::translate("jd::StatusModel", "Newer versions are waiting. JeffDrive will bring them in when these files are closed.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
     case IssueKind::NameClash:
