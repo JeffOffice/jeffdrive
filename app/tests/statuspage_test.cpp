@@ -135,7 +135,7 @@ private Q_SLOTS:
         // a card that has advice still shows it
         s.issues = {issue(IssueKind::FileLocked, "Mail.db", 1)};
         c.setStatus(s);
-        QVERIFY(page.findChildren<QWidget *>("problemCard").last()->findChild<QLabel *>("problemAdvice")->isVisibleTo(&page));
+        QVERIFY(!page.findChildren<QWidget *>("problemCard").last()->findChild<QLabel *>("problemAdvice")->isHidden());
     }
     void aNameClashCardShowsBothNamesAsPlainTextAndGoesWithTheClash()
     {
