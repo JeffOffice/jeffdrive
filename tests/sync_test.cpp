@@ -2037,6 +2037,45 @@ TEST(sync_windows_a_file_held_only_after_the_last_look_is_waited_for_at_the_move
     CHECK_EQ(jdNames(g.b.root), size_t(0));
 }
 
+TEST(sync_windows_the_probe_calls_a_file_held_only_when_another_handle_has_no_delete_sharing) {
+    World w("sync_busy_win_probe");
+    fs::create_directories(w.base);
+    const fs::path f = w.base / "f";
+    writeFile(f, randomBytes(1, 100));
+    CHECK(holdOnFile(f) == Hold::None);
+    {
+        HeldHandle held(f);
+        CHECK(held.ok());
+        CHECK(holdOnFile(f) == Hold::Open);
+        CHECK_EQ(fileFacts(f).size, uint64_t(100));  // (looking at it did not change it)
+    }
+    CHECK(holdOnFile(f) == Hold::None);
+    CHECK(holdOnFile(w.base / "missing") == Hold::None);
+    // The read-only mark is not another program: the file can be moved aside, and the probe says so.
+    SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_READONLY);
+    const Hold ro = holdOnFile(f);
+    SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL);
+    CHECK(ro == Hold::None);
+}
+
+TEST(sync_windows_a_read_only_file_is_never_called_held) {
+    for (int del = 0; del < 2; ++del) {
+        GapWorld g(del ? "sync_busy_win_ro_del" : "sync_busy_win_ro_rep");
+        if (del) fs::remove(g.a.root / "f");
+        else writeFile(g.a.root / "f", g.v2);
+        CHECK(g.a.dev->publish().ok());
+        SetFileAttributesW((g.b.root / "f").c_str(), FILE_ATTRIBUTE_READONLY);
+        auto r = g.b.dev->pull();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.busyTotal, uint64_t(0));  // nothing is "open in another program", and no timer is started
+        CHECK(r.value.busy.empty());
+        if (!del) CHECK(readFile(g.b.root / "f") == g.v2);
+        else CHECK(readFile(g.b.root / "f") == g.v1);  // (today a delete of a read-only file waits, whole)
+        for (auto it = fs::recursive_directory_iterator(g.b.root); it != fs::recursive_directory_iterator(); ++it)
+            SetFileAttributesW(it->path().c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+}
+
 TEST(sync_windows_a_file_another_handle_keeps_open_is_untouched_then_replaced_when_let_go) {
     World w("sync_busy_win_long");
     jdtest::CountingStore counted(w.mem);
