@@ -200,6 +200,18 @@ else()
   target_compile_options(drivexport PRIVATE -Wall -Wextra)
 endif()
 
+# macOS: Qt 6.8's OpenGL finder adds "-framework AGL", which a newer SDK no longer has (nothing here uses AGL; it is OpenGL's old window-system layer),
+# so the link fails there. Naming OpenGL in its place keeps the finder from asking for AGL.
+if(APPLE)
+  set(_sdk "${CMAKE_OSX_SYSROOT}")
+  if(NOT _sdk)
+    execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE _sdk OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  endif()
+  if(_sdk AND NOT EXISTS ${_sdk}/System/Library/Frameworks/AGL.framework)
+    set(WrapOpenGL_AGL "-framework OpenGL" CACHE STRING "AGL is not in this SDK" FORCE)
+  endif()
+endif()
+
 # The desktop app (Qt 6). It is built when Qt 6 is found; the engine above
 # needs no Qt, so -DJD_BUILD_APP=OFF (or no Qt installed) builds only that.
 find_package(Qt6 QUIET COMPONENTS Core Gui Widgets PrintSupport Svg Network Test OPTIONAL_COMPONENTS DBus)

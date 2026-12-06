@@ -2,7 +2,7 @@
 # packaging/macos/build-dmg.sh copies exactly the PlugIns lines from Qt and lets macdeployqt add what they and the program load; then
 # tools/macho_deps.py fails on any Mach-O file that is not here (a Qt plugin nothing uses, a stray library) and on any listed file that is missing.
 # tools/check_dmg.sh runs the same rule on the finished disk image.
-# (Written from a trial build with Qt 6.11.3; the Qt 6.8.3 frameworks have the same names, but the first run with 6.8.3 must confirm the list.)
+# (Confirmed with Qt 6.8.3: a build, build-dmg.sh, and check_dmg.sh pass with exactly these 14 files.)
 # the program
 MacOS/JeffDrive
 # Qt libraries the program links, and QtDBus, which the Cocoa platform plugin loads
