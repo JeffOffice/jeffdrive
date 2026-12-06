@@ -1,0 +1,55 @@
+// Code that both Setup and the uninstaller run (the way JeffOffice's installer shares its own): Inno Setup gives the uninstaller only
+// functions named with the prefix "Un", so jeffdrive.iss includes this file twice, once with Pfx empty and once with Pfx "Un".
+function {#Pfx}FileLocked(const Path: String): Boolean;
+var
+  S: TFileStream;
+begin
+  Result := False;
+  if FileExists(Path) then
+  begin
+    try
+      S := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+      S.Free;
+    except
+      Result := True;
+    end;
+  end;
+end;
+
+{ A program that is running keeps its .exe locked (any version does, which catches older ones too). A virus scanner can hold a
+  program for a moment after it closes, so a locked file is checked again for up to 5 seconds. }
+function {#Pfx}AppsRunning(const Dir: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to 10 do
+  begin
+    if not {#Pfx}FileLocked(Dir + '\jeffdrive.exe') then
+      Break;
+    if I = 10 then
+      Result := True
+    else
+      Sleep(500);
+  end;
+end;
+
+{ True to go on. Asks until the program is closed or the person cancels; a silent run just stops. }
+function {#Pfx}ClosedFirst(const Dir: String; Silent: Boolean): Boolean;
+begin
+  Result := True;
+  while {#Pfx}AppsRunning(Dir) do
+  begin
+    if Silent then
+    begin
+      Result := False;
+      Break;
+    end;
+    if MsgBox('{#RunningList} is running.' + #13#10#13#10 + 'Save your work and close it, then click OK to continue. Click Cancel to stop.',
+      mbError, MB_OKCANCEL) <> IDOK then
+    begin
+      Result := False;
+      Break;
+    end;
+  end;
+end;
