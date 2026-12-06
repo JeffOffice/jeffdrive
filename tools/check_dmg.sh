@@ -146,7 +146,7 @@ main() {
   ! grep -q -F "/opt/homebrew" "$work/strings.txt" || note "the program names a Homebrew path (linked with a Homebrew library)"
   # (trust is the Mac's own, through Apple SecTrust: the program calls the system's evaluation and links the Security framework. OpenSSL's own copy of the
   # name /etc/ssl/cert.pem is in every program that has it, so that name says nothing; no certificate file is configured, see cmake/libcurl.cmake)
-  grep -q -F "SecTrustEvaluateWithError" "$work/strings.txt" || note "the program does not call SecTrustEvaluateWithError (Apple SecTrust is not built in)"
+  nm -u "$c/MacOS/JeffDrive" 2> /dev/null | grep -q -F "_SecTrustEvaluateWithError" || note "the program does not call SecTrustEvaluateWithError (Apple SecTrust is not built in)"
   otool -L "$c/MacOS/JeffDrive" 2> /dev/null | grep -q "/System/Library/Frameworks/Security.framework/" || note "the program does not link the Security framework (Apple SecTrust is not built in)"
 
   # ---- 6. license files and texts

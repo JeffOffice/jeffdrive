@@ -556,7 +556,7 @@ jobs:
           missing=""
           for f in "$qt/bin/macdeployqt" "$qt/lib/QtCore.framework/QtCore" "$qt/plugins/platforms/libqcocoa.dylib" "$qt/plugins/platforms/libqoffscreen.dylib" \
                    "$brew/bin/cmake" "$brew/bin/ninja" /usr/bin/python3 /usr/bin/git /usr/bin/codesign /usr/bin/hdiutil \
-                   /usr/bin/iconutil /usr/bin/sips /usr/bin/otool /usr/bin/lipo /usr/bin/install_name_tool /usr/bin/strings /usr/libexec/PlistBuddy /usr/bin/ditto; do
+                   /usr/bin/iconutil /usr/bin/sips /usr/bin/otool /usr/bin/nm /usr/bin/lipo /usr/bin/install_name_tool /usr/bin/strings /usr/libexec/PlistBuddy /usr/bin/ditto; do
             [ -e "$f" ] || missing="$missing $f"
           done
           if [ -n "$missing" ]; then
