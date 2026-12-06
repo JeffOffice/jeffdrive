@@ -7,10 +7,12 @@
 #include "share.h"
 #include "sharemodel.h"
 #include "sigv4.h"
+#include "synccontroller.h"
 #include "syncstatus.h"
 
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QMutex>
 #include <QSignalSpy>
@@ -18,6 +20,7 @@
 #include <QTest>
 
 #include <atomic>
+#include <new>
 #include <thread>
 
 using jdtest::FakeS3;
@@ -286,7 +289,7 @@ private Q_SLOTS:
         for (Kind k : {Kind::OutsideFolder, Kind::NotAFile, Kind::Missing}) QVERIFY(!ShareModel::problemSentence(k).isEmpty());
         QCOMPARE(m.share(outsideFile).sentence, ShareModel::problemSentence(Kind::OutsideFolder));
         QVERIFY2(!m.sharing(), "a refused path started a send");
-        QCOMPARE(r.fake.requests, 0);
+        QCOMPARE(r.fake.requestCount(), 0);
         // ".." that stays inside is fine
         QSignalSpy done(&m, &ShareModel::shareFinished);
         QVERIFY(m.share(r.folder + "/sub/../sub/ok.txt").ok());
@@ -308,7 +311,7 @@ private Q_SLOTS:
         QCOMPARE(m.share(r.folder + "/out.txt").kind, Kind::IsLink);
         // a real file reached through a folder link that leaves the JeffDrive folder
         QCOMPARE(m.share(r.folder + "/dirlink/secret.txt").kind, Kind::OutsideFolder);
-        QCOMPARE(r.fake.requests, 0);
+        QCOMPARE(r.fake.requestCount(), 0);
     }
 
     void aFileInAFolderLinkedInsideTheFolderIsFine()
@@ -328,7 +331,7 @@ private Q_SLOTS:
         if (p.isEmpty() || !QFileInfo::exists(p)) QSKIP("this system will not make a file with that name");
         ShareModel m(r.opts());
         QCOMPARE(m.share(p).kind, Kind::NameNotAllowed);
-        QCOMPARE(r.fake.requests, 0);
+        QCOMPARE(r.fake.requestCount(), 0);
     }
 
     void withNoDriveEverythingEndsNotConnected()
@@ -404,7 +407,7 @@ private Q_SLOTS:
         QCOMPARE(problemAt(failed).kind, Kind::ClockDisagrees);
         QVERIFY(!problemAt(failed).sentence.isEmpty());
         QCOMPARE(r.sharedObjects(), size_t(2));   // nothing was added
-        QVERIFY(m.copyLink(1).ok());
+        QVERIFY(m.copyLink(m.rows()[1].key).ok());
         QTRY_COMPARE_WITH_TIMEOUT(linkFailed.count(), 1, kWait);
         QCOMPARE(problemAt(linkFailed).kind, Kind::ClockDisagrees);
         m.noteStatus(status(jd::SyncStatus::State::UpToDate));
@@ -507,7 +510,7 @@ private Q_SLOTS:
         Rig::load(m);
         r.t = kNow + 1000;
         QSignalSpy ready(&m, &ShareModel::linkReady), failed(&m, &ShareModel::linkFailed);
-        QVERIFY(m.copyLink(0).ok());
+        QVERIFY(m.copyLink(m.rows()[0].key).ok());
         QTRY_VERIFY_WITH_TIMEOUT(ready.count() + failed.count() == 1, kWait);
         QCOMPARE(failed.count(), 0);
         const ShareReady made = qvariant_cast<ShareReady>(ready.at(0).at(0));
@@ -525,16 +528,17 @@ private Q_SLOTS:
         ShareModel m(r.opts());
         Rig::load(m);
         QSignalSpy failed(&m, &ShareModel::linkFailed);
-        QVERIFY(m.copyLink(0).ok());
+        const QString oldKey = m.rows()[0].key, goneKey = m.rows()[1].key;
+        QVERIFY(m.copyLink(oldKey).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
         QCOMPARE(problemAt(failed).kind, Kind::Expired);
         r.fake.objects.erase(keyAt(kNow + 5000, "gone.txt", "22222222222222222222222222222222").toStdString());
-        QVERIFY(m.copyLink(1).ok());
+        QVERIFY(m.copyLink(goneKey).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 2, kWait);
         QCOMPARE(problemAt(failed, 1).kind, Kind::Gone);
         QTRY_COMPARE(m.rowCount(), 1);
-        QCOMPARE(m.copyLink(7).kind, Kind::NoSuchRow);
-        QCOMPARE(m.copyLink(-1).kind, Kind::NoSuchRow);
+        QCOMPARE(m.copyLink(goneKey).kind, Kind::NoSuchRow);
+        QCOMPARE(m.copyLink(QString()).kind, Kind::NoSuchRow);
     }
 
     void stopSharingRemovesTheObjectAndTheRow()
@@ -545,14 +549,14 @@ private Q_SLOTS:
         ShareModel m(r.opts());
         Rig::load(m);
         QSignalSpy stopped(&m, &ShareModel::stopped);
-        QVERIFY(m.stop(0).ok());
+        QVERIFY(m.stop(m.rows()[0].key).ok());
         QCOMPARE(m.rowCount(), 2);   // the row goes away when the service confirms, not before
         QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
         QCOMPARE(stopped.at(0).at(0).toString(), QString("a.txt"));
         QCOMPARE(m.rowCount(), 1);
         QCOMPARE(m.rows()[0].name, QString("b.txt"));
         QCOMPARE(r.sharedObjects(), size_t(1));
-        QCOMPARE(m.stop(5).kind, Kind::NoSuchRow);
+        QCOMPARE(m.stop(keyAt(kNow + 99, "nope.txt")).kind, Kind::NoSuchRow);
     }
 
     void aStopThatFailsKeepsTheRow()
@@ -563,7 +567,7 @@ private Q_SLOTS:
         Rig::load(m);
         r.fake.intercept = [](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); };
         QSignalSpy failed(&m, &ShareModel::stopFailed);
-        QVERIFY(m.stop(0).ok());
+        QVERIFY(m.stop(m.rows()[0].key).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
         QCOMPARE(m.rowCount(), 1);
         QCOMPARE(r.sharedObjects(), size_t(1));
@@ -578,8 +582,9 @@ private Q_SLOTS:
         QSignalSpy swept(&m, &ShareModel::swept);
         m.noteStatus(status(jd::SyncStatus::State::Starting));
         m.noteStatus(status(jd::SyncStatus::State::Syncing));
-        QTest::qWait(150);
+        QVERIFY2(m.sweepTimerRemainingMs() < 0 && !m.sweepIsWaiting(), "a sweep was scheduled before the first UpToDate");
         QCOMPARE(swept.count(), 0);
+        QCOMPARE(r.fake.requestCount(), 0);
         QCOMPARE(r.sharedObjects(), size_t(1));
         m.noteStatus(status(jd::SyncStatus::State::UpToDate));
         QTRY_COMPARE_WITH_TIMEOUT(swept.count(), 1, kWait);
@@ -587,18 +592,29 @@ private Q_SLOTS:
         QCOMPARE(r.sharedObjects(), size_t(0));
     }
 
-    void theSweepNeverRunsWhilePausedAndRunsWhenSyncingMay()
+    // A due sweep is held while the CURRENT status is anything but UpToDate, and runs at the next UpToDate.
+    void aDueSweepWaitsWhileSyncingOfflinePausedOrNeedingYou_data()
     {
+        QTest::addColumn<int>("state");
+        QTest::newRow("syncing") << int(jd::SyncStatus::State::Syncing);
+        QTest::newRow("offline") << int(jd::SyncStatus::State::NotConnected);
+        QTest::newRow("needs you") << int(jd::SyncStatus::State::NeedsYou);
+        QTest::newRow("paused") << int(jd::SyncStatus::State::Paused);
+    }
+    void aDueSweepWaitsWhileSyncingOfflinePausedOrNeedingYou()
+    {
+        QFETCH(int, state);
         Rig r;
         r.putShare(kNow - 100000);
         ShareModel m(r.opts());
         QSignalSpy swept(&m, &ShareModel::swept);
-        m.noteStatus(status(jd::SyncStatus::State::UpToDate));
-        m.noteStatus(status(jd::SyncStatus::State::Paused));   // (by the person, or held back by the program: both look like this)
-        QTest::qWait(150);
+        m.noteStatus(status(jd::SyncStatus::State::UpToDate));   // (the sweep is due: its timer is set)
+        m.noteStatus(status(jd::SyncStatus::State(state)));      // (no event runs between the two: the timer has not fired)
+        QTRY_VERIFY_WITH_TIMEOUT(m.sweepIsWaiting(), kWait);     // the timer fired and the model said not now
+        QCOMPARE(m.sweepTimerRemainingMs(), -1);
         QCOMPARE(swept.count(), 0);
+        QCOMPARE(r.fake.requestCount(), 0);
         QCOMPARE(r.sharedObjects(), size_t(1));
-        QCOMPARE(r.fake.requests, 0);
         m.noteStatus(status(jd::SyncStatus::State::UpToDate));
         QTRY_COMPARE_WITH_TIMEOUT(swept.count(), 1, kWait);
         QCOMPARE(r.sharedObjects(), size_t(0));
@@ -614,11 +630,15 @@ private Q_SLOTS:
         m.noteStatus(status(jd::SyncStatus::State::UpToDate));
         QTRY_VERIFY_WITH_TIMEOUT(swept.count() >= 3, kWait);
         m.noteStatus(status(jd::SyncStatus::State::Paused));
-        QTest::qWait(120);   // (let one that was already started end)
-        const int n = swept.count();
-        QTest::qWait(250);
+        // settled: a sweep that was already started has ended, and the next one came due and was held
+        QTRY_VERIFY_WITH_TIMEOUT(m.sweepIsWaiting() && !m.sweeping() && m.sweepTimerRemainingMs() < 0, kWait);
+        const int n = swept.count(), requests = r.fake.requestCount();
+        QCoreApplication::processEvents();
         QCOMPARE(swept.count(), n);
+        QCOMPARE(r.fake.requestCount(), requests);
         m.noteStatus(status(jd::SyncStatus::State::Syncing));
+        QVERIFY(!m.sweeping() && m.sweepTimerRemainingMs() < 0);
+        m.noteStatus(status(jd::SyncStatus::State::UpToDate));
         QTRY_VERIFY_WITH_TIMEOUT(swept.count() > n, kWait);
     }
 
@@ -650,8 +670,12 @@ private Q_SLOTS:
         QSignalSpy swept(&m, &ShareModel::swept);
         m.noteStatus(status(jd::SyncStatus::State::UpToDate));
         QTRY_COMPARE_WITH_TIMEOUT(swept.count(), 2, kWait);
-        QTest::qWait(250);
+        // settled: the third came due and the cap refused it (the timer now has the best part of an hour left)
+        QTRY_VERIFY_WITH_TIMEOUT(m.sweepTimerRemainingMs() > 1000 && !m.sweeping(), kWait);
+        const int requests = r.fake.requestCount();
+        QCoreApplication::processEvents();
         QCOMPARE(swept.count(), 2);
+        QCOMPARE(r.fake.requestCount(), requests);
         QCOMPARE(m.sweepsInLastHour(), 2);
         QCOMPARE(r.sharedObjects(), size_t(4));
     }
@@ -685,7 +709,7 @@ private Q_SLOTS:
                 QVERIFY(m.share(path, jd::ShareLifetime::OneHour).ok());
                 QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
                 Rig::load(m);
-                QVERIFY(m.copyLink(0).ok());
+                QVERIFY(m.copyLink(m.rows()[0].key).ok());
                 QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, kWait);
                 const QString link = qvariant_cast<ShareReady>(ready.at(0).at(0)).link;
                 QVERIFY(link.contains("X-Amz-Signature"));
@@ -696,7 +720,7 @@ private Q_SLOTS:
                 const QString sentence = problemAt(failed).sentence;
                 QVERIFY(!sentence.contains("X-Amz") && !sentence.contains("shared/"));
                 QVERIFY(!m.rows().isEmpty());
-                QVERIFY(m.stop(0).ok());
+                QVERIFY(m.stop(m.rows()[0].key).ok());
                 QTRY_COMPARE(m.rowCount(), 1);
             }
             qInstallMessageHandler(old);
@@ -704,6 +728,347 @@ private Q_SLOTS:
         QMutexLocker lock(&g_logMutex);
         for (const QString &line : g_log) QVERIFY2(!line.contains("X-Amz") && !line.contains("shared/") && !line.contains("https://"), "a link or key was printed");
         QCOMPARE(r.files(), before);   // nothing was written anywhere under the test's folder
+    }
+    // ---- quit
+    void quittingWhileARequestIsStuckReturnsSoonAndPostsNothing()
+    {
+        std::atomic<bool> stuck{false}, release{false};
+        Rig r;
+        r.putShare(kNow + 1000);
+        r.fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
+            if (!stuck.exchange(true))
+                for (int i = 0; i < 1500 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::nullopt;
+        };
+        QElapsedTimer clock;
+        {
+            ShareModel::Options o = r.opts();
+            o.quitWaitMs = 300;
+            auto m = std::make_unique<ShareModel>(o);
+            m->refresh();
+            QTRY_VERIFY_WITH_TIMEOUT(stuck.load(), kWait);
+            clock.start();
+            m.reset();   // the worker is inside a request that will not end for 15 seconds
+        }
+        const qint64 took = clock.elapsed();
+        release = true;
+        QVERIFY2(took < 5000, qPrintable(QString("the destructor took %1 ms").arg(took)));
+        // the let-go thread finishes its job (two more requests: the clock, then the list) and posts nothing
+        QTRY_VERIFY_WITH_TIMEOUT(r.fake.requestCount() >= 2, kWait);
+        QTest::qWait(50);
+        QCoreApplication::processEvents();
+    }
+
+    // ---- a job that throws still answers
+    void aThrowingStoreStillAnswersAndFreesEveryFlag()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "x");
+        r.putShare(kNow + 1000);
+        ShareModel m(r.opts());
+        Rig::load(m);
+        const QString key = m.rows()[0].key;
+        r.fake.intercept = [](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { throw std::bad_alloc(); };
+        QSignalSpy shareFailed(&m, &ShareModel::shareFailed), listFailed(&m, &ShareModel::listFailed), linkFailed(&m, &ShareModel::linkFailed),
+            stopFailed(&m, &ShareModel::stopFailed), swept(&m, &ShareModel::swept);
+        QVERIFY(m.share(path).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(shareFailed.count(), 1, kWait);
+        QCOMPARE(problemAt(shareFailed).kind, Kind::Failed);
+        QVERIFY(!m.sharing());
+        m.refresh();
+        QTRY_COMPARE_WITH_TIMEOUT(listFailed.count(), 1, kWait);
+        QCOMPARE(problemAt(listFailed).kind, Kind::Failed);
+        QVERIFY(!m.loading());
+        QVERIFY(m.copyLink(key).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(linkFailed.count(), 1, kWait);
+        QCOMPARE(problemAt(linkFailed).kind, Kind::Failed);
+        QVERIFY(m.copyLink(key).ok());   // (the key is free again)
+        QTRY_COMPARE_WITH_TIMEOUT(linkFailed.count(), 2, kWait);
+        QVERIFY(m.stop(key).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(stopFailed.count(), 1, kWait);
+        QCOMPARE(problemAt(stopFailed).kind, Kind::Failed);
+        QCOMPARE(m.rowCount(), 1);
+        m.noteStatus(status(jd::SyncStatus::State::UpToDate));
+        QTRY_COMPARE_WITH_TIMEOUT(swept.count(), 1, kWait);
+        QCOMPARE(qvariant_cast<ShareSweep>(swept.at(0).at(0)).problem.kind, Kind::Failed);
+        QVERIFY(!m.sweeping());
+    }
+
+    // ---- rows are named by key
+    void aStopNamesTheShareNotTheRowSoAReorderCannotChangeTheTarget()
+    {
+        Rig r;
+        r.putShare(kNow + 2000, "b.txt", "22222222222222222222222222222222");
+        r.putShare(kNow + 3000, "c.txt", "33333333333333333333333333333333");
+        ShareModel m(r.opts());
+        Rig::load(m);
+        QCOMPARE(m.rows()[0].name, QString("b.txt"));
+        const QString captured = m.rows()[0].key;   // what a confirm dialog holds
+        r.putShare(kNow + 1000, "a.txt", "11111111111111111111111111111111");   // a refresh now puts a.txt in front
+        Rig::load(m);
+        QCOMPARE(m.rows()[0].name, QString("a.txt"));
+        QSignalSpy stopped(&m, &ShareModel::stopped);
+        QVERIFY(m.stop(captured).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
+        QCOMPARE(stopped.at(0).at(0).toString(), QString("b.txt"));
+        QCOMPARE(r.sharedObjects(), size_t(2));
+        QVERIFY(r.fake.objects.count(keyAt(kNow + 1000, "a.txt", "11111111111111111111111111111111").toStdString()));
+        QVERIFY(!r.fake.objects.count(keyAt(kNow + 2000, "b.txt", "22222222222222222222222222222222").toStdString()));
+        QSignalSpy ready(&m, &ShareModel::linkReady);
+        const QString cKey = m.rows()[1].key;
+        r.putShare(kNow + 500, "z.txt", "00000000000000000000000000000000");
+        Rig::load(m);
+        QVERIFY(m.copyLink(cKey).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, kWait);
+        QCOMPARE(qvariant_cast<ShareReady>(ready.at(0).at(0)).name, QString("c.txt"));
+        QCOMPARE(m.copyLink(captured).kind, Kind::NoSuchRow);   // a share that is gone is not found by any row
+    }
+
+    // ---- a list read before an upload finished does not undo it
+    void aListReadBeforeAnUploadFinishedKeepsTheNewRow()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "x");
+        r.putShare(kNow + 100, "zz.txt", "ffffffffffffffffffffffffffffffff");
+        ShareModel m(r.opts());
+        Rig::load(m);
+        std::atomic<int> n{0};
+        std::atomic<bool> blocked{false}, release{false};
+        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (!blocked && ++n == 2 && req.method == "GET") {   // the refresh's own list (its first request is the clock)
+                blocked = true;
+                for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                for (auto it = r.fake.objects.begin(); it != r.fake.objects.end();)   // the list it answers is from before the upload
+                    it = it->first.find("a.txt") != std::string::npos ? r.fake.objects.erase(it) : std::next(it);
+            }
+            return std::nullopt;
+        };
+        QSignalSpy done(&m, &ShareModel::shareFinished);
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(blocked.load(), kWait);
+        QVERIFY(m.share(path, jd::ShareLifetime::OneHour).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, kWait);
+        QCOMPARE(m.rowCount(), 2);
+        release = true;
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), kWait);
+        QStringList names;
+        for (const ShareRow &row : m.rows()) names << row.name;
+        QCOMPARE(names, QStringList({"zz.txt", "a.txt"}));
+    }
+
+    // ---- a cancel that comes after the only request was sent
+    void cancelOfASmallFileTakesTheCopyBackAndSaysCancelled()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "small");
+        std::atomic<bool> inPut{false}, release{false};
+        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (req.method == "PUT" && !inPut.exchange(true))
+                for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::nullopt;
+        };
+        ShareModel m(r.opts());
+        QSignalSpy cancelled(&m, &ShareModel::shareCancelled), done(&m, &ShareModel::shareFinished), failed(&m, &ShareModel::shareFailed);
+        Rig::load(m);
+        QVERIFY(m.share(path).ok());
+        QTRY_VERIFY_WITH_TIMEOUT(inPut.load(), kWait);
+        m.cancelShare();
+        release = true;
+        QTRY_COMPARE_WITH_TIMEOUT(cancelled.count(), 1, kWait);
+        QCOMPARE(done.count() + failed.count(), 0);
+        QCOMPARE(r.sharedObjects(), size_t(0));
+        QCOMPARE(m.rowCount(), 0);
+        QTRY_VERIFY(!m.sharing());
+    }
+
+    void ifTheCopyCannotBeTakenBackTheFailureIsSaidAndTheRowStaysToBeStopped()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "small");
+        std::atomic<bool> inPut{false}, release{false}, cancelAsked{false};
+        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (req.method == "PUT" && !inPut.exchange(true))
+                for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (req.method == "DELETE" && cancelAsked) return jdtest::reply(500);
+            return std::nullopt;
+        };
+        ShareModel m(r.opts());
+        QSignalSpy cancelled(&m, &ShareModel::shareCancelled), done(&m, &ShareModel::shareFinished), failed(&m, &ShareModel::shareFailed);
+        Rig::load(m);
+        QVERIFY(m.share(path).ok());
+        QTRY_VERIFY_WITH_TIMEOUT(inPut.load(), kWait);
+        m.cancelShare();
+        cancelAsked = true;
+        release = true;
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
+        QCOMPARE(problemAt(failed).kind, Kind::Unreachable);
+        QCOMPARE(done.count() + cancelled.count(), 0);
+        QCOMPARE(r.sharedObjects(), size_t(1));
+        QCOMPARE(m.rowCount(), 1);   // the copy is still there, so it can be stopped
+        r.fake.intercept = nullptr;
+        QSignalSpy stopped(&m, &ShareModel::stopped);
+        QVERIFY(m.stop(m.rows()[0].key).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
+        QCOMPARE(r.sharedObjects(), size_t(0));
+    }
+
+    // ---- one question per share at a time
+    void aSecondStopOrCopyLinkForTheSameShareWhileOneRunsDoesNothing()
+    {
+        Rig r;
+        r.putShare(kNow + 1000);
+        ShareModel m(r.opts());
+        Rig::load(m);
+        const QString key = m.rows()[0].key;
+        std::atomic<bool> blocked{false}, release{false};
+        std::atomic<int> deletes{0};
+        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (req.method == "DELETE") {
+                ++deletes;
+                if (!blocked.exchange(true))
+                    for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return std::nullopt;
+        };
+        QSignalSpy stopped(&m, &ShareModel::stopped), failed(&m, &ShareModel::stopFailed), ready(&m, &ShareModel::linkReady), linkFailed(&m, &ShareModel::linkFailed);
+        QVERIFY(m.stop(key).ok());
+        QTRY_VERIFY_WITH_TIMEOUT(blocked.load(), kWait);
+        QVERIFY(m.stop(key).ok());       // nothing happens
+        QVERIFY(m.copyLink(key).ok());   // nothing happens
+        release = true;
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
+        Rig::load(m);   // (a job queued behind them: when it has answered, anything they would have sent has been)
+        QCOMPARE(stopped.count(), 1);
+        QCOMPARE(failed.count() + ready.count() + linkFailed.count(), 0);
+        QCOMPARE(deletes.load(), 1);
+        QCOMPARE(m.rowCount(), 0);
+    }
+
+    void aSecondCopyLinkForTheSameShareWhileOneRunsDoesNothing()
+    {
+        Rig r;
+        r.putShare(kNow + 5000);
+        ShareModel m(r.opts());
+        Rig::load(m);
+        const QString key = m.rows()[0].key;
+        std::atomic<bool> blocked{false}, release{false};
+        r.fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
+            if (!blocked.exchange(true))
+                for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return std::nullopt;
+        };
+        QSignalSpy ready(&m, &ShareModel::linkReady);
+        QVERIFY(m.copyLink(key).ok());
+        QTRY_VERIFY_WITH_TIMEOUT(blocked.load(), kWait);
+        QVERIFY(m.copyLink(key).ok());
+        release = true;
+        QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, kWait);
+        Rig::load(m);
+        QCOMPARE(ready.count(), 1);
+    }
+
+    // ---- the file is looked at again on the worker
+    void aFileThatVanishesAfterTheFirstLookIsRefusedBeforeTheUpload()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "x");
+        r.fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
+            QFile::remove(path);   // between the first look and the upload (the clock is read in between)
+            return std::nullopt;
+        };
+        ShareModel m(r.opts());
+        QSignalSpy failed(&m, &ShareModel::shareFailed);
+        QVERIFY(m.share(path).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
+        QCOMPARE(problemAt(failed).kind, Kind::Missing);
+        for (const std::string &line : r.fake.methodsSeen) QVERIFY2(line.compare(0, 4, "PUT ") != 0, "the file was uploaded");
+    }
+
+    // ---- the secrets
+    void theModelKeepsNeitherThePassphraseNorTheDriveKey()
+    {
+        Rig r;
+        ShareModel::Options o = r.opts();
+        o.config.secretKey = "secret";
+        o.config.passphrase = "passphrase";
+        o.config.driveKey = QByteArray("drivekey");
+        ShareModel m(o);
+        QVERIFY(m.config().passphrase.isEmpty());
+        QVERIFY(m.config().driveKey.isEmpty());
+        QCOMPARE(m.config().secretKey, QString("secret"));   // (a share signs with it)
+        QCOMPARE(m.config().folder, r.folder);
+    }
+
+    void anEncryptedDriveIsStillOpenedAfterTheKeysWereLetGo()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "x");
+        ShareModel::Options o;   // the model opens the store the way the runner does
+        o.config.folder = r.folder;
+        o.config.endpoint = "file://" + r.dir.filePath("store");
+        o.config.bucket = "b";
+        o.config.accessKey = "a";
+        o.config.secretKey = "s";
+        o.config.encrypted = true;
+        o.config.driveKey = QByteArray("drivekey");
+        ShareModel m(o);
+        QSignalSpy failed(&m, &ShareModel::shareFailed);
+        QVERIFY(m.share(path).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
+        QCOMPARE(problemAt(failed).kind, Kind::NotSupported);   // (not NotConnected: the drive was not locked)
+    }
+
+    // ---- the link running out
+    void aServiceWordInAnErrorIsNotTakenForTheLinkRunningOut()
+    {
+        Rig r;
+        const QString path = r.put("a.txt", "x");
+        r.fake.intercept = [](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+            if (req.method == "PUT") return jdtest::reply(503);
+            return std::nullopt;
+        };
+        ShareModel m(r.opts());
+        QSignalSpy failed(&m, &ShareModel::shareFailed);
+        QVERIFY(m.share(path).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
+        QCOMPARE(problemAt(failed).kind, Kind::Unreachable);
+    }
+
+    // ---- the timers and the controller
+    void theTickRunsOnlyWhileThereAreRows()
+    {
+        Rig r;
+        r.putShare(kNow + 1000);
+        ShareModel m(r.opts());
+        QVERIFY(!m.tickRunning());
+        Rig::load(m);
+        QVERIFY(m.tickRunning());
+        QSignalSpy stopped(&m, &ShareModel::stopped);
+        QVERIFY(m.stop(m.rows()[0].key).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
+        QVERIFY(!m.tickRunning());
+    }
+
+    void aSecondControllerReplacesTheFirstAndNullLetsGo()
+    {
+        Rig r;
+        jd::SyncController a, b;
+        a.setStatus(status(jd::SyncStatus::State::Syncing));
+        b.setStatus(status(jd::SyncStatus::State::Syncing));
+        ShareModel m(r.opts());
+        m.setController(&a);
+        m.setController(&b);
+        a.setStatus(status(jd::SyncStatus::State::UpToDate));
+        QCOMPARE(m.sweepTimerRemainingMs(), -1);   // the old one is not listened to
+        b.setStatus(status(jd::SyncStatus::State::UpToDate));
+        QVERIFY(m.sweepTimerRemainingMs() >= 0);
+        a.setStatus(status(jd::SyncStatus::State::Syncing));
+        ShareModel m2(r.opts());
+        m2.setController(&a);
+        m2.setController(nullptr);
+        a.setStatus(status(jd::SyncStatus::State::Syncing));
+        a.setStatus(status(jd::SyncStatus::State::UpToDate));
+        QCOMPARE(m2.sweepTimerRemainingMs(), -1);
     }
 };
 

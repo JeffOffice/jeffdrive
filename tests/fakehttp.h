@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include "http.h"
@@ -138,15 +139,25 @@ public:
     int nextUpload = 1;
 
     std::unique_ptr<jd::HttpClient> ref() { return refTo(*this); }
+    // The fake's own state is kept under a lock (two threads of a model may ask at once); an intercept runs outside it, so one
+    // that waits does not hold the other thread back. Tests read the fields once the requests they care about are done.
+    std::mutex mu;
+    int requestCount() { std::lock_guard<std::mutex> lock(mu); return requests; }
     jd::HttpResult perform(const jd::HttpRequest &req) override {
-        ++requests;
-        methodsSeen.push_back(req.method + " " + req.url);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            ++requests;
+            methodsSeen.push_back(req.method + " " + req.url);
+        }
         jd::HttpResult r;
-        if (intercept) {
-            auto o = intercept(req);
-            if (o) r = *o;
-            else r = handle(req);
-        } else r = handle(req);
+        std::optional<jd::HttpResult> o;
+        if (intercept) o = intercept(req);
+        if (o) r = *o;
+        else {
+            std::lock_guard<std::mutex> lock(mu);
+            r = handle(req);
+        }
+        std::lock_guard<std::mutex> lock(mu);
         if (!dateHeader.empty()) r.response.headers.emplace_back("date", dateHeader);
         jd::capBody(r.response, req.maxBody);
         return r;

@@ -23,13 +23,32 @@ namespace fs = std::filesystem;
 
 namespace jd {
 
-namespace {
-
-// What the engine's S3 store needs of this model's options, copied into each job (a job never reaches back into the model).
-struct Env {
+// What a job needs of the model, made once and shared (a job never reaches back into the model).
+struct ShareEnv {
     std::function<std::unique_ptr<S3Store>(QString *)> open;
     std::function<int64_t()> now;
+    QString folder;   // the JeffDrive folder (the path rule is asked again on the worker, just before the upload)
 };
+
+// How a job's answer reaches the model: through this, and only while the model lives. The model cuts it in its destructor, so a
+// thread that outlives the model finds it cut and posts nothing.
+struct ShareLink {
+    std::atomic<bool> alive{true};
+    ShareModel *model = nullptr;
+};
+
+namespace {
+
+using Env = ShareEnv;
+
+// Runs fn(model) on the window thread, if the model is still there then.
+void postTo(const std::shared_ptr<ShareLink> &link, std::function<void(ShareModel *)> fn)
+{
+    if (!link->alive) return;
+    QCoreApplication *app = QCoreApplication::instance();
+    if (!app) return;
+    QMetaObject::invokeMethod(app, [link, fn = std::move(fn)] { if (link->alive) fn(link->model); }, Qt::QueuedConnection);
+}
 
 struct Opened {
     std::unique_ptr<S3Store> store;
@@ -66,12 +85,13 @@ Opened openAndMeasure(const Env &env, bool refuseOnClock)
 bool clockDisagrees(const ShareClock &c) { return c.offset > kMaxClockDisagreeSeconds || c.offset < -kMaxClockDisagreeSeconds; }
 
 // The engine's answer as a problem. The engine's own words are never passed on (they may name a key).
-ShareProblem problemOf(const Status &st, const ShareClock &clock)
+// `clockRead`: the engine asked for the computer's clock after the file was sent, so an Unavailable is the link running out.
+ShareProblem problemOf(const Status &st, const ShareClock &clock, bool clockRead = false)
 {
     switch (st.code) {
     case Status::AccessRefused: return problemOf(ShareProblemKind::AccessDenied);
     case Status::Unavailable:
-        if (st.message.find("ran out") != std::string::npos) return problemOf(ShareProblemKind::TookTooLong);
+        if (clockRead) return problemOf(ShareProblemKind::TookTooLong);
         return problemOf(ShareProblemKind::Unreachable);
     case Status::IoError: return problemOf(ShareProblemKind::Unreachable);
     case Status::NotFound: return problemOf(ShareProblemKind::Gone);
@@ -98,49 +118,72 @@ QString lower(QString s) { return caseBlind() ? s.toLower() : s; }
 
 }   // namespace
 
-// ---- the worker: one thread, jobs in order, dropped (not run) when it is destroyed
+// ---- the worker: one thread, jobs in order, dropped (not run) at quit. Its state is shared with its thread, so a thread the model
+// had to let go of still has everything it touches.
 
 struct ShareModel::Worker {
-    std::mutex m;
-    std::condition_variable cv;
-    std::deque<std::function<void()>> jobs;
-    bool quit = false;
+    struct State {
+        std::mutex m;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> jobs;
+        bool quit = false, done = false;
+    };
+    std::shared_ptr<State> s = std::make_shared<State>();
     std::thread thread;
-    Worker() : thread([this] { run(); }) {}
+    Worker() : thread([st = s] { run(st); }) {}
     ~Worker()
     {
+        stop();
+        if (thread.joinable()) thread.detach();
+    }
+    void stop()
+    {
         {
-            std::lock_guard<std::mutex> lock(m);
-            quit = true;
-            jobs.clear();
+            std::lock_guard<std::mutex> lock(s->m);
+            s->quit = true;
+            s->jobs.clear();
         }
-        cv.notify_all();
-        if (thread.joinable()) thread.join();
+        s->cv.notify_all();
+    }
+    // Joins the thread if it ends before the deadline; otherwise lets it go.
+    void finish(std::chrono::steady_clock::time_point deadline)
+    {
+        std::unique_lock<std::mutex> lock(s->m);
+        const bool ended = s->cv.wait_until(lock, deadline, [this] { return s->done; });
+        lock.unlock();
+        if (!thread.joinable()) return;
+        if (ended) thread.join();
+        else thread.detach();
     }
     void push(std::function<void()> fn)
     {
         {
-            std::lock_guard<std::mutex> lock(m);
-            jobs.push_back(std::move(fn));
+            std::lock_guard<std::mutex> lock(s->m);
+            s->jobs.push_back(std::move(fn));
         }
-        cv.notify_one();
+        s->cv.notify_one();
     }
-    void run()
+    static void run(std::shared_ptr<State> st)
     {
         for (;;) {
             std::function<void()> fn;
             {
-                std::unique_lock<std::mutex> lock(m);
-                cv.wait(lock, [this] { return quit || !jobs.empty(); });
-                if (quit) return;
-                fn = std::move(jobs.front());
-                jobs.pop_front();
+                std::unique_lock<std::mutex> lock(st->m);
+                st->cv.wait(lock, [&] { return st->quit || !st->jobs.empty(); });
+                if (st->quit) break;
+                fn = std::move(st->jobs.front());
+                st->jobs.pop_front();
             }
             try {
-                fn();
+                fn();   // (each job answers for itself, a failure included)
             } catch (...) {
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(st->m);
+            st->done = true;
+        }
+        st->cv.notify_all();
     }
 };
 
@@ -254,15 +297,21 @@ ShareModel::ShareModel(Options options, QObject *parent) : QObject(parent), m_o(
         m_o.now = [] { return int64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()); };
     if (!m_o.steadyMs)
         m_o.steadyMs = [] { return qint64(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); };
+    // A share needs neither the passphrase nor the drive key: the model's one copy of the settings has neither.
+    const bool locked = m_o.config.locked();
+    m_o.config.passphrase.clear();
+    m_o.config.driveKey.clear();
+    m_config = std::make_shared<const DriveConfig>(std::move(m_o.config));
+    m_o.config = DriveConfig();
     if (!m_o.openStore) {
         // The same way the drive's runner opens its store (makeStore over the loaded config); sharing needs the S3 one.
-        const DriveConfig config = m_o.config;
+        const std::shared_ptr<const DriveConfig> config = m_config;
         const StoreTuning tuning = m_o.tuning;
-        m_o.openStore = [config, tuning](QString *error) -> std::unique_ptr<S3Store> {
-            if (config.secretError != SecretError::None || config.secretKey.isEmpty() || config.accessKey.isEmpty() || config.locked() ||
-                config.endpoint.isEmpty() || config.bucket.isEmpty())
+        m_o.openStore = [config, tuning, locked](QString *error) -> std::unique_ptr<S3Store> {
+            if (config->secretError != SecretError::None || config->secretKey.isEmpty() || config->accessKey.isEmpty() || locked ||
+                config->endpoint.isEmpty() || config->bucket.isEmpty())
                 return nullptr;
-            std::unique_ptr<ObjectStore> store = makeStore(config, error, tuning);
+            std::unique_ptr<ObjectStore> store = makeStore(*config, error, tuning);
             if (!store) return nullptr;
             S3Store *s3 = dynamic_cast<S3Store *>(store.get());
             if (!s3) {
@@ -273,7 +322,15 @@ ShareModel::ShareModel(Options options, QObject *parent) : QObject(parent), m_o(
             return std::unique_ptr<S3Store>(s3);
         };
     }
-    m_alive = std::make_shared<bool>(true);
+    {
+        auto env = std::make_shared<ShareEnv>();
+        env->open = m_o.openStore;
+        env->now = m_o.now;
+        env->folder = m_config->folder;
+        m_env = env;
+    }
+    m_link = std::make_shared<ShareLink>();
+    m_link->model = this;
     m_cursor = std::make_shared<SweepCursor>();
     qRegisterMetaType<jd::ShareProgress>();
     qRegisterMetaType<jd::ShareReady>();
@@ -281,28 +338,24 @@ ShareModel::ShareModel(Options options, QObject *parent) : QObject(parent), m_o(
     qRegisterMetaType<jd::ShareSweep>();
     m_sendWorker = std::make_unique<Worker>();
     m_otherWorker = std::make_unique<Worker>();
-    m_tick.setInterval(m_o.tickMs);
+    m_tick.setInterval(m_o.tickMs);   // (started when there are rows)
     connect(&m_tick, &QTimer::timeout, this, &ShareModel::updateWords);
-    m_tick.start();
     m_sweepTimer.setSingleShot(true);
     connect(&m_sweepTimer, &QTimer::timeout, this, &ShareModel::trySweep);
 }
 
 ShareModel::~ShareModel()
 {
-    *m_alive = false;   // nothing a job posts from now on reaches this object
+    m_link->alive = false;   // nothing a job posts from now on reaches this object
     if (m_token) m_token->stop = true;
-    m_sendWorker.reset();    // (a send stops at its next part)
-    m_otherWorker.reset();
+    m_sendWorker->stop();    // (a send stops at its next part; what waits is dropped)
+    m_otherWorker->stop();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, m_o.quitWaitMs));
+    m_sendWorker->finish(deadline);   // a thread still in a request is let go; it owns all it touches
+    m_otherWorker->finish(deadline);
 }
 
-void ShareModel::post(std::function<void()> fn)
-{
-    QCoreApplication *app = QCoreApplication::instance();
-    if (!app) return;
-    std::shared_ptr<bool> alive = m_alive;
-    QMetaObject::invokeMethod(app, [alive, fn = std::move(fn)] { if (*alive) fn(); }, Qt::QueuedConnection);
-}
+const DriveConfig &ShareModel::config() const { return *m_config; }
 
 qint64 ShareModel::steady() const { return m_o.steadyMs(); }
 int64_t ShareModel::localNow() const { return m_o.now(); }
@@ -323,7 +376,25 @@ ShareRow ShareModel::makeRow(const QString &key, const QString &name, qint64 exp
 void ShareModel::setRows(QVector<ShareRow> rows)
 {
     m_rows = std::move(rows);
+    if (m_rows.isEmpty()) m_tick.stop();
+    else if (!m_tick.isActive()) m_tick.start();
     Q_EMIT rowsChanged();
+}
+
+// A list that was read before a change of ours must not undo it: the change is kept to be put on top of the list when it arrives.
+void ShareModel::noteAdded(const ShareRow &row)
+{
+    if (!m_loading) return;
+    m_removedWhileLoading.remove(row.key);
+    m_addedWhileLoading.push_back(row);
+}
+
+void ShareModel::noteRemoved(const QString &key)
+{
+    if (!m_loading) return;
+    m_removedWhileLoading.insert(key);
+    for (int i = int(m_addedWhileLoading.size()) - 1; i >= 0; --i)
+        if (m_addedWhileLoading.at(i).key == key) m_addedWhileLoading.remove(i);
 }
 
 void ShareModel::updateWords()
@@ -354,9 +425,9 @@ void ShareModel::setSharing(bool on)
 ShareProblem ShareModel::share(const QString &localPath, ShareLifetime lifetime)
 {
     if (m_sharing) return problemOf(ShareProblemKind::Busy);
-    if (m_o.config.folder.isEmpty()) return problemOf(ShareProblemKind::NotConnected);
+    if (m_config->folder.isEmpty()) return problemOf(ShareProblemKind::NotConnected);
     QString real;
-    const ShareProblem refused = checkFile(m_o.config.folder, localPath, &real);
+    const ShareProblem refused = checkFile(m_config->folder, localPath, &real);
     if (!refused.ok()) return refused;
     const qint64 total = qint64(QFileInfo(real).size());
     const int64_t seconds = lifetimeSeconds(lifetime);
@@ -370,14 +441,16 @@ ShareProblem ShareModel::share(const QString &localPath, ShareLifetime lifetime)
         qint64 last = -1;
     };
     auto prog = std::make_shared<Prog>();
-    ShareModel *self = this;
-    const Env env{m_o.openStore, m_o.now};
+    const std::shared_ptr<ShareLink> link = m_link;
+    const std::shared_ptr<const ShareEnv> env = m_env;
     const std::function<qint64()> steadyFn = m_o.steadyMs;
     const qint64 gap = m_o.progressGapMs;
     const std::string path = real.toStdString();
     m_sendWorker->push([=] {
-        auto finish = [self, token](ShareProblem problem, std::shared_ptr<ShareReady> made, bool cancelled) {
-            self->post([self, token, problem, made, cancelled] {
+        bool answered = false;
+        auto finish = [link, token, &answered](ShareProblem problem, std::shared_ptr<ShareReady> made, bool cancelled) {
+            answered = true;
+            postTo(link, [token, problem, made, cancelled](ShareModel *self) {
                 if (self->m_token == token) self->m_token.reset();
                 self->setSharing(false);
                 if (cancelled) { Q_EMIT self->shareCancelled(); return; }
@@ -392,49 +465,77 @@ ShareProblem ShareModel::share(const QString &localPath, ShareLifetime lifetime)
                 if (!force && prog->last >= 0 && now - prog->last < gap) return;
                 prog->last = now;
             }
-            self->post([self, sent, total] { Q_EMIT self->shareProgress(ShareProgress{sent, total}); });
+            postTo(link, [sent, total](ShareModel *self) { Q_EMIT self->shareProgress(ShareProgress{sent, total}); });
         };
-        if (token->stop) { finish({}, nullptr, true); return; }
-        Opened o = openAndMeasure(env, true);
-        if (!o.problem.ok()) { finish(o.problem, nullptr, false); return; }
-        ShareHooks hooks;
-        auto calls = std::make_shared<std::atomic<int>>(0);
-        const uint64_t part = choosePartSize(uint64_t(total));
-        hooks.stop = [=] {
-            // The engine asks once before it begins and then before each part of a large file: the k-th question after the first
-            // means k-1 parts are done.
-            const int k = ++*calls;
-            if (k >= 2) note(std::min<qint64>(total, qint64(k - 2) * qint64(part)), false);
-            return token->stop.load();
-        };
-        hooks.localNow = env.now;
-        note(0, true);
-        Result<ShareMade> made = createShare(*o.store, path, seconds, o.clock, hooks);
-        if (!made.ok()) {
-            if (made.status.code == Status::Paused) { finish({}, nullptr, true); return; }
-            finish(problemOf(made.status, o.clock), nullptr, false);
-            return;
+        try {
+            if (token->stop) { finish({}, nullptr, true); return; }
+            Opened o = openAndMeasure(*env, true);
+            if (!o.problem.ok()) { finish(o.problem, nullptr, false); return; }
+            // The path rule once more, right before the upload: a file swapped for a link or a folder since the first look is refused.
+            QString again;
+            const ShareProblem recheck = ShareModel::checkFile(env->folder, QString::fromStdString(path), &again);
+            if (!recheck.ok()) { finish(recheck, nullptr, false); return; }
+            const std::string sendPath = again.toStdString();
+            ShareHooks hooks;
+            auto calls = std::make_shared<std::atomic<int>>(0);
+            const uint64_t part = choosePartSize(uint64_t(total));
+            hooks.stop = [=] {
+                // The engine asks once before it begins and then before each part of a large file: the k-th question after the first
+                // means k-1 parts are done.
+                const int k = ++*calls;
+                if (k >= 2) note(std::min<qint64>(total, qint64(k - 2) * qint64(part)), false);
+                return token->stop.load();
+            };
+            // The engine reads the clock only after the file was sent: an Unavailable after that is the link running out.
+            auto clockRead = std::make_shared<std::atomic<bool>>(false);
+            hooks.localNow = [env, clockRead] {
+                *clockRead = true;
+                return env->now();
+            };
+            note(0, true);
+            Result<ShareMade> made = createShare(*o.store, sendPath, seconds, o.clock, hooks);
+            if (!made.ok()) {
+                if (made.status.code == Status::Paused) { finish({}, nullptr, true); return; }
+                finish(problemOf(made.status, o.clock, clockRead->load()), nullptr, false);
+                return;
+            }
+            const QString key = QString::fromStdString(made.value.key);
+            const qint64 expiry = qint64(made.value.expiry);
+            auto ready = std::make_shared<ShareReady>();
+            Share parsed;
+            parseShareKey(made.value.key, parsed);
+            ready->name = QString::fromStdString(parsed.name);
+            ready->link = QString::fromStdString(made.value.link);
+            ready->expiry = QDateTime::fromSecsSinceEpoch(expiry);
+            const int64_t offset = o.clock.offset;
+            // A cancel that came too late to stop the send (a small file is one request) takes the copy away again.
+            ShareProblem leftBehind;
+            bool removed = false;
+            if (token->stop) {
+                const Status st = stopShare(*o.store, made.value.key);
+                if (st.ok() || st.code == Status::NotFound) removed = true;
+                else leftBehind = problemOf(st, o.clock);
+            }
+            if (!removed) {
+                postTo(link, [key, expiry, offset, name = ready->name](ShareModel *self) {
+                    // the new row joins the list at once (when a list is showing), in key order
+                    self->m_offset = offset;
+                    const ShareRow row = self->makeRow(key, name, expiry);
+                    self->noteAdded(row);
+                    if (!self->m_loaded) return;
+                    QVector<ShareRow> rows = self->m_rows;
+                    rows.push_back(row);
+                    std::stable_sort(rows.begin(), rows.end(), [](const ShareRow &a, const ShareRow &b) { return a.key < b.key; });
+                    self->setRows(rows);
+                });
+            }
+            note(total, true);
+            if (removed) { finish({}, nullptr, true); return; }
+            if (!leftBehind.ok()) { finish(leftBehind, nullptr, false); return; }
+            finish({}, ready, false);
+        } catch (...) {
+            if (!answered) finish(problemOf(ShareProblemKind::Failed), nullptr, false);
         }
-        note(total, true);
-        auto ready = std::make_shared<ShareReady>();
-        Share parsed;
-        parseShareKey(made.value.key, parsed);
-        ready->name = QString::fromStdString(parsed.name);
-        ready->link = QString::fromStdString(made.value.link);
-        ready->expiry = QDateTime::fromSecsSinceEpoch(qint64(made.value.expiry));
-        const QString key = QString::fromStdString(made.value.key);
-        const qint64 expiry = qint64(made.value.expiry);
-        const int64_t offset = o.clock.offset;
-        self->post([self, key, expiry, offset, name = ready->name] {
-            // the new row joins the list at once (when a list is showing), in key order
-            self->m_offset = offset;
-            if (!self->m_loaded) return;
-            QVector<ShareRow> rows = self->m_rows;
-            rows.push_back(self->makeRow(key, name, expiry));
-            std::stable_sort(rows.begin(), rows.end(), [](const ShareRow &a, const ShareRow &b) { return a.key < b.key; });
-            self->setRows(rows);
-        });
-        finish({}, ready, false);
     });
     return {};
 }
@@ -450,9 +551,11 @@ void ShareModel::refresh()
 {
     if (m_loading) return;
     m_loading = true;
+    m_addedWhileLoading.clear();
+    m_removedWhileLoading.clear();
     Q_EMIT loadingChanged();
-    ShareModel *self = this;
-    const Env env{m_o.openStore, m_o.now};
+    const std::shared_ptr<ShareLink> link = m_link;
+    const std::shared_ptr<const ShareEnv> env = m_env;
     const size_t maxShares = m_o.maxShares, maxScanned = m_o.maxScanned;
     m_otherWorker->push([=] {
         struct Answer {
@@ -461,22 +564,44 @@ void ShareModel::refresh()
             int64_t offset = 0;
         };
         auto answer = std::make_shared<Answer>();
-        Opened o = openAndMeasure(env, false);
-        if (!o.problem.ok()) {
-            answer->problem = o.problem;
-        } else {
-            auto listed = listShares(*o.store, maxShares, maxScanned);
-            if (!listed.ok()) answer->problem = problemOf(listed.status, o.clock);
-            else answer->list = std::move(listed.value);
-            if (!clockDisagrees(o.clock)) answer->offset = o.clock.offset;
+        try {
+            Opened o = openAndMeasure(*env, false);
+            if (!o.problem.ok()) {
+                answer->problem = o.problem;
+            } else {
+                auto listed = listShares(*o.store, maxShares, maxScanned);
+                if (!listed.ok()) answer->problem = problemOf(listed.status, o.clock);
+                else answer->list = std::move(listed.value);
+                if (!clockDisagrees(o.clock)) answer->offset = o.clock.offset;
+            }
+        } catch (...) {
+            answer->problem = problemOf(ShareProblemKind::Failed);
         }
-        self->post([self, answer] {
+        postTo(link, [answer](ShareModel *self) {
             self->m_loading = false;
+            const QVector<ShareRow> added = std::move(self->m_addedWhileLoading);
+            const QSet<QString> removed = std::move(self->m_removedWhileLoading);
+            self->m_addedWhileLoading.clear();
+            self->m_removedWhileLoading.clear();
             Q_EMIT self->loadingChanged();
             if (!answer->problem.ok()) { Q_EMIT self->listFailed(answer->problem); return; }
             self->m_offset = answer->offset;
             QVector<ShareRow> rows;
-            for (const Share &s : answer->list.shares) rows.push_back(self->makeRow(QString::fromStdString(s.key), QString::fromStdString(s.name), qint64(s.expiry)));
+            QSet<QString> have;
+            for (const Share &s : answer->list.shares) {
+                const QString key = QString::fromStdString(s.key);
+                if (removed.contains(key)) continue;   // stopped after the list was read
+                have.insert(key);
+                rows.push_back(self->makeRow(key, QString::fromStdString(s.name), qint64(s.expiry)));
+            }
+            bool joined = false;
+            for (const ShareRow &a : added) {   // made after the list was read
+                if (have.contains(a.key)) continue;
+                have.insert(a.key);
+                rows.push_back(a);
+                joined = true;
+            }
+            if (joined) std::stable_sort(rows.begin(), rows.end(), [](const ShareRow &a, const ShareRow &b) { return a.key < b.key; });
             self->m_truncated = answer->list.truncated;
             self->m_skipped = int(answer->list.skipped);
             self->m_loaded = true;
@@ -485,41 +610,49 @@ void ShareModel::refresh()
     });
 }
 
-ShareProblem ShareModel::copyLink(int row)
+ShareProblem ShareModel::copyLink(const QString &key)
 {
-    if (row < 0 || row >= m_rows.size()) return problemOf(ShareProblemKind::NoSuchRow);
-    const QString key = m_rows.at(row).key;
-    const QString name = m_rows.at(row).name;
-    ShareModel *self = this;
-    const Env env{m_o.openStore, m_o.now};
+    const auto at = std::find_if(m_rows.begin(), m_rows.end(), [&](const ShareRow &r) { return r.key == key; });
+    if (at == m_rows.end()) return problemOf(ShareProblemKind::NoSuchRow);
+    if (m_busyKeys.contains(key)) return {};   // one is running for this share
+    m_busyKeys.insert(key);
+    const QString name = at->name;
+    const std::shared_ptr<ShareLink> link = m_link;
+    const std::shared_ptr<const ShareEnv> env = m_env;
     m_otherWorker->push([=] {
         struct Answer {
             ShareProblem problem;
             ShareReady made;
         };
         auto answer = std::make_shared<Answer>();
-        Opened o = openAndMeasure(env, true);
-        if (o.problem.ok()) {
-            auto link = shareLink(*o.store, key.toStdString(), o.clock);
-            Share parsed;
-            parseShareKey(key.toStdString(), parsed);
-            if (link.ok()) {
-                answer->made.name = name;
-                answer->made.link = QString::fromStdString(link.value);
-                answer->made.expiry = QDateTime::fromSecsSinceEpoch(qint64(parsed.expiry));
-            } else if (link.status.code == Status::BadArgument && !clockDisagrees(o.clock)) {
-                answer->problem = problemOf(ShareProblemKind::Expired);   // (the key parsed: the only other refusal is "no time left")
+        try {
+            Opened o = openAndMeasure(*env, true);
+            if (o.problem.ok()) {
+                auto made = shareLink(*o.store, key.toStdString(), o.clock);
+                Share parsed;
+                parseShareKey(key.toStdString(), parsed);
+                if (made.ok()) {
+                    answer->made.name = name;
+                    answer->made.link = QString::fromStdString(made.value);
+                    answer->made.expiry = QDateTime::fromSecsSinceEpoch(qint64(parsed.expiry));
+                } else if (made.status.code == Status::BadArgument && !clockDisagrees(o.clock)) {
+                    answer->problem = problemOf(ShareProblemKind::Expired);   // (the key parsed: the only other refusal is "no time left")
+                } else {
+                    answer->problem = problemOf(made.status, o.clock);
+                }
             } else {
-                answer->problem = problemOf(link.status, o.clock);
+                answer->problem = o.problem;
             }
-        } else {
-            answer->problem = o.problem;
+        } catch (...) {
+            answer->problem = problemOf(ShareProblemKind::Failed);
         }
-        self->post([self, answer, key] {
+        postTo(link, [answer, key](ShareModel *self) {
+            self->m_busyKeys.remove(key);
             if (answer->problem.ok()) { Q_EMIT self->linkReady(answer->made); return; }
             if (answer->problem.kind == ShareProblemKind::Gone) {
                 QVector<ShareRow> rows = self->m_rows;
                 rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const ShareRow &r) { return r.key == key; }), rows.end());
+                self->noteRemoved(key);
                 self->setRows(rows);
             } else if (answer->problem.kind == ShareProblemKind::Expired) {
                 self->updateWords();
@@ -530,26 +663,34 @@ ShareProblem ShareModel::copyLink(int row)
     return {};
 }
 
-ShareProblem ShareModel::stop(int row)
+ShareProblem ShareModel::stop(const QString &key)
 {
-    if (row < 0 || row >= m_rows.size()) return problemOf(ShareProblemKind::NoSuchRow);
-    const QString key = m_rows.at(row).key;
-    const QString name = m_rows.at(row).name;
-    ShareModel *self = this;
-    const Env env{m_o.openStore, m_o.now};
+    const auto at = std::find_if(m_rows.begin(), m_rows.end(), [&](const ShareRow &r) { return r.key == key; });
+    if (at == m_rows.end()) return problemOf(ShareProblemKind::NoSuchRow);
+    if (m_busyKeys.contains(key)) return {};   // one is running for this share
+    m_busyKeys.insert(key);
+    const QString name = at->name;
+    const std::shared_ptr<ShareLink> link = m_link;
+    const std::shared_ptr<const ShareEnv> env = m_env;
     m_otherWorker->push([=] {
         ShareProblem problem;
-        Opened o = openAndMeasure(env, false);
-        if (!o.problem.ok()) {
-            problem = o.problem;
-        } else {
-            const Status st = stopShare(*o.store, key.toStdString());
-            if (!st.ok() && st.code != Status::NotFound) problem = problemOf(st, o.clock);
+        try {
+            Opened o = openAndMeasure(*env, false);
+            if (!o.problem.ok()) {
+                problem = o.problem;
+            } else {
+                const Status st = stopShare(*o.store, key.toStdString());
+                if (!st.ok() && st.code != Status::NotFound) problem = problemOf(st, o.clock);
+            }
+        } catch (...) {
+            problem = problemOf(ShareProblemKind::Failed);
         }
-        self->post([self, problem, key, name] {
+        postTo(link, [problem, key, name](ShareModel *self) {
+            self->m_busyKeys.remove(key);
             if (!problem.ok()) { Q_EMIT self->stopFailed(problem); return; }
             QVector<ShareRow> rows = self->m_rows;
             rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const ShareRow &r) { return r.key == key; }), rows.end());
+            self->noteRemoved(key);
             self->setRows(rows);
             Q_EMIT self->stopped(name);
         });
@@ -561,21 +702,24 @@ ShareProblem ShareModel::stop(int row)
 
 void ShareModel::setController(SyncController *controller)
 {
+    disconnect(m_controllerLink);
     if (!controller) return;
-    connect(controller, &SyncController::changed, this, [this, controller] { noteStatus(controller->status()); });
+    m_controllerLink = connect(controller, &SyncController::changed, this, [this, controller] { noteStatus(controller->status()); });
     noteStatus(controller->status());
 }
 
 void ShareModel::noteStatus(const SyncStatus &status)
 {
-    m_paused = status.state == SyncStatus::State::Paused;   // by the person, or held back by the program (metered connection, battery)
-    if (!m_seenUpToDate && status.state == SyncStatus::State::UpToDate) {
+    // A sweep starts only while the status is UpToDate now (not Syncing, Paused, NotConnected, or NeedsYou): a due one waits for the next.
+    m_upToDate = status.state == SyncStatus::State::UpToDate;
+    if (!m_upToDate) return;
+    if (!m_seenUpToDate) {
         m_seenUpToDate = true;
         m_sweepDue = true;
         scheduleSweep(m_o.firstSweepMs);
         return;
     }
-    if (m_waitingForGate && !m_paused) {
+    if (m_waitingForGate) {
         m_waitingForGate = false;
         scheduleSweep(m_o.sweepAgainMs);
     }
@@ -598,7 +742,7 @@ int ShareModel::sweepsInLastHour() const
 void ShareModel::trySweep()
 {
     if (!m_sweepDue || m_sweeping) return;
-    if (m_paused) {   // asked again as soon as syncing may go on
+    if (!m_upToDate) {   // asked again at the next UpToDate
         m_waitingForGate = true;
         return;
     }
@@ -615,29 +759,34 @@ void ShareModel::startSweep()
     }
     m_sweepTimes.push_back(now);
     m_sweeping = true;
-    ShareModel *self = this;
-    const Env env{m_o.openStore, m_o.now};
+    const std::shared_ptr<ShareLink> link = m_link;
+    const std::shared_ptr<const ShareEnv> env = m_env;
     const size_t work = m_o.sweepWork;
     auto cursor = std::make_shared<SweepCursor>(*m_cursor);
     m_otherWorker->push([=] {
         auto answer = std::make_shared<ShareSweep>();
-        Opened o = openAndMeasure(env, false);
-        if (!o.problem.ok()) {
-            answer->problem = o.problem;
-        } else {
-            auto r = sweepShares(*o.store, o.clock, *cursor, work);
-            if (!r.ok()) {
-                answer->problem = problemOf(r.status, o.clock);
+        try {
+            Opened o = openAndMeasure(*env, false);
+            if (!o.problem.ok()) {
+                answer->problem = o.problem;
             } else {
-                answer->removed = int(r.value.removed);
-                answer->aborted = int(r.value.abortedUploads);
-                answer->failed = int(r.value.failed);
-                answer->more = r.value.more;
-                answer->clockRefused = r.value.clockRefused;
-                if (r.value.clockRefused) answer->problem = problemOf(ShareProblemKind::ClockDisagrees);
+                auto r = sweepShares(*o.store, o.clock, *cursor, work);
+                if (!r.ok()) {
+                    answer->problem = problemOf(r.status, o.clock);
+                } else {
+                    answer->removed = int(r.value.removed);
+                    answer->aborted = int(r.value.abortedUploads);
+                    answer->failed = int(r.value.failed);
+                    answer->more = r.value.more;
+                    answer->clockRefused = r.value.clockRefused;
+                    if (r.value.clockRefused) answer->problem = problemOf(ShareProblemKind::ClockDisagrees);
+                }
             }
+        } catch (...) {
+            *answer = ShareSweep();
+            answer->problem = problemOf(ShareProblemKind::Failed);
         }
-        self->post([self, answer, cursor] {
+        postTo(link, [answer, cursor](ShareModel *self) {
             self->m_sweeping = false;
             const bool good = answer->problem.ok();
             *self->m_cursor = good && answer->more ? *cursor : SweepCursor();   // (a finished pass starts over next time)

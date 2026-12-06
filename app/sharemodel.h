@@ -9,7 +9,13 @@
 // file, one for everything else, so a list can be read while a large file goes up); each job opens its own store the way the
 // drive's other code does (makeStore), over the same DriveConfig the runner was opened with, so the secret is loaded in one place.
 // Answers come back on the window thread as signals. The model must live on the window (application) thread.
-// The destructor stops a send at its next part, drops what is waiting, and joins both threads.
+// The destructor stops a send at its next part and drops what is waiting, then waits at most Options::quitWaitMs (2 s) for the
+// two threads; one still inside a network request (the engine has no way to cancel one) is let go: everything a thread touches is
+// owned by shared_ptr, it posts nothing once the model is gone, and it ends by itself when its request does. A Stop Sharing that
+// was not confirmed before quit is not done: the row only goes away when the service confirms, so the share is still there.
+//
+// One model belongs to one drive configuration. The owner destroys it and makes a new one when the drive is disconnected,
+// reconnected, or its keys change. (The model keeps no passphrase and no drive key: a share needs neither.)
 
 #include "driveconfig.h"
 #include "storetuning.h"
@@ -17,6 +23,7 @@
 #include <QDateTime>
 #include <QLocale>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVector>
@@ -30,6 +37,8 @@ namespace jd {
 
 class S3Store;
 class SyncController;
+struct ShareEnv;
+struct ShareLink;
 struct SweepCursor;
 struct SyncStatus;
 
@@ -103,6 +112,7 @@ public:
         std::function<int64_t()> now;           // this computer's clock, seconds since 1970; null: the system's
         std::function<qint64()> steadyMs;       // null: a steady clock (progress gap, sweep cap)
         QLocale locale;
+        int quitWaitMs = 2000;                  // the destructor waits this long for the two threads, then lets go of them
         int progressGapMs = 200;                // at most one progress signal per this
         int tickMs = 30000;                     // how often the "expires in" words are made again
         int firstSweepMs = 30000;               // from the first "up to date" to the first sweep
@@ -120,8 +130,10 @@ public:
 
     // The sync controller whose status tells the model when the drive is up to date and when syncing is paused (by the person, or held back
     // by the program for the metered connection or the battery: the runner's one answer, which the controller shows as Paused).
+    // A second call replaces the first; nullptr lets go of the controller.
     void setController(SyncController *controller);
-    // The same, fed by hand (a test, or the controller's change): the cleanup waits for the first UpToDate, and never runs while Paused.
+    // The same, fed by hand (a test, or the controller's change): the cleanup waits for the first UpToDate, and starts only while the
+    // current status is UpToDate (a due sweep waits for the next one while syncing, offline, paused, or needing the person).
     void noteStatus(const SyncStatus &status);
 
     // ---- The lifetimes
@@ -149,14 +161,20 @@ public:
     int skipped() const { return m_skipped; }            // keys under shared/ that are not shares (left alone)
     void updateWords();                                  // makes the times and "expires in" words again (a timer does it, too)
 
+    // Both take the share's key (ShareRow::key), never a row number: the list can change while a question is on the screen.
+    // A second call for a key that has one running does nothing.
     // A new link for the time that remains; answered by linkReady or linkFailed.
-    ShareProblem copyLink(int row);
+    ShareProblem copyLink(const QString &key);
     // Stop Sharing: the object is removed; the row goes away when the service says so (stopped), else stopFailed.
-    ShareProblem stop(int row);
+    ShareProblem stop(const QString &key);
 
     // ---- Cleanup
     bool sweeping() const { return m_sweeping; }
     int sweepsInLastHour() const;
+    bool sweepIsWaiting() const { return m_waitingForGate; }   // a sweep is due but the status says not now
+    int sweepTimerRemainingMs() const { return m_sweepTimer.isActive() ? m_sweepTimer.remainingTime() : -1; }
+    bool tickRunning() const { return m_tick.isActive(); }     // runs only while there are rows
+    const DriveConfig &config() const;                          // the model's own copy: no passphrase, no drive key
 
     // ---- Words
     static QString expiresText(const QDateTime &expiry, const QDateTime &now);   // "expires in 3 days", or "expired"
@@ -183,19 +201,22 @@ private:
     struct Token;
     struct Job;
     friend struct Job;
-    void post(std::function<void()> fn);
     qint64 steady() const;
     int64_t localNow() const;
     QDateTime serviceNow() const;
     ShareRow makeRow(const QString &key, const QString &name, qint64 expiry) const;
     void setRows(QVector<ShareRow> rows);
     void setSharing(bool on);
+    void noteAdded(const ShareRow &row);
+    void noteRemoved(const QString &key);
     void trySweep();
     void startSweep();
     void scheduleSweep(int ms);
 
     Options m_o;
-    std::shared_ptr<bool> m_alive;
+    std::shared_ptr<const DriveConfig> m_config;   // the one copy of the drive's settings (shared with the jobs)
+    std::shared_ptr<const ShareEnv> m_env;         // the one copy of what a job needs (shared, not copied per job)
+    std::shared_ptr<ShareLink> m_link;             // jobs post through it; cut at destruction
     std::unique_ptr<Worker> m_sendWorker, m_otherWorker;
     std::shared_ptr<Token> m_token;
     QTimer m_tick, m_sweepTimer;
@@ -204,10 +225,14 @@ private:
     bool m_loading = false, m_loaded = false, m_truncated = false;
     int m_skipped = 0;
     QVector<ShareRow> m_rows;
+    QSet<QString> m_busyKeys;                      // keys with a Copy Link or Stop Sharing running
+    QVector<ShareRow> m_addedWhileLoading;         // shares made while a list was being read (the list may not have them)
+    QSet<QString> m_removedWhileLoading;           // shares gone while a list was being read (the list may still have them)
+    QMetaObject::Connection m_controllerLink;
     int64_t m_offset = 0;         // seconds the service is ahead, as last measured (0 when it was not believed)
 
     // The cleanup
-    bool m_seenUpToDate = false, m_paused = false, m_sweepDue = false, m_waitingForGate = false, m_sweeping = false;
+    bool m_seenUpToDate = false, m_upToDate = false, m_sweepDue = false, m_waitingForGate = false, m_sweeping = false;
     std::shared_ptr<SweepCursor> m_cursor;   // where a sweep goes on from, kept in memory only
     std::deque<qint64> m_sweepTimes;     // steady ms of the sweeps started in the last hour
 };
