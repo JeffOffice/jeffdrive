@@ -1035,6 +1035,32 @@ private Q_SLOTS:
     }
 
     // ---- the timers and the controller
+    void everyProblemKindHasItsApprovedSentence()
+    {
+        const std::pair<Kind, const char *> table[] = {
+            {Kind::NotConnected, "JeffDrive is not set up yet. Set up JeffDrive, then share the file."},
+            {Kind::NotSupported, "This drive's storage cannot make links. Links need an S3-compatible storage service."},
+            {Kind::FolderMissing, "Your JeffDrive folder could not be found. If it is on another disk, connect that disk and try again."},
+            {Kind::OutsideFolder, "Only a file inside your JeffDrive folder can be shared. Move or copy the file there first."},
+            {Kind::IsLink, "This file is a shortcut (a symbolic link). Share the file it points to instead."},
+            {Kind::NotAFile, "Only a single file can be shared, not a folder. To share several files, put them in one zip file and share that."},
+            {Kind::Missing, "That file could not be found. It may have been moved, renamed, or deleted. Choose the file again."},
+            {Kind::NameNotAllowed, "This file's name is too long or has characters that cannot be used in a link. Rename the file and try again."},
+            {Kind::Busy, "JeffDrive is still making another link. Wait for it to finish, or cancel it first."},
+            {Kind::ClockDisagrees, "This computer's clock is off by more than 15 minutes. Set the clock to the right time, then try again."},
+            {Kind::AccessDenied, "Your storage service turned down JeffDrive's access keys. Open the Status page and choose Enter the Keys Again."},
+            {Kind::Unreachable, "JeffDrive could not reach the storage service. Check the connection and try again."},
+            {Kind::FileChanged, "The file changed or could not be read while JeffDrive was sending it. Close the file in other programs, then try again."},
+            {Kind::TookTooLong, "The file took longer to send than the link would last. Choose a longer time, or try again."},
+            {Kind::Expired, "This link has expired. To share the file again, make a new link."},
+            {Kind::Gone, "This file is no longer shared. To share it again, make a new link."},
+            {Kind::NoSuchRow, "This file is no longer shared. To share it again, make a new link."},
+            {Kind::Failed, "JeffDrive ran into a problem and could not finish. Try again."},
+        };
+        for (const auto &row : table) QCOMPARE(ShareModel::problemSentence(row.first), QString(row.second));
+        QVERIFY(ShareModel::problemSentence(Kind::None).isEmpty());
+    }
+
     void theTickRunsOnlyWhileThereAreRows()
     {
         Rig r;
