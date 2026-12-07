@@ -469,6 +469,60 @@ const char *holdsLeftOutSelfCheck() {
     return nullptr;
 }
 
+// The drive's `s` has things under the folder `dir`, and every one of them, at any depth, is left out by `left` (a computer's Leave Out
+// list; null leaves nothing out): that computer does not make the folder. Every file under it must be left out. A folder of the drive
+// under it that holds nothing more (no file, no folder) is an empty folder the drive keeps: it must be left out too, or the computer
+// makes it, and so makes `dir`. A folder that holds something is judged by what it holds. One pass over the entries under `dir`.
+bool onlyLeftBelow(const State &s, const LeaveOutList *left, const std::string &dir) {
+    auto out = [&](const std::string &p) { return left && !left->empty() && left->matchesPath(p); };
+    const std::string from = dir + "/";
+    bool any = false;
+    for (auto it = s.files.lower_bound(from); it != s.files.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
+        if (!out(it->first)) return false;
+        any = true;
+    }
+    for (auto it = s.folders.lower_bound(from); it != s.folders.end() && it->compare(0, from.size(), from) == 0; ++it) {
+        if (out(*it)) { any = true; continue; }
+        const std::string inner = *it + "/";
+        auto f = s.files.lower_bound(inner);
+        auto d = std::next(it);
+        const bool holdsFile = f != s.files.end() && f->first.compare(0, inner.size(), inner) == 0;
+        const bool holdsFolder = d != s.folders.end() && d->compare(0, inner.size(), inner) == 0;
+        if (!holdsFile && !holdsFolder) return false;
+    }
+    return any;
+}
+
+// Run at the start of every seed: hand-built situations for onlyLeftBelow. Returns the first case it gets wrong, or null.
+const char *onlyLeftBelowSelfCheck() {
+    const LeaveOutList hid({"*.hid", "private-d1"});
+    auto state = [](const std::vector<std::string> &files, const std::vector<std::string> &folders) {
+        State s;
+        for (const std::string &f : files) s.files[f] = FileEntry();
+        for (const std::string &d : folders) s.folders.insert(d);
+        return s;
+    };
+    // Three levels, the only leaf folder left out (the drive lists the folders above it as well).
+    if (!onlyLeftBelow(state({}, {"a", "a/b", "a/b/private-d1"}), &hid, "a")) return "a folder whose only content, three levels down, is a left-out folder is not excused";
+    // Three levels, a left-out leaf folder and an empty leaf folder that is not left out.
+    if (onlyLeftBelow(state({}, {"a", "a/b", "a/b/private-d1", "a/b/keep"}), &hid, "a")) return "a folder with an empty folder that is not left out, two levels down, is excused";
+    if (onlyLeftBelow(state({}, {"a", "a/b", "a/b/private-d1", "a/c"}), &hid, "a")) return "a folder with an empty folder that is not left out, one level down, is excused";
+    // A left-out file two levels down only.
+    if (!onlyLeftBelow(state({"a/b/x.hid"}, {}), &hid, "a")) return "a folder whose only content, two levels down, is a left-out file is not excused";
+    if (!onlyLeftBelow(state({"a/b/x.hid"}, {"a", "a/b"}), &hid, "a")) return "a folder of folders holding only a left-out file is not excused";
+    // A file two levels down that is not left out.
+    if (onlyLeftBelow(state({"a/b/x.txt"}, {}), &hid, "a")) return "a folder with a file that is not left out, two levels down, is excused";
+    if (onlyLeftBelow(state({"a/b/x.hid", "a/b/y.txt"}, {"a/b"}), &hid, "a")) return "a folder with a left-out and a kept file two levels down is excused";
+    // One level only: unchanged answers.
+    if (!onlyLeftBelow(state({"a/x.hid"}, {}), &hid, "a")) return "a folder holding only a left-out file is not excused";
+    if (onlyLeftBelow(state({"a/x.txt"}, {}), &hid, "a")) return "a folder holding a file that is not left out is excused";
+    if (!onlyLeftBelow(state({}, {"a/private-d1"}), &hid, "a")) return "a folder holding only a left-out folder is not excused";
+    if (onlyLeftBelow(state({}, {"a/keep"}), &hid, "a")) return "a folder holding an empty folder that is not left out is excused";
+    if (onlyLeftBelow(state({}, {"a"}), &hid, "a")) return "a folder with nothing under it is excused";
+    if (onlyLeftBelow(state({"a/x.hid"}, {}), nullptr, "a")) return "a computer that leaves nothing out is excused";
+    return nullptr;
+}
+
 // Run at the start of every seed: hand-built situations for vanishReason. Returns the first case it gets wrong, or null.
 const char *vanishSelfCheck() {
     auto ver = [](uint8_t dev, uint64_t seq) {
@@ -2677,20 +2731,7 @@ struct Sim {
     };
     // The drive has things under the folder, and all of them are left out by this computer: it does not make the folder.
     static bool onlyLeftBelowInState(const State &s, const Side &side, const std::string &dir) {
-        const std::string from = dir + "/";
-        bool any = false;
-        for (auto it = s.files.lower_bound(from); it != s.files.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
-            if (!side.left(it->first)) return false;
-            any = true;
-        }
-        // A folder of the drive under it with no file under that one is an empty folder the drive keeps: this computer makes it.
-        for (auto it = s.folders.lower_bound(from); it != s.folders.end() && it->compare(0, from.size(), from) == 0; ++it) {
-            if (side.left(*it)) { any = true; continue; }
-            const std::string inner = *it + "/";
-            auto f = s.files.lower_bound(inner);
-            if (!(f != s.files.end() && f->first.compare(0, inner.size(), inner) == 0)) return false;
-        }
-        return any;
+        return onlyLeftBelow(s, side.list, dir);
     }
     // Two computers hold the same files, except for the names either leaves out (a name on a computer's list is its own business:
     // neither is held to what the other has there), and except that a folder stays where it holds left-out files.
@@ -3096,6 +3137,11 @@ RunResult run(const Options &options) {
     if (const char *bad = holdsLeftOutSelfCheck()) {
         res.ok = false;
         res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for a folder of left-out files on a computer's disk is wrong: " + bad;
+        return res;
+    }
+    if (const char *bad = onlyLeftBelowSelfCheck()) {
+        res.ok = false;
+        res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for a drive folder that a computer need not make is wrong: " + bad;
         return res;
     }
     if (const char *bad = vanishSelfCheck()) {
