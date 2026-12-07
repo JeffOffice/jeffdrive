@@ -6,6 +6,7 @@
 #include "check.h"
 #include "checkpoint.h"
 #include "journal.h"
+#include "journal_golden.h"
 #include "memstore.h"
 
 using namespace jd;
@@ -272,7 +273,7 @@ TEST(journal_bad_batches_refused_on_write) {
     b.changes[2].base = b.changes[0].base;  // a folder has no base
     CHECK(!encodeBatch(b).ok());
     b = sample();
-    b.version = kJournalVersion + 1;
+    b.version = kMaxJournalVersion + 1;
     CHECK(!encodeBatch(b).ok());
     b = sample();
     b.packs.assign(kMaxAnnouncedPacks + 1, Fingerprint{});
@@ -746,4 +747,261 @@ TEST(journal_a_flipped_byte_in_n_fails_closed) {
             auto r = decodeBatch(x, key);
             CHECK_EQ(r.status.code, Status::Corrupt);
         }
+}
+
+// ---- version 4: Free records (docs/format.md, "Free records")
+
+namespace {
+
+Bytes fromHex(const std::string &h) {
+    Bytes o;
+    for (size_t i = 0; i + 1 < h.size(); i += 2) o.push_back(uint8_t(std::stoi(h.substr(i, 2), nullptr, 16)));
+    return o;
+}
+
+// Encoded by the encoder as it was before version 4 (tests/journal_golden.h builds the batches).
+const char *const kGoldenV3[] = {
+    "4a444a524e4c1a0a0300000001000000000000000000000000000008030000000000000009000000000000000068e5cf8b010000100000004a6566662773206c6170746f7020c3a904000000010a000000646f63732f612e7478740200000000000000000000000000000f040000000000000005000000f102000200000000000000000000000000000f04000000000000000500000003000000000000000000000000000016070000000000000001000000d1070000000000007c68e5cf8b01000001020000000101010101010101010101010101010101010101010101010101010101010101e80300000202020202020202020202020202020202020202020202020202020202020202e903000002090000006f6c642f622e7478740200000000000000000000000000000f0400000000000000050000000200000309000000656d7074792f64697201010000007a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "4a444a524e4c1a0a020000000400000000000000000000000000001d010000000000000001000000000000000500000000000000030000006f6c64020000000103000000612f6200000000000000000000000000000000000000000000000000000000bb0b000000000000b3ffffffffffffff00030000000909090909090909090909090909090909090909090909090909090909090909e80300000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0ae90300000b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0bea0300000204000000676f6e650000000000000000000000000000000000000000000000000000000000000000",
+    "4a444a524e4c1a0a0300000005000000000000000000000000000024e703000000000000a00f000000000000010000000000000001000000410100000003040000006f6e6c7900000000",
+};
+
+Batch freeBatch(std::vector<std::string> paths, std::vector<Change> changes = {}) {
+    Batch b;
+    b.version = 4;
+    b.device = dev(1);
+    b.deviceName = "A";
+    b.sequence = 6;
+    b.lamport = 20;
+    b.timeMs = 1700000000000LL;
+    b.changes = std::move(changes);
+    for (auto &p : paths) b.freed.push_back({p});
+    return b;
+}
+
+const std::string kKey6 = journalKey(dev(1), 6);
+
+// The offset where a version 4 batch of device name "A" with no changes and no packs has its Free count.
+constexpr size_t kFreeCountAt = 8 + 4 + 16 + 8 + 8 + 8 + 4 + 1 + 4 + 4;
+
+}  // namespace
+
+TEST(journal_v4_a_batch_without_free_records_encodes_to_the_bytes_of_version_3) {
+    const auto bs = jdgolden::batches();
+    CHECK_EQ(bs.size(), sizeof(kGoldenV3) / sizeof(kGoldenV3[0]));
+    for (size_t i = 0; i < bs.size() && i < sizeof(kGoldenV3) / sizeof(kGoldenV3[0]); ++i) {
+        auto e = encodeBatch(bs[i]);
+        CHECK(e.ok());
+        CHECK(e.value == fromHex(kGoldenV3[i]));
+        auto d = decodeBatch(fromHex(kGoldenV3[i]), journalKey(bs[i].device, bs[i].sequence));
+        CHECK(d.ok());
+        CHECK_EQ(d.value.version, bs[i].version);
+        CHECK(d.value.freed.empty());
+        CHECK(encodeBatch(d.value).value == fromHex(kGoldenV3[i]));
+    }
+}
+
+TEST(journal_v4_a_writer_with_no_free_records_writes_the_golden_bytes_plain_and_sealed) {
+    const auto bs = jdgolden::batches();
+    // Plain: append writes version 3 and the same bytes as the encoder gave before.
+    MemStore s;
+    JournalWriter w(s, bs[2].device, "A", 999, 3999);
+    auto r = w.append(bs[2].changes, bs[2].timeMs);
+    CHECK(r.ok());
+    CHECK_EQ(r.value.version, uint32_t(3));
+    CHECK(s.objects[journalKey(bs[2].device, 999)] == fromHex(kGoldenV3[2]));
+    // Sealed: the plain content of the sealed object is those bytes.
+    DriveKey k = DriveKey::generate();
+    auto oc = OwnedCrypto::make(k);
+    MemStore s2;
+    JournalWriter w2(s2, bs[2].device, "A", 999, 3999, oc->crypto());
+    CHECK(w2.append(bs[2].changes, bs[2].timeMs).ok());
+    const std::string key = journalKey(bs[2].device, 999);
+    Opened o = open(*oc->crypto()->ring, Purpose::Journals, s2.objects[key], Bytes(key.begin(), key.end()));
+    CHECK(o.ok());
+    CHECK(o.data == fromHex(kGoldenV3[2]));
+}
+
+TEST(journal_v4_round_trips_with_none_one_and_many_free_records) {
+    for (size_t n : {size_t(0), size_t(1), size_t(2), size_t(1000)}) {
+        std::vector<std::string> paths;
+        for (size_t i = 0; i < n; ++i) paths.push_back("dir" + std::to_string(i % 7) + "/file " + std::to_string(i) + ".txt");
+        Batch b = freeBatch(paths, {put("keep.txt", 1)});
+        b.packs = {fp(3)};
+        auto e = encodeBatch(b);
+        CHECK(e.ok());
+        auto d = decodeBatch(e.value, kKey6);
+        CHECK(d.ok());
+        CHECK_EQ(d.value.version, uint32_t(4));
+        CHECK_EQ(d.value.freed.size(), n);
+        CHECK(d.value.freed == b.freed);
+        CHECK_EQ(d.value.changes.size(), size_t(1));
+        CHECK_EQ(d.value.packs.size(), size_t(1));
+        CHECK(encodeBatch(d.value).value == e.value);  // encode(decode(x)) == x, also for 0 records
+    }
+}
+
+TEST(journal_v4_keeps_the_order_and_repeats_of_paths_as_written) {
+    Batch b = freeBatch({"z", "a", "z", "m/n"});
+    auto d = decodeBatch(encodeBatch(b).value, kKey6);
+    CHECK(d.ok());
+    CHECK(d.value.freed == b.freed);
+}
+
+TEST(journal_v4_a_batch_of_only_free_records_has_no_changes) {
+    Batch b = freeBatch({"gone/a.txt", "gone/b.txt"});
+    auto e = encodeBatch(b);
+    CHECK(e.ok());
+    auto d = decodeBatch(e.value, kKey6);
+    CHECK(d.ok());
+    CHECK(d.value.changes.empty());
+    CHECK_EQ(d.value.freed.size(), size_t(2));
+    // And through the writer: it takes a sequence number and a clock value, and sets the version itself.
+    MemStore s;
+    JournalWriter w(s, dev(1), "A");
+    auto r = w.append({}, 1000, {}, {{"x/y"}, {"z"}});
+    CHECK(r.ok());
+    CHECK_EQ(r.value.version, uint32_t(4));
+    CHECK_EQ(r.value.sequence, uint64_t(1));
+    CHECK_EQ(w.nextSequence(), uint64_t(2));
+    CHECK(w.append({put("a", 1)}, 2000).ok());  // the next ordinary batch is version 3 again
+    JournalReader rd(s);
+    auto got = rd.readAfter(dev(1), 0);
+    CHECK(got.ok());
+    CHECK_EQ(got.value.size(), size_t(2));
+    if (got.value.size() == 2) {
+        CHECK_EQ(got.value[0].freed.size(), size_t(2));
+        CHECK_EQ(got.value[0].freed[1].path, std::string("z"));
+        CHECK_EQ(got.value[1].version, uint32_t(3));
+        CHECK(got.value[1].freed.empty());
+        CHECK_EQ(got.value[1].lamport, uint64_t(2));
+    }
+    // Neither nothing at all, nor too many records in one written batch.
+    CHECK_EQ(w.append({}, 3000).status.code, Status::BadArgument);
+    std::vector<FreeRecord> many(kFreesPerWrittenBatch + 1, FreeRecord{"p"});
+    CHECK_EQ(w.append({}, 3000, {}, many).status.code, Status::BadArgument);
+    many.pop_back();
+    CHECK(w.append({}, 3000, {}, many).ok());
+}
+
+TEST(journal_v4_the_version_field_is_what_makes_the_difference) {
+    Batch b = freeBatch({"a"});
+    Bytes e = encodeBatch(b).value;
+    const std::string key = kKey6;
+    CHECK(decodeBatch(e, key).ok());
+    // Read as version 3 the same bytes carry a tail (the count and the record) that version 3 does not have.
+    Bytes as3 = e;
+    as3[8] = 3;
+    CHECK_EQ(decodeBatch(as3, key).status.code, Status::Corrupt);
+    // A version 4 header with the tail of version 3 (no count) is cut short.
+    Batch plain = freeBatch({});
+    plain.version = 3;
+    Bytes e3 = encodeBatch(plain).value;
+    CHECK(decodeBatch(e3, key).ok());
+    Bytes as4 = e3;
+    as4[8] = 4;
+    CHECK_EQ(decodeBatch(as4, key).status.code, Status::Corrupt);
+    // A version 3 batch never carries records, and version 5 is not read.
+    Batch r3 = freeBatch({"a"});
+    r3.version = 3;
+    CHECK_EQ(encodeBatch(r3).status.code, Status::BadArgument);
+    Bytes as5 = e;
+    as5[8] = 5;
+    CHECK_EQ(decodeBatch(as5, key).status.code, Status::Corrupt);
+}
+
+TEST(journal_v4_hostile_free_sections_are_refused) {
+    const std::string key = kKey6;
+    Batch b = freeBatch({"abc", "de"});
+    const Bytes ok = encodeBatch(b).value;
+    CHECK(decodeBatch(ok, key).ok());
+    // Every cut of the object inside the section is damage, never a half-read batch.
+    for (size_t len = kFreeCountAt - 4; len < ok.size(); ++len) {
+        Bytes x(ok.begin(), ok.begin() + long(len));
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+    // A huge count, and one the bytes cannot hold.
+    for (uint32_t n : {0xFFFFFFFFu, 100001u, 3u}) {
+        Bytes x = ok;
+        for (int i = 0; i < 4; ++i) x[kFreeCountAt + size_t(i)] = uint8_t(n >> (8 * i));
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+    {  // the biggest count a reader takes, in a small object, reserves nothing for the claim
+        Bytes x = ok;
+        for (int i = 0; i < 4; ++i) x[kFreeCountAt + size_t(i)] = uint8_t(kMaxFreesPerBatch >> (8 * i));
+        gBiggestAlloc = 0;
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+        CHECK(gBiggestAlloc <= x.size() * 4 + 1024);
+    }
+    {  // a count of 1 with two records left: junk after the last record
+        Bytes x = ok;
+        x[kFreeCountAt] = 1;
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+    {  // trailing junk
+        Bytes x = ok;
+        x.push_back(0);
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+    {  // an unknown kind
+        for (uint8_t kind : {uint8_t(0), uint8_t(2), uint8_t(255)}) {
+            Bytes x = ok;
+            x[kFreeCountAt + 4] = kind;
+            CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+        }
+    }
+    {  // a path longer than a path may be (the length field says so)
+        Bytes x = ok;
+        x[kFreeCountAt + 5] = 0x01;
+        x[kFreeCountAt + 6] = 0x10;  // 4,097 + 1 bytes
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+    // Paths that are not valid: refused when read and when written.
+    for (const char *bad : {"", "/a", "a//b", "a/../b", ".", "a\nb", "a:b", "x/.jd-tmp"}) {
+        Batch w = freeBatch({bad});
+        CHECK_EQ(encodeBatch(w).status.code, Status::BadArgument);
+        Bytes x = ok;  // "abc" -> same length text
+        const std::string t = bad;
+        if (t.size() == 3) {
+            std::copy(t.begin(), t.end(), x.begin() + long(kFreeCountAt + 9));
+            CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+        }
+    }
+    {  // invalid UTF-8 in a path (a control character is refused as the path rules say)
+        Bytes x = ok;
+        x[kFreeCountAt + 9] = 0x01;
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+    {  // a path of 4,097 bytes is refused by the writer
+        Batch w = freeBatch({std::string(4097, 'a')});
+        CHECK_EQ(encodeBatch(w).status.code, Status::BadArgument);
+    }
+    {  // too many records for a writer, and the same count is the most a reader takes
+        Batch w = freeBatch({});
+        w.freed.assign(kMaxFreesPerBatch + 1, FreeRecord{"p"});
+        CHECK_EQ(encodeBatch(w).status.code, Status::BadArgument);
+        w.freed.pop_back();
+        auto e = encodeBatch(w);
+        CHECK(e.ok());
+        CHECK(decodeBatch(e.value, key).ok());
+    }
+    {  // a version 3 batch with a section flag (version 4) and nothing after the pack names
+        Batch w = freeBatch({});
+        Bytes x = encodeBatch(w).value;
+        x.resize(x.size() - 4);
+        CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
+    }
+}
+
+TEST(journal_v4_the_section_counts_against_the_object_size_limit) {
+    Batch b = freeBatch({});
+    const std::string longPath = [] {
+        std::string p;
+        for (int part = 0; part < 16; ++part) p += std::string(255, char('a' + part)) + "/";
+        p.pop_back();
+        return p;
+    }();
+    CHECK(validPath(longPath));
+    b.freed.assign(33000, FreeRecord{longPath});  // 33,000 x about 4 KiB: over 128 MiB
+    CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
 }

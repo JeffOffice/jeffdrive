@@ -12,6 +12,7 @@
 #include "device.h"
 #include "drivekey.h"
 #include "export.h"
+#include "history.h"
 #include "memstore.h"
 #include "pack.h"
 #include "portable.h"
@@ -1072,4 +1073,50 @@ SLOW_TEST(export_streams_a_large_file_in_bounded_memory) {
         same = a.gcount() == b.gcount() && std::equal(p.begin(), p.begin() + a.gcount(), q.begin());
     }
     CHECK(same);
+}
+
+// A computer that wrote a batch of Free records (version 4) between two ordinary batches changes nothing anyone sees:
+// not the folders, Export, Version History, Deleted Files, or "the drive as it was".
+TEST(export_history_and_deleted_files_ignore_free_records) {
+    Story s("exp_free_records");
+    const DeviceId ghost = randomDeviceId();
+    JournalWriter w(s.r.mem, ghost, "Ghost");
+    CHECK(w.append({[] { Change c; c.kind = Change::Folder; c.path = "ghost-one"; return c; }()}, kStart).ok());
+    s.r.both();
+    auto view = [&](Device &d, const std::string &out) {
+        History h(d);
+        std::string v = "tree:";
+        for (const auto &kv : treeOf(s.r.root(0)).files) v += kv.first + ";";
+        for (const char *p : {"a.txt", "big.bin", "d/x.bin", "late.txt", "nothing"}) {
+            auto r = h.versions(p, 0, 100);
+            CHECK(r.ok());
+            v += std::string(p) + ":" + std::to_string(r.value.total);
+            for (const auto &i : r.value.items) v += "," + std::to_string(i.size) + (i.isDelete ? "d" : "") + (i.isCurrent ? "c" : "");
+            v += ";";
+        }
+        auto del = h.deleted("", DeletedCursor{}, 100);
+        CHECK(del.ok());
+        v += "deleted:" + std::to_string(del.value.total);
+        for (const auto &i : del.value.items) v += "," + i.path;
+        ExportResult x = run(d, s.r.dest(out));
+        CHECK(x.ok());
+        v += "|export:" + std::to_string(x.written) + "/" + std::to_string(x.bytesWritten);
+        for (const auto &kv : treeOf(s.r.dest(out)).files) v += kv.first + ";";
+        return v;
+    };
+    const std::string before = view(s.r.dev(1), "before");
+    // Records alone, naming live files, a deleted one, a folder, and a path nobody wrote.
+    CHECK(w.append({}, kStart + 1, {}, {{"a.txt"}, {"big.bin"}, {"d/x.bin"}, {"ghost-one"}, {"nothing"}}).ok());
+    s.r.both();
+    CHECK_EQ(view(s.r.dev(1), "mid"), before);  // the batch was read (no damage), and nothing shows
+    CHECK(fs::exists(s.r.root(1) / "a.txt") && fs::exists(s.r.root(0) / "big.bin"));
+    JournalReader rd(s.r.mem);
+    auto got = rd.readAfter(ghost, 0);
+    CHECK(got.ok());
+    CHECK_EQ(got.value.size(), size_t(2));
+    // An ordinary batch after it is read: the sequence went on.
+    CHECK(w.append({[] { Change c; c.kind = Change::Folder; c.path = "ghost-two"; return c; }()}, kStart + 2).ok());
+    s.r.both();
+    CHECK(fs::exists(s.r.root(0) / "ghost-two") && fs::exists(s.r.root(1) / "ghost-two"));
+    CHECK(fs::exists(s.r.root(1) / "a.txt"));
 }

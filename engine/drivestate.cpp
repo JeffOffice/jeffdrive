@@ -188,7 +188,9 @@ bool DriveState::addShared(const std::shared_ptr<const Batch> &b) {
     batches_.push_back(b);
     maxLamport_ = std::max(maxLamport_, b->lamport);
     const size_t before = bytes_;
-    bytes_ += sizeof(Batch) + b->deviceName.capacity() + b->changes.capacity() * sizeof(Change);
+    bytes_ += sizeof(Batch) + b->deviceName.capacity() + b->changes.capacity() * sizeof(Change) +
+              b->freed.capacity() * sizeof(FreeRecord);
+    for (const FreeRecord &f : b->freed) bytes_ += f.path.capacity();
     batchBytes_ += bytes_ - before;
     const uint32_t first = uint32_t(vers_.size());
     for (uint32_t i = 0; i < b->changes.size(); ++i) {

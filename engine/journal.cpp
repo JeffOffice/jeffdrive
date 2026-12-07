@@ -12,6 +12,7 @@ constexpr uint64_t kMaxSequence = 999999999999ULL;
 // and at least one path byte): bounds how many changes an object can hold.
 constexpr size_t kSmallestChange = 6;
 constexpr size_t kEncodedPiece = 36;
+constexpr size_t kSmallestFree = 6;  // kind, length, one byte of path
 
 Status corrupt(const std::string &what) { return Status::error(Status::Corrupt, "damaged journal batch: " + what); }
 constexpr const char *kUnknownKeyText = "damaged journal batch: unknown key number";
@@ -239,7 +240,9 @@ bool parseJournalKey(const std::string &key, DeviceId &d, uint64_t &sequence) {
 Result<Bytes> encodeBatch(const Batch &b) {
     Result<Bytes> r;
     auto fail = [&](const std::string &m) { r.status = bad(m); return r; };
-    if (b.version < kMinJournalVersion || b.version > kJournalVersion) return fail("unknown journal version");
+    if (b.version < kMinJournalVersion || b.version > kMaxJournalVersion) return fail("unknown journal version");
+    if (b.version < 4 && !b.freed.empty()) return fail("only a version 4 batch has free records");
+    if (b.freed.size() > kMaxFreesPerBatch) return fail("too many free records");
     if (!validDeviceName(b.deviceName)) return fail("bad device name");
     if (b.sequence == 0 || b.sequence > kMaxSequence || b.sequence > kMaxClock) return fail("bad sequence");
     if (b.lamport == 0 || b.lamport > kMaxClock) return fail("bad clock value");
@@ -295,6 +298,16 @@ Result<Bytes> encodeBatch(const Batch &b) {
     }
     put32(o, uint32_t(b.packs.size()));
     for (const Fingerprint &name : b.packs) o.insert(o.end(), name.begin(), name.end());
+    if (b.version >= 4) {
+        put32(o, uint32_t(b.freed.size()));
+        for (const FreeRecord &f : b.freed) {
+            if (!validPath(f.path)) return fail("bad path: " + f.path);
+            o.push_back(1);
+            putStr(o, f.path);
+            if (o.size() + kSealOverhead > kMaxBatchObjectBytes) return fail("batch is too large");
+        }
+    }
+    if (o.size() + kSealOverhead > kMaxBatchObjectBytes) return fail("batch is too large");
     return r;
 }
 
@@ -330,7 +343,7 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
     Batch &b = r.value;
     uint32_t count;
     if (!c.u32(b.version)) return fail("truncated header");
-    if (b.version < kMinJournalVersion || b.version > kJournalVersion) return fail("unknown version");
+    if (b.version < kMinJournalVersion || b.version > kMaxJournalVersion) return fail("unknown version");
     uint64_t time;
     if (!c.take(16, q)) return fail("truncated header");
     std::memcpy(b.device.data(), q, 16);
@@ -395,7 +408,21 @@ static Result<Batch> decodePlainBatch(const Bytes &bytes, const std::string &key
         if (!c.take(32, q)) return fail("truncated pack name");
         std::memcpy(name.data(), q, 32);
     }
-    if (c.left() != 0) return fail("bytes after the last pack name");
+    if (b.version >= 4) {
+        uint32_t frees;
+        if (!c.u32(frees)) return fail("truncated free records");
+        if (frees > kMaxFreesPerBatch || frees > c.left() / kSmallestFree) return fail("free record count exceeds the object");
+        b.freed.reserve(frees);
+        for (uint32_t i = 0; i < frees; ++i) {
+            uint8_t kind;
+            FreeRecord f;
+            if (!c.u8(kind) || kind != 1) return fail("bad free record kind");
+            if (!c.str(f.path, kMaxPathBytes)) return fail("bad path length");
+            if (!validPath(f.path)) return fail("bad path");
+            b.freed.push_back(std::move(f));
+        }
+    }
+    if (c.left() != 0) return fail(b.version >= 4 ? "bytes after the last free record" : "bytes after the last pack name");
     return r;
 }
 
@@ -428,9 +455,11 @@ Status JournalWriter::resume() {
     return Status::good();
 }
 
-Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs) {
+Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs,
+                                    std::vector<FreeRecord> freed) {
     Result<Batch> r;
-    if (changes.empty()) { r.status = bad("a batch needs at least one change"); return r; }
+    if (changes.empty() && freed.empty()) { r.status = bad("a batch needs at least one change"); return r; }
+    if (freed.size() > kFreesPerWrittenBatch) { r.status = bad("too many free records in one batch"); return r; }
     if (next_ > kMaxSequence) { r.status = bad("journal is full"); return r; }
     Batch b;
     b.device = device_;
@@ -440,6 +469,10 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs,
     b.timeMs = timeMs;
     b.changes = std::move(changes);
     b.packs = std::move(packs);
+    if (!freed.empty()) {
+        b.version = 4;
+        b.freed = std::move(freed);
+    }
     auto bytes = encodeBatch(b);
     if (!bytes.ok()) { r.status = bytes.status; return r; }
     const std::string key = journalKey(device_, b.sequence);

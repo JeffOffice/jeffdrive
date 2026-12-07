@@ -1757,3 +1757,80 @@ TEST(names_never_names_a_delete_head) {
     c = named(bs, del("f", vid(1, 1)));
     CHECK(c.replaces.empty());
 }
+
+// ---- version 4: Free records never reach the shared view
+
+namespace {
+
+Batch withFree(Batch b, std::vector<std::string> paths) {
+    b.version = 4;
+    for (auto &p : paths) b.freed.push_back({p});
+    return b;
+}
+
+std::string viewOf(DriveState &d, const std::vector<std::string> &paths) {
+    std::string out;
+    auto addState = [&](const State &s) {
+        for (const auto &kv : s.files)
+            out += kv.first + "@" + std::to_string(kv.second.version.sequence) + "." + std::to_string(kv.second.version.index) + "/" +
+                   std::to_string(kv.second.size) + (kv.second.conflictCopy ? "c" : "") + ";";
+        for (const auto &f : s.folders) out += "dir:" + f + ";";
+        out += "|";
+    };
+    addState(d.state());
+    addState(d.stateAsOf(kT0 + 1));
+    addState(d.stateAsOf(kT0 + 100));
+    for (const std::string &p : paths) {
+        for (const auto &h : d.history(p)) out += p + "#" + std::to_string(h.version.sequence) + "." + std::to_string(h.version.index) + ";";
+        for (const auto &v : d.versionRefs(p)) out += p + "~" + std::to_string(int(v.kind)) + ";";
+        out += std::to_string(d.liveHeads(p)) + "," + std::to_string(d.heads(p).size()) + ";";
+    }
+    d.forEachPathTail([&](const PathTail &t) { (void)t; out += "t;"; });
+    out += std::to_string(d.versionCount());
+    return out;
+}
+
+}  // namespace
+
+TEST(state_free_records_are_invisible_to_the_state_history_and_as_of_views) {
+    const std::vector<std::string> paths = {"f.txt", "g.txt", "gone.txt", "nothing"};
+    std::vector<Batch> plain = {batch(1, 1, 1, kT0, {put("f.txt", 1), put("gone.txt", 2), folder("dir")}),
+                                batch(1, 2, 3, kT0 + 10, {put("g.txt", 3), del("gone.txt", vid(1, 1, 1))}),
+                                batch(1, 3, 4, kT0 + 20, {put("f.txt", 4, vid(1, 1))})};
+    std::vector<Batch> freed = plain;
+    freed[0] = withFree(freed[0], {"g.txt"});  // a record in a batch with changes
+    freed[2] = withFree(freed[2], {"f.txt", "dir", "gone.txt", "nothing", "f.txt"});
+    // a batch of records alone between the ordinary ones, on its own computer and in the writer's own journal
+    Batch only = withFree(batch(2, 1, 2, kT0 + 5, {}), {"f.txt", "g.txt"});
+    Batch own = withFree(batch(1, 4, 5, kT0 + 30, {}), {"f.txt"});
+    DriveState a, b;
+    for (const Batch &x : plain) a.addBatch(x);
+    for (const Batch &x : freed) b.addBatch(x);
+    b.addBatch(only);
+    b.addBatch(own);
+    CHECK_EQ(b.batchCount(), size_t(5));
+    CHECK_EQ(viewOf(a, paths), viewOf(b, paths));
+    CHECK_EQ(a.versionCount(), b.versionCount());
+    CHECK_EQ(a.maxLamport() + 1, b.maxLamport());  // the only difference: batch 4 of computer 1 took clock 5
+    CHECK(b.hasBatch(dev(2), 1) && b.hasBatch(dev(1), 4));
+    // the memory estimate counts the section
+    DriveState c;
+    c.addBatch(plain[0]);
+    DriveState d;
+    d.addBatch(freed[0]);
+    CHECK(d.approxBytes() > c.approxBytes());
+}
+
+TEST(state_a_free_only_batch_in_the_middle_of_a_journal_keeps_the_others_in_order) {
+    // sequence 1, 2 (records only), 3: the later batch is applied on top of the first as if 2 had changes
+    DriveState d;
+    d.addBatch(batch(1, 1, 1, kT0, {put("f.txt", 1)}));
+    d.addBatch(withFree(batch(1, 2, 2, kT0 + 1, {}), {"f.txt"}));
+    d.addBatch(batch(1, 3, 3, kT0 + 2, {put("f.txt", 2, vid(1, 1))}));
+    State s = d.state();
+    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK(hasContent(file(s, "f.txt"), 2));
+    CHECK(file(s, "f.txt")->version == vid(1, 3));
+    CHECK_EQ(d.history("f.txt").size(), size_t(2));
+    CHECK_EQ(d.versionCount(), size_t(2));
+}

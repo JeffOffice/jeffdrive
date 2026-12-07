@@ -94,7 +94,7 @@ Result<Bytes> encodeCheckpoint(const std::vector<CheckpointSource> &sources, con
             if (b.device != s.device || b.sequence != i + 1) { r.status = Status::error(Status::BadArgument, "a journal with a gap in a checkpoint"); return r; }
             auto e = encodeBatch(b);
             if (!e.ok()) { r.status = e.status; return r; }
-            changes += b.changes.size();
+            changes += b.changes.size() + b.freed.size();
             if (changes > (limitChanges ? limitChanges : kMaxCheckpointChanges) || o.size() + 4 + e.value.size() + 8 > limit) {
                 if (tooLarge) *tooLarge = true;
                 r.status = Status::error(Status::BadArgument, "checkpoint is too large");
@@ -170,7 +170,7 @@ Result<CheckpointContent> decodeCheckpoint(const Bytes &bytes, const std::string
             if (!in.u32(len) || len > in.left() || !in.take(len, q)) { r.status = corrupt("a batch runs past the end"); return r; }
             auto b = decodeBatch(Bytes(q, q + len), journalKey(p.first, seq), nullptr);
             if (!b.ok()) { r.status = corrupt("a batch inside is damaged"); return r; }
-            changes += b.value.changes.size();
+            changes += b.value.changes.size() + b.value.freed.size();
             if (changes > (limitChanges ? limitChanges : kMaxCheckpointChanges)) { r.status = corrupt("more changes than a reader takes"); return r; }
             r.value.batches.push_back(std::move(b.value));
         }

@@ -54,7 +54,10 @@ struct Change {
 
 // 2: a batch ends with the names of the packs its writer finished since its previous batch.
 // 3: every put and delete carries a marks byte and a list of replaced versions after its base.
+// 4: after the pack names, a list of "Free" records (docs/format.md, "Free records").
+// A writer writes version 3, and version 4 only for a batch that carries Free records; a reader reads 2 to 4.
 constexpr uint32_t kJournalVersion = 3;
+constexpr uint32_t kMaxJournalVersion = 4;
 // The oldest version a reader still reads (as marks 0 and no replaces).
 constexpr uint32_t kMinJournalVersion = 2;
 // At most this many replaced versions in one change, and in one batch, for a writer and for a reader.
@@ -72,11 +75,20 @@ constexpr size_t kMaxNameBytes = 256;
 // list of changes across batches, so no batch is ever near the limit.
 constexpr size_t kMaxChangesPerBatch = 100000;
 constexpr size_t kChangesPerWrittenBatch = 10000;
+// Free records (version 4): what a reader accepts in one batch, and what a writer writes in one.
+constexpr size_t kMaxFreesPerBatch = 100000;
+constexpr size_t kFreesPerWrittenBatch = 10000;
 // The most bytes a batch object may have, sealed or not. The biggest batch a writer makes without
 // long recipes is kChangesPerWrittenBatch changes with 4,096-byte paths, about 42 MB; this leaves
 // room for about 3.4 million pieces of recipe on top. A reader never fetches more than this plus one
 // byte of an object in a journal folder, and a longer object is damaged.
 constexpr uint64_t kMaxBatchObjectBytes = 128ull << 20;
+
+// Version 4: "this computer no longer holds the bytes of this path". No rule of the shared state acts on it.
+struct FreeRecord {
+    std::string path;
+    bool operator==(const FreeRecord &o) const { return path == o.path; }
+};
 
 struct Batch {
     uint32_t version = kJournalVersion;
@@ -89,6 +101,9 @@ struct Batch {
     // The packs its writer finished since its previous batch, by name (the 32 bytes after "packs/").
     // A hint to readers where pieces are: it grants nothing, since a piece is checked by fingerprint.
     std::vector<Fingerprint> packs;
+    // Version 4 only (a batch of any other version has none): applied after the changes of the same batch, in
+    // the order written; a path may repeat. A batch may hold these and no changes.
+    std::vector<FreeRecord> freed;
 };
 
 // A path is UTF-8, relative, parts separated by "/", with no empty part, no
@@ -136,7 +151,10 @@ public:
     // Writes the next batch and returns it as written. Refuses to replace an
     // object that already exists: that would be two writers on one key (the
     // status is Exists then). `packs`: the names to announce, at most kMaxAnnouncedPacks.
-    Result<Batch> append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs = {});
+    // `freed` non-empty makes a version 4 batch (at most kFreesPerWrittenBatch), and then `changes` may be empty;
+    // with none the batch is version 3, byte for byte as before.
+    Result<Batch> append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs = {},
+                         std::vector<FreeRecord> freed = {});
     uint64_t nextSequence() const { return next_; }
     uint64_t lamportSeen() const { return lamportSeen_; }
     const DeviceId &device() const { return device_; }

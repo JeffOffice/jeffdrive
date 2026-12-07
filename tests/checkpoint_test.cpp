@@ -1086,3 +1086,53 @@ TEST(checkpoint_with_lists_round_trips_and_one_over_the_limit_is_not_written) {
     CHECK(encodeCheckpoint({source(true)}, key, nullptr, &tooLarge, need).ok());
     CHECK(!tooLarge);
 }
+
+// ---- version 4: a checkpoint carries Free records, and they count against the change cap
+
+TEST(a_checkpoint_carries_free_records_and_counts_each_as_a_change) {
+    DeviceId dev;
+    dev.fill(9);
+    auto make = [&](uint64_t seq, std::vector<std::string> frees, bool withPut) {
+        Batch b;
+        b.device = dev;
+        b.deviceName = "pc";
+        b.sequence = seq;
+        b.lamport = seq;
+        b.timeMs = 1000 + int64_t(seq);
+        if (withPut) {
+            Change c;
+            c.kind = Change::Put;
+            c.path = "f" + std::to_string(seq);
+            Fingerprint f{};
+            f.fill(uint8_t(seq));
+            c.recipe.pieces.push_back({f, 10});
+            c.recipe.size = 10;
+            b.changes.push_back(c);
+        }
+        if (!frees.empty()) b.version = 4;
+        for (auto &p : frees) b.freed.push_back({p});
+        return std::make_shared<const Batch>(b);
+    };
+    CheckpointSource src;
+    src.device = dev;
+    src.batches = {make(1, {}, true), make(2, {"a/b", "c"}, false), make(3, {"d"}, true)};  // 1 + 2 + 2 = 5
+    const std::string key = checkpointKey(3, dev);
+    bool big = false;
+    auto ok = encodeCheckpoint({src}, key, nullptr, &big, 0, 5);
+    CHECK(ok.ok());
+    CHECK(!big);
+    auto over = encodeCheckpoint({src}, key, nullptr, &big, 0, 4);
+    CHECK(!over.ok());
+    CHECK(big);
+    auto back = decodeCheckpoint(ok.value, key, nullptr, nullptr, 0, 5);
+    CHECK(back.ok());
+    CHECK_EQ(back.value.batches.size(), size_t(3));
+    if (back.value.batches.size() == 3) {
+        CHECK_EQ(back.value.batches[1].version, uint32_t(4));
+        CHECK(back.value.batches[1].changes.empty());
+        CHECK_EQ(back.value.batches[1].freed.size(), size_t(2));
+        CHECK_EQ(back.value.batches[2].freed[0].path, std::string("d"));
+        CHECK_EQ(back.value.batches[0].version, uint32_t(3));
+    }
+    CHECK(!decodeCheckpoint(ok.value, key, nullptr, nullptr, 0, 4).ok());
+}
