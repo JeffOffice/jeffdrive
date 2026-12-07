@@ -143,6 +143,25 @@ public:
     // that waits does not hold the other thread back. Tests read the fields once the requests they care about are done.
     std::mutex mu;
     int requestCount() { std::lock_guard<std::mutex> lock(mu); return requests; }
+    // What a test reads or changes from outside while a model's worker threads may be inside the fake: each takes the lock, none
+    // calls back into test code. (A field read directly is safe only before any worker exists, or after the requests it shows are done.)
+    void putObject(const std::string &key, jd::Bytes bytes) { std::lock_guard<std::mutex> lock(mu); objects[key] = std::move(bytes); }
+    void eraseObject(const std::string &key) { std::lock_guard<std::mutex> lock(mu); objects.erase(key); }
+    void clearObjects() { std::lock_guard<std::mutex> lock(mu); objects.clear(); }
+    bool hasObject(const std::string &key) { std::lock_guard<std::mutex> lock(mu); return objects.count(key) != 0; }
+    size_t objectCount() { std::lock_guard<std::mutex> lock(mu); return objects.size(); }
+    std::map<std::string, jd::Bytes> objectsSnapshot() { std::lock_guard<std::mutex> lock(mu); return objects; }
+    std::vector<std::string> objectKeys()
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        std::vector<std::string> out;
+        for (const auto &o : objects) out.push_back(o.first);
+        return out;
+    }
+    size_t uploadCount() { std::lock_guard<std::mutex> lock(mu); return uploads.size(); }
+    std::vector<std::string> methodsSnapshot() { std::lock_guard<std::mutex> lock(mu); return methodsSeen; }
+    void setIntercept(std::function<std::optional<jd::HttpResult>(const jd::HttpRequest &)> f) { std::lock_guard<std::mutex> lock(mu); intercept = std::move(f); }
+    void setDateHeader(const std::string &d) { std::lock_guard<std::mutex> lock(mu); dateHeader = d; }
     jd::HttpResult perform(const jd::HttpRequest &req) override {
         {
             std::lock_guard<std::mutex> lock(mu);
@@ -151,7 +170,12 @@ public:
         }
         jd::HttpResult r;
         std::optional<jd::HttpResult> o;
-        if (intercept) o = intercept(req);
+        std::function<std::optional<jd::HttpResult>(const jd::HttpRequest &)> hook;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            hook = intercept;
+        }
+        if (hook) o = hook(req);
         if (o) r = *o;
         else {
             std::lock_guard<std::mutex> lock(mu);

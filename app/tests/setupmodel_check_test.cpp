@@ -97,8 +97,8 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(m->testDone() && m->canContinue(), 30000);
         QVERIFY(m->testOutcome().usable);
         QCOMPARE(m->testRows().last().text, QString("The bucket is empty and ready"));
-        QVERIFY2(o.fake.objects.empty(), "the test left something in the bucket");
-        QVERIFY(o.fake.uploads.empty());
+        QVERIFY2(o.fake.objectCount() == 0, "the test left something in the bucket");
+        QVERIFY(o.fake.uploadCount() == 0);
         m->next();
         m->setEncryptionOn(false);
         m->next();
@@ -106,17 +106,17 @@ private Q_SLOTS:
         m->setFolder(o.dir.filePath("home/JeffDrive"));
         m->next();
         QTRY_COMPARE_WITH_TIMEOUT(m->step(), Step::Done, 30000);
-        QCOMPARE(o.fake.objects.size(), size_t(1));
-        QVERIFY(o.fake.objects.begin()->first.rfind("keys/", 0) == 0);
-        QVERIFY(o.fake.uploads.empty());
+        QCOMPARE(o.fake.objectCount(), size_t(1));
+        QVERIFY(o.fake.objectKeys().front().rfind("keys/", 0) == 0);
+        QVERIFY(o.fake.uploadCount() == 0);
     }
     void aBucketThatIsNotUsableStopsAtTheTestWithTheDesignsSentenceAndStaysEmpty()
     {
         Over o;
-        o.fake.intercept = [](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+        o.fake.setIntercept([](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
             if (r.method == "PUT" || r.method == "DELETE") return jdtest::reply(403, jdtest::errorXml("AccessDenied"));
             return std::nullopt;
-        };
+        });
         auto m = o.make();
         m->setIntent(jd::SetupIntent::NewDrive);
         QTRY_VERIFY_WITH_TIMEOUT(m->canContinue(), 30000);
@@ -131,7 +131,7 @@ private Q_SLOTS:
         for (const jd::BucketRow &row : m->testRows())
             if (row.kind == jd::BucketRow::Kind::Problem) said << row.text + " " + row.whatToDo;
         QVERIFY2(said.join(" ").contains("These keys can look at the bucket, but not change it."), qPrintable(said.join("|")));
-        QVERIFY(o.fake.objects.empty());
+        QVERIFY(o.fake.objectCount() == 0);
         m->cancel();
     }
     void cancelWhileTheRealTestRunsLeavesTheBucketEmpty()
@@ -140,10 +140,10 @@ private Q_SLOTS:
             Over o;
             std::atomic<bool> seen{false};
             const std::string marker = stopAt;
-            o.fake.intercept = [&](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
+            o.fake.setIntercept([&](const jd::HttpRequest &r) -> std::optional<jd::HttpResult> {
                 if (r.url.find(marker) != std::string::npos) seen = true;
                 return std::nullopt;
-            };
+            });
             auto m = o.make();
             m->setIntent(jd::SetupIntent::NewDrive);
             QTRY_VERIFY_WITH_TIMEOUT(m->canContinue(), 30000);
@@ -154,8 +154,8 @@ private Q_SLOTS:
             QTRY_VERIFY_WITH_TIMEOUT(seen.load() || m->testDone(), 30000);
             m->cancel();
             m.reset();   // waits for the clean-up
-            QVERIFY2(o.fake.objects.empty(), stopAt);
-            QVERIFY2(o.fake.uploads.empty(), stopAt);
+            QVERIFY2(o.fake.objectCount() == 0, stopAt);
+            QVERIFY2(o.fake.uploadCount() == 0, stopAt);
             QVERIFY(o.settings->allKeys().isEmpty());
             QVERIFY(o.secrets->names().isEmpty());
         }

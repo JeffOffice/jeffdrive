@@ -94,13 +94,13 @@ struct Rig {
     }
     void putShare(int64_t expiry, const QString &name, const QString &id = QString::fromLatin1(kId))
     {
-        fake.objects[keyAt(expiry, name, id).toStdString()] = jd::Bytes{'x'};
+        fake.putObject(keyAt(expiry, name, id).toStdString(), jd::Bytes{'x'});
     }
-    QStringList sharedNames() const
+    QStringList sharedNames()
     {
         QStringList out;
-        for (const auto &o : fake.objects)
-            if (o.first.compare(0, 7, "shared/") == 0) out << QString::fromStdString(o.first).section('/', -1);
+        for (const auto &key : fake.objectKeys())
+            if (key.compare(0, 7, "shared/") == 0) out << QString::fromStdString(key).section('/', -1);
         out.sort();
         return out;
     }
@@ -155,13 +155,13 @@ struct Hold {
     std::atomic<bool> atPart{false}, release{false}, fail{false};
     void install(Rig &r)
     {
-        r.fake.intercept = [this](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([this](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.url.find("partNumber=") == std::string::npos) return std::nullopt;
             if (!atPart.exchange(true))
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (fail) return jdtest::reply(503);
             return std::nullopt;
-        };
+        });
     }
 };
 
@@ -320,12 +320,12 @@ private Q_SLOTS:
         Fix f;
         const QString path = f.r.put("big.bin", QByteArray(12 << 20, 'z'));
         std::atomic<bool> atPart{false}, release{false};
-        f.r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        f.r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.url.find("partNumber=") != std::string::npos && !atPart.exchange(true)) {
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             return std::nullopt;
-        };
+        });
         f.shareFile(path);
         click(f.page, "createLink");
         QTRY_VERIFY_WITH_TIMEOUT(atPart.load(), kWait);
@@ -338,7 +338,7 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Idle, kWait);
         QCOMPARE(label(f.page, "listMessage")->text(), QString("Canceled. No link was generated, and nothing was shared."));
         QCOMPARE(f.r.sharedNames().size(), 0);
-        QVERIFY(f.r.fake.uploads.empty());
+        QCOMPARE(f.r.fake.uploadCount(), size_t(0));
         QTRY_VERIFY(button(f.page, "shareFile")->isEnabled());
         QCOMPARE(f.page.findChildren<QLineEdit *>("shareLink").first()->text(), QString());
     }
@@ -366,10 +366,10 @@ private Q_SLOTS:
     void aSendThatFailsShowsTheModelsSentenceNotTheEnginesText()
     {
         Fix f;
-        f.r.fake.intercept = [](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        f.r.fake.setIntercept([](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.method == "PUT") return jdtest::reply(503);
             return std::nullopt;
-        };
+        });
         f.shareFile(f.r.put("a.txt", "x"));
         click(f.page, "createLink");
         QTRY_VERIFY_WITH_TIMEOUT(label(f.page, "createProblem")->isVisible(), kWait);
@@ -434,7 +434,7 @@ private Q_SLOTS:
         o = r.opts();
         o.maxShares = 2;
         for (int i = 0; i < 4; ++i) r.putShare(kNow + 1000 + i, "f.txt", QString("%1").arg(i, 32, 10, QLatin1Char('0')));
-        r.fake.objects["shared/-not-a-share"] = jd::Bytes{'x'};
+        r.fake.putObject("shared/-not-a-share", jd::Bytes{'x'});
         auto m = std::make_unique<ShareModel>(o);
         SharePage page;
         page.setModel(m.get());
@@ -469,8 +469,8 @@ private Q_SLOTS:
         f.r.putShare(kNow + 3600, "memo.txt");
         f.waitLoaded();
         QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 1, kWait);
-        f.r.fake.objects.clear();   // (another computer stopped it)
-        f.r.fake.intercept = [](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); };
+        f.r.fake.clearObjects();   // (another computer stopped it)
+        f.r.fake.setIntercept([](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); });
         QTest::mouseClick(rowsOf(f.page)[0]->findChild<QPushButton *>("copyLink"), Qt::LeftButton);
         QTRY_VERIFY_WITH_TIMEOUT(label(f.page, "listProblem")->isVisible(), kWait);
         const QString s = label(f.page, "listProblem")->text();
@@ -523,7 +523,7 @@ private Q_SLOTS:
         const int before = f.r.fake.requestCount();
         f.m->refresh();
         QTRY_VERIFY_WITH_TIMEOUT(f.r.fake.requestCount() > before && f.m->loaded() && !f.m->loading(), kWait);
-        for (const std::string &m : f.r.fake.methodsSeen) QVERIFY2(m.compare(0, 6, "DELETE") != 0, m.c_str());
+        for (const std::string &m : f.r.fake.methodsSnapshot()) QVERIFY2(m.compare(0, 6, "DELETE") != 0, m.c_str());
         QCOMPARE(f.r.sharedNames(), QStringList({"keep.txt"}));
         QCOMPARE(rowsOf(f.page).size(), 1);
     }
@@ -1009,7 +1009,7 @@ private Q_SLOTS:
         QCOMPARE(now->objectName(), QString("copyLink"));
         QCOMPARE(nameOfRow(qobject_cast<QWidget *>(now->parent())), QString("two.txt"));
         // that share is stopped elsewhere: its button is gone, and the focus goes to Share a File
-        f.r.fake.objects.erase(keyAt(kNow + 7200, "two.txt", "22222222222222222222222222222222").toStdString());
+        f.r.fake.eraseObject(keyAt(kNow + 7200, "two.txt", "22222222222222222222222222222222").toStdString());
         f.m->refresh();
         QTRY_COMPARE_WITH_TIMEOUT(rowsOf(f.page).size(), 2, kWait);
         QTRY_COMPARE_WITH_TIMEOUT(f.page.focusWidget(), static_cast<QWidget *>(button(f.page, "shareFile")), kWait);

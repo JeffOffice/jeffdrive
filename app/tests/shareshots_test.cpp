@@ -76,7 +76,7 @@ struct ShotRig {
     }
     void putShare(int64_t expiry, const QString &name, int n)
     {
-        fake.objects[QString("shared/%1-%2/%3").arg(expiry, 10, 10, QLatin1Char('0')).arg(n, 32, 10, QLatin1Char('0')).arg(name).toStdString()] = jd::Bytes{'x'};
+        fake.putObject(QString("shared/%1-%2/%3").arg(expiry, 10, 10, QLatin1Char('0')).arg(n, 32, 10, QLatin1Char('0')).arg(name).toStdString(), jd::Bytes{'x'});
     }
 };
 
@@ -153,12 +153,12 @@ private Q_SLOTS:
                 // upload in progress
                 chosen = r.put("Letters/Board packet, final scan.pdf", 12 << 20);
                 std::atomic<bool> held{false}, release{false};
-                r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+                r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
                     if (req.url.find("partNumber=") != std::string::npos && !held.exchange(true)) {
                         for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     }
                     return std::nullopt;
-                };
+                });
                 w.startShare();
                 page = pageOf(w);
                 QTest::mouseClick(page->findChild<QPushButton *>("createLink"), Qt::LeftButton);
@@ -174,7 +174,7 @@ private Q_SLOTS:
             r2.putShare(kNow - 7200, "Budget 2027.xlsx", 1);
             r2.putShare(kNow + 3 * 3600, "Zoning appeal.docx", 2);
             r2.putShare(kNow + 2 * 86400, "Reply to the county clerk, with the signed exhibits attached, final.docx", 3);
-            r2.fake.objects["shared/not-a-share"] = jd::Bytes{'x'};
+            r2.fake.putObject("shared/not-a-share", jd::Bytes{'x'});
             jd::SyncController c2;
             c2.setFolder(r2.folder);
             jd::MainWindow w2(&c2, true);

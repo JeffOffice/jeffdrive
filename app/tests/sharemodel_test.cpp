@@ -110,13 +110,13 @@ struct Rig {
     }
     void putShare(int64_t expiry, const QString &name = "a.txt", const QString &id = QString::fromLatin1(kId))
     {
-        fake.objects[keyAt(expiry, name, id).toStdString()] = jd::Bytes{'x'};
+        fake.putObject(keyAt(expiry, name, id).toStdString(), jd::Bytes{'x'});
     }
-    size_t sharedObjects() const
+    size_t sharedObjects()
     {
         size_t n = 0;
-        for (const auto &o : fake.objects)
-            if (o.first.compare(0, 7, "shared/") == 0) ++n;
+        for (const auto &key : fake.objectKeys())
+            if (key.compare(0, 7, "shared/") == 0) ++n;
         return n;
     }
     // Reads the list into the model (waits for it).
@@ -185,9 +185,10 @@ private Q_SLOTS:
         QCOMPARE(made.expiry.toSecsSinceEpoch(), qint64(kNow + 7 * 86400));
         QVERIFY2(made.link.contains("X-Amz-Expires=604800"), "the link does not last 7 days");
         QCOMPARE(r.sharedObjects(), size_t(1));
-        const std::string key = r.fake.objects.begin()->first;
+        const auto stored = r.fake.objectsSnapshot();
+        const std::string key = stored.begin()->first;
         QVERIFY(key.find("shared/") == 0);
-        QVERIFY2(r.fake.objects.begin()->second == jd::Bytes({'h', 'e', 'l', 'l', 'o', ' ', 's', 'h', 'a', 'r', 'e'}), "the copy is not the file");
+        QVERIFY2(stored.begin()->second == jd::Bytes({'h', 'e', 'l', 'l', 'o', ' ', 's', 'h', 'a', 'r', 'e'}), "the copy is not the file");
         QTRY_VERIFY(!m.sharing());
     }
 
@@ -236,12 +237,12 @@ private Q_SLOTS:
         Rig r;
         const QString path = r.put("big.bin", QByteArray(12 << 20, 'z'));
         std::atomic<bool> atPart{false}, release{false};
-        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.url.find("partNumber=") != std::string::npos && !atPart.exchange(true)) {
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             return std::nullopt;
-        };
+        });
         ShareModel m(r.opts());
         QSignalSpy cancelled(&m, &ShareModel::shareCancelled), done(&m, &ShareModel::shareFinished), failed(&m, &ShareModel::shareFailed);
         QVERIFY(m.share(path).ok());
@@ -252,7 +253,7 @@ private Q_SLOTS:
         QCOMPARE(done.count() + failed.count(), 0);
         QTRY_VERIFY(!m.sharing());
         QCOMPARE(r.sharedObjects(), size_t(0));
-        QVERIFY2(r.fake.uploads.empty(), "an unfinished upload was left");
+        QVERIFY2(r.fake.uploadCount() == 0, "an unfinished upload was left");
     }
 
     void aSecondShareWhileOneIsSendingIsRefused()
@@ -260,11 +261,11 @@ private Q_SLOTS:
         Rig r;
         const QString a = r.put("a.txt", "x"), b = r.put("b.txt", "y");
         std::atomic<bool> release{false}, entered{false};
-        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.method == "PUT" && !entered.exchange(true))
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             return std::nullopt;
-        };
+        });
         ShareModel m(r.opts());
         QSignalSpy done(&m, &ShareModel::shareFinished);
         QVERIFY(m.share(a).ok());
@@ -365,7 +366,7 @@ private Q_SLOTS:
     {
         Rig r;
         const QString path = r.put("a.txt", "x");
-        r.fake.intercept = [](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); };
+        r.fake.setIntercept([](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); });
         ShareModel m(r.opts());
         QSignalSpy failed(&m, &ShareModel::shareFailed);
         QVERIFY(m.share(path).ok());
@@ -397,7 +398,7 @@ private Q_SLOTS:
         const QString path = r.put("a.txt", "x");
         r.putShare(kNow + 5000);
         r.putShare(kNow - 100000, "old.txt", "ffffffffffffffffffffffffffffffff");
-        r.fake.dateHeader = "Fri, 24 May 2013 00:16:40 GMT";   // 1000 seconds ahead of this computer
+        r.fake.setDateHeader("Fri, 24 May 2013 00:16:40 GMT");   // 1000 seconds ahead of this computer
         ShareModel m(r.opts());
         Rig::load(m);   // listing needs no trust in the service's clock
         QCOMPARE(m.rowCount(), 2);
@@ -426,8 +427,8 @@ private Q_SLOTS:
         r.putShare(kNow + 3 * 86400 + 100, "three.txt", "11111111111111111111111111111111");
         r.putShare(kNow - 100, "late.txt", "22222222222222222222222222222222");   // expired, inside the grace hour
         r.putShare(kNow + 3600, "soon.txt", "33333333333333333333333333333333");
-        r.fake.objects["shared/not-a-share"] = jd::Bytes{'x'};
-        r.fake.objects["shared/1/2/3/4"] = jd::Bytes{'x'};
+        r.fake.putObject("shared/not-a-share", jd::Bytes{'x'});
+        r.fake.putObject("shared/1/2/3/4", jd::Bytes{'x'});
         ShareModel m(r.opts());
         QVERIFY(!m.loaded());
         Rig::load(m);
@@ -444,7 +445,7 @@ private Q_SLOTS:
         QCOMPARE(m.rows()[2].expiry.toSecsSinceEpoch(), qint64(kNow + 3 * 86400 + 100));
         QVERIFY(!m.rows()[2].expiryText.isEmpty());
         // refresh reads the bucket again
-        r.fake.objects.erase(keyAt(kNow + 3600, "soon.txt", "33333333333333333333333333333333").toStdString());
+        r.fake.eraseObject(keyAt(kNow + 3600, "soon.txt", "33333333333333333333333333333333").toStdString());
         r.putShare(kNow + 7200, "new.txt", "44444444444444444444444444444444");
         Rig::load(m);
         QStringList names;
@@ -532,7 +533,7 @@ private Q_SLOTS:
         QVERIFY(m.copyLink(oldKey).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
         QCOMPARE(problemAt(failed).kind, Kind::Expired);
-        r.fake.objects.erase(keyAt(kNow + 5000, "gone.txt", "22222222222222222222222222222222").toStdString());
+        r.fake.eraseObject(keyAt(kNow + 5000, "gone.txt", "22222222222222222222222222222222").toStdString());
         QVERIFY(m.copyLink(goneKey).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 2, kWait);
         QCOMPARE(problemAt(failed, 1).kind, Kind::Gone);
@@ -565,7 +566,7 @@ private Q_SLOTS:
         r.putShare(kNow + 1000);
         ShareModel m(r.opts());
         Rig::load(m);
-        r.fake.intercept = [](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); };
+        r.fake.setIntercept([](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { return jdtest::reply(500); });
         QSignalSpy failed(&m, &ShareModel::stopFailed);
         QVERIFY(m.stop(m.rows()[0].key).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
@@ -714,7 +715,7 @@ private Q_SLOTS:
                 const QString link = qvariant_cast<ShareReady>(ready.at(0).at(0)).link;
                 QVERIFY(link.contains("X-Amz-Signature"));
                 // a failure that has the link nearby
-                r.fake.dateHeader = "Fri, 24 May 2013 00:16:40 GMT";
+                r.fake.setDateHeader("Fri, 24 May 2013 00:16:40 GMT");
                 QVERIFY(m.share(path).ok());
                 QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
                 const QString sentence = problemAt(failed).sentence;
@@ -735,11 +736,11 @@ private Q_SLOTS:
         std::atomic<bool> stuck{false}, release{false};
         Rig r;
         r.putShare(kNow + 1000);
-        r.fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
             if (!stuck.exchange(true))
                 for (int i = 0; i < 1500 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             return std::nullopt;
-        };
+        });
         QElapsedTimer clock;
         {
             ShareModel::Options o = r.opts();
@@ -768,7 +769,7 @@ private Q_SLOTS:
         ShareModel m(r.opts());
         Rig::load(m);
         const QString key = m.rows()[0].key;
-        r.fake.intercept = [](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { throw std::bad_alloc(); };
+        r.fake.setIntercept([](const jd::HttpRequest &) -> std::optional<jd::HttpResult> { throw std::bad_alloc(); });
         QSignalSpy shareFailed(&m, &ShareModel::shareFailed), listFailed(&m, &ShareModel::listFailed), linkFailed(&m, &ShareModel::linkFailed),
             stopFailed(&m, &ShareModel::stopFailed), swept(&m, &ShareModel::swept);
         QVERIFY(m.share(path).ok());
@@ -812,8 +813,8 @@ private Q_SLOTS:
         QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
         QCOMPARE(stopped.at(0).at(0).toString(), QString("b.txt"));
         QCOMPARE(r.sharedObjects(), size_t(2));
-        QVERIFY(r.fake.objects.count(keyAt(kNow + 1000, "a.txt", "11111111111111111111111111111111").toStdString()));
-        QVERIFY(!r.fake.objects.count(keyAt(kNow + 2000, "b.txt", "22222222222222222222222222222222").toStdString()));
+        QVERIFY(r.fake.hasObject(keyAt(kNow + 1000, "a.txt", "11111111111111111111111111111111").toStdString()));
+        QVERIFY(!r.fake.hasObject(keyAt(kNow + 2000, "b.txt", "22222222222222222222222222222222").toStdString()));
         QSignalSpy ready(&m, &ShareModel::linkReady);
         const QString cKey = m.rows()[1].key;
         r.putShare(kNow + 500, "z.txt", "00000000000000000000000000000000");
@@ -834,15 +835,15 @@ private Q_SLOTS:
         Rig::load(m);
         std::atomic<int> n{0};
         std::atomic<bool> blocked{false}, release{false};
-        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (!blocked && ++n == 2 && req.method == "GET") {   // the refresh's own list (its first request is the clock)
                 blocked = true;
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                for (auto it = r.fake.objects.begin(); it != r.fake.objects.end();)   // the list it answers is from before the upload
-                    it = it->first.find("a.txt") != std::string::npos ? r.fake.objects.erase(it) : std::next(it);
+                for (const auto &key : r.fake.objectKeys())   // the list it answers is from before the upload
+                    if (key.find("a.txt") != std::string::npos) r.fake.eraseObject(key);
             }
             return std::nullopt;
-        };
+        });
         QSignalSpy done(&m, &ShareModel::shareFinished);
         m.refresh();
         QTRY_VERIFY_WITH_TIMEOUT(blocked.load(), kWait);
@@ -862,11 +863,11 @@ private Q_SLOTS:
         Rig r;
         const QString path = r.put("a.txt", "small");
         std::atomic<bool> inPut{false}, release{false};
-        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.method == "PUT" && !inPut.exchange(true))
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             return std::nullopt;
-        };
+        });
         ShareModel m(r.opts());
         QSignalSpy cancelled(&m, &ShareModel::shareCancelled), done(&m, &ShareModel::shareFinished), failed(&m, &ShareModel::shareFailed);
         Rig::load(m);
@@ -886,12 +887,12 @@ private Q_SLOTS:
         Rig r;
         const QString path = r.put("a.txt", "small");
         std::atomic<bool> inPut{false}, release{false}, cancelAsked{false};
-        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.method == "PUT" && !inPut.exchange(true))
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (req.method == "DELETE" && cancelAsked) return jdtest::reply(500);
             return std::nullopt;
-        };
+        });
         ShareModel m(r.opts());
         QSignalSpy cancelled(&m, &ShareModel::shareCancelled), done(&m, &ShareModel::shareFinished), failed(&m, &ShareModel::shareFailed);
         Rig::load(m);
@@ -905,7 +906,7 @@ private Q_SLOTS:
         QCOMPARE(done.count() + cancelled.count(), 0);
         QCOMPARE(r.sharedObjects(), size_t(1));
         QCOMPARE(m.rowCount(), 1);   // the copy is still there, so it can be stopped
-        r.fake.intercept = nullptr;
+        r.fake.setIntercept(nullptr);
         QSignalSpy stopped(&m, &ShareModel::stopped);
         QVERIFY(m.stop(m.rows()[0].key).ok());
         QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
@@ -922,14 +923,14 @@ private Q_SLOTS:
         const QString key = m.rows()[0].key;
         std::atomic<bool> blocked{false}, release{false};
         std::atomic<int> deletes{0};
-        r.fake.intercept = [&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.method == "DELETE") {
                 ++deletes;
                 if (!blocked.exchange(true))
                     for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             return std::nullopt;
-        };
+        });
         QSignalSpy stopped(&m, &ShareModel::stopped), failed(&m, &ShareModel::stopFailed), ready(&m, &ShareModel::linkReady), linkFailed(&m, &ShareModel::linkFailed);
         QVERIFY(m.stop(key).ok());
         QTRY_VERIFY_WITH_TIMEOUT(blocked.load(), kWait);
@@ -952,11 +953,11 @@ private Q_SLOTS:
         Rig::load(m);
         const QString key = m.rows()[0].key;
         std::atomic<bool> blocked{false}, release{false};
-        r.fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
             if (!blocked.exchange(true))
                 for (int i = 0; i < 3000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             return std::nullopt;
-        };
+        });
         QSignalSpy ready(&m, &ShareModel::linkReady);
         QVERIFY(m.copyLink(key).ok());
         QTRY_VERIFY_WITH_TIMEOUT(blocked.load(), kWait);
@@ -972,16 +973,16 @@ private Q_SLOTS:
     {
         Rig r;
         const QString path = r.put("a.txt", "x");
-        r.fake.intercept = [&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([&](const jd::HttpRequest &) -> std::optional<jd::HttpResult> {
             QFile::remove(path);   // between the first look and the upload (the clock is read in between)
             return std::nullopt;
-        };
+        });
         ShareModel m(r.opts());
         QSignalSpy failed(&m, &ShareModel::shareFailed);
         QVERIFY(m.share(path).ok());
         QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, kWait);
         QCOMPARE(problemAt(failed).kind, Kind::Missing);
-        for (const std::string &line : r.fake.methodsSeen) QVERIFY2(line.compare(0, 4, "PUT ") != 0, "the file was uploaded");
+        for (const std::string &line : r.fake.methodsSnapshot()) QVERIFY2(line.compare(0, 4, "PUT ") != 0, "the file was uploaded");
     }
 
     // ---- the secrets
@@ -1023,10 +1024,10 @@ private Q_SLOTS:
     {
         Rig r;
         const QString path = r.put("a.txt", "x");
-        r.fake.intercept = [](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
+        r.fake.setIntercept([](const jd::HttpRequest &req) -> std::optional<jd::HttpResult> {
             if (req.method == "PUT") return jdtest::reply(503);
             return std::nullopt;
-        };
+        });
         ShareModel m(r.opts());
         QSignalSpy failed(&m, &ShareModel::shareFailed);
         QVERIFY(m.share(path).ok());

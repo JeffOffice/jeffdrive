@@ -78,10 +78,10 @@ bool hasKind(const QList<BucketRow> &rows, Kind k)
     return false;
 }
 
-void leavesNothing(const FakeS3 &fake)
+void leavesNothing(FakeS3 &fake)
 {
-    QVERIFY2(fake.objects.empty(), qPrintable(QString::number(fake.objects.size()) + " objects left"));
-    QVERIFY2(fake.uploads.empty(), "an unfinished upload is left");
+    QVERIFY2(fake.objectCount() == 0, qPrintable(QString::number(fake.objectCount()) + " objects left"));
+    QVERIFY2(fake.uploadCount() == 0, "an unfinished upload is left");
 }
 
 } // namespace
@@ -296,8 +296,8 @@ private Q_SLOTS:
             const BucketOutcome o = runIt(fake, [&](int done, int) { if (done >= stopAt) cancelled = true; }, &cancelled);
             QVERIFY2(o.cancelled, qPrintable(QString::number(stopAt)));
             QVERIFY(!o.usable);
-            QVERIFY2(fake.objects.empty(), qPrintable(QString("stop at %1: %2 objects left").arg(stopAt).arg(fake.objects.size())));
-            QVERIFY2(fake.uploads.empty(), qPrintable(QString("stop at %1: an unfinished upload").arg(stopAt)));
+            QVERIFY2(fake.objectCount() == 0, qPrintable(QString("stop at %1: %2 objects left").arg(stopAt).arg(fake.objectCount())));
+            QVERIFY2(fake.uploadCount() == 0, qPrintable(QString("stop at %1: an unfinished upload").arg(stopAt)));
         }
     }
     void aCheckCancelledInTheMiddleOfALargeUploadLeavesNoPartsBehind()
@@ -360,8 +360,8 @@ private Q_SLOTS:
         };
         const BucketOutcome o = runIt(fake);
         QVERIFY(o.leftBehind);
-        QVERIFY(!fake.objects.empty());
-        const std::string key = fake.objects.begin()->first;
+        QVERIFY(fake.objectCount() > 0);
+        const std::string key = fake.objectKeys().front();
         const QString folder = QString::fromStdString(key.substr(0, key.find('/')));
         QVERIFY2(folder.startsWith("jeffdrive-test-"), qPrintable(folder));
         QVERIFY2(o.leftover.contains(folder), qPrintable(o.leftover));
@@ -504,15 +504,15 @@ private Q_SLOTS:
     void theCheckWorksInsideAKeyPrefixAndLeavesTheRestOfTheBucketAlone()
     {
         FakeS3 fake;
-        fake.objects["keep/me"] = jdtest::toBytes("mine");
+        fake.putObject("keep/me", jdtest::toBytes("mine"));
         BucketRequest r = requestFor();
         r.prefix = "keep/";
         std::atomic<bool> never{false};
         const BucketOutcome o = BucketCheck::run(r, hooksFor(fake), {}, never);
         QVERIFY(o.usable);
-        QCOMPARE(fake.objects.size(), size_t(1));
-        QVERIFY(fake.objects.count("keep/me"));
-        QVERIFY(fake.uploads.empty());
+        QCOMPARE(fake.objectCount(), size_t(1));
+        QVERIFY(fake.hasObject("keep/me"));
+        QVERIFY(fake.uploadCount() == 0);
     }
 };
 
