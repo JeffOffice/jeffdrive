@@ -1742,17 +1742,32 @@ TEST(history_without_remove_newer_a_file_under_a_folder_is_reported_and_not_retr
     CHECK(slurp(r.p.root(1) / "s0/inner.bin") == r.inner);
 }
 
-// Red line: a restore cancelled after the first part tries nothing again; the folder is as the removals left it.
+// Red line: a restore cancelled just before the retry tries nothing again; the folder is as the removals left it. The stop is a
+// counter (the number of times the restore asked, taken from a run that is not stopped), not a flag the removals set.
 TEST(history_remove_newer_cancelled_between_the_parts_does_not_retry) {
+    int asksBeforeRetry = 0;
+    {
+        FolderWhereFileWasRig r("hist_retry_cancel_calib");
+        History h(r.p.dev(1));
+        int asks = 0;
+        RestoreControl rc;
+        rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::MovedToDeleted) asksBeforeRetry = asks; };
+        rc.cancelled = [&]() { ++asks; return false; };
+        FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+        CHECK(f.failures.empty());
+        CHECK(asks > asksBeforeRetry);   // the retry asks too
+    }
     FolderWhereFileWasRig r("hist_retry_cancel");
     History h(r.p.dev(1));
-    bool removed = false;
+    int asks = 0;
+    std::vector<std::string> placed;
     RestoreControl rc;
-    rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::MovedToDeleted) removed = true; };
-    rc.cancelled = [&]() { return removed; };
+    rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::Restored) placed.push_back(o.path); };
+    rc.cancelled = [&]() { return ++asks > asksBeforeRetry; };
     FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
     CHECK(f.cancelled);
     CHECK_EQ(f.restored, uint64_t(0));
+    CHECK(placed.empty());
     CHECK(r.failedInTheWay(f));
     CHECK(!fs::exists(r.p.root(1) / "s0/inner.bin"));
     CHECK(!fs::is_regular_file(r.p.root(1) / "s0"));
@@ -1762,6 +1777,43 @@ TEST(history_remove_newer_cancelled_between_the_parts_does_not_retry) {
     FolderRestore g = h.applyAsOf(r.then, "", r.options());
     CHECK(!g.cancelled);
     CHECK(slurp(r.p.root(1) / "s0") == r.file);
+}
+
+// Red line: a newer file that the drive lists but whose bytes changed since the last sync is kept, so its folder stays in the
+// way: nothing is moved, nothing is forced, and the file is reported.
+TEST(history_remove_newer_retry_keeps_a_folder_whose_newer_file_changed_since_the_sync) {
+    FolderWhereFileWasRig r("hist_retry_edited");
+    r.p.tick(5000);
+    const Bytes edited = bytesOf(945, 2500);
+    put(r.p.root(1) / "s0/inner.bin", edited);
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK(f.status.ok());
+    CHECK_EQ(f.newerKept, uint64_t(1));
+    CHECK_EQ(f.movedToDeleted, uint64_t(0));
+    CHECK_EQ(f.restored, uint64_t(0));
+    bool kept = false;
+    for (const RestoreOutcome &o : f.failures) kept = kept || (o.path == "s0/inner.bin" && o.result == RestoreResult::NewerKept);
+    CHECK(kept);
+    CHECK(r.failedInTheWay(f));
+    CHECK(fs::is_directory(r.p.root(1) / "s0"));
+    CHECK(slurp(r.p.root(1) / "s0/inner.bin") == edited);
+}
+
+// Red line: the drive lists a file under the name but this computer does not have it, and the restore removed nothing: the
+// name is still blocked by the drive's folder (only files this restore itself took out stop counting).
+TEST(history_remove_newer_retry_does_not_ignore_a_drive_folder_this_computer_lacks) {
+    FolderWhereFileWasRig r("hist_retry_driveonly");
+    fs::remove_all(r.p.root(1) / "s0");
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK(f.status.ok());
+    CHECK_EQ(f.restored, uint64_t(0));
+    CHECK_EQ(f.movedToDeleted, uint64_t(0));
+    bool driveFolder = false;
+    for (const RestoreOutcome &o : f.failures) driveFolder = driveFolder || (o.path == "s0" && o.result == RestoreResult::InTheWay && o.driveFolder);
+    CHECK(driveFolder);
+    CHECK(!fs::exists(r.p.root(1) / "s0"));
 }
 
 // Red line: onStart is called before each file is fetched, placed, or removed (before: no such call), in the order the files
