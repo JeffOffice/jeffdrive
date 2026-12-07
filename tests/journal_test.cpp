@@ -985,23 +985,39 @@ TEST(journal_v4_hostile_free_sections_are_refused) {
         CHECK(e.ok());
         CHECK(decodeBatch(e.value, key).ok());
     }
-    {  // a version 3 batch with a section flag (version 4) and nothing after the pack names
-        Batch w = freeBatch({});
-        Bytes x = encodeBatch(w).value;
-        x.resize(x.size() - 4);
+    {  // a version 3 batch that has Free records: bytes after the last pack name
+        Bytes x = ok;
+        x[8] = 3;  // the version field, right after the magic
         CHECK_EQ(decodeBatch(x, key).status.code, Status::Corrupt);
     }
 }
 
 TEST(journal_v4_the_section_counts_against_the_object_size_limit) {
-    Batch b = freeBatch({});
-    const std::string longPath = [] {
-        std::string p;
-        for (int part = 0; part < 16; ++part) p += std::string(255, char('a' + part)) + "/";
-        p.pop_back();
+    // The cap is a constant, so the test sits on its exact edge: a batch whose object is the biggest
+    // a writer may write, and the same batch with one more byte in its last path. It is built once and
+    // grown in place; peak memory is about 2 x 128 MiB (the batch, and the object being written).
+    auto pathOf = [](size_t n) {  // n bytes, a slash after every 127 (parts short enough, none empty)
+        std::string p(n, 'a');
+        for (size_t i = 127; i + 1 < n; i += 128) p[i] = '/';
         return p;
-    }();
-    CHECK(validPath(longPath));
-    b.freed.assign(33000, FreeRecord{longPath});  // 33,000 x about 4 KiB: over 128 MiB
-    CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
+    };
+    const size_t fixed = encodeBatch(freeBatch({})).value.size();
+    const size_t room = size_t(kMaxBatchObjectBytes) - kSealOverhead - fixed;  // bytes the records may take
+    const size_t whole = room / 4100;  // records of a 4,095 byte path (5 bytes of their own)
+    const size_t rest = room - whole * 4100;
+    CHECK(rest >= 6 && rest - 5 <= 4095);
+    Batch b = freeBatch({});
+    b.freed.assign(whole, FreeRecord{pathOf(4095)});
+    b.freed.push_back(FreeRecord{pathOf(rest - 5)});
+    CHECK(validPath(b.freed.back().path));
+    {  // the object plus its seal is exactly the cap: accepted
+        auto e = encodeBatch(b);
+        CHECK(e.ok());
+        CHECK_EQ(e.value.size() + kSealOverhead, size_t(kMaxBatchObjectBytes));
+    }
+    {  // one byte more, all of it in the Free section: refused
+        b.freed.back().path = pathOf(rest - 4);
+        CHECK(validPath(b.freed.back().path));
+        CHECK_EQ(encodeBatch(b).status.code, Status::BadArgument);
+    }
 }
