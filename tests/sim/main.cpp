@@ -4,6 +4,7 @@
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
 //            [--encrypted | --plain] [--restore-heavy] [--print-hash]
+//            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@ int main(int argc, char **argv) {
         else if (const char *v5 = value("--dir")) o.dir = v5;
         else if (const char *v6 = value("--skip")) o.skip.insert(v6);
         else if (const char *v7 = value("--no-fault")) o.off.insert(v7);
+        else if (const char *v8 = value("--plant")) o.plant = v8;
         else if (!std::strcmp(argv[i], "--encrypted")) o.crypt = jdsim::Options::Crypt::Encrypted;
         else if (!std::strcmp(argv[i], "--plain")) o.crypt = jdsim::Options::Crypt::Plain;
         else if (!std::strcmp(argv[i], "--restore-heavy")) o.restoreHeavy = true;
@@ -37,6 +39,14 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--no-kind-swaps")) o.kindSwaps = false;
         else {
             std::fprintf(stderr, "drivesim: unknown option %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!o.plant.empty()) {
+        bool known = false;
+        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore"}) known = known || o.plant == n;
+        if (!known) {
+            std::fprintf(stderr, "drivesim: unknown plant %s\n", o.plant.c_str());
             return 2;
         }
     }

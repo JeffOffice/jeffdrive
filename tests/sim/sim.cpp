@@ -2279,6 +2279,11 @@ struct Sim {
     // piece that a rot or flip made unreadable and that no verify() has stored again yet: then the
     // folders may differ for a reason that has nothing to do with the planted batch.
     bool lightConverge() {
+        const bool converged = lightConvergeBody();
+        if (plantRestoreDev) plantRestore(*plantRestoreDev);
+        return converged;
+    }
+    bool lightConvergeBody() {
         settle();
         if (!rotEver) verifyAll();  // nothing is damaged: it must find nothing
         if (rotted.empty()) return true;
@@ -2550,7 +2555,11 @@ struct Sim {
                     else if (k == 9) checkpointRotStep();
                     else if (k == 10) rosterStep(d);
                     else if (k == 12) leaveOutStep(d);
-                    else restoreStep(d);
+                    else {
+                        if (!opt.plant.empty()) plantRestoreStart(d);
+                        restoreStep(d);
+                        if (!opt.plant.empty()) plantRestoreEnd();
+                    }
                     return;
                 }
                 f -= w[k];
@@ -2582,6 +2591,196 @@ struct Sim {
         else if (r < 37) net(d, "sprg"[rnd(4)], Fault::Disk);
     }
 
+    // ---- planted faults (drivesim --plant CHECK): ONE edit to a disk or to the bucket, made after the last settle and
+    // just before the named check, chosen so that this old check fails with its own message. Everything here is
+    // skipped, with no random draw and no log line, unless --plant is given.
+    bool plantArmed = false, plantFired = false;
+    std::string plantFile() {  // a file every computer holds and none leaves out
+        for (const auto &kv : scan(devs[0]->root)) {
+            if (kv.second.dir || kv.second.size == 0) continue;
+            bool all = true;
+            for (auto &dp : devs)
+                if (isLeft(*dp, kv.first) || fileFacts(dp->root / kv.first).kind != FileFacts::File) all = false;
+            if (all) return kv.first;
+        }
+        return std::string();
+    }
+    std::string plantBatchKey(bool first) {  // the first (or last) journal object of the computer with most batches
+        JournalReader reader(truth, cr());
+        auto ds0 = reader.devices();
+        std::string best;
+        size_t most = 0;
+        if (ds0.ok())
+            for (const DeviceId &id : ds0.value) {
+                if (junkIds.count(id)) continue;
+                const uint64_t top = reader.highestSequence(id).value;
+                if (top > most) { most = size_t(top); best = journalKey(id, first ? 1 : top); }
+            }
+        return best;
+    }
+    // The first journal object of a computer whose batches alone put a file that the previous settle showed: with it gone, that
+    // file is gone from the drive (the first computer that has one; else as plantBatchKey).
+    std::string plantVanishKey() {
+        JournalReader reader(truth, cr());
+        auto ds0 = reader.devices();
+        if (!ds0.ok()) return std::string();
+        std::vector<std::pair<DeviceId, std::vector<Batch>>> all;
+        for (const DeviceId &id : ds0.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (got.ok() && !got.value.empty()) all.push_back({id, std::move(got.value)});
+        }
+        for (size_t skip = 0; skip < all.size(); ++skip) {
+            DriveState ds;
+            for (size_t i = 0; i < all.size(); ++i)
+                if (i != skip) for (const Batch &b : all[i].second) ds.addBatch(Batch(b));
+            const State now = ds.state();
+            for (const auto &kv : vanishShown) {
+                if (now.files.count(kv.first)) continue;
+                bool excused = false;  // a plan step since the settle deleted or moved it: that is a reason to vanish
+                for (const std::string &g : goneSinceSettle) excused = excused || kv.first == g || under(kv.first, g);
+                for (const std::string &g : renamedSinceSettle) excused = excused || kv.first == g || under(kv.first, g);
+                if (!excused) return journalKey(all[skip].first, 1);
+            }
+        }
+        return plantBatchKey(true);
+    }
+    void plantAt(const char *check) {
+        if (opt.plant.empty() || !plantArmed || plantFired || opt.plant != check) return;
+        const std::string what = opt.plant;
+        std::string did;
+        if (what == "same") {
+            const std::string f = plantFile();
+            if (!f.empty()) {
+                Bytes b = readFile(devs[0]->root / f);
+                b[0] ^= 1;
+                std::ofstream o(devs[0]->root / f, std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+                did = "one byte of " + f + " flipped on " + devs[0]->name;
+            }
+        } else if (what == "state" || what == "history" || what == "vanish") {
+            const std::string k = what == "vanish" ? plantVanishKey() : plantBatchKey(true);
+            if (!k.empty() && mem.objects.erase(k)) did = "the first journal batch of one computer removed from the bucket";
+        } else if (what == "journal") {
+            const std::string k = plantBatchKey(false);
+            if (!k.empty()) {
+                Bytes &o = mem.objects[k];
+                o[o.size() / 2] ^= 1;
+                did = "one byte of a journal batch flipped in the bucket";
+            }
+        } else if (what == "pieces") {
+            for (const auto &kv : mem.objects)
+                if (kv.first.compare(0, 6, kPackPrefix) == 0 && !flippedPacks.count(kv.first)) {
+                    mem.objects[kv.first].resize(4);
+                    did = "a pack cut to 4 bytes in the bucket";
+                    break;
+                }
+        } else if (what == "temp") {
+            std::ofstream(devs[0]->root / ".jd-plant", std::ios::binary) << "x";
+            did = "a leftover temporary name made on " + devs[0]->name;
+        } else if (what == "quiet") {
+            for (const char *n : {"plant-quiet", "plant-quiet.dat", "plant-quiet.txt", "plant-quiet.bin", "plant-quiet.log"}) {
+                if (isLeft(*devs[0], n)) continue;  // a computer never uploads a name it leaves out
+                std::ofstream(devs[0]->root / n, std::ios::binary) << "a new file";
+                stamp(devs[0]->root / n);
+                did = std::string("a new file made on ") + devs[0]->name;
+                break;
+            }
+        } else if (what == "join") {
+            PieceIndex index;
+            if (index.rebuild(mem, nullptr, cr()).ok()) {
+                DriveState ds;
+                readAll(ds);
+                for (const auto &kv : ds.state().files) {
+                    for (const RecipePiece &p : kv.second.recipe().pieces) {
+                        const std::vector<PieceLocation> where = index.locations(p.fp);
+                        if (where.empty()) continue;
+                        for (const PieceLocation &w : where) mem.objects.erase(w.packKey);
+                        did = "the pack of a piece of " + kv.first + " removed from the bucket";
+                        break;
+                    }
+                    if (!did.empty()) break;
+                }
+            }
+        } else if (what == "secrecy" && encrypted) {
+            for (const auto &kv : scan(devs[0]->root)) {
+                size_t at = 0;
+                while (at < kv.first.size() && did.empty()) {
+                    size_t e = kv.first.find('/', at);
+                    if (e == std::string::npos) e = kv.first.size();
+                    if (e - at >= 6) { mem.objects["plant/" + kv.first.substr(at, e - at)] = Bytes{1}; did = "an object named for a file name put in the bucket"; }
+                    at = e + 1;
+                }
+                if (!did.empty()) break;
+            }
+        }
+        if (did.empty()) return;  // nothing to plant: the run goes on and the script says NOT CAUGHT
+        plantFired = true;
+        log(~0u, "-- planted for " + what + ": " + did);
+    }
+    // The restore step: after the settle that comes before its comparisons, one byte of a file that the restore published is flipped on the
+    // restoring computer's disk, so the comparison finds a file that is not the restored bytes. (The hook is in lightConverge, which
+    // the step calls once, so that the body of the restore step is not edited.)
+    Dev *plantRestoreDev = nullptr;
+    uint64_t plantRestoreSeq = 0;
+    uint64_t plantTop(Dev &d) {
+        JournalReader reader(truth, cr());
+        return reader.highestSequence(d.dev ? d.dev->id() : d.id).value;
+    }
+    // A restore step that ends without failing (set aside, or nothing to compare) did not reach its comparison: the file is put
+    // back as it was (a flipped byte is an ordinary edit if a sync saw it), and the plant waits for the next restore step.
+    fs::path undoFile;
+    Bytes undoBytes;
+    int64_t undoMtime = 0;
+    bool undoExec = false;
+    void plantRestoreEnd() {
+        plantRestoreDev = nullptr;
+        if (undoFile.empty()) return;
+        {
+            std::ofstream o(undoFile, std::ios::binary | std::ios::trunc);
+            if (!undoBytes.empty()) o.write(reinterpret_cast<const char *>(undoBytes.data()), std::streamsize(undoBytes.size()));
+        }
+        setExecutable(undoFile, undoExec);
+        setModifiedTime(undoFile, undoMtime);
+        undoFile.clear();
+        plantFired = false;
+        log(~0u, "-- the restore step did not reach its comparison: the planted removal is undone");
+    }
+    void plantRestoreStart(Dev &d) {
+        if (opt.plant != "restore" || plantFired) return;
+        plantRestoreDev = &d;
+        plantRestoreSeq = plantTop(d);
+    }
+    void plantRestore(Dev &d) {
+        if (plantFired || plantTop(d) <= plantRestoreSeq) return;  // the step has published nothing: no restore to spoil
+        JournalReader reader(truth, cr());
+        auto got = reader.readAfter(d.dev ? d.dev->id() : d.id, plantRestoreSeq);
+        if (!got.ok()) return;
+        // The file the step restores is named in its log line ("... restores a version of PATH (...)"); a whole-day restore names none.
+        std::string said;
+        for (auto it = lines.rbegin(); it != lines.rend() && said.empty(); ++it)
+            if (it->text.compare(0, d.name.size() + 9, d.name + " restores") == 0) said = it->text;
+        for (const Batch &b : got.value)
+            for (const Change &c : b.changes) {
+                if (!said.empty() && said.find("version of " + c.path + " (") == std::string::npos) continue;
+                if (c.kind != Change::Put || isLeft(d, c.path) || fileFacts(d.root / c.path).kind != FileFacts::File) continue;
+                undoBytes = readFile(d.root / c.path);
+                undoFile = d.root / c.path;
+                undoMtime = fileFacts(undoFile).mtimeMs;
+                undoExec = fileFacts(undoFile).executable;
+                if (undoBytes.empty()) continue;
+                Bytes flipped = undoBytes;
+                flipped[0] ^= 1;
+                {
+                    std::ofstream o(undoFile, std::ios::binary | std::ios::trunc);
+                    o.write(reinterpret_cast<const char *>(flipped.data()), std::streamsize(flipped.size()));
+                }
+                plantFired = true;
+                log(~0u, "-- planted for restore: one byte of " + c.path + " flipped on " + d.name);
+                return;
+            }
+    }
+
     // ---- checks
     // Everything is brought back and every computer syncs until two full
     // rounds change nothing.
@@ -2594,6 +2793,7 @@ struct Sim {
             disarm(d);
             d.hookFired = false;
         }
+        plantAt("vanish");
     }
     void settle() {
         Scope prof("settle");
@@ -3039,16 +3239,28 @@ struct Sim {
         Scope prof("check");
         ++nChecks;
         healFlips();
+        plantArmed = final && !opt.plant.empty();
         const bool convergence = converge();  // false: a current file needs a piece that is lost for good
         if (convergence) {
+            plantAt("journal");
+            plantAt("same");
             checkSame();
+            plantAt("state");
             checkState();
         }
+        plantAt("history");
         checkHistory();
+        plantAt("pieces");
         checkPieces();
+        plantAt("temp");
         checkTemp();
+        plantAt("quiet");
         checkQuiet();
-        if (convergence) checkJoin();
+        if (convergence) {
+            plantAt("join");
+            checkJoin();
+        }
+        plantAt("secrecy");
         checkSecrecy(final);
         log(~0u, "-- checked");
     }

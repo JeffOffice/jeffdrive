@@ -49,6 +49,11 @@ struct Options {
     bool restoreHeavy = false;
     // Also compute RunResult::stateHash (it only reads; no step or random choice changes).
     bool printHash = false;
+    // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
+    // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
+    // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
+    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore.
+    std::string plant;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps
     //   listing    a folder's listing breaks off part way
