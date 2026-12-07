@@ -2,32 +2,55 @@
 # The planted-bug run: proves the old simulator checks still fail when they must. For each old check, one run of
 # drivesim with --plant <check> makes ONE disk or bucket edit (see Options::plant in tests/sim/sim.h) and the run must
 # fail with that check's own name and message. A check that does not fail, or a run that fails in another check, is
-# a plant that was not caught. One line per check:
-#   plant <check>: FAILED AS IT MUST (<the check's message>)
-#   plant <check>: NOT CAUGHT [(failed in <other check>: <message>)]
-# then "sim_plant: OK" or "sim_plant: FAILED"; exits 1 unless every plant was caught.
+# a plant that was not caught. A plant that finds nothing to edit on a seed (drivesim prints "plant <check>: no target (why)",
+# for example a restore that never reaches its comparison, or a final check that does not run the named check because a file
+# of the drive needs a piece that is lost for good) is not a failure of the check: the script says so and tries the next seed,
+# up to 10 seeds, and the restore plant also tries --restore-heavy on each. A plant that applied and was not caught is never
+# retried. One line per NO TARGET try, then one line per check:
+#   plant <check>: NO TARGET on seed S (<why>)
+#   plant <check>: FAILED AS IT MUST (<the check's message>) [seed S]
+#   plant <check>: NOT CAUGHT (<failed in <other check>: <message> | the plant applied and the run passed | not reached ...>) [seed S]
+#   plant <check>: NO TARGET on any of seeds S..S+9
+# then "sim_plant: OK" or "sim_plant: FAILED"; exits 1 unless every plant applied on some seed and was caught by its own check.
 #
-# Usage: tools/sim_plant.sh [--seed N] [--steps N] [--jobs N] [--timeout SECONDS] [--plain]
-#   --seed     the one seed every plant runs on (default 5; it runs encrypted, so the secrecy plant applies. Seeds 5, 6, and 7 catch all eleven; on some seeds the restore plant finds no restore step that reaches its comparison, or an earlier fault keeps the drive from converging, and the line says NOT CAUGHT)
+# Usage: tools/sim_plant.sh [--seed N] [--steps N] [--jobs N] [--timeout SECONDS] [--plain] [--tries N]
+#   --seed     the first seed every plant runs on (default 5; it runs encrypted, so the secrecy plant applies)
+#   --tries    how many seeds a plant that has no target is tried on (default 10)
 #   --steps    steps per run (default 2000; the plants are made at the final check, the restore plant at the first restore step that is checked)
 #   --jobs     runs at once (default 8, at most 8)
 #   --timeout  seconds one run may take (default 1200)
-#   --plain    run the seed on an unencrypted drive (the secrecy plant then cannot apply and is reported NOT CAUGHT)
+#   --plain    run on unencrypted drives; the secrecy plant (a drive that keeps names secret) is then left out and reported SKIPPED
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
-seed=5; steps=2000; jobs=8; limit=1200; mode="--encrypted"
+seed=5; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
 plants="vanish journal same state history pieces temp quiet join secrecy restore"
 
 if [ "$1" = "--run-one" ]; then
-    # internal: one plant. Arguments: check seed steps limit mode
-    check=$2; seed=$3; steps=$4; limit=$5; mode=$6
-    out="$root/build/sim/plant-$seed"
+    # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
+    # Writes $out/<check>.log (the last run), <check>.seed (the seed and mode of that run), <check>.notes (a line per run
+    # where the plant had no target).
+    check=$2; first=$3; steps=$4; limit=$5; mode=$6; tries=$7
+    out="$root/build/sim/plant-$first"
     cap=""
     if command -v systemd-run >/dev/null 2>&1; then cap="systemd-run --user --scope -q -p MemoryMax=4G"; fi
-    rm -rf "$out/$check.dir"
-    $cap timeout -k 10 "$limit" "$root/build/sim-bin/drivesim" --seed "$seed" --steps "$steps" --devices $((2 + seed % 4)) \
-        $mode --plant "$check" --dir "$out/$check.dir" 2>&1 | tail -c 100000 >"$out/$check.log"
-    rm -rf "$out/$check.dir"
+    rm -f "$out/$check.notes"
+    t=0
+    while [ "$t" -lt "$tries" ]; do
+        s=$((first + t))
+        t=$((t + 1))
+        for extra in "" "--restore-heavy"; do
+            # the restore plant also tries the same seed with the restore step made about 30 times as frequent
+            [ -n "$extra" ] && [ "$check" != "restore" ] && continue
+            rm -rf "$out/$check.dir"
+            $cap timeout -k 10 "$limit" "$root/build/sim-bin/drivesim" --seed "$s" --steps "$steps" --devices $((2 + s % 4)) \
+                $mode $extra --plant "$check" --dir "$out/$check.dir" 2>&1 | tail -c 100000 >"$out/$check.log"
+            rm -rf "$out/$check.dir"
+            echo "$s $extra" >"$out/$check.seed"
+            why=$(sed -n "s/^plant $check: no target (\(.*\))\$/\1/p" "$out/$check.log" | head -n 1)
+            [ -z "$why" ] && break 2
+            echo "plant $check: NO TARGET on seed $s${extra:+ ($extra)} ($why)" >>"$out/$check.notes"
+        done
+    done
     exit 0
 fi
 
@@ -38,6 +61,7 @@ while [ $# -gt 0 ]; do
         --jobs) jobs=$2; shift 2 ;;
         --timeout) limit=$2; shift 2 ;;
         --plain) mode="--plain"; shift ;;
+        --tries) tries=$2; shift 2 ;;
         *) echo "sim_plant.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -55,22 +79,41 @@ fi
 $cap ninja -C "$bin" -j8 drivesim >"$bin/build.log" 2>&1 || { tail -n 20 "$bin/build.log"; echo "sim_plant: BUILD FAILED"; exit 1; }
 
 out="$root/build/sim/plant-$seed"
-rm -f "$out"/*.log
-echo $plants | tr ' ' '\n' | xargs -P "$jobs" -I{} sh "$0" --run-one {} "$seed" "$steps" "$limit" "$mode"
+rm -f "$out"/*.log "$out"/*.notes "$out"/*.seed
+run="$plants"
+[ "$mode" = "--plain" ] && run=$(echo "$plants" | sed 's/secrecy//')
+echo $run | tr ' ' '\n' | xargs -P "$jobs" -I{} sh "$0" --run-one {} "$seed" "$steps" "$limit" "$mode" "$tries"
 
 failed=0
 for c in $plants; do
     log="$out/$c.log"
+    if [ "$c" = secrecy ] && [ "$mode" = "--plain" ]; then
+        echo "plant secrecy: SKIPPED (a plain drive keeps no names secret; run without --plain)"
+        continue
+    fi
+    [ -f "$out/$c.notes" ] && cat "$out/$c.notes"
+    used=$(cat "$out/$c.seed" 2>/dev/null)
+    at=" [seed ${used:-?}]"
+    note=$(sed -n "s/^plant $c: \(.*\)\$/\1/p" "$log" 2>/dev/null | head -n 1)
     head=$(grep -m1 '^FAILED' "$log" 2>/dev/null)
     got=$(echo "$head" | sed -n 's/.* check=\([^ ]*\).*/\1/p')
     msg=$(grep -A1 -m1 '^FAILED' "$log" 2>/dev/null | sed -n 2p | sed 's/^ *//' | cut -c1-200)
-    if [ "$got" = "$c" ]; then
-        echo "plant $c: FAILED AS IT MUST ($msg)"
-    elif [ -n "$got" ]; then
-        echo "plant $c: NOT CAUGHT (failed in $got: $msg)"; failed=$((failed + 1))
-    else
-        echo "plant $c: NOT CAUGHT"; failed=$((failed + 1))
-    fi
+    case "$note" in
+        applied)
+            if [ "$got" = "$c" ]; then
+                echo "plant $c: FAILED AS IT MUST ($msg)$at"
+            elif [ -n "$got" ]; then
+                echo "plant $c: NOT CAUGHT (applied; failed in $got: $msg)$at"; failed=$((failed + 1))
+            else
+                echo "plant $c: NOT CAUGHT (applied; the run passed)$at"; failed=$((failed + 1))
+            fi ;;
+        "no target"*)
+            echo "plant $c: NO TARGET on any of $tries seeds from $seed"; failed=$((failed + 1)) ;;
+        "")
+            echo "plant $c: NOT CAUGHT (no result: the run was cut off or crashed)$at"; failed=$((failed + 1)) ;;
+        *)
+            echo "plant $c: NOT CAUGHT ($note${msg:+; $got: $msg})$at"; failed=$((failed + 1)) ;;
+    esac
 done
 if [ "$failed" -eq 0 ]; then
     rm -rf "$out"

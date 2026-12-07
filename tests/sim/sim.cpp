@@ -2645,6 +2645,65 @@ struct Sim {
         }
         return plantBatchKey(true);
     }
+    // Every computer's batches, as a plant reads them (the computers that made no junk).
+    std::vector<std::pair<DeviceId, std::vector<Batch>>> plantBatches() {
+        std::vector<std::pair<DeviceId, std::vector<Batch>>> all;
+        JournalReader reader(truth, cr());
+        auto ds0 = reader.devices();
+        if (!ds0.ok()) return all;
+        for (const DeviceId &id : ds0.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (got.ok() && !got.value.empty()) all.push_back({id, std::move(got.value)});
+        }
+        return all;
+    }
+    static DriveState plantWithout(const std::vector<std::pair<DeviceId, std::vector<Batch>>> &all, size_t skip) {
+        DriveState ds;
+        for (size_t i = 0; i < all.size(); ++i)
+            if (i != skip) for (const Batch &b : all[i].second) ds.addBatch(Batch(b));
+        return ds;
+    }
+    // The first journal object of a computer whose batches alone make the drive state differ for a file that some computer does not
+    // leave out (a gap at batch 1 hides all of that computer's batches from every reader): the state check must then see it.
+    std::string plantStateKey() {
+        const auto all = plantBatches();
+        DriveState full;
+        for (const auto &e : all) for (const Batch &b : e.second) full.addBatch(Batch(b));
+        const State fs0 = full.state();
+        for (size_t skip = 0; skip < all.size(); ++skip) {
+            const State now = plantWithout(all, skip).state();
+            std::set<std::string> names;
+            for (const auto &kv : fs0.files) names.insert(kv.first);
+            for (const auto &kv : now.files) names.insert(kv.first);
+            for (const std::string &n : names) {
+                auto a = fs0.files.find(n), b = now.files.find(n);
+                if (a != fs0.files.end() && b != now.files.end() && keyOfRecipe(a->second.recipe()) == keyOfRecipe(b->second.recipe())) continue;
+                for (auto &dp : devs)
+                    if (!isLeft(*dp, n)) return journalKey(all[skip].first, 1);
+            }
+        }
+        return std::string();
+    }
+    // The first journal object of a computer whose batches alone hold a version that finished saving, that is not what the first
+    // computer's folder holds now, and that is in no other computer's history of the path: the history check must then see it.
+    std::string plantHistoryKey() {
+        const auto all = plantBatches();
+        for (size_t skip = 0; skip < all.size(); ++skip) {
+            DriveState ds = plantWithout(all, skip);
+            for (const auto &pv : published) {
+                if (isCopyName(pv.first)) continue;  // the check also looks in every journal for these
+                auto f = fileFacts(devs[0]->root / pv.first);
+                if (f.kind == FileFacts::File && keyOfBytes(readFile(devs[0]->root / pv.first)) == pv.second) continue;
+                bool found = false;
+                for (const HistoryEntry &h : ds.history(pv.first))
+                    if (h.kind == Change::Put && keyOfRecipe(h.recipe) == pv.second) { found = true; break; }
+                if (!found) return journalKey(all[skip].first, 1);
+            }
+        }
+        return std::string();
+    }
+    std::string plantWhy;  // when nothing was planted: why (printed by drivesim)
     void plantAt(const char *check) {
         if (opt.plant.empty() || !plantArmed || plantFired || opt.plant != check) return;
         const std::string what = opt.plant;
@@ -2659,14 +2718,15 @@ struct Sim {
                 did = "one byte of " + f + " flipped on " + devs[0]->name;
             }
         } else if (what == "state" || what == "history" || what == "vanish") {
-            const std::string k = what == "vanish" ? plantVanishKey() : plantBatchKey(true);
+            const std::string k = what == "vanish" ? plantVanishKey() : what == "state" ? plantStateKey() : plantHistoryKey();
             if (!k.empty() && mem.objects.erase(k)) did = "the first journal batch of one computer removed from the bucket";
         } else if (what == "journal") {
             const std::string k = plantBatchKey(false);
-            if (!k.empty()) {
+            if (!k.empty() && mem.objects.count(k) && !mem.objects[k].empty()) {
                 Bytes &o = mem.objects[k];
-                o[o.size() / 2] ^= 1;
-                did = "one byte of a journal batch flipped in the bucket";
+                if (encrypted) o[o.size() / 2] ^= 1;  // sealed: any flipped byte is found
+                else o.resize(o.size() / 2);          // plain batches carry no check of their own: a cut one cannot be read
+                did = encrypted ? "one byte of a journal batch flipped in the bucket" : "a journal batch cut in half in the bucket";
             }
         } else if (what == "pieces") {
             for (const auto &kv : mem.objects)
@@ -2692,7 +2752,10 @@ struct Sim {
                 DriveState ds;
                 readAll(ds);
                 for (const auto &kv : ds.state().files) {
+                    // a file the first computer holds, with a piece that is not already lost: the new computer cannot make it
+                    if (isLeft(*devs[0], kv.first) || fileFacts(devs[0]->root / kv.first).kind != FileFacts::File) continue;
                     for (const RecipePiece &p : kv.second.recipe().pieces) {
+                        if (lost.count(p.fp)) continue;
                         const std::vector<PieceLocation> where = index.locations(p.fp);
                         if (where.empty()) continue;
                         for (const PieceLocation &w : where) mem.objects.erase(w.packKey);
@@ -2702,7 +2765,9 @@ struct Sim {
                     if (!did.empty()) break;
                 }
             }
-        } else if (what == "secrecy" && encrypted) {
+        } else if (what == "secrecy" && !encrypted) {
+            plantWhy = "a plain drive keeps no names secret";
+        } else if (what == "secrecy") {
             for (const auto &kv : scan(devs[0]->root)) {
                 size_t at = 0;
                 while (at < kv.first.size() && did.empty()) {
@@ -2714,7 +2779,10 @@ struct Sim {
                 if (!did.empty()) break;
             }
         }
-        if (did.empty()) return;  // nothing to plant: the run goes on and the script says NOT CAUGHT
+        if (did.empty()) {  // nothing to plant: the run goes on, and drivesim says "no target"
+            if (plantWhy.empty()) plantWhy = "nothing in the drive to edit for this check";
+            return;
+        }
         plantFired = true;
         log(~0u, "-- planted for " + what + ": " + did);
     }
@@ -3241,13 +3309,15 @@ struct Sim {
         healFlips();
         plantArmed = final && !opt.plant.empty();
         const bool convergence = converge();  // false: a current file needs a piece that is lost for good
+        if (plantArmed && !convergence && (opt.plant == "same" || opt.plant == "state" || opt.plant == "join"))
+            plantWhy = "the final check does not run check " + opt.plant + " here (a current file needs a piece that is lost for good)";
         if (convergence) {
-            plantAt("journal");
             plantAt("same");
             checkSame();
             plantAt("state");
             checkState();
         }
+        plantAt("journal");  // (every check that reads the journals names a damaged one "journal"; the first to read is checkHistory)
         plantAt("history");
         checkHistory();
         plantAt("pieces");
@@ -3401,6 +3471,11 @@ RunResult run(const Options &options) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)sim.stateHash());
         res.stateHash = buf;
+    }
+    if (!o.plant.empty()) {
+        if (sim.plantFired) res.plantNote = "applied";
+        else if (!res.ok) res.plantNote = "not reached (the run failed in another check first)";
+        else res.plantNote = "no target (" + (sim.plantWhy.empty() ? std::string(o.plant == "restore" ? "no restore step reached its comparison" : "the final check was not reached") : sim.plantWhy) + ")";
     }
     res.names = sim.leaves;
     res.names.insert(res.names.end(), sim.folderNames.begin(), sim.folderNames.end());

@@ -94,6 +94,7 @@ struct RunResult {
     uint64_t steps = 0;
     std::string stateHash;  // with Options::printHash: 16 hex digits over the final bucket and every computer's folder
     std::vector<std::string> names;  // every name in the pool of file and folder names
+    std::string plantNote;           // with Options::plant: "applied", "no target (why)", or "not reached (why)"; empty otherwise
 };
 
 RunResult run(const Options &options);

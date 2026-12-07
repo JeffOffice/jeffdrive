@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
     jdsim::RunResult r = jdsim::run(o);
     if (!r.ok) std::printf("%s\n", r.report.c_str());
     std::printf("%s\n", r.summary.c_str());
+    if (!o.plant.empty()) std::printf("plant %s: %s\n", o.plant.c_str(), r.plantNote.c_str());
     if (o.printHash) std::printf("state %s\n", r.stateHash.c_str());
     return r.ok ? 0 : 1;
 }
