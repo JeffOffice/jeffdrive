@@ -480,13 +480,16 @@ void History::tally(FolderRestore &f, const RestoreOutcome &o) const {
 }
 
 // The drive's known state has a live file under the folder `path` (at any depth).
-static bool driveFolderHoldsFile(const State &s, const std::string &path) {
+// `removed`: files this restore itself took out of the folder meanwhile (they are not under it any more).
+static bool driveFolderHoldsFile(const State &s, const std::string &path, const std::set<std::string> *removed) {
     const std::string from = path + "/";
-    auto it = s.files.lower_bound(from);
-    return it != s.files.end() && it->first.compare(0, from.size(), from) == 0;
+    for (auto it = s.files.lower_bound(from); it != s.files.end() && it->first.compare(0, from.size(), from) == 0; ++it)
+        if (!removed || !removed->count(it->first)) return true;
+    return false;
 }
 
-void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control) {
+void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control,
+                    const std::set<std::string> *removed) {
     out.assign(wants.size(), RestoreOutcome());
     for (size_t i = 0; i < wants.size(); ++i) {
         out[i].result = RestoreResult::Cancelled;
@@ -547,7 +550,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
             }
             // A folder of the drive with a live file under it is in the way as much as one on this disk: this computer may
             // not see it (it leaves those files out), and a file put at the name would lose to it and come back under another name.
-            if (driveFolderHoldsFile(d_.currentState(), w.target)) {
+            if (driveFolderHoldsFile(d_.currentState(), w.target, removed)) {
                 o.result = RestoreResult::InTheWay;
                 o.driveFolder = true;
                 o.detail = "a folder of the drive is at that name, with files this computer does not have";
@@ -938,7 +941,7 @@ History::NewerFate History::newerFate(const std::string &path, bool full, const 
 // The files in the folder now that did not exist then, in path order: each whose bytes are safe in the drive is taken out of the
 // folder (the next publish records a delete). Then the folders that did not exist then and that this left empty.
 void History::removeNewerFiles(const State &then, const State &now, const std::string &folder, const ApplyOptions &options,
-                               const RestoreControl &control, FolderRestore &f) {
+                               const RestoreControl &control, FolderRestore &f, std::set<std::string> *removed) {
     f.resumeInRemovals = true;
     f.resumeAfter.clear();
     auto stop = [&]() { return d_.pause_.load() || (control.cancelled && control.cancelled()); };
@@ -993,6 +996,7 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
             syncFolder(dest.parent_path());
             o.result = RestoreResult::MovedToDeleted;
             ++f.movedToDeleted;
+            if (removed) removed->insert(path);
         }
         f.resumeAfter = path;
         if (control.onFile) control.onFile(o);
@@ -1026,11 +1030,30 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
     std::vector<Want> wants;
     std::vector<RestoreOutcome> out;
+    // With removeNewer, a name that failed only because a folder stands there is tried once more after the newer files are
+    // taken out (the folder may have held only those): its outcome is counted after that, not now.
+    std::vector<Want> retryWants;
+    std::vector<RestoreOutcome> retryFirst;
+    constexpr size_t kMaxRetries = 1000;
+    // A name that may be tried again is reported once, with its last outcome, not twice.
+    RestoreControl firstControl = control;
+    if (options.removeNewer)
+        firstControl.onFile = [&](const RestoreOutcome &o) {
+            if (control.onFile && o.result != RestoreResult::InTheWay) control.onFile(o);
+        };
     auto flush = [&]() {
         if (wants.empty()) return;
-        place(wants, out, control);
-        for (const RestoreOutcome &o : out) {
+        place(wants, out, firstControl);
+        for (size_t i = 0; i < out.size(); ++i) {
+            const RestoreOutcome &o = out[i];
             if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) { f.cancelled = true; continue; }
+            if (options.removeNewer && o.result == RestoreResult::InTheWay && retryWants.size() < kMaxRetries) {
+                retryWants.push_back(wants[i]);
+                retryFirst.push_back(o);
+                if (!f.cancelled) f.resumeAfter = o.path;
+                continue;
+            }
+            if (options.removeNewer && o.result == RestoreResult::InTheWay && control.onFile) control.onFile(o);   // past the cap: reported now
             tally(f, o);
             if (!f.cancelled) f.resumeAfter = o.path;
         }
@@ -1065,7 +1088,24 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         if (f.cancelled) break;
     }
     if (!f.cancelled) flush();
-    if (!f.cancelled && options.removeNewer) removeNewerFiles(then, now, folder, options, control, f);
+    std::set<std::string> removed;
+    if (!f.cancelled && options.removeNewer) removeNewerFiles(then, now, folder, options, control, f, &removed);
+    if (!retryWants.empty()) {
+        std::vector<RestoreOutcome> again;
+        if (!f.cancelled) {
+            // The first look already reported these names: only a name that is now placed is reported again.
+            RestoreControl second = control;
+            second.onFile = [&](const RestoreOutcome &o) { if (control.onFile && o.result != RestoreResult::InTheWay) control.onFile(o); };
+            place(retryWants, again, second, &removed);
+        }
+        for (size_t i = 0; i < retryFirst.size(); ++i) {
+            const bool ran = i < again.size() && again[i].result != RestoreResult::Cancelled && again[i].result != RestoreResult::Killed;
+            if (!ran && !again.empty()) f.cancelled = true;
+            const RestoreOutcome &last = ran ? again[i] : retryFirst[i];
+            if (last.result == RestoreResult::InTheWay && control.onFile) control.onFile(last);
+            tally(f, last);
+        }
+    }
     if (asOf_ == keep) asOf_.reset();   // a restore is over: the view goes (a resume builds it again)
     f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
     return f;

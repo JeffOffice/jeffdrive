@@ -1626,6 +1626,144 @@ TEST(history_remove_newer_a_folder_where_a_newer_file_was_is_left_alone_and_not_
     CHECK_EQ(inside, size_t(1));
 }
 
+// ---- A name that was a file at the moment and is now a folder holding only newer files: one restore puts the file back
+
+namespace {
+
+// At `then` the drive has the file s0. Later computer A deletes it and makes the folder s0 holding inner.bin; both computers
+// have the folder, inner.bin is published. History runs on computer B.
+struct FolderWhereFileWasRig {
+    Pair p;
+    int64_t then = 0;
+    Bytes file, inner;
+    explicit FolderWhereFileWasRig(const std::string &name) : p(name) {
+        file = bytesOf(940, 3000);
+        inner = bytesOf(941, 2500);
+        put(p.root(0) / "s0", file);
+        put(p.root(0) / "keep.bin", bytesOf(942, 1000));
+        p.sync(0);
+        p.tick(1000);
+        p.both();
+        then = p.now;
+        p.tick(60000);
+        fs::remove(p.root(0) / "s0");
+        p.both();
+        p.tick(1000);
+        put(p.root(0) / "s0/inner.bin", inner);
+        p.both();
+        CHECK(fs::is_directory(p.root(1) / "s0"));
+    }
+    ApplyOptions options(bool removeNewer = true) const {
+        ApplyOptions ao;
+        ao.removeNewer = removeNewer;
+        return ao;
+    }
+    bool failedInTheWay(const FolderRestore &f) const {
+        for (const RestoreOutcome &o : f.failures)
+            if (o.path == "s0" && o.result == RestoreResult::InTheWay) return true;
+        return false;
+    }
+};
+
+}  // namespace
+
+// Red line: the folder that held only a newer, published file is emptied by the restore, so the file goes back in the same
+// restore and is not reported. (Before: it was tried first, found a folder in the way, reported, and never tried again.)
+TEST(history_remove_newer_puts_back_a_file_whose_name_was_a_folder_holding_only_newer_files) {
+    FolderWhereFileWasRig r("hist_retry_basic");
+    History h(r.p.dev(1));
+    std::vector<std::string> done;
+    RestoreControl rc;
+    rc.onFile = [&](const RestoreOutcome &o) { done.push_back(o.path + ":" + std::to_string(int(o.result))); };
+    FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+    CHECK(f.status.ok());
+    CHECK(!f.cancelled);
+    CHECK(f.failures.empty());
+    CHECK_EQ(f.otherFailures, uint64_t(0));
+    CHECK_EQ(f.restored, uint64_t(1));
+    CHECK_EQ(f.movedToDeleted, uint64_t(1));
+    CHECK(fs::is_regular_file(r.p.root(1) / "s0"));
+    CHECK(slurp(r.p.root(1) / "s0") == r.file);
+    CHECK(!fs::exists(r.p.root(1) / "s0/inner.bin"));
+    // each name is reported once, and s0 as placed
+    size_t s0 = 0;
+    for (const std::string &d : done)
+        if (d == "s0:" + std::to_string(int(RestoreResult::Restored))) ++s0;
+        else CHECK(d.compare(0, 3, "s0:") != 0);
+    CHECK_EQ(s0, size_t(1));
+    // the next sync publishes it, and nothing comes back as a copy
+    r.p.tick();
+    r.p.both();
+    r.p.tick();
+    r.p.both();
+    CHECK(slurp(r.p.root(0) / "s0") == r.file);
+    CHECK(slurp(r.p.root(1) / "s0") == r.file);
+}
+
+// Red line: a newer file that is not in the drive keeps the folder in the way: the file stays reported, nothing is forced.
+TEST(history_remove_newer_retry_leaves_a_folder_with_an_unpublished_file_alone) {
+    FolderWhereFileWasRig r("hist_retry_unsaved");
+    const Bytes mine = bytesOf(943, 2600);
+    put(r.p.root(1) / "s0/mine.bin", mine);
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK(f.status.ok());
+    CHECK(r.failedInTheWay(f));
+    CHECK_EQ(f.restored, uint64_t(0));
+    CHECK(fs::is_directory(r.p.root(1) / "s0"));
+    CHECK(slurp(r.p.root(1) / "s0/mine.bin") == mine);
+    CHECK(!fs::exists(r.p.root(1) / "s0/inner.bin"));   // the published one still went
+}
+
+// Red line: a left-out file in the folder is never touched, and the folder stays in the way.
+TEST(history_remove_newer_retry_leaves_a_folder_with_a_left_out_file_alone) {
+    FolderWhereFileWasRig r("hist_retry_leftout");
+    r.p.dev(1).setLeaveOut({"*.keepme"});
+    const Bytes mine = bytesOf(944, 2700);
+    put(r.p.root(1) / "s0/x.keepme", mine);
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options());
+    CHECK(f.status.ok());
+    CHECK(r.failedInTheWay(f));
+    CHECK_EQ(f.restored, uint64_t(0));
+    CHECK(fs::is_directory(r.p.root(1) / "s0"));
+    CHECK(slurp(r.p.root(1) / "s0/x.keepme") == mine);
+}
+
+// Red line: without removeNewer nothing is retried: the file is reported and the newer file stays.
+TEST(history_without_remove_newer_a_file_under_a_folder_is_reported_and_not_retried) {
+    FolderWhereFileWasRig r("hist_retry_off");
+    History h(r.p.dev(1));
+    FolderRestore f = h.applyAsOf(r.then, "", r.options(false));
+    CHECK(f.status.ok());
+    CHECK(r.failedInTheWay(f));
+    CHECK_EQ(f.restored, uint64_t(0));
+    CHECK(fs::is_directory(r.p.root(1) / "s0"));
+    CHECK(slurp(r.p.root(1) / "s0/inner.bin") == r.inner);
+}
+
+// Red line: a restore cancelled after the first part tries nothing again; the folder is as the removals left it.
+TEST(history_remove_newer_cancelled_between_the_parts_does_not_retry) {
+    FolderWhereFileWasRig r("hist_retry_cancel");
+    History h(r.p.dev(1));
+    bool removed = false;
+    RestoreControl rc;
+    rc.onFile = [&](const RestoreOutcome &o) { if (o.result == RestoreResult::MovedToDeleted) removed = true; };
+    rc.cancelled = [&]() { return removed; };
+    FolderRestore f = h.applyAsOf(r.then, "", r.options(), rc);
+    CHECK(f.cancelled);
+    CHECK_EQ(f.restored, uint64_t(0));
+    CHECK(r.failedInTheWay(f));
+    CHECK(!fs::exists(r.p.root(1) / "s0/inner.bin"));
+    CHECK(!fs::is_regular_file(r.p.root(1) / "s0"));
+    // after the next sync a second restore finishes it
+    r.p.tick();
+    r.p.both();
+    FolderRestore g = h.applyAsOf(r.then, "", r.options());
+    CHECK(!g.cancelled);
+    CHECK(slurp(r.p.root(1) / "s0") == r.file);
+}
+
 // Red line: onStart is called before each file is fetched, placed, or removed (before: no such call), in the order the files
 // are dealt with, and before that file's onFile; the stale-plan refusal is typed; restoreDeletedFolder says its total first.
 TEST(history_reports_the_file_about_to_start_a_typed_stale_plan_and_the_total_of_a_folder_restore) {

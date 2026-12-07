@@ -262,7 +262,9 @@ private:
     bool keptWindow(int64_t replacedAtMs, int64_t nowMs, int64_t &keptUntil, bool &may) const;
     void tally(FolderRestore &f, const RestoreOutcome &o) const;
     // Fetches and places `wants` in order; `out` gets one outcome each (Cancelled for those not reached).
-    void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control);
+    // `removed`: files this restore just took out of the folder (removeNewer); the drive still lists them, but they no longer block a name.
+    void place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control,
+               const std::set<std::string> *removed = nullptr);
     // Safe: a version with these bytes has all its pieces in the bucket. NotSafe: none has. CannotTell: none is known to, and the
     // bucket could not be asked about at least one.
     enum class Safety { Safe, NotSafe, CannotTell };
@@ -280,7 +282,7 @@ private:
     NewerFate newerFate(const std::string &path, bool full, const std::set<std::string> &contested, std::string &why, FileFacts &seen, Check &safeCheck);
     static std::set<std::string> contestedPaths(const State &now);
     void removeNewerFiles(const State &then, const State &now, const std::string &folder, const ApplyOptions &options,
-                          const RestoreControl &control, FolderRestore &f);
+                          const RestoreControl &control, FolderRestore &f, std::set<std::string> *removed = nullptr);
     RestoreOutcome restoreRef(const VersionRef &ref, const std::string &target, const RestoreControl &control);
     // The drive as of a moment, built once and used by the diff and the apply of that moment.
     const State &asOfView(int64_t timeMs, DriveState::AsOfCost &cost);
