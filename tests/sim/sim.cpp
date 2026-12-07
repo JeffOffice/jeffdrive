@@ -3024,6 +3024,45 @@ struct Sim {
         return h;
     }
 
+    // A hash of the final shared state: every object of the bucket (key and bytes, in key order), then each computer's
+    // folder (relative paths in order, kind, and the bytes of each file or the target of each link). It reads only.
+    uint64_t stateHash() const {
+        uint64_t h = 1469598103934665603ULL;
+        auto eat = [&](uint8_t c) { h = (h ^ c) * 1099511628211ULL; };
+        auto eatNum = [&](uint64_t n) { for (int i = 0; i < 8; ++i) eat(uint8_t(n >> (8 * i))); };
+        auto eatStr = [&](const std::string &t) { eatNum(t.size()); for (char c : t) eat(uint8_t(c)); };
+        eatNum(mem.objects.size());
+        for (const auto &kv : mem.objects) {
+            eatStr(kv.first);
+            eatNum(kv.second.size());
+            for (uint8_t c : kv.second) eat(c);
+        }
+        eatNum(devs.size());
+        for (const auto &d : devs) {
+            std::map<std::string, fs::path> all;
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(d->root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
+                all[fs::relative(it->path(), d->root).generic_string()] = it->path();
+            eatNum(all.size());
+            for (const auto &kv : all) {
+                eatStr(kv.first);
+                std::error_code e2;
+                if (fs::is_symlink(kv.second, e2)) {
+                    eat('l');
+                    eatStr(fs::read_symlink(kv.second, e2).generic_string());
+                } else if (fs::is_directory(kv.second, e2)) {
+                    eat('d');
+                } else {
+                    eat('f');
+                    std::ifstream in(kv.second, std::ios::binary);
+                    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    eatStr(data);
+                }
+            }
+        }
+        return h;
+    }
+
     void run(RunResult &res) {
         setup();
         // The system refuses to describe the paths a computer has listed, while its program runs.
@@ -3100,6 +3139,11 @@ RunResult run(const Options &options) {
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
+    if (o.printHash) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)sim.stateHash());
+        res.stateHash = buf;
+    }
     res.names = sim.leaves;
     res.names.insert(res.names.end(), sim.folderNames.begin(), sim.folderNames.end());
     setFactsFault(nullptr);

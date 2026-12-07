@@ -47,6 +47,8 @@ struct Options {
     // A dedicated run of the restore step (about 30 times as often as the default mix; the default weights, and so the
     // request ledger caps, do not change).
     bool restoreHeavy = false;
+    // Also compute RunResult::stateHash (it only reads; no step or random choice changes).
+    bool printHash = false;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps
     //   listing    a folder's listing breaks off part way
@@ -85,6 +87,7 @@ struct RunResult {
     std::string report;   // on failure: the seed, step, check, path, and the last steps
     std::string summary;  // one line of what the run did
     uint64_t steps = 0;
+    std::string stateHash;  // with Options::printHash: 16 hex digits over the final bucket and every computer's folder
     std::vector<std::string> names;  // every name in the pool of file and folder names
 };
 

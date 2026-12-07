@@ -3,7 +3,7 @@
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
-//            [--encrypted | --plain] [--restore-heavy]
+//            [--encrypted | --plain] [--restore-heavy] [--print-hash]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +30,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--encrypted")) o.crypt = jdsim::Options::Crypt::Encrypted;
         else if (!std::strcmp(argv[i], "--plain")) o.crypt = jdsim::Options::Crypt::Plain;
         else if (!std::strcmp(argv[i], "--restore-heavy")) o.restoreHeavy = true;
+        else if (!std::strcmp(argv[i], "--print-hash")) o.printHash = true;
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
         else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
         else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;  // the default; kept for old scripts
@@ -43,5 +44,6 @@ int main(int argc, char **argv) {
     jdsim::RunResult r = jdsim::run(o);
     if (!r.ok) std::printf("%s\n", r.report.c_str());
     std::printf("%s\n", r.summary.c_str());
+    if (o.printHash) std::printf("state %s\n", r.stateHash.c_str());
     return r.ok ? 0 : 1;
 }

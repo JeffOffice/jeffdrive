@@ -57,4 +57,25 @@ TEST(sim_pool_has_no_names_that_differ_only_in_case_on_a_disk_that_folds_case) {
         std::filesystem::remove_all(o.dir, ec);
     }
 }
+// --print-hash: the hash of the final bucket and folders repeats for one seed and differs between seeds.
+TEST(sim_state_hash_repeats_for_one_seed_and_differs_between_seeds) {
+    auto hashOf = [](uint64_t seed, const char *tag) {
+        jdsim::Options o;
+        o.seed = seed;
+        o.steps = 150;
+        o.devices = 3;
+        o.checkEvery = 150;
+        o.printHash = true;
+        o.dir = std::filesystem::path(JD_TEST_TMP) / (std::string("simhash") + tag);
+        jdsim::RunResult r = jdsim::run(o);
+        CHECK(r.ok);
+        std::error_code ec;
+        std::filesystem::remove_all(o.dir, ec);
+        return r.stateHash;
+    };
+    const std::string a = hashOf(3, "a"), b = hashOf(3, "b"), c = hashOf(4, "c");
+    CHECK(a.size() == 16);
+    CHECK(a == b);
+    CHECK(a != c);
+}
 SLOW_TEST(sim_slow_four_devices_4000_random_steps_end_the_same) { simulate(11, 4000, 4, 1000); }
