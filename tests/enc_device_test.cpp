@@ -506,6 +506,130 @@ TEST(encdev_a_pin_that_cannot_be_read_or_parsed_is_a_refusal_not_a_new_pin) {
     CHECK(fs::is_directory(a.state / "pin"));
 }
 
+namespace jd {
+struct DevicePinAccess {
+    static Status raise(Device &d, int version) { return d.raisePinTo(version); }
+};
+}  // namespace jd
+
+namespace {
+void putPin(const fs::path &state, const std::string &t) {
+    std::ofstream f(state / "pin", std::ios::binary | std::ios::trunc);
+    f.write(t.data(), std::streamsize(t.size()));
+}
+// The pin as main (096cb9d) writes it: read from Device::checkPin there, not captured from a run.
+std::string goldenPin(int version, const KeyResult *k, uint64_t seq) {
+    std::string t = "JDPIN " + std::to_string(version) + "\n";
+    if (!k) return t + "plain\n";
+    return t + "encrypted " + toHex(DeviceId(k->drive.driveId)) + "\nsequence " + std::to_string(seq) + "\n";
+}
+}  // namespace
+
+TEST(encdev_pin_golden_bytes_for_a_plain_and_an_encrypted_drive) {
+    fs::path base = freshDir("encdev_pingold");
+    MemStore mem;
+    Node p(base, "P", mem, nullptr);
+    CHECK(p.sync());
+    CHECK_EQ(pinText(p.state), goldenPin(1, nullptr, 0));
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    Node a(base, "A", mem, cryptoOf(made));
+    CHECK(a.sync());
+    CHECK_EQ(pinText(a.state), goldenPin(1, &made, 1));
+    KeyResult opened = openWithPassphrase(mem, "pw");
+    CHECK(changePassphrase(mem, opened.drive, "pw2", kFast).ok());
+    a.options.crypto = cryptoOf(openWithPassphrase(mem, "pw2"));
+    a.restart();
+    CHECK(a.sync());
+    CHECK_EQ(pinText(a.state), goldenPin(1, &made, 2));
+}
+
+TEST(encdev_a_pin_two_stays_pin_two_and_still_guards_the_sequence) {
+    fs::path base = freshDir("encdev_pin2");
+    MemStore mem;
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    Node a(base, "A", mem, cryptoOf(made));
+    CHECK(a.sync());
+    putPin(a.state, goldenPin(2, &made, 1));
+    a.restart();
+    CHECK(a.sync());
+    CHECK_EQ(pinText(a.state), goldenPin(2, &made, 1));
+    KeyResult opened = openWithPassphrase(mem, "pw");
+    CHECK(changePassphrase(mem, opened.drive, "pw2", kFast).ok());
+    a.options.crypto = cryptoOf(openWithPassphrase(mem, "pw2"));
+    a.restart();
+    CHECK(a.sync());
+    CHECK_EQ(pinText(a.state), goldenPin(2, &made, 2));
+    // A lower sequence is refused, and the file is left alone.
+    putPin(a.state, goldenPin(2, &made, 5));
+    a.restart();
+    CHECK_EQ(a.dev->open().code, Status::DriveMismatch);
+    CHECK_EQ(pinText(a.state), goldenPin(2, &made, 5));
+    // A wrong kind with pin 2 is refused as with pin 1.
+    putPin(a.state, "JDPIN 2\nplain\n");
+    a.restart();
+    CHECK_EQ(a.dev->open().code, Status::DriveMismatch);
+    Node p(base, "P", mem, nullptr);
+    CHECK(p.sync());
+    putPin(p.state, "JDPIN 2\nplain\n");
+    p.restart();
+    CHECK(p.sync());
+    CHECK_EQ(pinText(p.state), "JDPIN 2\nplain\n");
+    putPin(p.state, "JDPIN 2\nencrypted 00000000000000000000000000000000\n");
+    p.restart();
+    CHECK_EQ(p.dev->open().code, Status::DriveMismatch);
+}
+
+TEST(encdev_a_newer_pin_has_its_own_refusal_and_other_versions_are_damaged) {
+    fs::path base = freshDir("encdev_pinver");
+    MemStore mem;
+    Node p(base, "P", mem, nullptr);
+    CHECK(p.sync());
+    for (const char *v : {"JDPIN 3\nplain\n", "JDPIN 10\nplain\n", "JDPIN 99999\nplain\n"}) {
+        putPin(p.state, v);
+        p.restart();
+        Status st = p.dev->open();
+        CHECK_EQ(st.code, Status::DriveMismatch);
+        CHECK(st.message.find("newer JeffDrive") != std::string::npos);
+        CHECK_EQ(pinText(p.state), std::string(v));
+    }
+    const std::string many(40, '9');
+    for (const std::string &v :
+         {std::string("JDPIN 0\nplain\n"), std::string("JDPIN 02\nplain\n"), std::string("JDPIN 2 \nplain\n"),
+          std::string("JDPIN  2\nplain\n"), std::string("jdpin 2\nplain\n"), "JDPIN " + many + "\nplain\n",
+          std::string("JDPIN 2\nplain"), std::string("JDPIN 2x\nplain\n"), std::string("JDPIN \nplain\n"),
+          std::string("JDPIN 3\n"), std::string("JDPIN 1 \nplain\n")}) {
+        putPin(p.state, v);
+        p.restart();
+        Status st = p.dev->open();
+        CHECK_EQ(st.code, Status::DriveMismatch);
+        if (v.compare(0, 8, "JDPIN 3\n") != 0) CHECK(st.message.find("damaged") != std::string::npos);
+        CHECK_EQ(pinText(p.state), v);
+    }
+}
+
+TEST(encdev_raising_the_pin_keeps_the_rest_and_never_lowers_it) {
+    fs::path base = freshDir("encdev_pinraise");
+    MemStore mem;
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    Node a(base, "A", mem, cryptoOf(made));
+    CHECK(a.sync());
+    CHECK(DevicePinAccess::raise(*a.dev, 2).ok());
+    CHECK_EQ(pinText(a.state), goldenPin(2, &made, 1));
+    CHECK(DevicePinAccess::raise(*a.dev, 1).ok());
+    CHECK_EQ(pinText(a.state), goldenPin(2, &made, 1));
+    CHECK(!DevicePinAccess::raise(*a.dev, 3).ok());
+    CHECK_EQ(pinText(a.state), goldenPin(2, &made, 1));
+    a.restart();
+    CHECK(a.sync());
+    Node p(base, "P", mem, nullptr);
+    CHECK(p.sync());
+    CHECK(DevicePinAccess::raise(*p.dev, 2).ok());
+    CHECK_EQ(pinText(p.state), "JDPIN 2\nplain\n");
+    putPin(p.state, "garbage\n");
+    CHECK(!DevicePinAccess::raise(*p.dev, 2).ok());
+    CHECK_EQ(pinText(p.state), "garbage\n");
+}
+
 TEST(encdev_a_device_with_another_drives_key_applies_and_deletes_nothing) {
     Pair p("encdev_wrongkey", true);
     writeFile(p.a->root / "two.txt", text("two", 5000));

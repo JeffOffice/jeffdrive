@@ -440,6 +440,7 @@ public:
 
 private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
+    friend struct DevicePinAccess;  // tests: raisePinTo
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
@@ -485,6 +486,7 @@ private:
     const DriveCrypto *crypto() const { return options_.crypto ? options_.crypto->crypto() : nullptr; }
     // The downgrade guard: see open().
     Status checkPin();
+    Status raisePinTo(int version);  // not called yet: a later slice raises the pin (never lowers it)
     Status loadIdentity();
     Status saveIdentity(const DeviceId &id);
     std::set<std::string> retiredIds() const;

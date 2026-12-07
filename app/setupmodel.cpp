@@ -341,7 +341,7 @@ Pin readPin(const QString &stateFolder)
     QFile f(stateFolder + QStringLiteral("/pin"));
     if (!f.open(QIODevice::ReadOnly)) return Pin();
     const QList<QByteArray> lines = f.read(4096).split('\n');
-    if (lines.size() < 2 || lines.at(0) != "JDPIN 1") return Pin();
+    if (lines.size() < 2 || (lines.at(0) != "JDPIN 1" && lines.at(0) != "JDPIN 2")) return Pin();
     Pin p;
     p.found = true;
     const QString kind = QString::fromLatin1(lines.at(1));

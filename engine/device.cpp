@@ -418,6 +418,20 @@ TransferPool *Device::cuttingPool() {
     return cutPool_.get();  // null: the caller sends each pack itself
 }
 
+namespace {
+// The version in a pin's first line ("JDPIN " and digits only, no leading zero, at most 6): 0 when it is not one.
+int pinVersionOf(const std::string &line) {
+    if (line.compare(0, 6, "JDPIN ") != 0 || line.size() < 7 || line.size() > 6 + 6 || line[6] == '0') return 0;
+    int v = 0;
+    for (size_t i = 6; i < line.size(); ++i) {
+        if (line[i] < '0' || line[i] > '9') return 0;
+        v = v * 10 + (line[i] - '0');
+    }
+    return v;
+}
+constexpr int kNewestPin = 2;  // the newest pin this build opens; the pin file never goes down from what it holds
+}  // namespace
+
 Status Device::checkPin() {
     const fs::path file = state_ / "pin";
     std::string kind;
@@ -429,8 +443,8 @@ Status Device::checkPin() {
     } else {
         kind = "plain";
     }
-    const auto text = [&](uint64_t seen) {
-        std::string t = "JDPIN 1\n" + kind + "\n";
+    const auto text = [&](uint64_t seen, int version) {
+        std::string t = "JDPIN " + std::to_string(version) + "\n" + kind + "\n";
         if (options_.crypto) t += "sequence " + std::to_string(seen) + "\n";
         return Bytes(t.begin(), t.end());
     };
@@ -443,7 +457,7 @@ Status Device::checkPin() {
         // A state folder from before pins exists only for a plain drive.
         if (options_.crypto && fs::exists(state_ / "device", ec))
             return Status::error(Status::DriveMismatch, "this computer was set up for a plain drive; not opening an encrypted one");
-        return writeAtomic(file, text(sequence));
+        return writeAtomic(file, text(sequence, 1));
     }
     // "JDPIN 1", the kind, and for an encrypted drive the highest key object sequence seen ("sequence N",
     // absent in a pin from before sequences: 0).
@@ -456,7 +470,11 @@ Status Device::checkPin() {
         at = end + 1;
     }
     uint64_t pinned = 0;
-    bool fine = (lines.size() == 2 || lines.size() == 3) && lines[0] == "JDPIN 1";
+    const int version = lines.empty() ? 0 : pinVersionOf(lines[0]);
+    if (version > kNewestPin && (lines.size() == 2 || lines.size() == 3))
+        return Status::error(Status::DriveMismatch,
+                             "this computer's record of the drive was written by a newer JeffDrive; this version will not open it");
+    bool fine = (lines.size() == 2 || lines.size() == 3) && version >= 1 && version <= kNewestPin;
     if (fine && lines.size() == 3) {
         const std::string &l = lines[2];
         fine = l.compare(0, 9, "sequence ") == 0 && l.size() > 9 && l.size() <= 9 + 12;
@@ -475,8 +493,24 @@ Status Device::checkPin() {
     if (sequence < pinned)
         return Status::error(Status::DriveMismatch,
                              "the key object in the bucket is older than one this computer has already seen; not opening it");
-    if (sequence > pinned) return writeAtomic(file, text(sequence));
+    if (sequence > pinned) return writeAtomic(file, text(sequence, std::max(version, 1)));
     return Status::good();
+}
+
+// Raises the pin file's first line to JDPIN <version>, keeping the rest of the file as it is. Never lowers it.
+Status Device::raisePinTo(int version) {
+    const fs::path file = state_ / "pin";
+    Bytes raw;
+    if (!readWhole(file, raw))
+        return Status::error(Status::DriveMismatch, "this computer's record of the drive cannot be read; not changing it");
+    const std::string all(raw.begin(), raw.end());
+    const size_t nl = all.find('\n');
+    const int have = nl == std::string::npos ? 0 : pinVersionOf(all.substr(0, nl));
+    if (have < 1 || have > kNewestPin || version > kNewestPin)
+        return Status::error(Status::DriveMismatch, "this computer's record of the drive is damaged; not changing it");
+    if (version <= have) return Status::good();
+    const std::string t = "JDPIN " + std::to_string(version) + all.substr(nl);
+    return writeAtomic(file, Bytes(t.begin(), t.end()));
 }
 
 Status Device::loadIdentity() {

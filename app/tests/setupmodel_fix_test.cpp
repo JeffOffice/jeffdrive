@@ -394,6 +394,39 @@ private Q_SLOTS:
             QCOMPARE(int(r.started), 0);
         }
     }
+    void thisComputersRecordIsReadAtVersionOneAndTwoOnly()
+    {
+        QTemporaryDir shared;
+        QVERIFY(!otherComputerMakesDrive(shared.path(), "Other").isEmpty());
+        const QList<QPair<QByteArray, bool>> cases = {{"JDPIN 1", true}, {"JDPIN 2", true}, {"JDPIN 3", false},
+                                                      {"JDPIN 02", false}, {"JDPIN 0", false}, {"JDPIN  2", false}};
+        for (const auto &c : cases) {
+            WinRig r;
+            r.sharedBucket = shared.path();
+            seedSettings(*r.settings, r.dir.filePath("home/alex/JeffDrive"), true);
+            QVERIFY(QDir().mkpath(r.dir.filePath("state")));
+            QFile pin(r.dir.filePath("state/pin"));
+            QVERIFY(pin.open(QIODevice::WriteOnly));
+            pin.write(c.first + "\nencrypted 00000000000000000000000000000000\nsequence 1\n");
+            pin.close();
+            jd::SetupModel m(reenterServices(r));
+            typeKeys(m);
+            QVERIFY(waitFor([&] { return m.canContinue(); }));
+            m.next();
+            QVERIFY(waitFor([&] { return m.testDone() && m.canContinue(); }));
+            m.next();
+            m.setPassphrase(kPassphrase);
+            m.next();
+            if (c.second) {   // read: it names another drive, so the setup refuses
+                QVERIFY2(waitFor([&] { return !m.problem().isEmpty() && !m.busy(); }), c.first.constData());
+                QCOMPARE(m.step(), Step::Encryption);
+                QCOMPARE(int(r.started), 0);
+            } else {   // not read: treated like no record at all, so the setup does not refuse here
+                QVERIFY2(waitFor([&] { return !m.busy(); }), c.first.constData());
+                QVERIFY2(m.step() != Step::Encryption || m.problem().isEmpty(), c.first.constData());
+            }
+        }
+    }
     void aWindowThatNeverHadKeysToEnterIsTheOrdinarySetup()
     {
         WinRig r;   // no settings: reenterKeys has nothing to re-enter
