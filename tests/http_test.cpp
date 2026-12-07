@@ -375,18 +375,50 @@ std::string patterned(size_t n) {
 }
 
 // The clock the rule reads is the server's: each chunk it sends is one second, so the rule sees a transfer at 60 KB/s
-// beside two that move 400 KB/s. Nothing waits for real time.
+// beside two that move 400 KB/s. Nothing waits for real time, but the server does wait for the client: it does not
+// tick the clock past a chunk until the client has looked at the transfer (called the clock through its progress
+// check) since the chunk was sent, so however the threads are scheduled the client sees the clock move one second at
+// a time, in step with the bytes. Every wait is bounded; a wait that runs out is a failure of the test (`stalled`).
 struct Crawl {
     static constexpr size_t kBody = 3000000;
     std::string all = patterned(kBody);
     std::atomic<double> clock{0};
-    StragglerWatch watch{RescueRule{}, [this] { return clock.load(); }};
+    std::atomic<int> clientLooks{0};  // times the client's own progress check read the clock
+    std::atomic<std::thread::id> serverThread{};
+    std::atomic<bool> stalled{false};
+    StragglerWatch watch{RescueRule{}, [this] {
+        if (std::this_thread::get_id() != serverThread.load()) ++clientLooks;
+        return clock.load();
+    }};
     std::unique_ptr<StragglerWatch::Flight> p1 = watch.begin(FlightKind::Get, kBody, 0), p2 = watch.begin(FlightKind::Get, kBody, 0);
     uint64_t peerDone = 0;
     std::atomic<int> requests{0};
     std::atomic<bool> corruptOverlap{false};
+    // Waits (at most `limitS` real seconds) until `ready()`, or the client has hung up. False: it ran out.
+    template <class F>
+    bool waitFor(int fd, F ready, int limitS = 30) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(limitS);
+        while (!ready()) {
+            char b;
+            if (::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0) return true;  // the client closed: nothing more to pace
+            if (std::chrono::steady_clock::now() > end) {
+                stalled = true;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+    // One second passes: the clock, and the two neighbours' 400 KB.
+    void tick() {
+        clock = clock.load() + 1.0;
+        peerDone += 400000;
+        p1->progress(peerDone);
+        p2->progress(peerDone);
+    }
     // What the server does with a request: the whole body, or the rest from a Range, 60,000 bytes a "second".
     void serve(int fd, const std::string &req) {
+        serverThread = std::this_thread::get_id();
         ++requests;
         size_t from = 0;
         const size_t r = req.find("Range: bytes=");
@@ -398,12 +430,12 @@ struct Crawl {
                                   : "HTTP/1.1 200 OK\r\n";
         if (!sendAll(fd, head + "ETag: \"t1\"\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n")) return;
         for (size_t at = 0; at < body.size(); at += 60000) {
+            const int looks = clientLooks.load();
             if (!sendAll(fd, body.substr(at, 60000))) return;
             if (ranged) continue;  // the second try runs at full speed: the clock stands still
-            clock = clock.load() + 1.0;
-            peerDone += 400000;
-            p1->progress(peerDone);
-            p2->progress(peerDone);
+            // The client has looked at the transfer since this chunk went out (at the clock it was sent at).
+            if (!waitFor(fd, [&] { return clientLooks.load() > looks; })) return;
+            tick();
         }
     }
 };
@@ -420,6 +452,7 @@ TEST(http_client_stops_a_crawling_download_keeps_what_came_and_builds_the_rest_i
     r.flight = mine.get();
     HttpResult first = c->perform(r);
     mine.reset();
+    CHECK(!w.stalled);  // the server waited for the client's progress checks and none came in time
     CHECK(first.error == HttpError::Rescued);
     CHECK_EQ(first.response.status, 200);
     CHECK_EQ(first.response.header("etag"), std::string("\"t1\""));
@@ -452,23 +485,25 @@ TEST(http_client_counts_what_is_left_from_the_reply_not_from_the_size_asked_for)
     // it is left to finish, though 4 MB were asked for.
     Crawl w;
     const std::string body = w.all.substr(0, 600000);
+    auto mine = w.watch.begin(FlightKind::Get, uint64_t(4) << 20, 0);
     LoopServer srv([&](int fd, const std::string &) {
+        w.serverThread = std::this_thread::get_id();
         if (!sendAll(fd, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-599999/600000\r\nETag: \"t1\"\r\nContent-Length: 600000\r\n\r\n")) return;
-        for (int i = 0; i < 7; ++i) {
-            w.clock = w.clock.load() + 1.0;
-            w.peerDone += 400000;
-            w.p1->progress(w.peerDone);
-            w.p2->progress(w.peerDone);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2500));  // libcurl reports its progress at least once a second
+        // The seven seconds begin once the client has taken the reply's length (600,000, not the 4 MB asked for) from the
+        // headers: before that, a look at the clock would see a request of 4 MB that has moved nothing in seven seconds.
+        if (!w.waitFor(fd, [&] { return mine->total() == 600000; })) return;
+        for (int i = 0; i < 7; ++i) w.tick();
+        // The body follows once the client has looked at the clock again (libcurl looks at least once a second).
+        const int looks = w.clientLooks.load();
+        if (!w.waitFor(fd, [&] { return w.clientLooks.load() > looks; })) return;
         sendAll(fd, body);
     });
     auto c = makeCurlClient();
-    auto mine = w.watch.begin(FlightKind::Get, uint64_t(4) << 20, 0);
     HttpRequest r = get(srv.url());
     r.maxBody = 50u << 20;
     r.flight = mine.get();
     HttpResult res = c->perform(r);
+    CHECK(!w.stalled);
     CHECK(res.error == HttpError::None);
     CHECK_EQ(res.response.status, 206);
     CHECK(std::string(res.response.body.begin(), res.response.body.end()) == body);
