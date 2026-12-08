@@ -29,6 +29,8 @@ struct DeviceStaleAccess {
         d.snap_.parked[p] = d.snap_.files.at(p);
         d.snap_.files.erase(p);
     }
+    static std::set<std::string> &folders(Device &d) { return d.snap_.folders; }
+    static std::set<std::string> &unverifiedFolders(Device &d) { return d.snap_.unverifiedFolders; }
     static Status save(Device &d) { return d.saveSnapshot(); }
     static void load(Device &d) { d.loadSnapshot(); }
 };
@@ -115,6 +117,32 @@ size_t deletesIn(ObjectStore &store) {
     for (const Batch &b : allBatches(store))
         for (const Change &c : b.changes) n += c.kind == Change::Delete;
     return n;
+}
+
+// Deletes with no base: a folder's removal (a file's Delete always names the version it replaces).
+size_t folderDeletesIn(ObjectStore &store) {
+    size_t n = 0;
+    for (const Batch &b : allBatches(store))
+        for (const Change &c : b.changes) n += c.kind == Change::Delete && c.base.none();
+    return n;
+}
+
+std::set<std::string> driveFolders(ObjectStore &store) {
+    DriveState ds;
+    for (Batch &b : allBatches(store)) ds.addBatch(std::move(b));
+    return ds.state().folders;
+}
+
+std::set<std::string> dirsOf(const fs::path &root) {
+    std::set<std::string> out;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_directory()) out.insert(fs::relative(it->path(), root).generic_string());
+    return out;
+}
+
+Bytes snapshotBytes(const fs::path &state) {
+    std::ifstream in(state / "snapshot", std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 std::set<std::string> driveFiles(ObjectStore &store) {
@@ -681,4 +709,235 @@ TEST(stale_a_flagged_keep_entry_whose_file_is_absent_is_fetched_by_the_next_pull
     CHECK(fs::exists(a.root / copy) && readFile(a.root / copy) == held);
     CHECK(a.entry(copy) && !a.entry(copy)->unverified);
     CHECK_EQ(deletesIn(w.mem), size_t(0));
+}
+
+// ---- n..r: folder records (the same promise for folders: no folder deletion nobody made)
+
+namespace {
+const Bytes kX = randomBytes(31, 1500);
+
+// A pull removes an empty folder and is cut off before the record is erased; another computer then makes the folder again
+// (with a file in it, or as an empty folder with a record of its own); this computer restarts and publishes.
+void folderCutOff(bool withFile) {
+    World w(withFile ? "stale_folder_cut_file" : "stale_folder_cut_empty");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "e");
+    a.sync();
+    b.sync();
+    CHECK(fs::is_directory(b.root / "e"));
+    fs::remove(b.root / "e");
+    b.sync();  // B's deletion of e: the only folder Delete
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
+    a.dev->hooks.afterDiskChange = [](const std::string &path) { return path == "e"; };
+    CHECK(!a.dev->pull().ok());  // the power cut: e is gone from the disk, its record is not erased
+    a.dev->hooks.afterDiskChange = nullptr;
+    CHECK(!fs::exists(a.root / "e"));
+    Node c(w.base, "C", w.mem);  // another computer, which never knew e
+    c.sync();
+    if (withFile) writeFile(c.root / "e/x.txt", kX);
+    else fs::create_directories(c.root / "e");
+    c.sync();
+    a.restart();
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));  // still B's alone
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    a.sync();
+    b.sync();
+    c.sync();
+    a.sync();
+    for (Node *n : {&a, &b, &c}) {
+        CHECK(fs::is_directory(n->root / "e"));
+        if (withFile) CHECK(fs::exists(n->root / "e/x.txt") && readFile(n->root / "e/x.txt") == kX);
+    }
+    CHECK(driveFolders(w.mem).count("e"));
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
+}
+
+// The snapshot is lost and rebuilt from the journal after this computer's pull removed a folder another computer deleted, and
+// another computer made the folder again meanwhile.
+void folderRebuilt(bool withFile) {
+    World w(withFile ? "stale_folder_rebuilt_file" : "stale_folder_rebuilt_empty");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "e");
+    a.sync();
+    b.sync();
+    fs::remove(b.root / "e");
+    b.sync();
+    a.sync();  // the pull removes e
+    CHECK(!fs::exists(a.root / "e"));
+    Node c(w.base, "C", w.mem);
+    c.sync();
+    if (withFile) writeFile(c.root / "e/x.txt", kX);
+    else fs::create_directories(c.root / "e");
+    c.sync();
+    fs::remove(a.state / "snapshot");
+    a.restart();
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));  // B's alone
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    a.sync();
+    b.sync();
+    c.sync();
+    for (Node *n : {&a, &b, &c}) {
+        CHECK(fs::is_directory(n->root / "e"));
+        if (withFile) CHECK(fs::exists(n->root / "e/x.txt"));
+    }
+    CHECK(driveFolders(w.mem).count("e"));
+}
+}  // namespace
+
+TEST(stale_n_a_pull_cut_off_after_removing_an_empty_folder_does_not_delete_the_folder_another_computer_made_with_a_file) { folderCutOff(true); }
+TEST(stale_n_a_pull_cut_off_after_removing_an_empty_folder_does_not_delete_the_folder_another_computer_made_empty) { folderCutOff(false); }
+TEST(stale_o_a_rebuilt_snapshot_does_not_delete_a_folder_the_computer_removed_and_another_made_with_a_file) { folderRebuilt(true); }
+TEST(stale_o_a_rebuilt_snapshot_does_not_delete_a_folder_the_computer_removed_and_another_made_empty) { folderRebuilt(false); }
+
+// ---- p: the review's B(3), a whole folder deleted right after a rebuild
+
+TEST(stale_p_a_whole_folder_deleted_right_after_a_rebuild_journals_nothing_comes_back_everywhere_and_the_second_deletion_holds) {
+    World w("stale_p");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "d");
+    a.sync();  // d has its own record
+    writeFile(a.root / "d/a.txt", randomBytes(41, 1000));
+    writeFile(a.root / "d/b.txt", randomBytes(42, 1100));
+    a.sync();
+    b.sync();
+    CHECK(DeviceStaleAccess::folders(*a.dev).count("d"));
+    fs::remove(a.state / "snapshot");
+    a.restart();  // rebuilt from the journal: the records of d and of both files are unverified
+    fs::remove_all(a.root / "d");  // a person deletes the whole folder before any scan has seen it
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    // nothing is journaled: no file Delete, no folder Delete, no batch
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(deletesIn(w.mem), size_t(0));
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(0));
+    // the files and the folder come back to this computer; the other computer never lost them
+    CHECK(a.dev->pull().ok());
+    b.sync();
+    Node c(w.base, "C", w.mem);
+    c.sync();
+    for (Node *n : {&a, &b, &c}) {
+        CHECK(fs::exists(n->root / "d/a.txt") && readFile(n->root / "d/a.txt") == randomBytes(41, 1000));
+        CHECK(fs::exists(n->root / "d/b.txt") && readFile(n->root / "d/b.txt") == randomBytes(42, 1100));
+    }
+    CHECK(dirsOf(a.root) == dirsOf(b.root) && dirsOf(b.root) == dirsOf(c.root));
+    // the person deletes the folder again: now it is a deletion, of two files and of the folder, and it holds everywhere
+    a.sync();
+    fs::remove_all(a.root / "d");
+    r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(2));  // the two files; the folder's is counted with the folder records
+    CHECK_EQ(r.value.foldersJournaled, uint64_t(1));
+    for (int i = 0; i < 2; ++i)
+        for (Node *n : {&a, &b, &c}) n->sync();
+    CHECK_EQ(deletesIn(w.mem), size_t(3));
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
+    for (Node *n : {&a, &b, &c}) CHECK(!fs::exists(n->root / "d"));
+    CHECK(!driveFolders(w.mem).count("d"));
+}
+
+// ---- q: guards, passing before and after
+
+TEST(stale_guard_a_person_removing_an_empty_folder_journals_one_folder_delete_and_it_goes_everywhere) {
+    World w("stale_q1");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "e");
+    a.sync();
+    b.sync();
+    fs::remove(a.root / "e");
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.foldersJournaled, uint64_t(1));
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
+    b.sync();
+    a.sync();
+    CHECK(!fs::exists(a.root / "e") && !fs::exists(b.root / "e"));
+    CHECK(!driveFolders(w.mem).count("e"));
+}
+
+TEST(stale_guard_a_person_removing_a_folder_with_files_journals_the_files_deletes_and_the_folders) {
+    World w("stale_q2");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "d");
+    a.sync();
+    writeFile(a.root / "d/a.txt", randomBytes(51, 1000));
+    writeFile(a.root / "d/b.txt", randomBytes(52, 1100));
+    a.sync();
+    b.sync();
+    fs::remove_all(a.root / "d");
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(2));  // the two files; the folder's is counted with the folder records
+    CHECK_EQ(r.value.foldersJournaled, uint64_t(1));
+    CHECK_EQ(deletesIn(w.mem), size_t(3));
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
+    b.sync();
+    a.sync();
+    CHECK(!fs::exists(a.root / "d") && !fs::exists(b.root / "d"));
+    CHECK(driveFolders(w.mem).empty());
+}
+
+TEST(stale_guard_a_person_renaming_a_folder_gives_the_new_folder_and_the_old_ones_deletion_everywhere) {
+    World w("stale_q3");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "e");
+    fs::create_directories(a.root / "d");
+    writeFile(a.root / "d/a.txt", randomBytes(61, 900));
+    a.sync();
+    b.sync();
+    fs::rename(a.root / "e", a.root / "g");  // an empty folder
+    fs::rename(a.root / "d", a.root / "h");  // a folder with a file
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    a.sync();
+    b.sync();
+    a.sync();
+    for (Node *n : {&a, &b}) {
+        CHECK(fs::is_directory(n->root / "g") && fs::is_directory(n->root / "h"));
+        CHECK(!fs::exists(n->root / "e") && !fs::exists(n->root / "d"));
+        CHECK(fs::exists(n->root / "h/a.txt"));
+    }
+    CHECK(filesOf(a.root) == filesOf(b.root));
+    const std::set<std::string> folders = driveFolders(w.mem);
+    CHECK(folders.count("g") && folders.count("h") && !folders.count("e") && !folders.count("d"));
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));  // the empty folder e; d has no record of its own to retract
+}
+
+// ---- r: a snapshot written by the build before the folder flag
+
+TEST(stale_r_a_snapshot_without_the_folder_flag_loads_with_every_folder_record_verified) {
+    World w("stale_r");
+    Node a(w.base, "A", w.mem);
+    fs::create_directories(a.root / "e");
+    fs::create_directories(a.root / "f");
+    a.sync();
+    CHECK(DeviceStaleAccess::folders(*a.dev).count("e"));
+    CHECK(DeviceStaleAccess::unverifiedFolders(*a.dev).empty());
+    CHECK(DeviceStaleAccess::save(*a.dev).ok());
+    const Bytes before = snapshotBytes(a.state);  // with nothing flagged the bytes are the format of the build before the flag
+    // flagged records add a trailing section; the same snapshot with the flag cleared is the old bytes again
+    DeviceStaleAccess::unverifiedFolders(*a.dev).insert("f");
+    CHECK(DeviceStaleAccess::save(*a.dev).ok());
+    const Bytes with = snapshotBytes(a.state);
+    CHECK(with.size() > before.size());
+    CHECK(Bytes(with.begin(), with.begin() + std::ptrdiff_t(before.size())) == before);
+    a.restart();
+    DeviceStaleAccess::load(*a.dev);
+    CHECK(DeviceStaleAccess::folders(*a.dev).count("e") && DeviceStaleAccess::folders(*a.dev).count("f"));
+    CHECK(DeviceStaleAccess::unverifiedFolders(*a.dev) == std::set<std::string>{"f"});
+    DeviceStaleAccess::unverifiedFolders(*a.dev).clear();
+    CHECK(DeviceStaleAccess::save(*a.dev).ok());
+    CHECK(snapshotBytes(a.state) == before);
+    a.restart();
+    DeviceStaleAccess::load(*a.dev);
+    CHECK(DeviceStaleAccess::unverifiedFolders(*a.dev).empty());
+    // verified: a person removing a folder is journaled
+    fs::remove(a.root / "e");
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
 }
