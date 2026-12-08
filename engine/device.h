@@ -478,6 +478,19 @@ private:
         uint64_t lamport = 0;
         std::map<std::string, Entry> files;
         std::set<std::string> folders;  // empty folders that have a record in the journal
+        // The records above that no scan has seen the folder for since they were made from the journal (a replay) or flagged by
+        // a pull's removal: a subset of `folders`. A gone unverified record is never journaled as a deletion; it stays until the
+        // folder is seen (the pull puts it back). Saved after everything else, only when not empty.
+        std::set<std::string> unverifiedFolders;
+        void addFolder(const std::string &f, bool unverified) {
+            folders.insert(f);
+            if (unverified) unverifiedFolders.insert(f);
+            else unverifiedFolders.erase(f);
+        }
+        void dropFolder(const std::string &f) {
+            folders.erase(f);
+            unverifiedFolders.erase(f);
+        }
         // Folders this device knows are part of the drive, so that a pull may
         // remove one that has gone from the drive and is empty. A folder this
         // device never heard of (the user's own new one) is never removed.

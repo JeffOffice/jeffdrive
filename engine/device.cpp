@@ -353,6 +353,8 @@ void Device::forgetLeftOut(const LeaveOutList &list) {
             if (list.matchesPath(*it)) { it = names->erase(it); dirty_ = true; }
             else ++it;
         }
+    for (auto it = snap_.unverifiedFolders.begin(); it != snap_.unverifiedFolders.end();)
+        it = snap_.folders.count(*it) ? std::next(it) : snap_.unverifiedFolders.erase(it);
 }
 
 uint64_t Device::storeRequestCount() const { return store_->requests; }
@@ -631,6 +633,8 @@ Status Device::retireIdentity(const std::string &damagedKey) {
         it = it->second.version.device == old && it->second.version.sequence >= from ? snap_.parked.erase(it) : std::next(it);
     for (auto it = snap_.folders.begin(); it != snap_.folders.end();)
         it = known.folders.count(*it) ? std::next(it) : snap_.folders.erase(it);
+    for (auto it = snap_.unverifiedFolders.begin(); it != snap_.unverifiedFolders.end();)
+        it = snap_.folders.count(*it) ? std::next(it) : snap_.unverifiedFolders.erase(it);
     snap_.lastSequence = 0;  // sequences are per id
     if (Status st = saveSnapshot(); !st.ok()) return st;
     return saveIdentity(randomDeviceId());
@@ -706,6 +710,14 @@ void Device::loadSnapshot() {
     uint64_t dirs = in.bad ? 0 : in.u64();
     for (uint64_t i = 0; i < dirs && !in.bad; ++i) s.dirs.insert(in.str());
     if (v5 && !in.bad) readEntries(s.parked);
+    // Written only when some folder record is unverified, so a snapshot without any is the same bytes as before.
+    if (v5 && !in.bad && in.left() > 0) {
+        uint64_t unverified = in.u64();
+        for (uint64_t i = 0; i < unverified && !in.bad; ++i) {
+            std::string f = in.str();
+            if (s.folders.count(f)) s.unverifiedFolders.insert(std::move(f));
+        }
+    }
     if (in.bad || in.left() != 0) return;  // damaged: start from the journal
     snap_ = std::move(s);
 }
@@ -749,6 +761,10 @@ Status Device::saveSnapshot() const {
     put64(o, snap_.dirs.size());
     for (const std::string &f : snap_.dirs) putStr(o, f);
     if (!old) writeEntries(snap_.parked);
+    if (!old && !snap_.unverifiedFolders.empty()) {
+        put64(o, snap_.unverifiedFolders.size());
+        for (const std::string &f : snap_.unverifiedFolders) putStr(o, f);
+    }
     return writeAtomic(state_ / "snapshot", o);
 }
 
@@ -1335,9 +1351,9 @@ void Device::fold(Snapshot &s, const Batch &b, bool replay) {
             s.files[c.path] = std::move(e);
         } else if (c.kind == Change::Delete) {
             s.files.erase(c.path);
-            s.folders.erase(c.path);
+            s.dropFolder(c.path);
         } else {
-            s.folders.insert(c.path);
+            s.addFolder(c.path, replay);  // a replay made it from the journal, not from a folder that was seen
         }
     }
     s.lastSequence = std::max(s.lastSequence, b.sequence);
@@ -2131,6 +2147,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         sum.peakPacksHeld = fstore.peakPacksHeld();
         return flushed;
     }
+    // A folder record whose folder this scan saw is verified again (the folder's own listing is how it was seen).
+    for (auto it = snap_.unverifiedFolders.begin(); it != snap_.unverifiedFolders.end();) {
+        if (dirs.count(*it)) { it = snap_.unverifiedFolders.erase(it); dirty_ = true; }
+        else ++it;
+    }
     auto isBlocked = [&](const std::string &path) {
         for (const std::string &b : blocked)
             if (b.empty() || (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/'))) return true;  // "" is the top folder: all of it
@@ -2192,7 +2213,22 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     }
     for (const std::string &f : goneFolders) {
         if (!drive.folders.count(f)) {
-            snap_.folders.erase(f);
+            snap_.dropFolder(f);
+            dirty_ = true;
+            continue;
+        }
+        // A record made from the journal, or flagged by a pull's removal, that no scan has seen the folder for may be stale: it
+        // is no deletion by a person. Nothing is journaled and the record stays flagged; the next pull makes the folder again
+        // (the drive has it), and the scan that sees it makes the record verified, so a later deletion by a person counts.
+        if (snap_.unverifiedFolders.count(f)) continue;
+        // A folder Delete retracts the folder's explicit record, so it is journaled only while the drive's newest folder event
+        // at the path (a folder record or a delete, by the key that resolves them) is a folder record. A record the drive
+        // has already retracted, or never had (a folder held only by files), is stale: dropped, nothing journaled.
+        bool recordCurrent = false;
+        for (const VersionRef &v : drive_->versionRefs(f))
+            if (v.kind != Change::Put) recordCurrent = v.kind == Change::Folder;
+        if (!recordCurrent) {
+            snap_.dropFolder(f);
             dirty_ = true;
             continue;
         }
@@ -2235,7 +2271,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             // that stay, a pull made the folder to put them in. If what is
             // under it is going by this round's deletes, the record is needed.
             if (!driveParents.count(f)) {
-                snap_.folders.insert(f);
+                snap_.addFolder(f, false);
                 dirty_ = true;
                 continue;
             }
@@ -2580,7 +2616,7 @@ Status Device::pullInner(PullSummary &sum) {
         if (!drive.files.count(kv.first)) gone.push_back(kv.first);
     // Made safe against a stop between a file's removal and its entry's erase: every entry about to go is flagged and saved
     // first, so a record that outlives its file is never taken for a person's deletion. Entries not removed are cleared again.
-    std::set<std::string> flagged;
+    std::set<std::string> flagged, flaggedFolders;
     // Clears the flag on the entries this step flagged and did not remove; called on every way out of the loop.
     auto unflag = [&]() {
         for (const std::string &path : flagged) {
@@ -2589,21 +2625,38 @@ Status Device::pullInner(PullSummary &sum) {
         }
         flagged.clear();
     };
+    // The same for the folder records step 2 may remove: an empty folder of the drive's that is gone from it. (Called where
+    // the folder loop ends without a stop; a stopped or failed pull leaves them flagged until a scan sees the folder.)
+    auto unflagFolders = [&]() {
+        for (const std::string &f : flaggedFolders)
+            if (snap_.folders.count(f) && snap_.unverifiedFolders.erase(f)) dirty_ = true;
+        flaggedFolders.clear();
+    };
     if (!gone.empty()) {
         for (const std::string &path : gone) {
             Entry &e = snap_.files.at(path);
             if (!e.unverified) { e.unverified = true; flagged.insert(path); }
         }
-        if (!flagged.empty()) {
-            const auto from = Clock::now();
-            Status st = saveSnapshot();
-            sum.times.save += secondsSince(from);
-            if (!st.ok()) {
-                unflag();
-                return finish(st, false);
-            }
-            dirty_ = false;
+    }
+    bool foldersToSave = false;  // a folder that step 2 may remove is flagged (by now or before) in a snapshot on the disk
+    for (const std::string &f : snap_.folders) {
+        if (drive.folders.count(f) && !drive.files.count(f)) continue;
+        const FileFacts facts = fileFacts(diskPath(f));
+        if (facts.kind != FileFacts::Folder || !emptyFolder(diskPath(f))) continue;
+        foldersToSave = true;
+        if (!snap_.unverifiedFolders.count(f)) flaggedFolders.insert(f);
+    }
+    for (const std::string &f : flaggedFolders) snap_.unverifiedFolders.insert(f);
+    if (!flagged.empty() || foldersToSave) {
+        const auto from = Clock::now();
+        Status st = saveSnapshot();
+        sum.times.save += secondsSince(from);
+        if (!st.ok()) {
+            unflag();
+            unflagFolders();
+            return finish(st, false);
         }
+        dirty_ = false;
     }
     for (const std::string &path : gone) {
         if (pause_.load()) {  // between files: the waiting for a held file is not made longer by the files after it
@@ -2679,6 +2732,7 @@ Status Device::pullInner(PullSummary &sum) {
         const FileFacts facts = fileFacts(diskPath(f));
         if (facts.kind == FileFacts::Missing) {
             if (snap_.folders.erase(f) + snap_.dirs.erase(f) != 0) dirty_ = true;
+            snap_.unverifiedFolders.erase(f);
             continue;
         }
         if (facts.kind != FileFacts::Folder) continue;
@@ -2697,11 +2751,12 @@ Status Device::pullInner(PullSummary &sum) {
             continue;
         }
         if (stopped(f)) return finish(kStopped, true);
-        snap_.folders.erase(f);
+        snap_.dropFolder(f);
         snap_.dirs.erase(f);
         ++sum.foldersRemoved;
         if (Status st = applied(); !st.ok()) return finish(st, false);
     }
+    unflagFolders();
 
     // Makes the folders above a path and the folder itself. False if a file
     // (or anything else) is in the way.
@@ -2732,7 +2787,7 @@ Status Device::pullInner(PullSummary &sum) {
             waiting.insert(f);
             continue;
         }
-        snap_.folders.insert(f);
+        snap_.addFolder(f, false);  // the folder was just made (or is there): seen
         dirty_ = true;
         if (stopped(f)) return finish(kStopped, true);
         if (Status st = applied(); !st.ok()) return finish(st, false);
@@ -3245,6 +3300,11 @@ Status Device::pullInner(PullSummary &sum) {
     sum.peakHeldBytes = fstore.stats().peakHeldBytes;
     if (streamOptions.tuner) sum.connectionSeconds = streamOptions.tuner->timeline();
 
+    // A folder record whose folder is on the disk now (this pull made it, or it was there) has been seen, as the scan sees one.
+    for (auto it = snap_.unverifiedFolders.begin(); it != snap_.unverifiedFolders.end();) {
+        if (drive.folders.count(*it) && fileFacts(diskPath(*it)).kind == FileFacts::Folder) { it = snap_.unverifiedFolders.erase(it); dirty_ = true; }
+        else ++it;
+    }
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return finish(kStopped, true);
     if (dirty_) {
         if (Status s2 = saveSnapshot(); !s2.ok()) return finish(s2, false);
