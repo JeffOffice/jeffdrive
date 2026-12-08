@@ -2171,6 +2171,19 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             dirty_ = true;
             continue;
         }
+        // A Delete names the version it replaces: it is journaled only if the drive knows that version and it is a current
+        // put head (at whatever path it was put: a conflict copy's version belongs to the original path). A version the
+        // drive has since replaced, or does not know, is a stale record, not a person's deletion: erased, nothing journaled.
+        bool head = false;
+        std::string versionPath;
+        if (drive_->pathOf(it->second.version, versionPath))
+            for (const HeadRef &h : drive_->heads(versionPath))
+                if (h.kind == Change::Put && h.version == it->second.version) { head = true; break; }
+        if (!head) {
+            snap_.files.erase(it);
+            dirty_ = true;
+            continue;
+        }
         Change c;
         c.kind = Change::Delete;
         c.path = path;
@@ -2565,6 +2578,33 @@ Status Device::pullInner(PullSummary &sum) {
     std::vector<std::string> gone;
     for (const auto &kv : snap_.files)
         if (!drive.files.count(kv.first)) gone.push_back(kv.first);
+    // Made safe against a stop between a file's removal and its entry's erase: every entry about to go is flagged and saved
+    // first, so a record that outlives its file is never taken for a person's deletion. Entries not removed are cleared again.
+    std::set<std::string> flagged;
+    // Clears the flag on the entries this step flagged and did not remove; called on every way out of the loop.
+    auto unflag = [&]() {
+        for (const std::string &path : flagged) {
+            auto e = snap_.files.find(path);
+            if (e != snap_.files.end() && e->second.unverified) { e->second.unverified = false; dirty_ = true; }
+        }
+        flagged.clear();
+    };
+    if (!gone.empty()) {
+        for (const std::string &path : gone) {
+            Entry &e = snap_.files.at(path);
+            if (!e.unverified) { e.unverified = true; flagged.insert(path); }
+        }
+        if (!flagged.empty()) {
+            const auto from = Clock::now();
+            Status st = saveSnapshot();
+            sum.times.save += secondsSince(from);
+            if (!st.ok()) {
+                unflag();
+                return finish(st, false);
+            }
+            dirty_ = false;
+        }
+    }
     for (const std::string &path : gone) {
         if (pause_.load()) {  // between files: the waiting for a held file is not made longer by the files after it
             sum.paused = true;
@@ -2612,8 +2652,12 @@ Status Device::pullInner(PullSummary &sum) {
         snap_.files.erase(it);
         ++sum.deleted;
         if (observer.applied) observer.applied(path, Note::Deleted, std::string(), std::string(), 0, 0);
-        if (Status st = applied(); !st.ok()) return finish(st, false);
+        if (Status st = applied(); !st.ok()) {
+            unflag();
+            return finish(st, false);
+        }
     }
+    unflag();
 
     // True if everything in the folder is a name on the list (or a folder kept for holding some).
     auto holdsOnlyLeftOut = [&](const std::string &folder, const std::set<std::string> &kept) {
@@ -2976,6 +3020,13 @@ Status Device::pullInner(PullSummary &sum) {
         const std::string &path = kv.first;
         const FileEntry &fe = kv.second;
         auto have = snap_.files.find(path);
+        // A record made from the journal (or flagged by a removal) whose file is not on the disk holds nothing: it is dropped,
+        // and the path is fetched as if this computer had no record of it.
+        if (have != snap_.files.end() && have->second.unverified && fileFacts(diskPath(path)).kind == FileFacts::Missing) {
+            snap_.files.erase(have);
+            dirty_ = true;
+            have = snap_.files.end();
+        }
         if (have != snap_.files.end() && have->second.version == fe.version) {
             if (have->second.conflictCopy != fe.conflictCopy) { have->second.conflictCopy = fe.conflictCopy; dirty_ = true; }
             continue;
