@@ -37,7 +37,7 @@ struct Options {
     // names and folder names are disjoint.
     bool kindSwaps = true;
     // Names of checks to leave out (for a seed that waits for a rule decision):
-    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps.
+    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete.
     std::set<std::string> skip;
     // Whether the drive is encrypted. Auto: the seed decides (about half are). Every computer of
     // a seed shares one key made from the seed. Encrypted seeds also run the faults moved,
@@ -52,7 +52,7 @@ struct Options {
     // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
     // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
     // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
-    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore.
+    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, no-lost-delete.
     std::string plant;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps

@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <thread>
 #include "checkpoint.h"
 #include "cutter.h"
@@ -1008,6 +1009,53 @@ struct Sim {
         };
     }
 
+    // ---- "no-lost-delete" (online-only design, section 12, Checks, item 1): a file leaves the drive only because a person deleted it.
+    // `userDeleted[computer index]` is every path a test person removed on that computer since the previous check of it: a delete, a
+    // rename or move away (a folder's files each), a folder tree removed or replaced by a file, a file made way for a folder, and the
+    // newer files a restore to a moment moved out. The simulator keeps it from its own acts and looks at its own disk; it never reads
+    // the engine. Every removal goes through logUserDeleted. FUTURE (not built yet): `moveOnline` and confirmed removes of the
+    // online-only steps log here too, each with its own `how`; nothing else may add to userDeleted.
+    std::map<int, std::map<std::string, std::string>> userDeleted;  // computer index -> path -> how it was removed
+    std::map<DeviceId, uint64_t> lostDeleteSeq;                     // batches of each journal the check has already read
+    // The files at `path` now (the path itself, or every file under a folder), to be passed to logUserDeleted after the act.
+    std::vector<std::string> filesAt(Dev &d, const std::string &path) {
+        std::vector<std::string> out;
+        const FileFacts f = fileFacts(d.root / path);
+        if (f.kind == FileFacts::Folder) {
+            for (const auto &kv : scan(d.root / path))
+                if (!kv.second.dir) out.push_back(path + "/" + kv.first);
+        } else if (f.kind != FileFacts::Missing) out.push_back(path);
+        return out;
+    }
+    // Logs the paths in `was` that a person's act has taken off this computer's disk (those no longer a file there).
+    void logUserDeleted(Dev &d, const std::vector<std::string> &was, const char *how) {
+        for (const std::string &p : was)
+            if (fileFacts(d.root / p).kind != FileFacts::File) userDeleted[d.idx][p] = how;
+    }
+
+    // A restore step's removals (the newer files it moves out of the folder) are done by the program for the person's restore; the sim
+    // sees them only as files gone from the disk. restoreStepWatched keeps the disk as it is when the step's first settle ends (just
+    // before the restore act), and the next settle (lightConvergeBody, which pulls other computers' removals too) first logs what the
+    // act took off the disk.
+    Dev *restoreWatch = nullptr;
+    std::vector<std::string> restoreWas;
+    void restoreWatchStart() {
+        restoreWas.clear();
+        for (const auto &kv : scan(restoreWatch->root))
+            if (!kv.second.dir) restoreWas.push_back(kv.first);
+    }
+    void restoreWatchEnd() {
+        Dev &d = *restoreWatch;
+        restoreWatch = nullptr;
+        logUserDeleted(d, restoreWas, "restore-removal");
+        restoreWas.clear();
+    }
+    void restoreStepWatched(Dev &d) {
+        restoreWatch = &d;
+        restoreStep(d);
+        if (restoreWatch) restoreWatchEnd();
+    }
+
     // ---- the ledger: what the user made that is not published yet
     void ledgerErase(Dev &d, const std::string &path) {
         notePlanned(goneSinceSettle, d.left, path);  // a plan step took this path (and all under it) away
@@ -1122,7 +1170,13 @@ struct Sim {
             std::string dir = rel.substr(0, at);
             fs::path p = d.root / dir;
             FileFacts f = fileFacts(p);
-            if (f.kind == FileFacts::File) { fs::remove(p, ec); ledgerErase(d, dir); f = FileFacts(); }
+            if (f.kind == FileFacts::File) {
+                const auto was = filesAt(d, dir);
+                fs::remove(p, ec);
+                ledgerErase(d, dir);
+                f = FileFacts();
+                logUserDeleted(d, was, "a file made way for a folder");
+            }
             if (f.kind == FileFacts::Missing) fs::create_directory(p, ec);
             else if (f.kind != FileFacts::Folder) return false;
         }
@@ -1194,8 +1248,9 @@ struct Sim {
             if (to == from) return;
             FileFacts t = fileFacts(d.root / to);
             if (t.kind == FileFacts::Folder) return;
+            const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logDev(d, "renames " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "rename-away"); logDev(d, "renames " + from + " to " + to); }
             return;
         }
         if (r < 41) {  // move to another folder
@@ -1205,15 +1260,18 @@ struct Sim {
             if (!ensureParents(d, to)) return;
             FileFacts t = fileFacts(d.root / to);
             if (t.kind == FileFacts::Folder) return;
+            const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logDev(d, "moves " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "move-away"); logDev(d, "moves " + from + " to " + to); }
             return;
         }
         if (r < 48) {  // delete
             if (files.empty()) return;
             const std::string &p = pick(files);
+            const auto was = filesAt(d, p);
             fs::remove(d.root / p, ec);
             ledgerErase(d, p);
+            logUserDeleted(d, was, "delete");
             logDev(d, "deletes " + p);
             return;
         }
@@ -1228,7 +1286,12 @@ struct Sim {
             if (dirs.empty()) return;
             const std::string &p = pick(dirs);
             bool all = chance(35);
-            if (all) { fs::remove_all(d.root / p, ec); ledgerErase(d, p); }
+            if (all) {
+                const auto was = filesAt(d, p);
+                fs::remove_all(d.root / p, ec);
+                ledgerErase(d, p);
+                logUserDeleted(d, was, "folder-tree-removal");
+            }
             else fs::remove(d.root / p, ec);  // only if empty
             logDev(d, std::string(all ? "removes folder tree " : "removes folder ") + p);
             return;
@@ -1251,13 +1314,17 @@ struct Sim {
             std::string name = pick(folderNames);
             FileFacts f = fileFacts(d.root / name);
             if (f.kind == FileFacts::Folder) {
+                const auto was = filesAt(d, name);
                 fs::remove_all(d.root / name, ec);
                 ledgerErase(d, name);
+                logUserDeleted(d, was, "folder replaced by a file");
                 Bytes b = someContent();
                 if (writeUser(d, name, b, false)) logDev(d, "replaces folder " + name + " by a file");
             } else if (f.kind == FileFacts::File) {
+                const auto was = filesAt(d, name);
                 fs::remove(d.root / name, ec);
                 ledgerErase(d, name);
+                logUserDeleted(d, was, "file replaced by a folder");
                 fs::create_directories(d.root / name, ec);
                 for (uint64_t k = 1 + rnd(3); k > 0; --k) writeUser(d, join(name, pick(leaves)), someContent(), false);
                 logDev(d, "replaces file " + name + " by a folder");
@@ -1268,8 +1335,9 @@ struct Sim {
             if (dirs.empty()) return;
             std::string from = pick(dirs), to = join(parentOf(from), chance(50) ? nm("m" + std::to_string(rnd(3))) : leafOf(pick(folderNames)));
             if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
+            const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logDev(d, "renames folder " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "folder-rename-away"); logDev(d, "renames folder " + from + " to " + to); }
             return;
         }
         if (r < 61) {  // flip the executable flag
@@ -1294,14 +1362,17 @@ struct Sim {
             Bytes b = changedFrom(readFile(d.root / p));
             if (writeUser(d, p, b, now[p].exec)) logDev(d, "edits conflict copy " + p);
         } else if (k == 1) {
+            const auto was = filesAt(d, p);
             fs::remove(d.root / p, ec);
             ledgerErase(d, p);
+            logUserDeleted(d, was, "delete");
             logDev(d, "deletes conflict copy " + p);
         } else {
             std::string to = join(parentOf(p), pick(leaves));
             if (to == p || fileFacts(d.root / to).kind == FileFacts::Folder) return;
+            const auto was = filesAt(d, p);
             fs::rename(d.root / p, d.root / to, ec);
-            if (!ec) { ledgerMove(d, p, to); logDev(d, "renames conflict copy " + p + " to " + to); }
+            if (!ec) { ledgerMove(d, p, to); logUserDeleted(d, was, "rename-away"); logDev(d, "renames conflict copy " + p + " to " + to); }
         }
     }
 
@@ -2331,14 +2402,15 @@ struct Sim {
             wake();
             verifyAll();
         }
-        settle();
+        settleAndCheck();
         if (rotEver) {
             verifyAll();  // a computer that only just got the file can now give its pieces back
-            settle();
+            settleAndCheck();
             convergence = checkRot();
         } else {
             verifyAll();  // nothing is damaged: it must find nothing
         }
+        if (restoreWatch) restoreWatchStart();
         return convergence;
     }
     // The cheap form of converge, for the planted-batch faults: everybody back and settled, with no
@@ -2351,7 +2423,8 @@ struct Sim {
         return converged;
     }
     bool lightConvergeBody() {
-        settle();
+        if (restoreWatch) restoreWatchEnd();
+        settleAndCheck();
         if (!rotEver) verifyAll();  // nothing is damaged: it must find nothing
         if (rotted.empty()) return true;
         DriveState ds;
@@ -2624,7 +2697,7 @@ struct Sim {
                     else if (k == 12) leaveOutStep(d);
                     else {
                         if (!opt.plant.empty()) plantRestoreStart(d);
-                        restoreStep(d);
+                        restoreStepWatched(d);
                         if (!opt.plant.empty()) plantRestoreEnd();
                     }
                     return;
@@ -2787,6 +2860,15 @@ struct Sim {
         } else if (what == "state" || what == "history" || what == "vanish") {
             const std::string k = what == "vanish" ? plantVanishKey() : what == "state" ? plantStateKey() : plantHistoryKey();
             if (!k.empty() && mem.objects.erase(k)) did = "the first journal batch of one computer removed from the bucket";
+        } else if (what == "no-lost-delete") {
+            // After a settle, a file every computer holds goes off the first computer's disk with no person's act and no log entry; the sync that follows
+            // journals its delete.
+            const std::string f = plantFile();
+            if (!f.empty() && !devs[0]->ledger.count(f)) {
+                std::error_code pec;
+                fs::remove(devs[0]->root / f, pec);
+                if (!pec) did = "the file " + f + " removed from the disk of " + devs[0]->name + " with no person's act";
+            }
         } else if (what == "journal") {
             const std::string k = plantBatchKey(false);
             if (!k.empty() && mem.objects.count(k) && !mem.objects[k].empty()) {
@@ -2945,6 +3027,52 @@ struct Sim {
             quiet = changed ? 0 : quiet + 1;
         }
         checkVanish();
+    }
+    // A settle, then the check of the deletes it journaled (see userDeleted).
+    void settleAndCheck() {
+        settle();
+        if (plantArmed && !plantFired && opt.plant == "no-lost-delete") {
+            plantAt("no-lost-delete");  // after a settle, so that every computer holds the drive's head of the file it removes
+            if (plantFired) settle();   // the sync that journals the delete
+        }
+        checkNoLostDelete();
+    }
+    // Every Delete with a base journaled since the previous check is in userDeleted of the computer that journaled it.
+    void checkNoLostDelete() {
+        Scope prof("checkNoLostDelete");
+        if (skipped("no-lost-delete")) return;
+        JournalReader reader(truth, cr());
+        auto ds0 = reader.devices();
+        if (!ds0.ok()) return;
+        std::map<DeviceId, uint64_t> seq;
+        std::vector<std::tuple<DeviceId, std::string, uint64_t, std::string>> deletes;  // journal, computer name, batch, path
+        for (const DeviceId &id : ds0.value) {
+            if (junkIds.count(id)) continue;
+            const uint64_t had = lostDeleteSeq.count(id) ? lostDeleteSeq[id] : 0;
+            auto got = reader.readAfter(id, had);
+            if (!got.ok()) return;  // a flipped batch is still in the bucket: the next check looks again, from this one's list
+            uint64_t top = had;
+            for (const Batch &b : got.value) {
+                top = std::max(top, b.sequence);
+                for (const Change &c : b.changes)
+                    if (c.kind == Change::Delete && !c.base.none()) deletes.emplace_back(id, b.deviceName, b.sequence, c.path);
+            }
+            seq[id] = top;
+        }
+        for (const auto &dl : deletes) {
+            Dev *who = nullptr;
+            for (auto &dp : devs)
+                if (dp->name == std::get<1>(dl) || dp->id == std::get<0>(dl) || (dp->dev && dp->dev->id() == std::get<0>(dl))) who = dp.get();
+            const std::string &path = std::get<3>(dl);
+            const std::string batch = "batch " + std::to_string(std::get<2>(dl)) + " of journal " + toHex(std::get<0>(dl)).substr(0, 8);
+            if (!who)
+                fail("no-lost-delete", path, "no-lost-delete: a delete of " + path + " in " + batch + " was journaled by a computer the simulator does not know (" + std::get<1>(dl) + ")");
+            auto it = userDeleted.find(who->idx);
+            if (it == userDeleted.end() || !it->second.count(path))
+                fail("no-lost-delete", path, "no-lost-delete: " + who->name + " journaled a delete of " + path + " in " + batch + ", and no person removed that file on " + who->name + " since the previous settle", 1u << who->idx);
+        }
+        for (const auto &kv : seq) lostDeleteSeq[kv.first] = kv.second;
+        userDeleted.clear();
     }
     // Spec S5. A file shown at its own path at the previous settle and gone now is allowed only if a plan step since then
     // deleted it, renamed or moved it (or a folder above it), restored the drive to a moment before it existed, or a delete
