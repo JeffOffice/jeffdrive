@@ -1017,20 +1017,29 @@ struct Sim {
     // online-only steps log here too, each with its own `how`; nothing else may add to userDeleted.
     std::map<int, std::map<std::string, std::string>> userDeleted;  // computer index -> path -> how it was removed
     std::map<DeviceId, uint64_t> lostDeleteSeq;                     // batches of each journal the check has already read
-    // The files at `path` now (the path itself, or every file under a folder), to be passed to logUserDeleted after the act.
-    std::vector<std::string> filesAt(Dev &d, const std::string &path) {
-        std::vector<std::string> out;
+    // What people removed, for the whole run (never cleared): (path, content key of the bytes on the disk just before the removal,
+    // as keyOfBytes makes it, the key a put's recipe has). A journaled Delete with base version V at path P passes if the computer
+    // that journaled it had a person remove P since its previous settle (userDeleted), or if (P, key of V's bytes) is here.
+    std::set<std::pair<std::string, std::string>> removedKeys;
+    std::map<VersionId, std::string> putKey;  // version of every put in the journals the check has read -> keyOfRecipe of its recipe
+    // The files at `path` now (the path itself, or every file under a folder) with the content key of each one's bytes, to be passed
+    // to logUserDeleted after the act.
+    std::vector<std::pair<std::string, std::string>> filesAt(Dev &d, const std::string &path) {
+        std::vector<std::pair<std::string, std::string>> out;
         const FileFacts f = fileFacts(d.root / path);
         if (f.kind == FileFacts::Folder) {
             for (const auto &kv : scan(d.root / path))
-                if (!kv.second.dir) out.push_back(path + "/" + kv.first);
-        } else if (f.kind != FileFacts::Missing) out.push_back(path);
+                if (!kv.second.dir) out.push_back({path + "/" + kv.first, keyOfBytes(readFile(d.root / path / kv.first))});
+        } else if (f.kind != FileFacts::Missing) out.push_back({path, keyOfBytes(readFile(d.root / path))});
         return out;
     }
     // Logs the paths in `was` that a person's act has taken off this computer's disk (those no longer a file there).
-    void logUserDeleted(Dev &d, const std::vector<std::string> &was, const char *how) {
-        for (const std::string &p : was)
-            if (fileFacts(d.root / p).kind != FileFacts::File) userDeleted[d.idx][p] = how;
+    void logUserDeleted(Dev &d, const std::vector<std::pair<std::string, std::string>> &was, const char *how) {
+        for (const auto &w : was)
+            if (fileFacts(d.root / w.first).kind != FileFacts::File) {
+                userDeleted[d.idx][w.first] = how;
+                removedKeys.insert(w);
+            }
     }
 
     // A restore step's removals (the newer files it moves out of the folder) are done by the program for the person's restore; the sim
@@ -1038,11 +1047,11 @@ struct Sim {
     // before the restore act), and the next settle (lightConvergeBody, which pulls other computers' removals too) first logs what the
     // act took off the disk.
     Dev *restoreWatch = nullptr;
-    std::vector<std::string> restoreWas;
+    std::vector<std::pair<std::string, std::string>> restoreWas;
     void restoreWatchStart() {
         restoreWas.clear();
         for (const auto &kv : scan(restoreWatch->root))
-            if (!kv.second.dir) restoreWas.push_back(kv.first);
+            if (!kv.second.dir) restoreWas.push_back({kv.first, keyOfBytes(readFile(restoreWatch->root / kv.first))});
     }
     void restoreWatchEnd() {
         Dev &d = *restoreWatch;
@@ -3045,7 +3054,7 @@ struct Sim {
         auto ds0 = reader.devices();
         if (!ds0.ok()) return;
         std::map<DeviceId, uint64_t> seq;
-        std::vector<std::tuple<DeviceId, std::string, uint64_t, std::string>> deletes;  // journal, computer name, batch, path
+        std::vector<std::tuple<DeviceId, std::string, uint64_t, std::string, VersionId>> deletes;  // journal, computer name, batch, path, base
         for (const DeviceId &id : ds0.value) {
             if (junkIds.count(id)) continue;
             const uint64_t had = lostDeleteSeq.count(id) ? lostDeleteSeq[id] : 0;
@@ -3054,8 +3063,11 @@ struct Sim {
             uint64_t top = had;
             for (const Batch &b : got.value) {
                 top = std::max(top, b.sequence);
-                for (const Change &c : b.changes)
-                    if (c.kind == Change::Delete && !c.base.none()) deletes.emplace_back(id, b.deviceName, b.sequence, c.path);
+                for (size_t i = 0; i < b.changes.size(); ++i) {
+                    const Change &c = b.changes[i];
+                    if (c.kind == Change::Put) putKey[VersionId{b.device, b.sequence, uint32_t(i)}] = keyOfRecipe(c.recipe);
+                    else if (c.kind == Change::Delete && !c.base.none()) deletes.emplace_back(id, b.deviceName, b.sequence, c.path, c.base);
+                }
             }
             seq[id] = top;
         }
@@ -3068,8 +3080,11 @@ struct Sim {
             if (!who)
                 fail("no-lost-delete", path, "no-lost-delete: a delete of " + path + " in " + batch + " was journaled by a computer the simulator does not know (" + std::get<1>(dl) + ")");
             auto it = userDeleted.find(who->idx);
-            if (it == userDeleted.end() || !it->second.count(path))
-                fail("no-lost-delete", path, "no-lost-delete: " + who->name + " journaled a delete of " + path + " in " + batch + ", and no person removed that file on " + who->name + " since the previous settle", 1u << who->idx);
+            if (it != userDeleted.end() && it->second.count(path)) continue;  // a person on this computer removed the path since its previous settle
+            // The base version's bytes: the key of the put that is the base (none if the base is not a put the journals hold).
+            const auto pk = putKey.find(std::get<4>(dl));
+            if (pk != putKey.end() && removedKeys.count({path, pk->second})) continue;  // a person, on any computer, removed those bytes at this path
+            fail("no-lost-delete", path, "no-lost-delete: " + who->name + " journaled a delete of " + path + " in " + batch + ", and no person removed that version of the file on any computer", 1u << who->idx);
         }
         for (const auto &kv : seq) lostDeleteSeq[kv.first] = kv.second;
         userDeleted.clear();
