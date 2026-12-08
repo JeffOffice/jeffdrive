@@ -252,6 +252,7 @@ public:
         std::function<void(const std::string &path)> afterStore;  // file stored, not yet re-checked
         std::function<bool(size_t batchesWritten)> stopAfterBatch;  // true: stop here, as if killed
         std::function<bool()> stopBeforeSnapshot;                   // true: stop here, as if killed (publish and pull)
+        std::function<void()> snapshotSaved;                        // the snapshot was written (counts the saves)
         // publish(): every pack is uploaded and no batch is written yet. true: stop here, as if killed.
         std::function<bool()> stopAfterPacks;
         // publish(): a batch is in the bucket and the local journal cache does not have it yet. true: stop here, as if killed.
@@ -613,6 +614,9 @@ private:
     bool pieceIndexLoaded_ = false;
     bool opened_ = false;
     bool dirty_ = false;  // the snapshot differs from the one on disk
+    // The records the snapshot on the disk holds flagged unverified (as the last successful save wrote it). A pull that finds
+    // every record it is about to flag here already has them flagged on the disk and does not save again.
+    mutable std::set<std::string> savedUnverifiedFiles_, savedUnverifiedFolders_;
     std::unique_ptr<JournalWriter> writer_;
     std::unique_ptr<DriveState> drive_;
     std::map<DeviceId, uint64_t> readSeq_;  // the last batch read of each device

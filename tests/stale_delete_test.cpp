@@ -941,3 +941,154 @@ TEST(stale_r_a_snapshot_without_the_folder_flag_loads_with_every_folder_record_v
     CHECK(r.ok());
     CHECK_EQ(folderDeletesIn(w.mem), size_t(1));
 }
+
+// ---- review fixes: s (folder emptied by the pull), t (saves), u (parked path), v (same bytes, new version)
+
+// A pull removes the file the drive deleted, which empties the folder, then the folder; it is cut off before the record is
+// erased. Another computer makes the folder again; this computer restarts and publishes.
+TEST(stale_s_a_pull_that_empties_a_folder_in_step_one_and_is_cut_off_does_not_delete_the_folder_another_computer_made) {
+    World w("stale_s");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(b.root / "e");
+    b.sync();
+    a.sync();  // A has a record for e
+    CHECK(fs::is_directory(a.root / "e"));
+    writeFile(b.root / "e/x.txt", kX);
+    b.sync();
+    a.sync();
+    CHECK(fs::exists(a.root / "e/x.txt"));
+    fs::remove_all(b.root / "e");
+    b.sync();  // B's deletions: the file and the folder
+    const size_t folderDeletes = folderDeletesIn(w.mem);
+    CHECK_EQ(folderDeletes, size_t(1));
+    a.dev->hooks.afterDiskChange = [](const std::string &path) { return path == "e"; };
+    CHECK(!a.dev->pull().ok());  // the power cut: x.txt and e are gone from the disk, e's record is not erased
+    a.dev->hooks.afterDiskChange = nullptr;
+    CHECK(!fs::exists(a.root / "e"));
+    Node c(w.base, "C", w.mem);
+    c.sync();
+    fs::create_directories(c.root / "e");
+    c.sync();
+    a.restart();
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(folderDeletesIn(w.mem), folderDeletes);
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    for (int i = 0; i < 2; ++i)
+        for (Node *n : {&a, &b, &c}) n->sync();
+    for (Node *n : {&a, &b, &c}) CHECK(fs::is_directory(n->root / "e"));
+    CHECK(driveFolders(w.mem).count("e"));
+    CHECK_EQ(folderDeletesIn(w.mem), folderDeletes);
+}
+
+// A survivor that stays (a held-open file; a folder that cannot be removed) is saved flagged by the first pull, and the
+// pulls after it do not save the snapshot again.
+TEST(stale_t_a_held_open_survivor_costs_no_snapshot_save_on_the_second_and_third_pull) {
+    Pair p("stale_t1");
+    fs::remove(p.b.root / "f1.txt");
+    p.b.sync();
+    Device &d = *p.a.dev;
+    int saves = 0;
+    d.hooks.snapshotSaved = [&] { ++saves; };
+    d.hooks.moveAsideBusy = [](const std::string &path) { return path == "f1.txt"; };
+    d.hooks.busyPause = [](int) {};
+    CHECK(d.pull().ok());
+    CHECK(fs::exists(p.a.root / "f1.txt"));
+    CHECK(saves >= 1);
+    saves = 0;
+    CHECK(d.pull().ok());
+    CHECK_EQ(saves, 0);
+    CHECK(d.pull().ok());
+    CHECK_EQ(saves, 0);
+    CHECK(fs::exists(p.a.root / "f1.txt"));
+    CHECK(p.a.entry("f1.txt") && !p.a.entry("f1.txt")->unverified);
+}
+
+TEST(stale_t_a_folder_that_cannot_be_removed_costs_no_snapshot_save_on_the_second_and_third_pull) {
+    World w("stale_t2");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    fs::create_directories(a.root / "d");
+    a.sync();
+    b.sync();
+    fs::remove(b.root / "d");
+    b.sync();
+    Device &d = *a.dev;
+    int saves = 0;
+    d.hooks.snapshotSaved = [&] { ++saves; };
+    d.hooks.removeFails = [](const std::string &path) { return path == "d" ? std::make_error_code(std::errc::permission_denied) : std::error_code(); };
+    CHECK(d.pull().ok());
+    CHECK(fs::is_directory(a.root / "d"));
+    CHECK(saves >= 1);
+    saves = 0;
+    CHECK(d.pull().ok());
+    CHECK_EQ(saves, 0);
+    CHECK(d.pull().ok());
+    CHECK_EQ(saves, 0);
+    CHECK(DeviceStaleAccess::unverifiedFolders(d).empty());
+    // once it can go, it goes
+    d.hooks.removeFails = nullptr;
+    CHECK(d.pull().ok());
+    CHECK(!fs::exists(a.root / "d"));
+}
+
+// A path whose file is parked (put aside by a pull and not back yet) keeps its unverified entry: the pull does not drop it, so
+// when the file returns it is the synced version, not a new file against the drive's head.
+TEST(stale_u_a_parked_path_keeps_its_unverified_entry_and_the_returned_file_makes_no_put_and_no_conflict_copy) {
+    World w("stale_u");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes v1 = randomBytes(91, 1000), v2 = randomBytes(92, 1200);
+    writeFile(a.root / "f.txt", v1);
+    a.sync();
+    b.sync();
+    writeFile(b.root / "f.txt", v2);
+    b.sync();
+    auto putsInDrive = [&] {
+        size_t n = 0;
+        for (const Batch &bt : allBatches(w.mem))
+            for (const Change &c : bt.changes) n += c.kind == Change::Put;
+        return n;
+    };
+    const size_t puts = putsInDrive();
+    // a pull stopped after moving the file aside, and another program holds the name when this computer starts again
+    a.entry("f.txt")->unverified = true;
+    CHECK(DeviceStaleAccess::save(*a.dev).ok());
+    const std::string id8 = toHex(a.dev->id()).substr(0, 8);
+    fs::rename(a.root / "f.txt", a.root / (".jd-" + id8 + "-1.jdq.f.txt"));
+    a.restart();
+    a.dev->hooks.probeHold = [](const std::string &) { return Hold::Open; };
+    a.dev->hooks.moveAsideBusy = [](const std::string &) { return true; };
+    a.dev->hooks.busyPause = [](int) {};
+    CHECK(a.dev->pull().ok());
+    CHECK(!fs::exists(a.root / "f.txt"));
+    CHECK(a.entry("f.txt") != nullptr);  // kept: the path is parked, not gone
+    a.dev->hooks.probeHold = nullptr;
+    a.dev->hooks.moveAsideBusy = nullptr;
+    a.sync();
+    a.sync();
+    CHECK_EQ(putsInDrive(), puts);  // A put nothing
+    for (const std::string &f : filesOf(a.root)) CHECK(f.find("(changed on") == std::string::npos);
+    CHECK(filesOf(a.root) == std::set<std::string>({"f.txt"}));
+    CHECK(readFile(a.root / "f.txt") == v2);
+}
+
+// "Same bytes, new version": the record changes only, and the file there was looked at, so one deletion by the person is one Delete.
+TEST(stale_v_a_same_bytes_new_version_adopt_leaves_the_entry_verified_and_one_deletion_journals_one_delete) {
+    World w("stale_v");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes v1 = randomBytes(95, 1500);
+    writeFile(a.root / "f.txt", v1);
+    a.sync();
+    b.sync();
+    a.entry("f.txt")->unverified = true;
+    const VersionId driveVersion = a.entry("f.txt")->version;
+    a.entry("f.txt")->version.sequence += 1000;  // this computer's record names another version of the same bytes
+    const VersionId before = a.entry("f.txt")->version;
+    CHECK(a.dev->pull().ok());
+    CHECK(a.entry("f.txt") != nullptr && a.entry("f.txt")->version == driveVersion && driveVersion != before);
+    CHECK(!a.entry("f.txt")->unverified);
+    fs::remove(a.root / "f.txt");
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+    CHECK_EQ(deletesIn(w.mem), size_t(1));
+}

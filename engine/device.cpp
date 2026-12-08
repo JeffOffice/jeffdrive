@@ -646,6 +646,8 @@ Status Device::retireIdentity(const std::string &damagedKey) {
 void Device::loadSnapshot() {
     leaveOutApplied_ = 0;  // what this snapshot holds of the left-out names has not been dropped yet
     snap_ = Snapshot();
+    savedUnverifiedFiles_.clear();
+    savedUnverifiedFolders_.clear();
     Bytes raw;
     if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8) return;
     const bool v5 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
@@ -765,7 +767,16 @@ Status Device::saveSnapshot() const {
         put64(o, snap_.unverifiedFolders.size());
         for (const std::string &f : snap_.unverifiedFolders) putStr(o, f);
     }
-    return writeAtomic(state_ / "snapshot", o);
+    const Status written = writeAtomic(state_ / "snapshot", o);
+    if (written.ok()) {
+        savedUnverifiedFiles_.clear();
+        savedUnverifiedFolders_.clear();
+        for (const auto &kv : snap_.files)
+            if (kv.second.unverified) savedUnverifiedFiles_.insert(kv.first);
+        if (!old) savedUnverifiedFolders_ = snap_.unverifiedFolders;
+        if (hooks.snapshotSaved) hooks.snapshotSaved();
+    }
+    return written;
 }
 
 // ---- the packs written and not announced yet
@@ -2616,38 +2627,44 @@ Status Device::pullInner(PullSummary &sum) {
         if (!drive.files.count(kv.first)) gone.push_back(kv.first);
     // Made safe against a stop between a file's removal and its entry's erase: every entry about to go is flagged and saved
     // first, so a record that outlives its file is never taken for a person's deletion. Entries not removed are cleared again.
+    // The save is made only if some record is not already flagged in the snapshot on the disk: a survivor that stays (a held
+    // file, an edited one, a folder that cannot go) was saved flagged by an earlier pull, and is not saved again by each one.
     std::set<std::string> flagged, flaggedFolders;
-    // Clears the flag on the entries this step flagged and did not remove; called on every way out of the loop.
+    // Clears the flag on the entries this step flagged and did not remove; called on every way out of the loop. (A flag the
+    // snapshot on the disk still has is left there: it is harmless, a scan clears it, and a later pull needs no new save.)
     auto unflag = [&]() {
         for (const std::string &path : flagged) {
             auto e = snap_.files.find(path);
-            if (e != snap_.files.end() && e->second.unverified) { e->second.unverified = false; dirty_ = true; }
+            if (e != snap_.files.end() && e->second.unverified) {
+                e->second.unverified = false;
+                if (!savedUnverifiedFiles_.count(path)) dirty_ = true;
+            }
         }
         flagged.clear();
     };
-    // The same for the folder records step 2 may remove: an empty folder of the drive's that is gone from it. (Called where
-    // the folder loop ends without a stop; a stopped or failed pull leaves them flagged until a scan sees the folder.)
+    // The same for the folder records step 2 may remove: a folder of the drive's that is gone from it and is on the disk (it
+    // may hold files that step 1 removes, so it need not be empty yet). (Called where the folder loop ends without a stop; a
+    // stopped or failed pull leaves them flagged until a scan sees the folder.)
     auto unflagFolders = [&]() {
         for (const std::string &f : flaggedFolders)
-            if (snap_.folders.count(f) && snap_.unverifiedFolders.erase(f)) dirty_ = true;
+            if (snap_.folders.count(f) && snap_.unverifiedFolders.erase(f) && !savedUnverifiedFolders_.count(f)) dirty_ = true;
         flaggedFolders.clear();
     };
-    if (!gone.empty()) {
-        for (const std::string &path : gone) {
-            Entry &e = snap_.files.at(path);
-            if (!e.unverified) { e.unverified = true; flagged.insert(path); }
-        }
+    bool needSave = false;  // a record step 1 or 2 may remove is not flagged in the snapshot on the disk yet
+    for (const std::string &path : gone) {
+        if (parked_.count(path)) continue;  // the user's file, not touched by this step
+        Entry &e = snap_.files.at(path);
+        if (!e.unverified) { e.unverified = true; flagged.insert(path); }
+        if (!savedUnverifiedFiles_.count(path)) needSave = true;
     }
-    bool foldersToSave = false;  // a folder that step 2 may remove is flagged (by now or before) in a snapshot on the disk
     for (const std::string &f : snap_.folders) {
         if (drive.folders.count(f) && !drive.files.count(f)) continue;
-        const FileFacts facts = fileFacts(diskPath(f));
-        if (facts.kind != FileFacts::Folder || !emptyFolder(diskPath(f))) continue;
-        foldersToSave = true;
+        if (fileFacts(diskPath(f)).kind != FileFacts::Folder) continue;
         if (!snap_.unverifiedFolders.count(f)) flaggedFolders.insert(f);
+        if (!savedUnverifiedFolders_.count(f)) needSave = true;
     }
     for (const std::string &f : flaggedFolders) snap_.unverifiedFolders.insert(f);
-    if (!flagged.empty() || foldersToSave) {
+    if (needSave) {
         const auto from = Clock::now();
         Status st = saveSnapshot();
         sum.times.save += secondsSince(from);
@@ -3077,7 +3094,9 @@ Status Device::pullInner(PullSummary &sum) {
         auto have = snap_.files.find(path);
         // A record made from the journal (or flagged by a removal) whose file is not on the disk holds nothing: it is dropped,
         // and the path is fetched as if this computer had no record of it.
-        if (have != snap_.files.end() && have->second.unverified && fileFacts(diskPath(path)).kind == FileFacts::Missing) {
+        // (Not for a path that is parked or left out: its file is somewhere else on purpose, and its record stays.)
+        if (have != snap_.files.end() && have->second.unverified && !parked_.count(path) && fileFacts(diskPath(path)).kind == FileFacts::Missing &&
+            !leftOut(path)) {
             snap_.files.erase(have);
             dirty_ = true;
             have = snap_.files.end();
@@ -3110,6 +3129,7 @@ Status Device::pullInner(PullSummary &sum) {
             (have->second.executable == fe.executable || !hasExecutableFlag())) {
             have->second.executable = fe.executable;
             have->second.version = fe.version;
+            have->second.unverified = false;  // the file is here and was just looked at
             have->second.baseRecorded = false;
             have->second.base = VersionId();
             have->second.conflictCopy = fe.conflictCopy;
