@@ -3,7 +3,7 @@
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
-//            [--encrypted | --plain] [--restore-heavy] [--print-hash]
+//            [--encrypted | --plain] [--restore-heavy] [--print-hash] [--print-exempt]
 //            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete|no-stale-put]
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +33,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--plain")) o.crypt = jdsim::Options::Crypt::Plain;
         else if (!std::strcmp(argv[i], "--restore-heavy")) o.restoreHeavy = true;
         else if (!std::strcmp(argv[i], "--print-hash")) o.printHash = true;
+        else if (!std::strcmp(argv[i], "--print-exempt")) o.printExempt = true;
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
         else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
         else if (!std::strcmp(argv[i], "--kind-swaps")) o.kindSwaps = true;  // the default; kept for old scripts
@@ -55,6 +56,7 @@ int main(int argc, char **argv) {
     if (!r.ok) std::printf("%s\n", r.report.c_str());
     std::printf("%s\n", r.summary.c_str());
     if (!o.plant.empty()) std::printf("plant %s: %s\n", o.plant.c_str(), r.plantNote.c_str());
+    if (o.printExempt) std::printf("exempt-puts %llu\n", (unsigned long long)r.exemptPuts);
     if (o.printHash) std::printf("state %s\n", r.stateHash.c_str());
     return r.ok ? 0 : 1;
 }

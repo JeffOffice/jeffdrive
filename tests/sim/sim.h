@@ -49,6 +49,8 @@ struct Options {
     bool restoreHeavy = false;
     // Also compute RunResult::stateHash (it only reads; no step or random choice changes).
     bool printHash = false;
+    // Also print, on a line of its own, how many puts the no-stale-put check let pass as a repeat of the drive's file (RunResult::exemptPuts).
+    bool printExempt = false;
     // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
     // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
     // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
@@ -92,6 +94,7 @@ struct RunResult {
     std::string report;   // on failure: the seed, step, check, path, and the last steps
     std::string summary;  // one line of what the run did
     uint64_t steps = 0;
+    uint64_t exemptPuts = 0;  // puts that clause (iii) of no-stale-put let pass: the drive's file at the path had the put's bytes and flag
     std::string stateHash;  // with Options::printHash: 16 hex digits over the final bucket and every computer's folder
     std::vector<std::string> names;  // every name in the pool of file and folder names
     std::string plantNote;           // with Options::plant: "applied", "no target (why)", or "not reached (why)"; empty otherwise

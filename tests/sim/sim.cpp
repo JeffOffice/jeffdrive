@@ -1108,6 +1108,41 @@ struct Sim {
             mine[path] = {facts.size, facts.mtimeMs, facts.changeNs, facts.inode, keyOfBytes(readFile(dp->root / path))};
         };
     }
+    // What the drive shows at `path` from the bucket's journals, leaving out the one batch (device, sequence) a put is judged in:
+    // the visible file's bytes key and flag, and whether the path's newest event is a Delete. Read from the journals the simulator
+    // keeps (truth), never from a computer's engine.
+    struct DriveAtPath { bool visible = false; std::string key; bool exec = false; bool newestIsDelete = false; };
+    DriveAtPath driveAtPath(const std::string &path, const DeviceId &exceptDevice, uint64_t exceptSequence) {
+        DriveState ds;
+        JournalReader reader(truth, cr());
+        auto ids = reader.devices();
+        DriveAtPath r;
+        if (!ids.ok()) return r;
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) return r;
+            for (Batch &b : got.value)
+                if (!(b.device == exceptDevice && b.sequence == exceptSequence)) ds.addBatch(std::move(b));
+        }
+        const State st = ds.state();
+        const auto f = st.files.find(path);
+        if (f != st.files.end() && !f->second.conflictCopy) {
+            r.visible = true;
+            r.key = keyOfRecipe(f->second.recipe());
+            r.exec = f->second.executable;
+            return r;
+        }
+        const std::vector<HistoryEntry> h = ds.history(path);
+        r.newestIsDelete = !h.empty() && h.back().kind == Change::Delete;
+        return r;
+    }
+    // The one exemption of clause (iii): the file the drive shows at the path already has the put's bytes and flag (a harmless repeat).
+    bool repeatsDriveFile(const DriveAtPath &drive, const std::string &putKey, bool putExec) const {
+        return drive.visible && drive.key == putKey && drive.exec == putExec;
+    }
+    uint64_t nExemptPuts = 0;  // puts that clause (iii) let pass because repeatsDriveFile was true
+
     // A computer's journal object is in the bucket: every put in it is judged now, and what is found is reported by the next settleAndCheck.
     void noteJournalPut(Dev &d, const std::string &objectKey, const Bytes &bytes) {
         if (objectKey.compare(0, 8, "journal/") != 0) return;
@@ -1140,7 +1175,16 @@ struct Sim {
                 if (uw != userWrote[d.idx].end())
                     for (const Wrote &w : uw->second)
                         if (w.key == k && w.tick > last) fresh = true;
-                if (!fresh) bad = "(iii) no person wrote those bytes at that path on this computer after the last time a pull or its own put left bytes there";
+                if (!fresh) {
+                    const DriveAtPath drive = driveAtPath(c.path, b.device, b.sequence);  // the drive as it stood before this batch
+                    if (repeatsDriveFile(drive, k, c.executable)) ++nExemptPuts;
+                    else {
+                        const char *cell = drive.visible ? "older bytes over a newer version (the drive's file at that path has other bytes)"
+                                         : drive.newestIsDelete ? "brings back a removed file (the newest event at that path is a delete)"
+                                                                : "other (the drive shows no file at that path and its newest event is not a delete)";
+                        bad = std::string("(iii) no person wrote those bytes at that path on this computer after the last time a pull or its own put left bytes there; this put ") + cell;
+                    }
+                }
             }
             if (!bad.empty() && stalePending.empty())
                 stalePending.push_back({c.path, "no-stale-put: " + d.name + " put " + c.path + " in batch " + std::to_string(b.sequence) + " of journal " + toHex(b.device).substr(0, 8) + ", and " + bad, 1u << d.idx});
@@ -3029,6 +3073,7 @@ struct Sim {
                         bool fresh = false;
                         for (const Wrote &w : userWrote[dp->idx][f]) fresh = fresh || (w.key == k && w.tick > last);
                         if (k == now || fresh) continue;
+                        if (repeatsDriveFile(driveAtPath(f, DeviceId{}, 0), k, kv.second.exec)) continue;  // that put would be exempt
                         std::ofstream o(dp->root / f, std::ios::binary | std::ios::trunc);
                         o.write(reinterpret_cast<const char *>(old.data()), std::streamsize(old.size()));
                         o.close();
@@ -3844,6 +3889,7 @@ RunResult run(const Options &options) {
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
+    res.exemptPuts = sim.nExemptPuts;
     if (o.printHash) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)sim.stateHash());
