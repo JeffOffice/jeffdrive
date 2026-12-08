@@ -399,3 +399,286 @@ TEST(stale_a_rename_in_the_rebuild_window_gives_both_files_and_no_delete_and_not
     p.b.sync();
     CHECK(!fs::exists(p.b.root / "f1.txt") && fs::exists(p.b.root / "g1.txt"));
 }
+
+// ---- g, h: rules 3 and 4 (a Delete names a version only if it is a current put head)
+
+TEST(stale_a_delete_of_a_version_the_drive_has_replaced_is_not_journaled_and_the_newer_version_comes_back) {
+    Pair p("stale_superseded");
+    const Bytes newer = randomBytes(21, 1500);
+    writeFile(p.b.root / "f1.txt", newer);  // B replaces f1: its put names A's version as the base
+    p.b.sync();
+    CHECK(p.a.entry("f1.txt") && !p.a.entry("f1.txt")->unverified);  // A's record is a verified one, and old
+    fs::remove(p.a.root / "f1.txt");
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK(!p.a.entry("f1.txt"));
+    CHECK(p.a.dev->pull().ok());
+    CHECK(fs::exists(p.a.root / "f1.txt") && readFile(p.a.root / "f1.txt") == newer);
+}
+
+TEST(stale_a_delete_of_a_version_the_drive_does_not_know_is_not_journaled) {
+    World w("stale_unknown");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem), c(w.base, "C", w.mem);
+    writeFile(b.root / "v.txt", randomBytes(1, 1000));  // V, B's put
+    b.sync();
+    a.sync();
+    c.sync();
+    const std::string vKey = newestBatchKey(w.mem, b.dev->id());
+    CHECK(!vKey.empty());
+    writeFile(c.root / "v.txt", randomBytes(2, 1100));  // W, C's put, with V as its base
+    c.sync();
+    CHECK(a.entry("v.txt") && !a.entry("v.txt")->unverified && a.entry("v.txt")->version.device == b.dev->id());
+    // B's batch of V cannot be read (the only batch of B's journal), and A's cache is lost so that the bucket is read again
+    w.mem.objects[vKey] = Bytes{1, 2, 3, 4};
+    std::error_code ec;
+    fs::remove_all(a.state / "cache", ec);
+    a.restart();
+    fs::remove(a.root / "v.txt");
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(deletesIn(w.mem), size_t(0));
+}
+
+// ---- i: guards, passing before and after the change
+
+TEST(stale_guard_a_persons_delete_of_a_head_a_conflict_copy_and_a_kept_copy_is_journaled_once_each) {
+    {
+        Pair p("stale_guard_head");
+        fs::remove(p.a.root / "f1.txt");
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+        p.a.sync();
+        p.b.sync();
+        CHECK(!fs::exists(p.b.root / "f1.txt"));
+    }
+    // a conflict copy: B's version, fetched by A (the entry's version belongs to the original path)
+    World w("stale_guard_copy");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f.txt", randomBytes(10, 1200));
+    writeFile(b.root / "f.txt", randomBytes(11, 1300));
+    a.sync();
+    b.sync();
+    // B's edit lost: the copy is B's own file, renamed on B and published as a copy; A has not fetched it yet
+    a.sync();
+    std::string copy;
+    for (const std::string &f : filesOf(a.root))
+        if (f.find(" (changed on ") != std::string::npos) copy = f;
+    CHECK(!copy.empty());
+    CHECK(a.entry(copy) && a.entry(copy)->conflictCopy);
+    fs::remove(a.root / copy);
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+}
+
+TEST(stale_guard_a_persons_delete_of_a_kept_copy_is_journaled) {
+    World w("stale_guard_keep");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f.txt", randomBytes(10, 1200));
+    writeFile(b.root / "f.txt", randomBytes(11, 1300));
+    a.sync();
+    b.sync();  // B's version is the conflict copy; A has not fetched it
+    writeFile(a.root / "f.txt", randomBytes(12, 1400));
+    a.sync();  // A edits again: its publish keeps B's copy (a put of its own at the copy's path), and the pull fetches it
+    std::string copy;
+    for (const std::string &f : filesOf(a.root))
+        if (f.find(" (changed on ") != std::string::npos) copy = f;
+    CHECK(!copy.empty());
+    CHECK(a.entry(copy) && a.entry(copy)->version.device == a.dev->id());  // a keep: A's own put at the copy's path
+    fs::remove(a.root / copy);
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+}
+
+TEST(stale_guard_a_persons_delete_of_a_same_bytes_twin_ends_with_the_file_gone_everywhere_after_at_most_two_deletions) {
+    World w("stale_guard_twin");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes same = randomBytes(5, 1000);
+    writeFile(a.root / "t.txt", same);
+    writeFile(b.root / "t.txt", same);
+    // B stores its file; before B looks at the drive again, A publishes the same bytes: both puts are on the drive, neither
+    // names the other
+    bool aWent = false;
+    b.dev->hooks.afterStore = [&](const std::string &) {
+        if (aWent) return;
+        aWent = true;
+        CHECK(a.dev->publish().ok());
+    };
+    CHECK(b.dev->publish().ok());
+    b.dev->hooks.afterStore = nullptr;
+    a.sync();
+    b.sync();
+    a.sync();
+    CHECK(fs::exists(a.root / "t.txt") && fs::exists(b.root / "t.txt"));
+    {
+        DriveState ds;
+        for (Batch &bt : allBatches(w.mem)) ds.addBatch(std::move(bt));
+        CHECK_EQ(ds.liveHeads("t.txt"), size_t(2));  // two puts of the same bytes: one of them is hidden
+    }
+    size_t deletions = 0;
+    for (int round = 0; round < 4; ++round) {
+        Node *who = nullptr;
+        for (Node *n : {&a, &b})
+            if (!who && !fs::exists(n->root / "t.txt")) continue;
+            else if (!who) who = n;
+        if (!who) break;  // gone from both
+        fs::remove(who->root / "t.txt");  // a person deletes it where it still is
+        ++deletions;
+        for (int i = 0; i < 3; ++i) { a.sync(); b.sync(); }
+    }
+    CHECK(!fs::exists(a.root / "t.txt") && !fs::exists(b.root / "t.txt"));
+    CHECK(deletions <= 2);
+    std::printf("twin walk: %zu deletions by persons, %zu Deletes on the drive\n", deletions, deletesIn(w.mem));
+}
+
+// ---- j: (b-lite), the run-54 shape
+
+TEST(stale_a_pull_stopped_after_removing_a_file_does_not_delete_it_when_the_superseder_is_unreadable_at_the_next_open) {
+    Pair p("stale_blite_run54");
+    fs::remove(p.b.root / "f1.txt");
+    p.b.sync();  // B's Delete of f1 is the only batch of B's journal
+    const std::string deleteKey = newestBatchKey(p.w.mem, p.b.dev->id());
+    CHECK(!deleteKey.empty());
+    // A's pull removes the file and is stopped before the entry is erased
+    p.a.dev->hooks.afterDiskChange = [](const std::string &path) { return path == "f1.txt"; };
+    CHECK(!p.a.dev->pull().ok());
+    CHECK(!fs::exists(p.a.root / "f1.txt"));
+    // At the next open B's Delete cannot be read (that is how the superseder is made unreadable: its object in the bucket is
+    // overwritten with four bytes, and A's cache is lost so that the bucket is read again), so f1's version looks like a head
+    p.w.mem.objects[deleteKey] = Bytes{1, 2, 3, 4};
+    std::error_code ec;
+    fs::remove_all(p.a.state / "cache", ec);
+    p.a.restart();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// ---- k: (b-lite), the loop ending early
+
+namespace {
+// B deletes f1 and f2; A's pull ends early in the way `how` says; the one of the two it did not remove is the survivor.
+// The deletion of the survivor that follows a new put of that path is journaled once, after the file came back once.
+void earlyReturn(const std::string &how, bool survivorStaysFlagged) {
+    Pair p("stale_early_" + how);
+    Device::Options o;
+    o.displayName = "A";
+    o.reserveBytes = 1 << 20;
+    o.saveEvery = 1;
+    p.a.dev.reset(new Device(p.w.mem, p.a.root, p.a.state, o));
+    fs::remove(p.b.root / "f1.txt");
+    fs::remove(p.b.root / "f2.txt");
+    p.b.sync();
+    std::string first;  // the file the pull removes first
+    Device &d = *p.a.dev;
+    const std::string held = "f1.txt";
+    if (how == "held") {
+        d.hooks.moveAsideBusy = [&](const std::string &path) { return path == held; };
+        d.hooks.busyPause = [](int) {};
+    } else if (how == "changed") {
+        writeFile(p.a.root / "f1.txt", randomBytes(77, 950));
+    } else if (how == "pause") {
+        d.hooks.afterDiskChange = [&](const std::string &path) { first = path; d.requestPause(); return false; };
+    } else if (how == "error") {
+        d.hooks.afterDiskChange = [&](const std::string &path) {
+            first = path;
+            std::error_code ec;
+            fs::remove(p.a.state / "snapshot", ec);
+            fs::create_directories(p.a.state / "snapshot" / "x", ec);  // the next save of the snapshot fails
+            return false;
+        };
+    } else if (how == "stop") {
+        d.hooks.afterDiskChange = [&](const std::string &path) { first = path; return true; };
+    }
+    auto r = d.pull();
+    d.hooks.moveAsideBusy = nullptr;
+    d.hooks.afterDiskChange = nullptr;
+    if (how == "error") {
+        CHECK(!r.ok());
+        std::error_code ec;
+        fs::remove_all(p.a.state / "snapshot", ec);
+    }
+    if (how == "stop") CHECK(!r.ok());
+    if (how != "stop" && how != "error") CHECK(r.ok());
+    const std::string survivor = (how == "held" || how == "changed") ? "f1.txt" : (first == "f1.txt" ? "f2.txt" : "f1.txt");
+    CHECK(fs::exists(p.a.root / survivor));
+    auto *e = p.a.entry(survivor);
+    CHECK(e != nullptr);
+    if (e) CHECK_EQ(e->unverified, survivorStaysFlagged);
+    if (how == "stop") p.a.restart();  // killed: the snapshot on the disk is what is there
+    // another computer puts the survivor's path again; the person deletes the survivor on A at once
+    writeFile(p.b.root / survivor, randomBytes(88, 1234));
+    p.b.sync();
+    fs::remove(p.a.root / survivor);
+    uint64_t deletes = 0;
+    auto pub = p.a.dev->publish();
+    CHECK(pub.ok());
+    deletes += pub.value.deletesJournaled;
+    CHECK_EQ(deletes, uint64_t(0));  // the old version was deleted by B already: nothing for A to journal
+    CHECK(p.a.dev->pull().ok());
+    CHECK(fs::exists(p.a.root / survivor) && readFile(p.a.root / survivor) == randomBytes(88, 1234));  // it came back once
+    CHECK(p.a.entry(survivor) && !p.a.entry(survivor)->unverified);
+    fs::remove(p.a.root / survivor);
+    pub = p.a.dev->publish();
+    CHECK(pub.ok());
+    deletes += pub.value.deletesJournaled;
+    CHECK_EQ(deletes, uint64_t(1));
+    p.a.sync();
+    p.b.sync();
+    CHECK(!fs::exists(p.b.root / survivor));
+}
+}  // namespace
+
+TEST(stale_blite_a_survivor_of_a_held_open_file_is_not_left_flagged) { earlyReturn("held", false); }
+TEST(stale_blite_a_survivor_of_a_changed_file_is_not_left_flagged) { earlyReturn("changed", false); }
+TEST(stale_blite_a_survivor_of_a_pause_is_not_left_flagged) { earlyReturn("pause", false); }
+TEST(stale_blite_a_survivor_of_a_failed_snapshot_save_is_not_left_flagged) { earlyReturn("error", false); }
+TEST(stale_blite_a_survivor_of_a_stopped_pull_stays_flagged_until_a_scan_and_no_delete_is_swallowed_for_good) { earlyReturn("stop", true); }
+
+// ---- l: amendment A4
+
+TEST(stale_a_flagged_keep_entry_whose_file_is_absent_is_fetched_by_the_next_pull_without_a_scan) {
+    World w("stale_a4");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f.txt", randomBytes(10, 1200));
+    writeFile(b.root / "f.txt", randomBytes(11, 1300));
+    a.sync();
+    b.sync();
+    writeFile(a.root / "f.txt", randomBytes(12, 1400));
+    a.sync();  // a keep of B's copy, fetched
+    std::string copy;
+    for (const std::string &f : filesOf(a.root))
+        if (f.find(" (changed on ") != std::string::npos) copy = f;
+    CHECK(!copy.empty());
+    CHECK(a.entry(copy) && a.entry(copy)->version.device == a.dev->id());
+    const Bytes held = readFile(a.root / copy);
+    fs::remove(a.root / copy);
+    a.entry(copy)->unverified = true;
+    // the scan cannot reach the sweep: every listing breaks off
+    a.dev->hooks.breakListing = [](const std::string &, size_t) { return true; };
+    auto pub = a.dev->publish();
+    CHECK(pub.ok());
+    CHECK_EQ(pub.value.deletesJournaled, uint64_t(0));
+    CHECK(a.entry(copy) && a.entry(copy)->unverified);  // still there and flagged: the sweep did not run
+    a.dev->hooks.breakListing = nullptr;
+    auto pr = a.dev->pull();
+    CHECK(pr.ok());
+    CHECK(fs::exists(a.root / copy) && readFile(a.root / copy) == held);
+    CHECK(a.entry(copy) && !a.entry(copy)->unverified);
+    CHECK_EQ(deletesIn(w.mem), size_t(0));
+}
