@@ -110,12 +110,16 @@ public:
     uint64_t puts = 0, removes = 0, requests = 0;
     int staleRoster = 0;  // roster reads that still answer "not there" (stale reads of the bucket)
     bool ignoreCondition = false;  // a store that does not honor "put only if absent" for the roster
+    // The oracle's look at what this computer wrote (no-stale-put): called after every successful put of an object, with its key and bytes.
+    // It only reads; it never changes a request, a count, or a result.
+    std::function<void(const std::string &, const Bytes &)> onPut;
 
     Status put(const std::string &k, const Bytes &d) override {
         int a = before();
         ++puts;
         if (a == 1) return bad<Status>();
         Status s = inner_.put(k, d);
+        if (s.ok() && onPut) onPut(k, d);
         if (a == 2) return bad<Status>();
         after();
         return s;
@@ -125,6 +129,7 @@ public:
         ++puts;
         if (a == 1) return bad<Status>();
         Status s = ignoreCondition && k.compare(0, 7, "roster/") == 0 ? inner_.put(k, d) : inner_.putIfAbsent(k, d);
+        if (s.ok() && onPut) onPut(k, d);
         if (a == 2) return bad<Status>();
         after();
         return s;
@@ -981,6 +986,7 @@ struct Sim {
         modes[d.name].folderChoice = d.folderChoice;
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
         Dev *dp = &d;
+        watchForStalePuts(d);
         auto hit = [dp](const char *name) {
             if (dp->cutHook == name && --dp->cutCount == 0) {
                 dp->hookFired = true;
@@ -1042,22 +1048,146 @@ struct Sim {
             }
     }
 
+
+    // ---- "no-stale-put" (online-only design, section 12, Checks, item 3): the oracle tables. Kept by the simulator from its own acts and
+    // from what each engine reports (the observer's `applied`, and the journal object a computer puts); never read back from the engine.
+    // A tick is a per-computer counter advanced at every event logged, so two events never share one: user actions, in the order the
+    // simulator performs them, then each arrival or put as it is reported. The tables are never cleared.
+    struct Wrote { uint64_t tick; std::string key; };
+    std::map<int, std::map<std::string, std::vector<Wrote>>> userWrote;  // computer index -> path -> every user write (tick, content key)
+    std::map<int, std::map<std::string, uint64_t>> arrived;              // computer index -> path -> tick of the last pull or own put there
+    std::map<int, uint64_t> ticks;                                       // computer index -> last tick used
+    uint64_t nextTick(const Dev &d) { return ++ticks[d.idx]; }
+    // A person's write at `path` (a write, a copy, a flag change), or the bytes that a rename or move leaves at the new path, or a restore.
+    void logUserWrote(Dev &d, const std::string &path, const std::string &key) { userWrote[d.idx][path].push_back({nextTick(d), key}); }
+    // The files `was` (path, key: what filesAt read before the act) now stand under `to` instead of `from`.
+    void logUserMoved(Dev &d, const std::vector<std::pair<std::string, std::string>> &was, const std::string &from, const std::string &to) {
+        for (const auto &w : was) logUserWrote(d, to + w.first.substr(from.size()), w.second);
+    }
+    // FUTURE (online-only; the engine has none of these yet, so nothing calls them and they do nothing): a person's rename of an
+    // online-only file (`moveOnline`, whose put is exempt from all three clauses), a file hydrated, a spare returned beside its name
+    // (each arrives bytes: arrived[computer][path] = nextTick). Do not give them behavior before the engine has the feature.
+    void oracleMoveOnline(Dev &, const std::string &, const std::string &) {}
+    void oracleHydrated(Dev &, const std::string &) {}
+    void oracleSpareReturned(Dev &, const std::string &) {}
+    bool isMoveOnlinePut(const Dev &, const Change &) const { return false; }
+    // What the oracle knows of every put the journals of this run hold (by version).
+    struct PutInfo { std::string path, key; bool exec; };
+    std::map<VersionId, PutInfo> putInfo;
+    // The content key of each computer's file as the engine's last walk read it (the start of a pass), by path; cached by the file's facts.
+    struct WalkKey { uint64_t size; int64_t mtime, changeNs; uint64_t inode; std::string key; };
+    std::map<int, std::map<std::string, WalkKey>> walkKey;
+    // The old bytes of every path, kept only for the no-stale-put plant.
+    std::map<std::string, std::vector<Bytes>> plantOld;
+    struct StaleFound { std::string path, message; unsigned devices; };
+    std::vector<StaleFound> stalePending;
+    // The content key of the file at `rel` on this computer's disk now; "" if there is no file.
+    std::string diskKey(const Dev &d, const std::string &rel) {
+        std::error_code ec;
+        if (!fs::is_regular_file(d.root / rel, ec) || ec) return std::string();
+        return keyOfBytes(readFile(d.root / rel));
+    }
+    static bool isProgramCopyName(const std::string &path) {
+        return isCopyName(path) || path.find(" (kept copy ") != std::string::npos;
+    }
+    void watchForStalePuts(Dev &d) {
+        Dev *dp = &d;
+        d.store->onPut = [this, dp](const std::string &key, const Bytes &bytes) { noteJournalPut(*dp, key, bytes); };
+        d.dev->observer.applied = [this, dp](const std::string &path, Device::Note kind, const std::string &, const std::string &, uint64_t, int64_t) {
+            if (kind != Device::Note::Deleted) arrived[dp->idx][path] = nextTick(*dp);
+        };
+        d.dev->observer.walked = [this, dp](const std::string &path, const FileFacts &facts) {
+            auto &mine = walkKey[dp->idx];
+            if (facts.kind != FileFacts::File) { if (facts.kind == FileFacts::Missing) mine.erase(path); return; }
+            auto it = mine.find(path);
+            if (it != mine.end() && facts.changeNs != 0 && facts.inode != 0 && it->second.size == facts.size && it->second.mtime == facts.mtimeMs &&
+                it->second.changeNs == facts.changeNs && it->second.inode == facts.inode)
+                return;
+            std::error_code ec;
+            if (!fs::is_regular_file(dp->root / path, ec) || ec) { mine.erase(path); return; }
+            mine[path] = {facts.size, facts.mtimeMs, facts.changeNs, facts.inode, keyOfBytes(readFile(dp->root / path))};
+        };
+    }
+    // A computer's journal object is in the bucket: every put in it is judged now, and what is found is reported by the next settleAndCheck.
+    void noteJournalPut(Dev &d, const std::string &objectKey, const Bytes &bytes) {
+        if (objectKey.compare(0, 8, "journal/") != 0) return;
+        auto got = decodeBatch(bytes, objectKey, cr());
+        if (!got.ok()) return;
+        const Batch &b = got.value;
+        for (size_t i = 0; i < b.changes.size(); ++i) {
+            const Change &c = b.changes[i];
+            if (c.kind != Change::Put) continue;
+            const VersionId v{b.device, b.sequence, uint32_t(i)};
+            if (putInfo.count(v)) continue;  // the same batch put again
+            const std::string k = keyOfRecipe(c.recipe);
+            const auto bi = c.base.none() ? putInfo.end() : putInfo.find(c.base);
+            const bool keep = bi != putInfo.end() && bi->second.path != c.path;  // the base is at another path
+            const bool copy = isProgramCopyName(c.path);
+            const bool moved = isMoveOnlinePut(d, c);
+            std::string bad;
+            if (!copy && !moved) {  // (i) the bytes were on this disk, at the start or the end of the pass
+                const auto wk = walkKey[d.idx].find(c.path);
+                if ((wk == walkKey[d.idx].end() || wk->second.key != k) && diskKey(d, c.path) != k)
+                    bad = "(i) the bytes put were on this computer's disk at that path neither when the pass began nor when it ended";
+            }
+            if (bad.empty() && !keep && !moved && bi != putInfo.end() && bi->second.key == k && bi->second.exec == c.executable)
+                bad = "(ii) the bytes put are those of the version the put is based on (same bytes, same flag)";
+            if (bad.empty() && !keep && !moved && !copy) {  // (iii) a person wrote these bytes here after the last arrival there
+                const auto ar = arrived[d.idx].find(c.path);
+                const uint64_t last = ar == arrived[d.idx].end() ? 0 : ar->second;
+                bool fresh = false;
+                const auto uw = userWrote[d.idx].find(c.path);
+                if (uw != userWrote[d.idx].end())
+                    for (const Wrote &w : uw->second)
+                        if (w.key == k && w.tick > last) fresh = true;
+                if (!fresh) bad = "(iii) no person wrote those bytes at that path on this computer after the last time a pull or its own put left bytes there";
+            }
+            if (!bad.empty() && stalePending.empty())
+                stalePending.push_back({c.path, "no-stale-put: " + d.name + " put " + c.path + " in batch " + std::to_string(b.sequence) + " of journal " + toHex(b.device).substr(0, 8) + ", and " + bad, 1u << d.idx});
+            putInfo[v] = {c.path, k, c.executable};
+            arrived[d.idx][c.path] = nextTick(d);  // its own put leaves these bytes there
+        }
+    }
+    void checkNoStalePut() {
+        Scope prof("checkNoStalePut");
+        if (skipped("no-stale-put")) { stalePending.clear(); return; }
+        if (stalePending.empty()) return;
+        const StaleFound f = stalePending.front();
+        stalePending.clear();
+        fail("no-stale-put", f.path, f.message, f.devices);
+    }
+
     // A restore step's removals (the newer files it moves out of the folder) are done by the program for the person's restore; the sim
     // sees them only as files gone from the disk. restoreStepWatched keeps the disk as it is when the step's first settle ends (just
     // before the restore act), and the next settle (lightConvergeBody, which pulls other computers' removals too) first logs what the
     // act took off the disk.
     Dev *restoreWatch = nullptr;
     std::vector<std::pair<std::string, std::string>> restoreWas;
+    std::map<std::string, bool> restoreWasExec;  // the executable flag of each file in restoreWas (a restore may change only that)
     void restoreWatchStart() {
         restoreWas.clear();
+        restoreWasExec.clear();
         for (const auto &kv : scan(restoreWatch->root))
-            if (!kv.second.dir) restoreWas.push_back({kv.first, keyOfBytes(readFile(restoreWatch->root / kv.first))});
+            if (!kv.second.dir) {
+                restoreWas.push_back({kv.first, keyOfBytes(readFile(restoreWatch->root / kv.first))});
+                restoreWasExec[kv.first] = kv.second.exec;
+            }
     }
     void restoreWatchEnd() {
         Dev &d = *restoreWatch;
         restoreWatch = nullptr;
         logUserDeleted(d, restoreWas, "restore-removal");
+        {   // what the restore wrote: every file whose bytes or executable flag are not what the disk held before it
+            std::map<std::string, std::string> before(restoreWas.begin(), restoreWas.end());
+            for (const auto &kv : scan(d.root)) {
+                if (kv.second.dir) continue;
+                const std::string key = keyOfBytes(readFile(d.root / kv.first));
+                const auto it = before.find(kv.first);
+                if (it == before.end() || it->second != key || restoreWasExec[kv.first] != kv.second.exec) logUserWrote(d, kv.first, key);
+            }
+        }
         restoreWas.clear();
+        restoreWasExec.clear();
     }
     void restoreStepWatched(Dev &d) {
         restoreWatch = &d;
@@ -1213,6 +1343,8 @@ struct Sim {
         setExecutable(d.root / rel, exec);
         stamp(d.root / rel);
         ledgerNote(d, rel, b, exec);
+        logUserWrote(d, rel, keyOfBytes(b));
+        if (opt.plant == "no-stale-put") plantOld[rel].push_back(b);
         return true;
     }
 
@@ -1259,7 +1391,7 @@ struct Sim {
             if (t.kind == FileFacts::Folder) return;
             const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "rename-away"); logDev(d, "renames " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "rename-away"); logUserMoved(d, was, from, to); logDev(d, "renames " + from + " to " + to); }
             return;
         }
         if (r < 41) {  // move to another folder
@@ -1271,7 +1403,7 @@ struct Sim {
             if (t.kind == FileFacts::Folder) return;
             const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "move-away"); logDev(d, "moves " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "move-away"); logUserMoved(d, was, from, to); logDev(d, "moves " + from + " to " + to); }
             return;
         }
         if (r < 48) {  // delete
@@ -1315,6 +1447,7 @@ struct Sim {
             setExecutable(d.root / to, ex);
             stamp(d.root / to);
             ledgerNote(d, to, readFile(d.root / to), ex);
+            logUserWrote(d, to, d.ledger[to].key);
             logDev(d, "copies " + from + " to " + to);
             return;
         }
@@ -1346,7 +1479,7 @@ struct Sim {
             if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
             const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "folder-rename-away"); logDev(d, "renames folder " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "folder-rename-away"); logUserMoved(d, was, from, to); logDev(d, "renames folder " + from + " to " + to); }
             return;
         }
         if (r < 61) {  // flip the executable flag
@@ -1359,6 +1492,7 @@ struct Sim {
                 auto it = d.ledger.find(p);
                 if (it != d.ledger.end()) it->second.exec = ex;
                 else d.ledger[p] = {f.size, f.mtimeMs, ex, keyOfBytes(readFile(d.root / p))};
+                logUserWrote(d, p, d.ledger[p].key);
                 logDev(d, std::string("sets the executable flag of ") + p + (ex ? " on" : " off"));
             }
             return;
@@ -1381,7 +1515,7 @@ struct Sim {
             if (to == p || fileFacts(d.root / to).kind == FileFacts::Folder) return;
             const auto was = filesAt(d, p);
             fs::rename(d.root / p, d.root / to, ec);
-            if (!ec) { ledgerMove(d, p, to); logUserDeleted(d, was, "rename-away"); logDev(d, "renames conflict copy " + p + " to " + to); }
+            if (!ec) { ledgerMove(d, p, to); logUserDeleted(d, was, "rename-away"); logUserMoved(d, was, p, to); logDev(d, "renames conflict copy " + p + " to " + to); }
         }
     }
 
@@ -2221,6 +2355,7 @@ struct Sim {
             return;
         }
         ledgerNote(d, p, b, before.executable);
+        logUserWrote(d, p, keyOfBytes(b));
         ++nQuiet;
         logDev(d, "changes " + p + " in place, keeping its size and time");
     }
@@ -2878,6 +3013,32 @@ struct Sim {
                 fs::remove(devs[0]->root / f, pec);
                 if (!pec) did = "the file " + f + " removed from the disk of " + devs[0]->name + " with no person's act";
             }
+        } else if (what == "no-stale-put") {
+            // After a settle, a computer's file goes back to older bytes of the same path (bytes some person wrote there once, and that no
+            // person wrote there since the last time bytes arrived there), with no log entry; the sync that follows journals them as a put.
+            for (auto &dp : devs) {
+                if (!did.empty()) break;
+                for (const auto &kv : scan(dp->root)) {
+                    const std::string &f = kv.first;
+                    if (kv.second.dir || isTempName(f) || isCopyName(f) || dp->ledger.count(f) || isLeft(*dp, f) || !plantOld.count(f)) continue;
+                    const std::string now = diskKey(*dp, f);
+                    const auto ar = arrived[dp->idx].find(f);
+                    const uint64_t last = ar == arrived[dp->idx].end() ? 0 : ar->second;
+                    for (const Bytes &old : plantOld[f]) {
+                        const std::string k = keyOfBytes(old);
+                        bool fresh = false;
+                        for (const Wrote &w : userWrote[dp->idx][f]) fresh = fresh || (w.key == k && w.tick > last);
+                        if (k == now || fresh) continue;
+                        std::ofstream o(dp->root / f, std::ios::binary | std::ios::trunc);
+                        o.write(reinterpret_cast<const char *>(old.data()), std::streamsize(old.size()));
+                        o.close();
+                        stamp(dp->root / f);
+                        did = "older bytes of " + f + " put back on the disk of " + dp->name + " with no person's act";
+                        break;
+                    }
+                    if (!did.empty()) break;
+                }
+            }
         } else if (what == "journal") {
             const std::string k = plantBatchKey(false);
             if (!k.empty() && mem.objects.count(k) && !mem.objects[k].empty()) {
@@ -3040,11 +3201,12 @@ struct Sim {
     // A settle, then the check of the deletes it journaled (see userDeleted).
     void settleAndCheck() {
         settle();
-        if (plantArmed && !plantFired && opt.plant == "no-lost-delete") {
-            plantAt("no-lost-delete");  // after a settle, so that every computer holds the drive's head of the file it removes
-            if (plantFired) settle();   // the sync that journals the delete
+        if (plantArmed && !plantFired && (opt.plant == "no-lost-delete" || opt.plant == "no-stale-put")) {
+            plantAt(opt.plant.c_str());  // after a settle, so that every computer holds the drive's head of the file it changes or removes
+            if (plantFired) settle();    // the sync that journals the delete, or the old bytes
         }
         checkNoLostDelete();
+        checkNoStalePut();
     }
     // Every Delete with a base journaled since the previous check is in userDeleted of the computer that journaled it.
     void checkNoLostDelete() {

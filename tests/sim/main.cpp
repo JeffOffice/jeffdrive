@@ -4,7 +4,7 @@
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
 //            [--encrypted | --plain] [--restore-heavy] [--print-hash]
-//            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete]
+//            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete|no-stale-put]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     }
     if (!o.plant.empty()) {
         bool known = false;
-        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "no-lost-delete"}) known = known || o.plant == n;
+        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "no-lost-delete", "no-stale-put"}) known = known || o.plant == n;
         if (!known) {
             std::fprintf(stderr, "drivesim: unknown plant %s\n", o.plant.c_str());
             return 2;
