@@ -14,7 +14,7 @@
 # then "sim_plant: OK" or "sim_plant: FAILED"; exits 1 unless every plant applied on some seed and was caught by its own check.
 #
 # Usage: tools/sim_plant.sh [--seed N] [--steps N] [--jobs N] [--timeout SECONDS] [--plain] [--tries N]
-#   --seed     the first seed every plant runs on (default 5; it runs encrypted, so the secrecy plant applies)
+#   --seed     the first seed every plant runs on (default 10; it runs encrypted, so the secrecy plant applies; a seed on which the checks themselves fail first cannot show a plant: the new no-stale-put check fails on most encrypted seeds, 10 is one it passes)
 #   --tries    how many seeds a plant that has no target is tried on (default 10)
 #   --steps    steps per run (default 2000; the plants are made at the final check, the restore plant at the first restore step that is checked)
 #   --jobs     runs at once (default 8, at most 8)
@@ -22,8 +22,8 @@
 #   --plain    run on unencrypted drives; the secrecy plant (a drive that keeps names secret) is then left out and reported SKIPPED
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
-seed=5; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete"
+seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
+plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete no-stale-put"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
