@@ -282,10 +282,17 @@ struct Facts {
     int64_t mtime = 0;
     bool exec = false;
 };
-std::map<std::string, Facts> scan(const fs::path &root) {
+// The folder a computer that keeps some folders off its disk reserves for itself; an on computer's visible-folder comparisons leave it out.
+const char *const kReservedFolder = ".jd-freed";
+enum class ScanMode { All, SkipReserved };
+std::map<std::string, Facts> scan(const fs::path &root, ScanMode mode = ScanMode::All) {
     std::map<std::string, Facts> out;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (mode == ScanMode::SkipReserved && it.depth() == 0 && it->path().filename() == kReservedFolder) {
+            it.disable_recursion_pending();
+            continue;
+        }
         FileFacts f = fileFacts(it->path());
         std::string rel = fs::relative(it->path(), root).generic_string();
         if (f.kind == FileFacts::Folder) out[rel].dir = true;
@@ -493,6 +500,22 @@ bool onlyLeftBelow(const State &s, const LeaveOutList *left, const std::string &
     return any;
 }
 
+// Run at the start of every seed: scan's two modes on a folder that holds the reserved folder. Returns what it gets wrong, or null.
+const char *scanModeSelfCheck() {
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) / ("jd-scan-selfcheck-" + std::to_string(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())));
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / kReservedFolder, ec);
+    std::ofstream(dir / kReservedFolder / "x", std::ios::binary) << "x";
+    std::ofstream(dir / "a.txt", std::ios::binary) << "a";
+    const std::map<std::string, Facts> all = scan(dir, ScanMode::All), skip = scan(dir, ScanMode::SkipReserved), dflt = scan(dir);
+    fs::remove_all(dir, ec);
+    if (all.size() != 3 || !all.count("a.txt") || !all.count(std::string(kReservedFolder) + "/x") || !all.count(kReservedFolder)) return "a scan of every file does not see the reserved folder and its file";
+    if (dflt.size() != all.size()) return "a scan without a mode is not a scan of every file";
+    if (skip.size() != 1 || !skip.count("a.txt")) return "a scan that skips the reserved folder sees more or less than the other file";
+    return nullptr;
+}
+
 // Run at the start of every seed: hand-built situations for onlyLeftBelow. Returns the first case it gets wrong, or null.
 const char *onlyLeftBelowSelfCheck() {
     const LeaveOutList hid({"*.hid", "private-d1"});
@@ -625,6 +648,13 @@ struct Entry {  // a version the user made that is not published yet
     uint64_t inode = 0;
 };
 
+// What a computer keeps on its disk: a rule for the drive as a whole and one for each folder path (empty today).
+enum class Rule { Keep, Off };
+struct Policy {
+    Rule defaultRule = Rule::Keep;
+    std::map<std::string, Rule> byFolder;
+};
+
 struct Dev {
     int idx = 0;
     DeviceId id{};  // the fixed identity the computer starts with
@@ -648,6 +678,9 @@ struct Dev {
     bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
     bool checkKnown = false;             // the program has started again: its next successful pull is checked against the bucket
     int listBreakK = 0;
+    bool folderChoice = false;  // the simulator's own field (the engine has no such option yet): may this computer keep folders off its disk
+    bool online = false;        // it has freed folders now
+    Policy policy;              // a mirror of the rules the computer was given
 };
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
@@ -732,6 +765,52 @@ struct Sim {
             if (faultOn(n)) return true;
         return false;
     }
+
+    // The one place that builds a Device::Options for a computer that has a Dev. The two options of checkJoin (a new
+    // computer, one that reads every journal) stay hand-built inside that check, which the old-check guard keeps
+    // untouched: they have no Dev and are not in `modes`.
+    enum class OptionsRole { Setup, Start };
+    Device::Options optionsFor(Dev &d, OptionsRole role) {
+        if (role == OptionsRole::Start) {  // the program starts (again): an empty pool and the Leave Out list as it is now
+            Device::Options o = d.opts;
+            o.pool = makeDeferredPool(o.transfers);
+            o.leaveOut = d.left.patterns();
+            return o;
+        }
+        static const size_t batch[] = {1, 3, 7, 50};
+        static const size_t pack[] = {16 * 1024, 64 * 1024, 1024 * 1024};
+        static const size_t save[] = {1, 2, 10, 200};
+        static const uint64_t checkpointBatches[] = {4, 10, 30};  // low, so that a run of a few thousand steps writes many checkpoints
+        Device::Options o;
+        o.displayName = d.name;
+        o.crypto = crypto;
+        o.changesPerBatch = batch[rnd(4)];
+        o.packTarget = pack[rnd(3)];
+        o.saveEvery = save[rnd(4)];
+        o.reserveBytes = 1 << 20;  // not this machine's free space
+        o.transfers = 1 + int(rnd(4));  // the workers of its deferred pool (see makeDevice)
+        o.checkpointEveryBatches = checkpointBatches[rnd(3)];
+        o.checkpointEveryMs = rnd(2) ? 0 : 30000;  // a sim step is a second
+        d.folderChoice = false;
+        return o;
+    }
+
+    // Every computer that has a Dev, by name; written when its Device is made. Checks read this, never the options.
+    struct Mode {
+        bool folderChoice = false;
+        bool everOn = false;  // it freed a folder, set a policy, or started again with the option off on a pinned folder
+    };
+    std::map<std::string, Mode> modes;
+    // Is every computer of the set off (a name that was never registered is off)?
+    bool allOff(const std::vector<std::string> &names) const {
+        for (const std::string &n : names) {
+            auto it = modes.find(n);
+            if (it != modes.end() && (it->second.folderChoice || it->second.everOn)) return false;
+        }
+        return true;
+    }
+    // scan of a computer's disk as the visible-folder comparisons see it: without the reserved folder, but only for a computer that is on.
+    std::map<std::string, Facts> scanVisible(const Dev &d) { return scan(d.root, d.online ? ScanMode::SkipReserved : ScanMode::All); }
 
     explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345), truth(mem) {}
 
@@ -886,19 +965,7 @@ struct Sim {
                 for (size_t k = 0; k < drive.size(); ++k) drive[k] = crypto->driveId()[k];
                 std::ofstream(d->state / "pin", std::ios::binary) << "JDPIN 1\nencrypted " << toHex(drive) << "\n";
             }
-            static const size_t batch[] = {1, 3, 7, 50};
-            static const size_t pack[] = {16 * 1024, 64 * 1024, 1024 * 1024};
-            static const size_t save[] = {1, 2, 10, 200};
-            d->opts.displayName = d->name;
-            d->opts.crypto = crypto;
-            d->opts.changesPerBatch = batch[rnd(4)];
-            d->opts.packTarget = pack[rnd(3)];
-            d->opts.saveEvery = save[rnd(4)];
-            d->opts.reserveBytes = 1 << 20;  // not this machine's free space
-            d->opts.transfers = 1 + int(rnd(4));  // the workers of its deferred pool (see makeDevice)
-            static const uint64_t checkpointBatches[] = {4, 10, 30};  // low, so that a run of a few thousand steps writes many checkpoints
-            d->opts.checkpointEveryBatches = checkpointBatches[rnd(3)];
-            d->opts.checkpointEveryMs = rnd(2) ? 0 : 30000;  // a sim step is a second
+            d->opts = optionsFor(*d, OptionsRole::Setup);
             d->store.reset(new SimStore(mem));
             devs.push_back(std::move(d));
         }
@@ -909,8 +976,8 @@ struct Sim {
         // The pretend pool: no threads. A pack goes to it when it is full and is put when somebody waits
         // for it (in order), on the thread that waits, so a replay is exact and a power cut thrown from a
         // request comes out where the program stands. A started program has an empty pool.
-        d.opts.pool = makeDeferredPool(d.opts.transfers);
-        d.opts.leaveOut = d.left.patterns();
+        d.opts = optionsFor(d, OptionsRole::Start);
+        modes[d.name].folderChoice = d.folderChoice;
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
         Dev *dp = &d;
         auto hit = [dp](const char *name) {
@@ -3419,6 +3486,11 @@ RunResult run(const Options &options) {
     if (const char *bad = holdsLeftOutSelfCheck()) {
         res.ok = false;
         res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for a folder of left-out files on a computer's disk is wrong: " + bad;
+        return res;
+    }
+    if (const char *bad = scanModeSelfCheck()) {
+        res.ok = false;
+        res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the scan of a computer's folder is wrong: " + bad;
         return res;
     }
     if (const char *bad = onlyLeftBelowSelfCheck()) {
