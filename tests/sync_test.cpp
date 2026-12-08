@@ -2340,6 +2340,13 @@ TEST(sync_a_file_named_like_a_conflict_copy_is_not_taken_for_a_kept_one) {
     b.restart();
     CHECK(b.sync().ok());
     CHECK(a.sync().ok());
+    // The put was replayed from the journal (the snapshot lacked it), so no scan had seen the file: the delete made before
+    // the restart is not journaled, and the file comes back once (stale-delete rule 2). Deleting it again sticks.
+    CHECK(fs::exists(b.root / name) && fs::exists(a.root / name));
+    CHECK(readFile(b.root / name) == randomBytes(2, 650) && readFile(a.root / name) == randomBytes(2, 650));
+    fs::remove(b.root / name);
+    CHECK(b.sync().ok());
+    CHECK(a.sync().ok());
     CHECK(!fs::exists(b.root / name));
     CHECK(!fs::exists(a.root / name));
 }
