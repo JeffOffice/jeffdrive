@@ -441,6 +441,7 @@ public:
 private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
     friend struct DevicePinAccess;  // tests: raisePinTo
+    friend struct DeviceStaleAccess;  // tests: the snapshot's entries and their unverified flag
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
@@ -467,6 +468,10 @@ private:
         bool baseRecorded = false;
         Recipe recipe;
         bool conflictCopy = false;  // a copy of `version`; unchanged, it is never journaled
+        // Made by replaying the journal (or rewritten by retireIdentity), not by looking at a file: nobody has seen this
+        // file on the disk since. A gone unverified entry is erased, never deleted. Cleared by stamp() and by the scan's
+        // trusted skip; saved as bit 4 of the snapshot's flags word.
+        bool unverified = false;
     };
     struct Snapshot {
         uint64_t lastSequence = 0;  // the last journal batch of this device that it includes
@@ -493,7 +498,7 @@ private:
     Status retireIdentity(const std::string &damagedKey);
     void loadSnapshot();
     Status saveSnapshot() const;
-    static void fold(Snapshot &s, const Batch &b);
+    static void fold(Snapshot &s, const Batch &b, bool replay = false);
     int64_t clockMs() const;
     static void stamp(Entry &e, const FileFacts &f, int64_t atMs);
     // True if the facts of a file agree with the entry and are not racy: the

@@ -612,6 +612,7 @@ Status Device::retireIdentity(const std::string &damagedKey) {
             e.base = VersionId();
             e.conflictCopy = false;
             e.recordedAtMs = 0;
+            e.unverified = true;  // rewritten from the journal: no file was seen
             ++it;
             continue;
         }
@@ -623,6 +624,7 @@ Status Device::retireIdentity(const std::string &damagedKey) {
         e.executable = keep->executable;
         e.conflictCopy = false;
         e.recordedAtMs = 0;  // never trusted: the file is read again and compared
+        e.unverified = true;
         ++it;
     }
     for (auto it = snap_.parked.begin(); it != snap_.parked.end();)
@@ -659,6 +661,7 @@ void Device::loadSnapshot() {
         uint32_t flags = in.u32();
         e.executable = (flags & 1) != 0;
         e.conflictCopy = (flags & 2) != 0;
+        e.unverified = (flags & 4) != 0;
         if (in.left() < 28) { in.bad = true; break; }
         std::memcpy(e.version.device.data(), &raw[in.at], 16);
         in.at += 16;
@@ -718,7 +721,7 @@ Status Device::saveSnapshot() const {
         const Entry &e = kv.second;
         putStr(o, kv.first);
         put64(o, uint64_t(e.mtimeMs));
-        put32(o, (e.executable ? 1u : 0u) | (e.conflictCopy ? 2u : 0u));
+        put32(o, (e.executable ? 1u : 0u) | (e.conflictCopy ? 2u : 0u) | (e.unverified ? 4u : 0u));
         o.insert(o.end(), e.version.device.begin(), e.version.device.end());
         put64(o, e.version.sequence);
         put32(o, e.version.index);
@@ -975,7 +978,7 @@ void Device::loadCache() {
                     ownCachedBytes_ = raws[i];
                     forgetAnnounced(b);
                     if (b.sequence > snap_.lastSequence) {
-                        fold(snap_, b);
+                        fold(snap_, b, true);
                         dirty_ = true;
                         for (const Change &c : b.changes)
                             if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
@@ -1178,7 +1181,7 @@ void Device::tryCheckpoint() {
             if (d == id_) {
                 forgetAnnounced(b);
                 if (b.sequence > snap_.lastSequence) {
-                    fold(snap_, b);
+                    fold(snap_, b, true);
                     dirty_ = true;
                     for (const Change &c : b.changes)
                         if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
@@ -1275,6 +1278,7 @@ void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
     e.changeNs = f.changeNs;
     e.inode = f.inode;
     e.recordedAtMs = atMs;
+    e.unverified = false;  // the file was just seen
 }
 
 const char *Device::trustReason(const Entry &e, const FileFacts &f) {
@@ -1314,7 +1318,7 @@ bool Device::unchangedOnDisk(const fs::path &file, const FileFacts &f, const Ent
 }
 
 // What the device's own batch said, as the snapshot sees it.
-void Device::fold(Snapshot &s, const Batch &b) {
+void Device::fold(Snapshot &s, const Batch &b, bool replay) {
     for (uint32_t i = 0; i < b.changes.size(); ++i) {
         const Change &c = b.changes[i];
         if (c.kind == Change::Put) {
@@ -1327,6 +1331,7 @@ void Device::fold(Snapshot &s, const Batch &b) {
             e.recipe = c.recipe;
             e.base = c.base;  // what this put was edited from, as journaled (none if it had none)
             e.baseRecorded = true;
+            e.unverified = replay;  // made from the journal, not from a file that was seen
             s.files[c.path] = std::move(e);
         } else if (c.kind == Change::Delete) {
             s.files.erase(c.path);
@@ -1613,7 +1618,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
                     if (d == id_) {
                         forgetAnnounced(b);
                         if (b.sequence > snap_.lastSequence) {  // written after the snapshot was saved
-                            fold(snap_, b);
+                            fold(snap_, b, true);
                             dirty_ = true;
                             for (const Change &c : b.changes)
                                 if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
@@ -2024,7 +2029,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 // Same size and time. That is taken to be the same file only if the file's
                 // change time and identity agree too and it was not modified within a couple
                 // of seconds of the record; otherwise it is read again, for comparison only.
-                if (trusted(known->second, facts)) continue;
+                if (trusted(known->second, facts)) { known->second.unverified = false; continue; }
                 ++sum.filesRechecked;
                 Result<Recipe> cut = cutRecipe(entry, crypto());
                 if (!cut.ok()) { ++sum.skipped; countWhy(sum, entry); continue; }  // not readable now; try again next round
@@ -2155,6 +2160,13 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         // The drive no longer has it either: the disk and the drive agree
         // (this is what a pull that was stopped after a delete leaves).
         if (!drive.files.count(path)) {
+            snap_.files.erase(it);
+            dirty_ = true;
+            continue;
+        }
+        // No scan has seen this file since the record was made from the journal: it may be stale, so it is no
+        // deletion by a person. Erased, nothing journaled; the next pull puts the file back if the drive has it.
+        if (it->second.unverified) {
             snap_.files.erase(it);
             dirty_ = true;
             continue;
