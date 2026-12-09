@@ -1496,7 +1496,8 @@ struct Sim {
     // emptying it on purpose: the person answers the program's question with Delete All, through the engine entry the app uses.
     // (Never called after a fault: the simulator has no fault that makes a disk vanish.)
     void personChoosesDeleteAllIfEmptied(Dev &d) {
-        for (const auto &kv : scan(d.root)) { (void)kv; return; }
+        for (const auto &kv : scan(d.root))
+            if (!kv.second.dir && !isTempName(kv.first)) return;  // a file is there: the folder is not empty
         if (!d.dev) makeDevice(d);
         if (!d.dev->open().ok()) return;
         uint64_t files = 0;
