@@ -2254,11 +2254,10 @@ uint64_t Device::wouldDeleteCount(const State &drive, const std::set<std::string
     return n;
 }
 
-// The first file under the folder, by the walk's own rules (the program's `.jd-` names, names on the Leave Out list, and names
-// the path rules refuse are not files; folders may be there and hold none). A listing that fails, or a name the system will not
-// describe, is not "no file": -1.
+// The first file under the folder. Every regular file counts, whatever its name (a left-out file or one the path rules refuse
+// proves the disk is there); only the program's own `.jd-` names do not, and folders may be there and hold none. A listing that
+// fails, or a name the system will not describe, is not "no file": -1.
 int Device::firstFile(std::string &found) {
-    const std::shared_ptr<const LeaveOutList> left = leaveOut();
     std::vector<std::string> pending{std::string()};
     bool unknown = false;
     while (!pending.empty()) {
@@ -2274,7 +2273,7 @@ int Device::firstFile(std::string &found) {
         for (; it != end; it.increment(ec)) {
             const std::string name = it->path().filename().u8string();
             const std::string childRel = rel.empty() ? name : rel + "/" + name;
-            if (ignoredName(name) || (!left->empty() && left->matches(name)) || pathFault(childRel) != PathFault::None) continue;
+            if (ignoredName(name)) continue;
             const FileFacts facts = fileFacts(it->path());
             if (facts.kind == FileFacts::Folder) pending.push_back(childRel);
             else if (facts.kind == FileFacts::File) { found = childRel; return 1; }
@@ -2601,7 +2600,8 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // folder left in its place. Nothing is journaled and nothing from this walk is kept (no scanner is told the files are gone, no
     // doubt marker shrinks, no seen state is saved). A listing that failed (`blocked`) is not "no file".
     bool driveRead = false;  // the drive was read for the guard: the read below is not made again
-    if (filesFound == 0 && blocked.empty() && !deleteAllInForce && !snap_.files.empty()) {
+    std::string anyFile;  // (a left-out name or one the path rules refuse is a file too: the walk did not count it)
+    if (filesFound == 0 && blocked.empty() && !deleteAllInForce && !snap_.files.empty() && firstFile(anyFile) == 0) {
         if (Status s = refresh(true, false, false); !s.ok()) return s;
         driveRead = true;
         const uint64_t n = wouldDeleteCount(currentState(), leaveOut);

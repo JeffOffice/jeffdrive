@@ -531,3 +531,42 @@ TEST(empty_a_record_left_after_the_save_is_removed_and_never_applies_to_a_later_
     CHECK(r.ok() && r.value.held);  // asked again
     CHECK_EQ(deletesIn(p.w.mem), size_t(3));
 }
+
+// ---- C3: every regular file counts
+
+// A name on the Leave Out list is still a file on the disk: it proves the disk is there, so the folder is not empty and the
+// person's other deletions are an ordinary publish.
+TEST(empty_a_left_out_file_makes_the_folder_not_empty) {
+    for (int deep = 0; deep < 2; ++deep) {
+        Pair p("empty_c3_leftout_" + std::to_string(deep));
+        p.a.dev->setLeaveOut({"*.tmp"});
+        p.unplug();
+        writeFile(p.a.root / (deep ? "other/deeper/scratch.tmp" : "scratch.tmp"), randomBytes(5, 100));
+        uint64_t n = 0;
+        CHECK(!p.a.dev->emptyNow(n));
+        CHECK(!p.a.dev->held());
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK(!r.value.held);
+        CHECK(!p.a.dev->held());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(3));  // the files the person removed, as in any publish
+        CHECK_EQ(driveFiles(p.w.mem), size_t(0));
+    }
+}
+
+// The same left-out file does not end a hold that began without it, and the folder with only `.jd-` names and folders is empty.
+TEST(empty_only_the_programs_own_names_do_not_count_as_files) {
+    Pair p("empty_c3_jd");
+    p.a.dev->setLeaveOut({"*.tmp"});
+    p.unplug();
+    writeFile(p.a.root / ".jd-pull-1", randomBytes(5, 100));
+    fs::create_directories(p.a.root / "lost+found");
+    uint64_t n = 0;
+    CHECK(p.a.dev->emptyNow(n));
+    CHECK_EQ(n, uint64_t(3));
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    writeFile(p.a.root / "scratch.tmp", randomBytes(6, 100));  // a left-out file is no recorded path: still held
+    CHECK(p.a.dev->publish().value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
