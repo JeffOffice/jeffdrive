@@ -926,15 +926,23 @@ TEST(sync_a_group_whose_durable_step_fails_renames_nothing) {
 TEST(sync_stopped_pull_adopts_what_it_did_and_journals_nothing_for_it) {
     StopWorld s("sync_stop_adopt");
     int count = 0;
+    std::vector<std::string> placedByPull;
     // stop after the third file has been renamed into place
     s.b.dev->hooks.afterDiskChange = [&](const std::string &path) {
+        if (fs::is_regular_file(s.b.root / path)) placedByPull.push_back(path);
         return fs::is_regular_file(s.b.root / path) && ++count == 3;
     };
     CHECK(!s.b.dev->pull().ok());
+    CHECK(fs::exists(s.b.state / "placing"));
+    CHECK_EQ(placedByPull.size(), size_t(3));
     s.b.restart();
     auto p = s.b.dev->publish();
     CHECK(p.ok());
-    // (the files the stopped pull placed were recorded in its placement record, so no scan has to adopt them)
+    // The files the stopped pull placed were recorded in its placement record, so no scan has to adopt them: none was adopted,
+    // none was put (the journal holds the user's edit and nothing else), and the record has done its work and is gone.
+    CHECK_EQ(p.value.adopted, uint64_t(0));
+    CHECK_EQ(changesOf(s.w.mem, s.b.dev->id()), size_t(1));
+    CHECK(!fs::exists(s.b.state / "placing"));
     CHECK_EQ(p.value.putsJournaled, uint64_t(1));  // only the user's edit
     CHECK_EQ(p.value.deletesJournaled, uint64_t(0));
     CHECK_EQ(p.value.foldersJournaled, uint64_t(0));
