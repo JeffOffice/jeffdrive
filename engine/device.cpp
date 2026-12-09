@@ -2451,8 +2451,9 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         std::set<std::string> keepForCutView;
         // Is the drive's record cut by a damaged journal that is not this computer's own old one? (A retired identity's lost part
         // is what the retire already set right: its entries went back to the last version the drive can read.)
+        const bool anyDamaged = !damaged_.empty();
         bool cutView = false;
-        if (!damaged_.empty()) {
+        if (anyDamaged) {
             const std::set<std::string> retired = retiredIds();
             for (const auto &kv : damaged_) cutView = cutView || retired.count(toHex(kv.first)) == 0;
         }
@@ -2500,9 +2501,19 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             }
             // Bytes the drive has never seen.
             const bool sameBytes = shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe);  // (only the flag differs)
-            if (shown != drive.files.end() && !sameBytes && !isKeptCopyName(c.path) && (c.base != shown->second.version || cutView)) {
+            // The drive's file is not what this put was made from, or a journal that is not this computer's old one is damaged; or
+            // the drive shows nothing at the name but its records know the name (a delete, a history, an entry) and a journal is
+            // damaged, so the delete or a newer file may be behind the damage.
+            bool keep = false, forCut = false;
+            if (shown != drive.files.end()) {
+                keep = (!sameBytes && c.base != shown->second.version) || cutView;  // (the same bytes with another flag are put, unless the record may be cut)
+                forCut = keep && (c.base == shown->second.version || sameBytes);
+            } else if (anyDamaged && (!refs.empty() || snap_.files.count(c.path))) {
+                keep = forCut = true;
+            }
+            if (keep && !isKeptCopyName(c.path)) {
                 keepNow.push_back(c.path);
-                if (c.base == shown->second.version) keepForCutView.insert(c.path);
+                if (forCut) keepForCutView.insert(c.path);
                 toKeep.push_back(std::move(c));
                 continue;
             }
