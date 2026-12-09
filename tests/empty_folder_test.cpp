@@ -1423,3 +1423,42 @@ TEST(empty_fix_a_recorded_empty_file_made_again_does_not_end_the_hold) {
     }
 }
 
+// ---- G2: a hold whose frozen snapshot is missing or damaged is never ended by what the live snapshot looks like
+
+TEST(empty_fix_a_missing_or_damaged_hold_snapshot_keeps_the_hold) {
+    for (int how = 0; how < 2; ++how) {  // 0: the file is gone, 1: it is cut short
+        Pair p("empty_g2_" + std::to_string(how));
+        p.unplug();
+        CHECK(p.a.dev->publish().value.held);
+        if (how == 0) fs::remove(p.a.state / "hold-snapshot");
+        else {
+            const Bytes whole = readFile(p.a.state / "hold-snapshot");
+            CHECK(whole.size() > 8);
+            std::ofstream o(p.a.state / "hold-snapshot", std::ios::binary | std::ios::trunc);
+            o.write(reinterpret_cast<const char *>(whole.data()), std::streamsize(whole.size() / 2));
+        }
+        p.a.restart();
+        CHECK(p.a.dev->held());
+        writeFile(p.a.root / "new.txt", randomBytes(90, 400));
+        auto r = p.a.dev->publish();  // the new file is put, and is recorded in the live snapshot now
+        CHECK(r.ok() && r.value.held);
+        r = p.a.dev->publish();       // it must not look like a recorded file
+        CHECK(r.ok());
+        CHECK(r.value.held);
+        CHECK(p.a.dev->held());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        uint64_t n = 0;
+        CHECK(p.a.dev->emptyNow(n));
+        p.a.restart();
+        CHECK(p.a.dev->held());
+        CHECK(p.a.dev->publish().value.held);
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        // The person's Delete All still works, and deletes what is gone (not the new file).
+        CHECK(p.a.dev->recordDeleteAll(3).ok());
+        r = p.a.dev->publish();
+        CHECK(r.ok() && !r.value.held);
+        CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+        CHECK(fs::exists(p.a.root / "new.txt"));
+    }
+}
+

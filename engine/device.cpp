@@ -2351,8 +2351,11 @@ int Device::recordedPresent(std::vector<std::string> *unlistable) {
     std::string first;
     const int any = firstFile(first, unlistable);
     if (any <= 0) return any;
+    // A hold whose frozen snapshot is missing or damaged has nothing to judge by: the live snapshot holds files put since the hold began,
+    // and they would look recorded. Nothing is "back" then; the hold ends by Delete All, or when a Delete All would delete nothing.
+    if (held_ && !frozenKnown_) return 0;
     bool unknown = false;
-    const std::map<std::string, Entry> &recorded = held_ && frozenKnown_ ? frozen_ : snap_.files;
+    const std::map<std::string, Entry> &recorded = held_ ? frozen_ : snap_.files;
     for (const auto &kv : recorded) {
         const FileFacts f = fileFacts(folder_ / fs::u8path(kv.first));
         if (f.kind == FileFacts::Unknown) unknown = true;
