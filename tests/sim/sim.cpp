@@ -760,7 +760,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nHolds = 0, nHeldPublishes = 0, nClicks = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
              nR3b = 0, nR3c = 0, nR3d = 0, nR3e = 0;  // how often each case of the Leave Out rules was really exercised (see leaveOutStep)
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
@@ -1386,6 +1386,16 @@ struct Sim {
             it = d.ledger.erase(it);
         }
     }
+    // After a publish that said the folder is held: only the versions the journals now hold are saved. (A held publish uploads the
+    // person's new files and new versions, but it may have left one out, and it never journals a Delete; what is not in a journal
+    // is still only on the disk.)
+    void commitLedgerSaved(Dev &d) {
+        for (auto it = d.ledger.begin(); it != d.ledger.end();) {
+            if (isLeft(d, it->first) || !inJournals(it->first, it->second.key)) { ++it; continue; }
+            published.insert({it->first, it->second.key});
+            it = d.ledger.erase(it);
+        }
+    }
     // Is this version in some journal batch in the bucket?
     bool inJournals(const std::string &path, const std::string &key) {
         Scope prof("inJournals");
@@ -1501,7 +1511,11 @@ struct Sim {
         if (!d.dev) makeDevice(d);
         if (!d.dev->open().ok()) return;
         uint64_t files = 0;
-        if (d.dev->emptyNow(files)) d.dev->recordDeleteAll(files);
+        if (d.dev->emptyNow(files)) {
+            ++nHolds;
+            ++nClicks;
+            d.dev->recordDeleteAll(files);
+        }
     }
     void stamp(const fs::path &p) { setModifiedTime(p, 1700000000000LL + int64_t(++stamps) * 1000 + 123); }
     bool writeUser(Dev &d, const std::string &rel, const Bytes &b, bool exec) {
@@ -1787,7 +1801,11 @@ struct Sim {
                 // A computer whose own journal was damaged takes a new id: its new journal starts at 1.
                 syncId(d);
                 checkDeletes(d, d.id == idBefore ? seqBefore : 0, d.id);
-                if (p.value.skipped == 0) commitLedger(d);
+                if (p.value.held) {  // the folder is held: not everything was saved because the publish said ok
+                    ++nHeldPublishes;
+                    commitLedgerSaved(d);
+                    if (p.value.skipped != 0) ++nSkipped;
+                } else if (p.value.skipped == 0) commitLedger(d);
                 else ++nSkipped;
                 if (clean && !d.store->failed && !d.store->cut && p.value.batchesWritten > 0) noteOwed(d);
                 nKeeps += p.value.keepsJournaled;
@@ -3495,7 +3513,10 @@ struct Sim {
         d.store->arm(0, false, 0);
         auto p = d.dev->publish();
         if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
-        if (p.value.skipped == 0) commitLedger(d);
+        if (p.value.held) {
+            ++nHeldPublishes;
+            commitLedgerSaved(d);
+        } else if (p.value.skipped == 0) commitLedger(d);
         nKeeps += p.value.keepsJournaled;
         auto g = d.dev->pull();
         syncId(d);
@@ -4067,6 +4088,7 @@ RunResult run(const Options &options) {
     res.exemptHiddenPuts = sim.nExemptHidden;
     res.exemptUnreadableOwnPuts = sim.nExemptUnreadableOwn;
     if (o.printHash) {
+        res.holds = "holds " + std::to_string(sim.nHolds) + " held-publishes " + std::to_string(sim.nHeldPublishes) + " delete-all-clicks " + std::to_string(sim.nClicks);
         char buf[32];
         std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)sim.stateHash());
         res.stateHash = buf;
