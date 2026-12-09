@@ -388,6 +388,7 @@ struct MakeOptions {
     std::function<void()> badNameStep;
     std::function<bool()> maySyncNow;
     std::vector<std::string> leaveOut;   // the Leave Out list the device starts with
+    int64_t heldReadMs = 0;              // Device::Options::heldReadMs (the device's clock is the real one, the runner's the manual one)
     std::function<void()> afterWatcherStart;   // the real or scanning watcher (not the hand-fed one): run right after the watcher's first look, before the first sync
 };
 
@@ -402,6 +403,7 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
     dopt.displayName = name;
     if (mo.packTarget) dopt.packTarget = mo.packTarget;
     dopt.leaveOut = mo.leaveOut;
+    dopt.heldReadMs = mo.heldReadMs;
     auto device = std::make_unique<Device>(*c->mode, c->folder, c->state, dopt);
     c->device = device.get();
     RunnerOptions ro;
@@ -1814,6 +1816,132 @@ TEST(runner_delete_all_deletes_the_drives_files_once_and_syncing_is_normal_again
     CHECK(a->clock->advance(30000));
     CHECK(untilTrue([&] { return fs::exists(a->folder / "three.txt"); }));
     CHECK(!a->has(ProblemKind::FolderEmpty));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// D3: a click on a notice that shows another number is not carried out and not forgotten: the notice is drawn again as it is now.
+TEST(runner_a_click_on_a_notice_with_another_count_redraws_it_and_deletes_nothing) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.heldReadMs = 1;
+    auto a = makeComputer("Alpha", bucket, "runner_stale_a", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_stale_b");
+    writeFile(a->folder / "one.txt", body(1, 1000));
+    writeFile(a->folder / "two.txt", body(2, 1000));
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    fs::remove(a->folder / "one.txt");
+    fs::remove(a->folder / "two.txt");
+    a->manual->push("one.txt");
+    CHECK(a->clock->advance(2000));
+    CHECK(a->clock->awaitIdle());
+    auto shownCount = [&] {
+        uint64_t n = 0;
+        for (const Problem &p : a->st().problems)
+            if (p.kind == ProblemKind::FolderEmpty) n = p.count;
+        return n;
+    };
+    CHECK_EQ(shownCount(), uint64_t(2));
+    // Another computer takes one file off the drive: the next look at the drive shows one.
+    fs::remove(b->folder / "one.txt");
+    b->manual->push("one.txt");
+    CHECK(b->clock->advance(2000));
+    CHECK(b->clock->awaitIdle());
+    // A click on the notice that said 2 (the person has not seen the new number): nothing is deleted, the notice is redrawn.
+    auto emitted = [&] {
+        std::lock_guard<std::mutex> lock(a->log.m);
+        return a->log.all.size();
+    };
+    const size_t logged = emitted();
+    for (int i = 0; i < 2; ++i) CHECK(a->clock->advance(5000));  // (a held look reads the drive)
+    a->runner->deleteAll(2);
+    CHECK(a->clock->awaitIdle());
+    CHECK(emitted() > logged);
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    CHECK_EQ(shownCount(), uint64_t(1));
+    CHECK(fs::exists(b->folder / "two.txt"));
+    // A click on the number now shown is carried out.
+    a->runner->deleteAll(1);
+    CHECK(a->clock->awaitIdle());
+    CHECK(untilTrue([&] { return !a->has(ProblemKind::FolderEmpty); }));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return !fs::exists(b->folder / "two.txt"); }));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// D3: another computer takes every file off the drive while this one is held: nothing is in question, and the notice goes.
+TEST(runner_a_notice_goes_when_a_delete_all_would_delete_nothing) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.heldReadMs = 1;
+    auto a = makeComputer("Alpha", bucket, "runner_zero_a", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_zero_b");
+    writeFile(a->folder / "one.txt", body(1, 1000));
+    writeFile(a->folder / "two.txt", body(2, 1000));
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    fs::remove(a->folder / "one.txt");
+    fs::remove(a->folder / "two.txt");
+    a->manual->push("one.txt");
+    CHECK(a->clock->advance(2000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    fs::remove(b->folder / "one.txt");
+    fs::remove(b->folder / "two.txt");
+    b->manual->push("one.txt");
+    CHECK(b->clock->advance(2000));
+    CHECK(b->clock->awaitIdle());
+    CHECK(b->has(ProblemKind::FolderEmpty));
+    b->runner->deleteAll(2);
+    CHECK(b->clock->awaitIdle());
+    CHECK(untilTrue([&] { return !b->has(ProblemKind::FolderEmpty); }));
+    for (int i = 0; i < 8; ++i) CHECK(a->clock->advance(5000));
+    CHECK(untilTrue([&] { return !a->has(ProblemKind::FolderEmpty); }));
+    CHECK(untilTrue([&] { return a->st().state == RunState::UpToDate; }));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+// D5: a click that waited (the drive was backing off) is not carried out on a later hold that began after the folder was gone.
+TEST(runner_a_click_that_waited_does_not_answer_a_later_hold) {
+    MemStore bucket;
+    MakeOptions mo;
+    mo.heldReadMs = 1;
+    auto a = makeComputer("Alpha", bucket, "runner_replay_a", mo);
+    auto b = makeComputer("Bravo", bucket, "runner_replay_b");
+    const std::string keep = body(1, 2000), deep = body(2, 3000);
+    writeFile(a->folder / "keep.txt", keep);
+    writeFile(a->folder / "sub" / "deep.txt", deep);
+    CHECK(startAndSettle(*a));
+    fs::remove_all(a->folder / "sub");
+    fs::remove(a->folder / "keep.txt");
+    a->manual->push("keep.txt");
+    CHECK(a->clock->advance(2000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    // The network goes: the next look at the drive fails, and the drive backs off.
+    a->mode->mode = ModeStore::Offline;
+    for (int i = 0; i < 7; ++i) CHECK(a->clock->advance(5000));
+    CHECK(a->st().state == RunState::NotConnected);
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    a->runner->deleteAll(2);  // the person clicks; the click waits for the drive
+    // The disk is unmounted (the folder is gone), the network is back, and later the mount point shows up empty: a new hold.
+    fs::remove_all(a->folder);
+    a->manual->setLost(true);
+    a->mode->mode = ModeStore::Online;
+    a->runner->networkBack();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderMissing));
+    fs::create_directories(a->folder);
+    a->manual->setLost(false);
+    CHECK(a->clock->awaitIdle());
+    for (int i = 0; i < 3; ++i) CHECK(a->clock->advance(6000));
+    CHECK(a->has(ProblemKind::FolderEmpty));  // asked again: the old click was not the answer
+    CHECK(startAndSettle(*b));
+    CHECK(readFile(b->folder / "keep.txt") == keep);  // nothing was deleted from the drive
+    CHECK(readFile(b->folder / "sub" / "deep.txt") == deep);
     a->runner->stop();
     b->runner->stop();
 }

@@ -233,6 +233,7 @@ private:
     void setRootLost(bool lost);
     void setEmptyHeld(uint64_t files);
     void clearEmptyHeld();
+    void forgetClick();
     bool emptyBeforePull();           // true: the folder is empty where files are recorded (held): no pull
     void heldLook(int64_t now);
     void findBadNames();
@@ -313,8 +314,10 @@ private:
     bool rootLost_ = false;
     bool emptyHeld_ = false;         // runner thread only: the last publish said the folder is empty where files are recorded
     int64_t nextHeldLookMs_ = 0;     // runner thread only
-    bool deleteAllNow_ = false;      // under m_: Delete All was chosen (shown: deleteAllShown_)
+    bool deleteAllNow_ = false;      // under m_: Delete All was chosen (shown: deleteAllShown_), on the notice of the hold deleteAllHold_
     uint64_t deleteAllShown_ = 0;
+    uint64_t deleteAllHold_ = 0;
+    uint64_t heldNoticeId_ = 0;      // under m_: the hold the notice standing now is about (Device::holdId)
     // Files the engine could not read: a problem, and a try again on a timer of their own (the rest goes on).
     int64_t skipRetryAt_ = 0, skipBackoffMs_ = 0;
     uint64_t benignSkips_ = 0;     // leftovers of the engine's own skips that a walk found nothing wrong with

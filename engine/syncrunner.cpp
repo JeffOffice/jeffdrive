@@ -254,6 +254,7 @@ void SyncRunner::pause(int64_t untilMs) {
         std::lock_guard<std::mutex> lock(m_);
         paused_ = true;
         pausedUntil_ = untilMs;
+        deleteAllNow_ = false;  // a click is for a drive that is running: not carried out when it runs again
         if (inPass_ || inDevice_) device_->requestPause();
         st_.pausedByUser = true;
         st_.pausedUntilMs = untilMs;
@@ -276,11 +277,20 @@ void SyncRunner::resume() {
 void SyncRunner::deleteAll(uint64_t shown) {
     {
         std::lock_guard<std::mutex> lock(m_);
-        bool shownNow = false;
-        for (const Problem &p : st_.problems) shownNow = shownNow || (p.kind == ProblemKind::FolderEmpty && p.count == shown);
-        if (!shownNow) return;
-        deleteAllNow_ = true;
-        deleteAllShown_ = shown;
+        bool shownNow = false, standing = false;
+        for (const Problem &p : st_.problems) {
+            standing = standing || p.kind == ProblemKind::FolderEmpty;
+            shownNow = shownNow || (p.kind == ProblemKind::FolderEmpty && p.count == shown);
+        }
+        if (shownNow && !paused_) {
+            deleteAllNow_ = true;
+            deleteAllShown_ = shown;
+            deleteAllHold_ = heldNoticeId_;  // the click answers the hold this notice is about, and no other
+        } else {
+            // A click is never ignored without a word: on a notice that shows another number (the drive changed since it was drawn), on
+            // one that is gone, or on a drive that is paused, nothing is deleted, and the notice is drawn again as it is now.
+            recheckNow_ = true;
+        }
     }
     clock_->kick(*watcher_);
 }
@@ -841,7 +851,7 @@ void SyncRunner::doPublish(int64_t now) {
     // A file that keeps changing is not stored by this pass, even though another file's rest brought it about.
     Result<PublishSummary> r = device_->publish(ignoredBusy_);
     // A batch written means a pull follows (below): from outside the two are one pass, so no "up to date" in between.
-    const bool pullFollows = r.ok() && !r.value.paused && r.value.batchesWritten > 0;
+    const bool pullFollows = r.ok() && !r.value.paused && !r.value.held && r.value.batchesWritten > 0;  // (a held folder pulls nothing)
     endPass(pullFollows);
     bump(&RunnerStatus::publishPasses);
     if (!r.ok()) return failed(r.status, now);
@@ -851,7 +861,7 @@ void SyncRunner::doPublish(int64_t now) {
     }
     succeeded();
     publishOk(r.value);
-    if (r.value.held) {  // the folder is empty where files are recorded: nothing was journaled, and nothing is pulled
+    if (r.value.held) {  // the folder is empty where files are recorded: no Delete was journaled (new files went out), and nothing is pulled
         setEmptyHeld(r.value.heldFiles);
         fullScan_ = true;  // when the hold ends, everything is looked at once more
         return;
@@ -906,9 +916,12 @@ bool SyncRunner::emptyBeforePull() {
 
 void SyncRunner::setEmptyHeld(uint64_t files) {
     bool changed = !emptyHeld_;
+    const uint64_t hold = device_->holdId();
     {
         std::lock_guard<std::mutex> lock(m_);
         for (const Problem &p : st_.problems) changed = changed || (p.kind == ProblemKind::FolderEmpty && p.count != files);
+        if (heldNoticeId_ != hold) deleteAllNow_ = false;  // another hold: a click on the notice of the one before is no answer to it
+        heldNoticeId_ = hold;
     }
     emptyHeld_ = true;
     nextHeldLookMs_ = clock_->nowMs() + opt_.emptyLookMs;
@@ -921,8 +934,17 @@ void SyncRunner::setEmptyHeld(uint64_t files) {
     if (changed) emit();
 }
 
+void SyncRunner::forgetClick() {
+    std::lock_guard<std::mutex> lock(m_);
+    deleteAllNow_ = false;
+    deleteAllShown_ = 0;
+    deleteAllHold_ = 0;
+    heldNoticeId_ = 0;
+}
+
 void SyncRunner::clearEmptyHeld() {
     emptyHeld_ = false;
+    forgetClick();  // the hold the click answered has ended: for any reason, the click goes with it
     setProblems(ProblemKind::FolderEmpty, {});
     emit();
 }
@@ -930,15 +952,16 @@ void SyncRunner::clearEmptyHeld() {
 // While the folder is held: the person's answer first, then the same publish as any other (it ends the hold, or says held again).
 void SyncRunner::heldLook(int64_t now) {
     bool click = false;
-    uint64_t shown = 0;
+    uint64_t shown = 0, hold = 0;
     {
         std::lock_guard<std::mutex> lock(m_);
         click = deleteAllNow_;
         shown = deleteAllShown_;
+        hold = deleteAllHold_;
         deleteAllNow_ = false;
     }
     if (click)
-        if (Status s = device_->recordDeleteAll(shown); !s.ok()) return failed(s, now);
+        if (Status s = device_->recordDeleteAll(shown, hold); !s.ok()) return failed(s, now);  // (a hold that is over takes no record)
     nextHeldLookMs_ = now + opt_.emptyLookMs;
     fullSync(now);
 }
@@ -1011,7 +1034,7 @@ void SyncRunner::fullSync(int64_t now) {
     if (!a.ok()) return failed(a.status, now);
     if (a.value.paused) return;
     publishOk(a.value);
-    if (a.value.held) {  // the folder is empty where files are recorded: nothing was journaled, and nothing is pulled
+    if (a.value.held) {  // the folder is empty where files are recorded: no Delete was journaled (new files went out), and nothing is pulled
         succeeded();
         endPass(false);
         setEmptyHeld(a.value.heldFiles);
@@ -1090,6 +1113,7 @@ void SyncRunner::setRootLost(bool lost) {
     rootLost_ = lost;
     if (lost) {
         emptyHeld_ = false;  // a folder that is gone is a worse thing than one that is empty
+        forgetClick();
         setProblems(ProblemKind::FolderEmpty, {});
         Problem p;
         p.kind = ProblemKind::FolderMissing;
@@ -1115,6 +1139,7 @@ void SyncRunner::loop() {
     bool watching = false;
     fullScan_ = true;
     emptyHeld_ = false;  // (the device says again, at the first publish)
+    forgetClick();
     setProblems(ProblemKind::FolderEmpty, {});
     // A pass that ends on an exception (a file call that throws, an allocation that fails) is a failed pass, tried
     // again after the usual wait: it must never end this thread, which would stop the whole program.
