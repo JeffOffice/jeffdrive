@@ -2869,9 +2869,13 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             return io("stopped after a batch (test)");
     }
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return io("stopped before the snapshot (test)");
+    // A computer that started with no snapshot gets one now (empty or not): otherwise the next start finds none again, writes the
+    // doubt marker, and this walk removes it, at every start.
+    if (snapshotLost_) dirty_ = true;
     if (dirty_) {
         if (Status s = saveSnapshot(); !s.ok()) return s;
         dirty_ = false;
+        snapshotLost_ = false;
     }
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk

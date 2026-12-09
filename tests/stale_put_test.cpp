@@ -1002,6 +1002,21 @@ TEST(put_a_file_named_like_a_kept_copy_is_still_kept_and_the_names_never_nest) {
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
 }
 
+// F6: a computer with no snapshot file ends with one, so the next start does not write and remove the marker again.
+TEST(put_a_computer_with_no_snapshot_file_ends_its_first_walk_with_one_and_a_second_start_writes_no_marker) {
+    World w("put_f6");
+    Node a(w.base, "A", w.mem);  // an empty folder and an empty drive
+    CHECK(!fs::exists(a.state / "snapshot"));
+    CHECK(a.dev->publish().ok());
+    CHECK(!fs::exists(a.state / "doubt"));
+    CHECK(fs::exists(a.state / "snapshot"));
+    a.restart();
+    CHECK(a.dev->open().ok());
+    CHECK(!fs::exists(a.state / "doubt"));  // nothing written at this start
+    CHECK(a.dev->publish().ok());
+    CHECK(!fs::exists(a.state / "doubt"));
+}
+
 // ---- S4: a path the system will not describe is not a path that is gone
 
 // A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back
