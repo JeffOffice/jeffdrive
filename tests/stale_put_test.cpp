@@ -939,6 +939,69 @@ TEST(put_the_unverified_flag_of_a_kept_name_is_saved_before_the_rename_in_every_
     }
 }
 
+// F4: a keep that fails does not let the stale bytes go out over the drive's file; the file stays and is tried again.
+TEST(put_a_keep_that_fails_puts_nothing_and_is_tried_again_on_the_next_walk) {
+    Pair p("put_f4");
+    p.bEdits("f1.txt", 10);                                 // the drive's f1 is B's
+    writeFile(p.a.root / "f1.txt", randomBytes(77, 777));   // A's own edit of the older f1, never published
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    // every name a kept copy could take is already held by the drive or this computer's records
+    for (int n = 1; n < 1000; ++n) writeFile(p.b.root / ("f1 (kept copy " + std::to_string(n) + ").txt"), randomBytes(100 + n, 64));
+    p.b.sync();
+    const size_t puts = putsIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(p.w.mem), puts);  // nothing went out
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(77, 777));  // the file stays as it is
+    CHECK(textOf(p.a.state / "doubt").find("f1.txt") != std::string::npos);  // and stays in doubt
+    r = p.a.dev->publish();  // again: still nothing
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(p.w.mem), puts);
+    // the names are free again (the drive's copies are gone): the next walk keeps it, beside the drive's file
+    for (int n = 1; n < 1000; ++n) fs::remove(p.b.root / ("f1 (kept copy " + std::to_string(n) + ").txt"));
+    p.b.sync();
+    r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+    CHECK_EQ(putsIn(p.w.mem), puts + 1);
+    CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(77, 777));
+}
+
+// F5: a file whose own name looks like a kept copy is still kept beside a different drive file, under the next free number of
+// the base name, never nested; a retry reuses the copy already made.
+TEST(put_a_file_named_like_a_kept_copy_is_still_kept_and_the_names_never_nest) {
+    Pair p("put_f5");
+    writeFile(p.b.root / "g (kept copy 1).txt", randomBytes(60, 600));  // the drive's file at that name
+    p.b.sync();
+    p.a.sync();
+    writeFile(p.a.root / "g (kept copy 1).txt", randomBytes(61, 610));  // A's own different bytes at the same name
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    p.a.dev->hooks.stopAfterPacks = [] { return true; };
+    CHECK(!p.a.dev->publish().ok());
+    CHECK(!anyNested(p.a.root));
+    CHECK(readFile(p.a.root / "g (kept copy 2).txt") == randomBytes(61, 610));
+    for (int round = 0; round < 2; ++round) {
+        p.a.restart();
+        p.a.dev->hooks.stopAfterPacks = [] { return true; };
+        CHECK(!p.a.dev->publish().ok());
+        CHECK(!anyNested(p.a.root));
+        CHECK_EQ(keptCopiesIn(p.a.root), size_t(1));  // the copy already made is reused: no "3"
+    }
+    p.a.restart();
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!anyNested(p.a.root));
+    CHECK_EQ(keptCopiesIn(p.a.root), size_t(1));
+    CHECK(readFile(p.a.root / "g (kept copy 2).txt") == randomBytes(61, 610));
+    CHECK(p.a.dev->pull().ok());
+    CHECK(readFile(p.a.root / "g (kept copy 1).txt") == randomBytes(60, 600));  // the drive's file has the name
+    CHECK_EQ(keptCopiesIn(p.a.root), size_t(2));
+    CHECK(!anyNested(p.a.root));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
 // ---- S4: a path the system will not describe is not a path that is gone
 
 // A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back

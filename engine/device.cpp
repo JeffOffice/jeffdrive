@@ -145,6 +145,21 @@ bool isKeptCopyName(const std::string &path) {
     return true;
 }
 
+// The name a kept copy of `path` is made beside: a name that already looks like "x (kept copy 3).ext" is kept as "x (kept copy N).ext"
+// with the next free number, never "x (kept copy 3) (kept copy 1).ext". Empty if the name has nothing before the mark.
+std::string keptCopyBase(const std::string &path) {
+    if (!isKeptCopyName(path)) return path;
+    const size_t slash = path.rfind('/');
+    const std::string dir = slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+    const std::string leaf = slash == std::string::npos ? path : path.substr(slash + 1);
+    const size_t dot = leaf.rfind('.');
+    const std::string stem = dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot);
+    const std::string ext = dot == std::string::npos || dot == 0 ? std::string() : leaf.substr(dot);
+    const size_t at = stem.rfind(" (kept copy ");
+    if (at == 0) return std::string();
+    return dir + stem.substr(0, at) + ext;
+}
+
 bool sameRecipe(const Recipe &a, const Recipe &b) {
     if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
     for (size_t i = 0; i < a.pieces.size(); ++i)
@@ -2534,7 +2549,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             } else if (anyDamaged && (!refs.empty() || snap_.files.count(c.path))) {
                 keep = forCut = true;
             }
-            if (keep && !isKeptCopyName(c.path)) {
+            if (keep && !keptCopyBase(c.path).empty()) {
                 keepNow.push_back(c.path);
                 if (forCut) keepForCutView.insert(c.path);
                 toKeep.push_back(std::move(c));
@@ -2561,12 +2576,16 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 const auto pf = putFacts.find(c.path);
                 fs::path made;
                 const fs::path disk = folder_ / fs::u8path(c.path);
+                const fs::path base = folder_ / fs::u8path(keptCopyBase(c.path));
                 const std::function<bool(const fs::path &)> taken = [&](const fs::path &t) {
                     const std::string rel = fs::relative(t, folder_).generic_u8string();
                     return snap_.files.count(rel) != 0 || drive.files.count(rel) != 0 || seenFiles.count(rel) != 0;
                 };
-                if (!keepBeside(disk, disk, &made, taken)) {  // no name, or the system refused: put as before
-                    rest.push_back(std::move(c));
+                if (!keepBeside(disk, base, &made, taken)) {
+                    // No name, or the system refused: the stale bytes must not go out over the drive's file. The file stays as it
+                    // is, its path stays in doubt, and the next walk tries again.
+                    doubtSkipped.insert(c.path);
+                    ++sum.skipped;
                     continue;
                 }
                 // The file stands at a visible name of its own and is journaled there in this very batch (a new file with the same
