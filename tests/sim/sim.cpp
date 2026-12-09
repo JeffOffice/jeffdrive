@@ -1508,8 +1508,7 @@ struct Sim {
     void personChoosesDeleteAllIfEmptied(Dev &d) {
         for (const auto &kv : scan(d.root))
             if (!kv.second.dir && !isTempName(kv.first)) return;  // a file is there: the folder is not empty
-        if (!d.dev) makeDevice(d);
-        if (!d.dev->open().ok()) return;
+        if (!d.dev) return;  // no program is running here: nothing is asked (a device made now would drop the running one's unsaved state)
         uint64_t files = 0;
         if (d.dev->emptyNow(files)) {
             ++nHolds;
