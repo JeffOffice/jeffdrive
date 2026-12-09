@@ -1462,3 +1462,42 @@ TEST(empty_fix_a_missing_or_damaged_hold_snapshot_keeps_the_hold) {
     }
 }
 
+// ---- G3: a finished record of the program's own removals is used by the first publish after its restore, and never again
+
+// The record is gone as soon as a path it lists is a file again (a pull, or the person), even if that path is gone once more
+// before anyone looks: it cannot meet a later emptying.
+TEST(empty_fix_an_own_removal_record_goes_when_a_listed_path_is_back) {
+    Pair p("empty_g3_back");
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    CHECK(h.applyAsOf(kBeforeEverything, "", ao).status.ok());
+    CHECK(p.a.restoreRecordFile());
+    CHECK(filesOf(p.a.root).empty());
+    writeFile(p.a.root / "a.txt", randomBytes(1, 800));  // back
+    CHECK(p.a.dev->pull().ok());
+    CHECK(!p.a.restoreRecordFile());
+    fs::remove(p.a.root / "a.txt");  // and gone again: this is a vanished disk, not the restore
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// A publish that holds the folder uses the record for nothing, and removes it.
+TEST(empty_fix_a_held_publish_removes_the_own_removal_record) {
+    Pair p("empty_g3_held");
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    CHECK(h.applyAsOf(kBeforeEverything, "", ao).status.ok());
+    CHECK(p.a.restoreRecordFile());
+    // A record that lists only two of the three (the third is gone and not the restore's): the folder is held.
+    std::string text = "JDOWNREMOVAL1 1 " + std::to_string(realNowMs()) + "\na.txt\nb.txt\n";
+    std::ofstream(p.a.state / "own-removal", std::ios::binary | std::ios::trunc) << text;
+    p.a.restart();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK(!p.a.restoreRecordFile());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}

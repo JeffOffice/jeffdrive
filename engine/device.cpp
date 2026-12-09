@@ -2243,6 +2243,7 @@ Result<PullSummary> Device::pull() {
     if (!heldNow) pollFound_ = false;
     if (st.ok() && !heldNow && !justOpened && !polled) st = refresh(true, false);
     if (st.ok() && !heldNow) st = pullInner(r.value);
+    if (st.ok() && !heldNow) (void)ownRemovedPaths();  // a restore's record goes when a path it lists was brought back
     if (!st.ok()) opened_ = false;
     saveBadList();
     savePackIndex();
@@ -2458,9 +2459,15 @@ std::set<std::string> Device::ownRemovedPaths() {
         return out;
     }
     if (!r.present) return out;
-    for (const std::string &p : r.paths)
-        if (fileFacts(folder_ / fs::u8path(p)).kind == FileFacts::Missing) out.insert(p);
-    if (out.empty()) dropOwnRemoval();  // every listed path is a file again: the restore's removals are over, and it answers nothing
+    for (const std::string &p : r.paths) {
+        if (fileFacts(folder_ / fs::u8path(p)).kind == FileFacts::Missing) {
+            out.insert(p);
+        } else {  // a listed path is there again (a pull, or the person): the restore's removals are over, and it answers nothing
+            dropOwnRemoval();
+            return std::set<std::string>();
+        }
+    }
+    if (out.empty()) dropOwnRemoval();
     return out;
 }
 
@@ -2499,6 +2506,7 @@ Status Device::beginHold(uint64_t files) {
     }
     heldSinceMs_ = clockMs();
     heldReadMs_ = heldSinceMs_;  // (the walk that began the hold had just read the drive)
+    if (readOwnRemoval().present) dropOwnRemoval();  // a restore's record that did not cover this emptying answers nothing, ever
     heldFiles_ = files;
     frozen_ = snap_.files;
     frozenKnown_ = true;
@@ -2613,7 +2621,10 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     }
     // A click answers the hold it was made for; a record of a hold that is over, or another one, or of none, lets nothing out.
     if (answer.present && !(held_ && answer.hold == holdId_)) { dropDeleteAll(); answer = DeleteAllRecord(); }
-    if (held_) own.clear();  // (a restore into a held folder is refused: a record found now answers nothing)
+    if (held_ && !own.empty()) {  // (a restore into a held folder is refused: a record found now answers nothing, and goes)
+        dropOwnRemoval();
+        own.clear();
+    }
     bool deleteAllInForce = false;
     // While the folder is held (docs/design.md, "An empty folder is not a deletion") only Deletes, and everything that writes into
     // the folder, are held: a new file and a new version of a file are walked, stored, and journaled as in any walk, so the person's
