@@ -2455,6 +2455,7 @@ std::set<std::string> Device::ownRemovedPaths() {
     std::set<std::string> out;
     OwnRemoval r = readOwnRemoval();
     if (r.present && !r.finished) {  // a restore that was stopped: no answer to anything
+        stoppedRestore_ = true;
         dropOwnRemoval();
         return out;
     }
@@ -2511,6 +2512,9 @@ Status Device::beginHold(uint64_t files) {
     frozen_ = snap_.files;
     frozenKnown_ = true;
     notBack_.clear();
+    holdStoppedRestore_ = stoppedRestore_;
+    stoppedRestore_ = false;
+    if (holdStoppedRestore_) (void)writeAtomic(state_ / "hold-restore", Bytes{'1'});  // (the notice says a little less if this is lost)
     Snapshot only;  // (the files are all that is kept: written before the hold, so a hold is never without them)
     only.files = frozen_;
     if (Status st = writeAtomic(state_ / "hold-snapshot", encodeSnapshot(only, false)); !st.ok()) return st;
@@ -2527,7 +2531,9 @@ void Device::endHold() {
     fs::remove(state_ / "delete-all", ec);  // a click answers the hold it was made for: it goes with it, in the same step
     fs::remove(state_ / "hold", ec);
     fs::remove(state_ / "hold-snapshot", ec);
+    fs::remove(state_ / "hold-restore", ec);
     syncFolder(state_);
+    holdStoppedRestore_ = false;
     frozen_.clear();
     frozenKnown_ = false;
     notBack_.clear();
@@ -2545,6 +2551,7 @@ void Device::loadHold() {
     holdId_ = id;
     heldSinceMs_ = at;
     heldFiles_ = files;
+    holdStoppedRestore_ = fs::exists(state_ / "hold-restore");
     Bytes frozenRaw;
     Snapshot only;
     if (readWhole(state_ / "hold-snapshot", frozenRaw) && decodeSnapshot(frozenRaw, only)) {
@@ -3337,6 +3344,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (!own.empty()) dropOwnRemoval();
     }
     endHold();
+    stoppedRestore_ = false;  // (the folder was not emptied: the stopped restore is not why anything is asked)
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
     // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).

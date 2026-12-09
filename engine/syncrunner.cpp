@@ -935,6 +935,7 @@ void SyncRunner::setEmptyHeld(uint64_t files) {
     p.kind = ProblemKind::FolderEmpty;
     p.path = opt_.folder.u8string();
     p.count = files;
+    if (device_->holdAfterStoppedRestore()) p.otherPath = "restore-stopped";  // (the notice adds a sentence)
     p.message = "the folder is empty, and held files at the last sync";
     setProblems(ProblemKind::FolderEmpty, {p});
     if (changed) emit();

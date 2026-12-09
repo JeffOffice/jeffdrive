@@ -556,6 +556,26 @@ private Q_SLOTS:
         QCOMPARE(row(1).count, qint64(1));
         QVERIFY(StatusModel::needsThePerson(IssueKind::FolderEmpty));
     }
+    void anEmptyFolderAfterAStoppedRestoreSaysSo()
+    {
+        const QString sentence = "A restore was stopped before it finished.";
+        ProblemRow plain = StatusModel::problemRows({issue(IssueKind::FolderEmpty, QString(), 12)}, folder, en)[0];
+        QVERIFY(!plain.advice.contains(sentence));
+        ProblemRow r = StatusModel::problemRows({issue(IssueKind::FolderEmpty, QString(), 12, "restore-stopped")}, folder, en)[0];
+        QVERIFY(r.advice.startsWith(plain.advice));
+        QVERIFY(r.advice.endsWith(" " + sentence));
+        QCOMPARE(r.actions.size(), plain.actions.size());
+        // The engine's problem carries it to the row.
+        jd::RunnerStatus st;
+        jd::Problem p;
+        p.kind = jd::ProblemKind::FolderEmpty;
+        p.count = 12;
+        p.otherPath = "restore-stopped";
+        st.problems.push_back(p);
+        QCOMPARE(jd::StatusTracker::issuesFrom(st).at(0).otherPath, QString("restore-stopped"));
+        st.problems[0].otherPath.clear();
+        QVERIFY(jd::StatusTracker::issuesFrom(st).at(0).otherPath.isEmpty());
+    }
     void theActionsMeanWhatTheyDo()
     {
         const auto keys = StatusModel::problemRows({issue(IssueKind::AccessDenied)}, folder, en)[0];

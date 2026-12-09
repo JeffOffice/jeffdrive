@@ -1501,3 +1501,39 @@ TEST(empty_fix_a_held_publish_removes_the_own_removal_record) {
     CHECK(!p.a.restoreRecordFile());
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
 }
+
+// ---- G5: a hold that begins right after a restore that was stopped or cancelled says so
+
+TEST(empty_fix_a_hold_after_a_stopped_restore_says_so_and_a_plain_one_does_not) {
+    for (int where = 0; where < 3; ++where) {  // 0: killed after the last removal, 1: cancelled at the second file, 2: no restore at all
+        Pair p("empty_g5_" + std::to_string(where));
+        if (where < 2) {
+            History h(*p.a.dev);
+            ApplyOptions ao;
+            ao.removeNewer = true;
+            if (where == 0) h.killAt = [](const std::string &at, const std::string &path) { return at == "removed" && path == "sub/c.txt"; };
+            if (where == 1) h.killAt = [](const std::string &at, const std::string &path) { return at == "removed" && path == "b.txt"; };
+            CHECK(h.applyAsOf(kBeforeEverything, "", ao).cancelled);
+            if (where == 1) p.unplug();  // (what the restore left is gone as well)
+        } else {
+            p.unplug();
+        }
+        p.a.restart();
+        auto r = p.a.dev->publish();
+        CHECK(r.ok() && r.value.held);
+        CHECK_EQ(p.a.dev->holdAfterStoppedRestore(), where < 2);
+        p.a.restart();  // the hold, and what began it, are remembered
+        CHECK(p.a.dev->held());
+        CHECK_EQ(p.a.dev->holdAfterStoppedRestore(), where < 2);
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        p.plugIn();  // the hold ends: nothing is left of it
+        CHECK(p.a.dev->publish().ok());
+        CHECK(!p.a.dev->held());
+        CHECK(!p.a.dev->holdAfterStoppedRestore());
+        CHECK(!fs::exists(p.a.state / "hold-restore"));
+        // A later emptying is not the restore's.
+        p.unplug();
+        CHECK(p.a.dev->publish().value.held);
+        CHECK(!p.a.dev->holdAfterStoppedRestore());
+    }
+}

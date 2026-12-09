@@ -477,6 +477,8 @@ public:
     bool deleteAllRecorded() const;
     // Which hold is on (0: none); a new hold has a new number, so an answer to an earlier one is no answer to it.
     uint64_t holdId() const { return held_ ? holdId_ : 0; }
+    // The hold began right after a restore that was stopped or cancelled before it finished (state/hold-restore): the notice says so.
+    bool holdAfterStoppedRestore() const { return held_ && holdStoppedRestore_; }
 
 private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
@@ -741,6 +743,8 @@ private:
     // file is back" is judged against, so that a file the program put while held is never taken for one that was recorded.
     std::map<std::string, Entry> frozen_;
     bool frozenKnown_ = false;
+    bool stoppedRestore_ = false;      // a restore's unfinished record was found and dropped since the last hold or pass that ended
+    bool holdStoppedRestore_ = false;  // the hold that is on began after one
     // Paths whose look-alike was read and was not the recorded file, with what the system said of that file then (size, modification
     // time, change time, identity): it is not read again until one of those changes.
     std::map<std::string, std::array<int64_t, 4>> notBack_;

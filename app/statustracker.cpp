@@ -21,7 +21,7 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
         case ProblemKind::AccessDenied: i.kind = IssueKind::AccessDenied; break;
         case ProblemKind::DiskFull: i.kind = IssueKind::DiskFull; break;
         case ProblemKind::FolderMissing: i.kind = IssueKind::FolderMissing; break;
-        case ProblemKind::FolderEmpty: i.kind = IssueKind::FolderEmpty; break;
+        case ProblemKind::FolderEmpty: i.kind = IssueKind::FolderEmpty; i.otherPath = text(p.otherPath); break;
         case ProblemKind::DamagedPiece: i.kind = IssueKind::DamagedPiece; break;
         case ProblemKind::NameNotAllowedHere: i.kind = IssueKind::NameNotAllowed; i.path = text(p.path); break;
         case ProblemKind::FileInUse: i.kind = IssueKind::FileInUse; i.path = text(p.path); break;

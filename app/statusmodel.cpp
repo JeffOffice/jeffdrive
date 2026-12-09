@@ -242,6 +242,7 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
     struct Group {
         QStringList paths;
         qint64 count = 0;
+        bool restoreStopped = false;   // FolderEmpty: the hold began right after a restore that was stopped (the issue's otherPath says so)
     };
     std::map<int, Group> groups;   // by kind, in the order the enum lists them: what needs the person first
     std::vector<Issue> conflicts, clashes;
@@ -257,12 +258,14 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         Group &g = groups[int(i.kind)];
         if (!i.path.isEmpty() && !g.paths.contains(i.path)) g.paths << i.path;
         g.count = std::max(g.count, i.count);
+        if (i.kind == IssueKind::FolderEmpty && !i.otherPath.isEmpty()) g.restoreStopped = true;
     }
     std::vector<ProblemRow> rows;
     for (const auto &[k, g] : groups) {
         const IssueKind kind = IssueKind(k);
         const qint64 n = std::max<qint64>(1, std::max<qint64>(g.count, g.paths.size()));
         ProblemRow r = rowFor(kind, n, locale);
+        if (g.restoreStopped) r.advice += QLatin1Char(' ') + QCoreApplication::translate("jd::StatusModel", "A restore was stopped before it finished.");
         if (!g.paths.isEmpty()) r.file = n > 1 ? QCoreApplication::translate("jd::StatusModel", "%1 and %2 more").arg(g.paths.first(), locale.toString(n - 1)) : g.paths.first();
         else if (kind == IssueKind::FolderMissing || kind == IssueKind::FolderEmpty) r.file = folder;
         if (n == 1 && g.paths.size() == 1 && !folder.isEmpty()) r.target = folder + QLatin1Char('/') + g.paths.first();
