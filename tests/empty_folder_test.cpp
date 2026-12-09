@@ -358,13 +358,34 @@ TEST(empty_a_listing_that_fails_is_not_empty_and_deletes_nothing) {
     setFactsFault([&](const fs::path &q) { return q == x; });  // the system will not say what x.txt is
     auto r = p.a.dev->publish();
     setFactsFault({});
-    CHECK(!r.ok());  // not known: nothing goes out, and it is tried again
+    CHECK(r.ok());  // not known: nothing goes out (the pass is skipped, and tried again)
     CHECK(!r.value.held);
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
     CHECK_EQ(driveFiles(p.w.mem), size_t(3));
     // A folder that cannot be listed under it: its files are not "no file".
     fs::remove(x);
     CHECK(p.a.dev->publish().value.held);
+}
+
+// The only file lies under a folder the system will not describe: the publish is skipped, not failed. It journals nothing, no
+// hold begins, and the next pass (when the system describes it) decides.
+TEST(empty_a_file_under_a_folder_the_system_will_not_describe_skips_the_publish) {
+    Pair p("empty_s1_skip");
+    p.unplug();
+    writeFile(p.a.root / "s/x.txt", randomBytes(4, 100));
+    const fs::path s = p.a.root / "s";
+    const size_t before = changesIn(p.w.mem);
+    setFactsFault([&](const fs::path &q) { return q == s; });
+    auto r = p.a.dev->publish();
+    setFactsFault({});
+    CHECK(r.ok());
+    CHECK(!r.value.held);
+    CHECK(!p.a.dev->held());
+    CHECK(!p.a.holdFile());
+    CHECK(r.value.skipped > 0);
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(changesIn(p.w.mem), before);
+    CHECK_EQ(driveFiles(p.w.mem), size_t(3));
 }
 
 // What a Delete All would not delete is not counted, and a folder where nothing could be deleted is not held.

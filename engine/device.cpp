@@ -3249,7 +3249,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         std::string found;
         std::vector<std::string> unlistableLast;
         const int any = firstFile(found, &unlistableLast);
-        if (any < 0) return io("cannot read the folder " + folder_.string());  // not known: nothing goes out
+        if (any < 0) {
+            // Not known: nothing goes out. A root that cannot be listed is a failure; a name or a listing the system will not
+            // describe is skipped, and the pass is tried again.
+            std::error_code lec;
+            fs::directory_iterator rootIt(folder_, lec);
+            if (lec) return io("cannot read the folder " + folder_.string());
+            ++sum.skipped;
+            return Status::good();
+        }
         if (any == 0 && !ownCovers(own, drive, leaveOut, unlistableLast)) {
             sum.held = true;
             sum.heldFiles = wouldDeleteCount(drive, leaveOut, unlistableLast);  // (all that is recorded: a file seen before the loss counts too)
