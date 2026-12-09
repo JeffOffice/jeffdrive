@@ -1096,6 +1096,16 @@ struct Sim {
         d.dev->observer.applied = [this, dp](const std::string &path, Device::Note kind, const std::string &, const std::string &, uint64_t, int64_t) {
             if (kind != Device::Note::Deleted) arrived[dp->idx][path] = nextTick(*dp);
         };
+        d.dev->observer.kept = [this, dp](const std::string &path, const std::string &keptAs, bool becauseCutView) {
+            logDev(*dp, std::string("keeps ") + path + " as " + keptAs + (becauseCutView ? " (cut view)" : " (other file)"));
+            // The engine moved a file it could not show to be a person's edit beside its name: the person's unpublished version
+            // (if the ledger holds one) is the file at the new name now. Not a person's rename: nothing is excused by it.
+            auto it = dp->ledger.find(path);
+            if (it == dp->ledger.end()) return;
+            auto e = it->second;
+            dp->ledger.erase(it);
+            dp->ledger[keptAs] = e;
+        };
         d.dev->observer.walked = [this, dp](const std::string &path, const FileFacts &facts) {
             auto &mine = walkKey[dp->idx];
             if (facts.kind != FileFacts::File) { if (facts.kind == FileFacts::Missing) mine.erase(path); return; }
