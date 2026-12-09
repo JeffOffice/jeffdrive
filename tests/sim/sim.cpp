@@ -284,6 +284,23 @@ bool hiddenPastExempts(const std::vector<Batch> &all, const std::set<std::string
     return pointedHidden;
 }
 
+// What a computer's own earlier put leaves at a path: where it sits in the bucket and the arrival tick that stood before it.
+struct OwnArrival {
+    DeviceId device;
+    uint64_t sequence = 0;
+    uint64_t before = 0;
+};
+
+// The arrival tick clause (iii) judges against: `tick` is the last arrival at the path; when it came from the computer's own put
+// (`own` set) whose batch is unreadable now (same notion as hiddenPastExempts: its journal is flipped at or before that batch), a
+// computer's own upload in an unreadable record does not count as the file having arrived, so the earlier arrival (`own->before`) stands.
+uint64_t effectiveArrival(const std::set<std::string> &flippedBatches, const std::vector<Batch> &all, const OwnArrival *own, uint64_t tick) {
+    if (!own) return tick;
+    for (const Batch &b : all)
+        if (b.device == own->device && b.sequence <= own->sequence && flippedBatches.count(journalKey(b.device, b.sequence))) return own->before;
+    return tick;
+}
+
 // ---------------------------------------------------------------- helpers
 
 Bytes readFile(const fs::path &p) {
@@ -1123,7 +1140,10 @@ struct Sim {
         Dev *dp = &d;
         d.store->onPut = [this, dp](const std::string &key, const Bytes &bytes) { noteJournalPut(*dp, key, bytes); };
         d.dev->observer.applied = [this, dp](const std::string &path, Device::Note kind, const std::string &, const std::string &, uint64_t, int64_t) {
-            if (kind != Device::Note::Deleted) arrived[dp->idx][path] = nextTick(*dp);
+            if (kind != Device::Note::Deleted) {
+                arrived[dp->idx][path] = nextTick(*dp);
+                ownArrival[dp->idx].erase(path);
+            }
         };
         d.dev->observer.kept = [this, dp](const std::string &path, const std::string &keptAs, bool becauseCutView) {
             logDev(*dp, std::string("keeps ") + path + " as " + keptAs + (becauseCutView ? " (cut view)" : " (other file)"));
@@ -1203,6 +1223,26 @@ struct Sim {
         return hiddenPastExempts(all, flipped, path, exceptDevice, exceptSequence, drive.version);
     }
     uint64_t nExemptHidden = 0;  // puts that clause (iii) let pass because hiddenExempt was true
+    uint64_t nExemptUnreadableOwn = 0;  // puts that clause (iii) let pass only because the arrival at the path was the computer's own put in an unreadable batch
+    std::map<int, std::map<std::string, OwnArrival>> ownArrival;  // computer index -> path -> where the last arrival there came from, when it was its own put
+    // The arrival tick for judging a put at `path` on `d`, with the own-put arrival in an unreadable record ignored.
+    uint64_t arrivalTickForJudging(const Dev &d, const std::string &path, uint64_t last) {
+        const auto oa = ownArrival[d.idx].find(path);
+        if (oa == ownArrival[d.idx].end()) return last;
+        std::vector<Batch> all;
+        JournalReader reader(truth, cr());
+        auto ids = reader.devices();
+        if (!ids.ok()) return last;
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) return last;
+            for (Batch &b : got.value) all.push_back(std::move(b));
+        }
+        std::set<std::string> flipped;
+        for (const auto &kv : truth.over) flipped.insert(kv.first);
+        return effectiveArrival(flipped, all, &oa->second, last);
+    }
 
     // A computer's journal object is in the bucket: every put in it is judged now, and what is found is reported by the next settleAndCheck.
     void noteJournalPut(Dev &d, const std::string &objectKey, const Bytes &bytes) {
@@ -1241,17 +1281,32 @@ struct Sim {
                     if (repeatsDriveFile(drive, k, c.executable)) ++nExemptPuts;
                     else if (hiddenExempt(c.path, b.device, b.sequence, drive)) ++nExemptHidden;
                     else {
-                        const char *cell = drive.visible ? "older bytes over a newer version (the drive's file at that path has other bytes)"
-                                         : drive.newestIsDelete ? "brings back a removed file (the newest event at that path is a delete)"
-                                                                : "other (the drive shows no file at that path and its newest event is not a delete)";
-                        bad = std::string("(iii) no person wrote those bytes at that path on this computer after the last time a pull or its own put left bytes there; this put ") + cell;
+                        // last resort: the arrival at the path was this computer's own put in an unreadable record, so it does not count
+                        bool freshIgnoringOwn = false;
+                        if (uw != userWrote[d.idx].end() && ownArrival[d.idx].count(c.path)) {
+                            const uint64_t eff = arrivalTickForJudging(d, c.path, last);
+                            for (const Wrote &w : uw->second)
+                                if (w.key == k && w.tick > eff) freshIgnoringOwn = true;
+                        }
+                        if (freshIgnoringOwn) ++nExemptUnreadableOwn;
+                        else {
+                            const char *cell = drive.visible ? "older bytes over a newer version (the drive's file at that path has other bytes)"
+                                             : drive.newestIsDelete ? "brings back a removed file (the newest event at that path is a delete)"
+                                                                    : "other (the drive shows no file at that path and its newest event is not a delete)";
+                            bad = std::string("(iii) no person wrote those bytes at that path on this computer after the last time a pull or its own put left bytes there; this put ") + cell;
+                        }
                     }
                 }
             }
             if (!bad.empty() && stalePending.empty())
                 stalePending.push_back({c.path, "no-stale-put: " + d.name + " put " + c.path + " in batch " + std::to_string(b.sequence) + " of journal " + toHex(b.device).substr(0, 8) + ", and " + bad, 1u << d.idx});
             putInfo[v] = {c.path, k, c.executable};
-            arrived[d.idx][c.path] = nextTick(d);  // its own put leaves these bytes there
+            {
+                const auto prev = arrived[d.idx].find(c.path);
+                const uint64_t before = prev == arrived[d.idx].end() ? 0 : prev->second;
+                arrived[d.idx][c.path] = nextTick(d);  // its own put leaves these bytes there
+                ownArrival[d.idx][c.path] = OwnArrival{b.device, b.sequence, before};
+            }
         }
     }
     void checkNoStalePut() {
@@ -3921,6 +3976,13 @@ std::string selfTestHiddenExemption() {
     if (hiddenPastExempts(all, std::set<std::string>(), "zz", DeviceId{}, 0, deletion)) why += "fired with no batch flipped; ";
     // the batch the put is judged in does not count as a record that mentions the name
     if (!hiddenPastExempts([&] { auto v = all; v.push_back(batch(b, 3, "k", Change::Put)); return v; }(), flipped, "k", b, 3, deletion)) why += "counted the judged batch as a readable mention; ";
+    // an own put's arrival in an unreadable batch is ignored (the earlier arrival, tick 4, stands); in a readable batch it counts; a pull's arrival always counts
+    const OwnArrival inFlipped{a, 3, 4}, inReadable{b, 2, 4}, beforeFlip{a, 1, 4}, noEarlier{a, 2, 0};  // journal a is flipped from batch 2; journal b is not flipped
+    if (effectiveArrival(flipped, all, &inFlipped, 9) != 4) why += "counted an own put in an unreadable batch as an arrival; ";
+    if (effectiveArrival(flipped, all, &inReadable, 9) != 9) why += "ignored an own put in a readable batch; ";
+    if (effectiveArrival(flipped, all, nullptr, 9) != 9) why += "ignored a pull's arrival although journals are damaged; ";
+    if (effectiveArrival(flipped, all, &beforeFlip, 9) != 9) why += "ignored an own put in the readable part of a damaged journal; ";
+    if (effectiveArrival(flipped, all, &noEarlier, 9) != 0) why += "did not fall back to no earlier arrival; ";
     return why;
 }
 
@@ -3989,6 +4051,7 @@ RunResult run(const Options &options) {
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;
     res.exemptHiddenPuts = sim.nExemptHidden;
+    res.exemptUnreadableOwnPuts = sim.nExemptUnreadableOwn;
     if (o.printHash) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)sim.stateHash());

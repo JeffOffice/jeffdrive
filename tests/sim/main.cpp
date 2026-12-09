@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
     if (o.printExempt) {
         std::printf("exempt-puts %llu\n", (unsigned long long)r.exemptPuts);
         std::printf("exempt-hidden-puts %llu\n", (unsigned long long)r.exemptHiddenPuts);
+        std::printf("exempt-unreadable-own-puts %llu\n", (unsigned long long)r.exemptUnreadableOwnPuts);
     }
     if (o.printHash) std::printf("state %s\n", r.stateHash.c_str());
     return r.ok ? 0 : 1;

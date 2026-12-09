@@ -95,6 +95,7 @@ struct RunResult {
     std::string summary;  // one line of what the run did
     uint64_t steps = 0;
     uint64_t exemptHiddenPuts = 0;  // puts that clause (iii) let pass for the second exemption: no readable record mentions the name, and the deletion or newer version sits in a record that could not be read
+    uint64_t exemptUnreadableOwnPuts = 0;  // puts that clause (iii) let pass only because the last arrival there was the computer's own put in an unreadable record
     uint64_t exemptPuts = 0;  // puts that clause (iii) of no-stale-put let pass: the drive's file at the path had the put's bytes and flag
     std::string stateHash;  // with Options::printHash: 16 hex digits over the final bucket and every computer's folder
     std::vector<std::string> names;  // every name in the pool of file and folder names
