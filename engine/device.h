@@ -668,8 +668,9 @@ private:
     Status setDoubtAll();
     bool doubtful(const std::string &path) const;
     void doubtSettled(const std::string &path);
-    // History: a person's own restore of `path` was just put in place: no longer in doubt.
-    void personActed(const std::string &path);
+    // History: a person's own restore of `path` is about to be put in place: settled, and written down durably first. False if
+    // that could not be done (the restore must then change nothing).
+    bool personActed(const std::string &path);
     bool cacheSuspect_ = false;     // the next open() reads everything from the bucket
     bool dropSnapshot_ = false;     // ... and starts the snapshot over
     bool ownDiverged_ = false;      // publish() found its journal and its cache disagree

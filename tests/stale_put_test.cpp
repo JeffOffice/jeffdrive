@@ -792,6 +792,85 @@ TEST(put_a_restore_in_a_doubt_window_is_the_persons_act_and_is_published) {
     CHECK_EQ(keptCopiesIn(p.a.root), size_t(0));
 }
 
+// F1: the restore settles the path, durably, before the file takes its name: a stop at any point after that leaves a path that
+// is not doubtful, so the next publish puts the restored bytes and never follows the drive over them.
+TEST(put_a_restore_stopped_at_any_point_after_it_settled_the_path_is_never_undone_by_the_drive) {
+    // setup 0: no snapshot file (doubt about everything, no entries); setup 1: entries kept, a placement record that cannot be read
+    for (int setup = 0; setup < 2; ++setup)
+        for (int where = 0; where < 3; ++where) {  // 0: stopped after the settle, before the rename; 1: after the rename; 2: not stopped
+            const std::string name = "put_f1_" + std::to_string(setup) + std::to_string(where);
+            std::unique_ptr<Pair> pp;
+            Pair *pr = nullptr;
+            std::unique_ptr<Lost> lost;
+            if (setup == 0) {
+                lost.reset(new Lost(name));  // A holds v1 (1010 bytes), no snapshot; the drive's head is v2 (1020)
+                pr = &lost->p;
+            } else {
+                pp.reset(new Pair(name));
+                pr = pp.get();
+                pr->bEdits("f1.txt", 10);
+                pr->a.sync();
+                pr->bEdits("f1.txt", 20);
+                pr->a.sync();  // A holds v2 and an entry for it
+                { std::ofstream o(pr->a.state / "placing", std::ios::binary); o << "garbage"; }
+                pr->a.restart();
+            }
+            Pair &p = *pr;
+            const VersionId v1 = versionWithSize(p.w.mem, "f1.txt", 1010);
+            CHECK(!v1.none());
+            CHECK(p.a.dev->open().ok());
+            CHECK(markerAll(p.a.state));
+            writeFile(p.a.root / "f1.txt", randomBytes(20, 1020));  // (the file is the drive's head: the restore replaces it)
+            {
+                History h(*p.a.dev);
+                if (where == 0) h.killAt = [](const std::string &point, const std::string &) { return point == "settled"; };
+                else if (where == 1) h.killAt = [](const std::string &point, const std::string &) { return point == "placed"; };
+                auto out = h.restoreVersion("f1.txt", v1);
+                CHECK(out.result == (where == 2 ? RestoreResult::Restored : RestoreResult::Killed));
+            }
+            CHECK(textOf(p.a.state / "doubt").find("-f1.txt\n") != std::string::npos);  // on the disk before the rename
+            p.a.restart();  // the program is started again
+            auto putsOfSize = [&](uint64_t size) {
+                size_t n = 0;
+                for (const Batch &b : allBatches(p.w.mem))
+                    for (const Change &c : b.changes) n += c.kind == Change::Put && c.recipe.size == size;
+                return n;
+            };
+            const size_t before = putsOfSize(1010);
+            auto r = p.a.dev->publish();
+            CHECK(r.ok());
+            CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+            if (where == 0) {  // the file was never replaced
+                CHECK_EQ(putsOfSize(1010), before);
+                CHECK(readFile(p.a.root / "f1.txt") == randomBytes(20, 1020));
+                continue;
+            }
+            // The restored bytes are a person's: put (never followed away to the drive's head).
+            CHECK_EQ(putsOfSize(1010), before + 1);
+            if (setup == 1) {  // with an entry for the drive's head as its base, the put is the newest version: it stays
+                p.a.sync();
+                p.b.sync();
+                p.a.sync();
+                CHECK(readFile(p.a.root / "f1.txt") == randomBytes(10, 1010));
+                CHECK(readFile(p.b.root / "f1.txt") == randomBytes(10, 1010));
+            }
+        }
+}
+
+// F1: a settle that cannot be written stops the restore before it changes the file.
+TEST(put_a_restore_whose_settle_cannot_be_written_changes_nothing) {
+    Lost l("put_f1_unwritable");
+    const VersionId v1 = versionWithSize(l.p.w.mem, "f1.txt", 1010);
+    CHECK(l.p.a.dev->open().ok());
+    writeFile(l.p.a.root / "f1.txt", randomBytes(20, 1020));
+    fs::create_directory(l.p.a.state / "doubt.tmp");  // the marker cannot be written
+    History h(*l.p.a.dev);
+    auto out = h.restoreVersion("f1.txt", v1);
+    CHECK(out.result == RestoreResult::Failed);
+    CHECK(readFile(l.p.a.root / "f1.txt") == randomBytes(20, 1020));
+    for (const auto &e : fs::directory_iterator(l.p.a.root)) CHECK(e.path().filename().string().compare(0, 4, ".jd-") != 0);
+}
+
 // ---- S4: a path the system will not describe is not a path that is gone
 
 // A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back

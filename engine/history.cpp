@@ -678,6 +678,15 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
     setExecutable(stage, c.executable);
     if (!syncFile(stage)) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the disk would not save the file"; return o; }
     if (killAt && killAt("staged", w.target)) { o.result = RestoreResult::Killed; return o; }
+    // A restore is the person's act, and it begins before the file takes its name: the path is settled, and that is on the disk,
+    // so that a stop at any later point can never let the next publish follow the drive and undo the restore (see Device::doubtful).
+    if (!d_.personActed(w.target)) {
+        fs::remove(stage, ec);
+        o.result = RestoreResult::Failed;
+        o.detail = "the disk would not save that this file was restored";
+        return o;
+    }
+    if (killAt && killAt("settled", w.target)) { o.result = RestoreResult::Killed; return o; }
     bool placed = false;
     for (int attempt = 0; attempt < 3 && !placed; ++attempt) {
         const FileFacts before = fileFacts(dest);
@@ -789,7 +798,6 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         o.detail = "the file is not in place";
         return o;
     }
-    d_.personActed(w.target);  // a restore is the person's act: the path is no longer in doubt (see Device::doubtful)
     const FileFacts in = fileFacts(dest);
     if (in.kind != FileFacts::File || in.size != c.recipe.size) {
         o.result = RestoreResult::Failed;

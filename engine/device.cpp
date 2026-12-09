@@ -997,9 +997,11 @@ bool Device::doubtful(const std::string &path) const {
     return false;
 }
 
-void Device::personActed(const std::string &path) {
+bool Device::personActed(const std::string &path) {
+    if (!doubtOn_ || !doubtful(path)) return true;
     doubtSettled(path);
-    if (doubtOn_) (void)flushDoubt();
+    if (doubtful(path)) return false;  // a name the file cannot hold, or past its limit
+    return flushDoubt().ok();
 }
 
 // This program has itself put, pulled, or been told by a person to bring back `path`: it is no longer in doubt. (Written with
@@ -1634,7 +1636,11 @@ Status Device::open() {
     if (snapshotLost_) {
         // No usable snapshot (never made, lost, or damaged; dropped for a cache that disagreed): no record says what the
         // files on the disk are. Written before anything is decided from them.
-        if (Status st = setDoubtAll(); !st.ok()) return st;
+        // (The paths this program put, pulled, or was told to restore since the doubt began stay done: a stop that left the snapshot
+        // missing must not undo the settle of a restore, or the snapshot's absence would make the next start doubt it again.)
+        doubtOn_ = doubtAll_ = true;
+        doubtSet_.clear();
+        if (Status st = flushDoubt(); !st.ok()) return st;
     }
     placing_.clear();
     placingOpen_ = false;
