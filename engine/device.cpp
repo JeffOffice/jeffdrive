@@ -2327,6 +2327,20 @@ Status Device::recordDeleteAll(uint64_t shown) {
     return writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));
 }
 
+// A restore to an earlier moment that takes out the files that did not exist then is the person's own act: before it removes
+// the first file it writes the same record as a click on Delete All (with the count of files it may remove), so the publish that
+// follows journals those Deletes and is not held. It is no answer to a hold (a restore into a held or empty folder is refused). A
+// restore that ends with files left in the folder has nothing for the record to do, and it goes.
+Status Device::recordOwnRemoval(uint64_t files) {
+    const std::string t = "JDDELETEALL1 " + std::to_string(files) + " " + std::to_string(clockMs()) + "\n";
+    return writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));
+}
+
+void Device::settleOwnRemoval() {
+    std::string found;
+    if (readDeleteAll().present && firstFile(found) != 0) dropDeleteAll();
+}
+
 // The hold is one small file in the state folder ("JDHOLD1", when it began, the count shown), written when the hold begins and
 // removed when it ends, so a restart does not forget it. Read when the device is made; a hold that nothing is recorded for any more
 // (the snapshot was saved and the stop came before the removal) is ended by open().

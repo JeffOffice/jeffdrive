@@ -1108,7 +1108,25 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     }
     if (!f.cancelled) flush();
     std::set<std::string> removed;
-    if (!f.cancelled && options.removeNewer) removeNewerFiles(then, now, folder, options, control, f, &removed);
+    if (!f.cancelled && options.removeNewer) {
+        // The removals are the person's own act: they are not held (see Device::recordOwnRemoval). A folder that is already held, or
+        // found empty where files are recorded, takes none.
+        uint64_t wouldDelete = 0;
+        if (d_.held_ || d_.emptyNow(wouldDelete)) {
+            f.status = Status::error(Status::BadArgument, "This folder is empty. If the disk is disconnected, reconnect it. To delete these files from the drive, choose Delete All.");
+        } else {
+            uint64_t candidates = 0;
+            for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
+                if (!from.empty() && b->first.compare(0, from.size(), from) != 0) break;
+                if (then.files.count(b->first) || (!left->empty() && left->matchesPath(b->first))) continue;
+                ++candidates;
+            }
+            if (candidates == 0 || (f.status = d_.recordOwnRemoval(candidates)).ok()) {
+                removeNewerFiles(then, now, folder, options, control, f, &removed);
+                if (!f.cancelled) d_.settleOwnRemoval();
+            }
+        }
+    }
     if (!retryWants.empty()) {
         std::vector<RestoreOutcome> again;
         if (!f.cancelled) {

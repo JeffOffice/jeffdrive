@@ -574,6 +574,8 @@ private:
     Status beginHold(uint64_t files);
     void endHold();
     void loadHold();
+    Status recordOwnRemoval(uint64_t files);  // History: a restore that removes files (see device.cpp)
+    void settleOwnRemoval();
     Status verifyInner(VerifySummary &sum);
     // The newest checkpoint against this computer's own folded state (read from the journals in full).
     Status verifyCheckpoint(VerifySummary &sum);

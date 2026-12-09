@@ -675,3 +675,134 @@ TEST(empty_a_delete_all_older_than_the_hold_is_discarded_after_a_restart) {
     CHECK(r.ok() && !r.value.held);
     CHECK_EQ(deletesIn(p.w.mem), size_t(3));
 }
+
+// ---- C1: the person's own restore is not held
+
+namespace {
+int64_t realNowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+constexpr int64_t kBeforeEverything = 1000;  // a moment before the drive had any file: a restore to it removes them all
+}  // namespace
+
+TEST(empty_a_restore_that_removes_every_newer_file_is_not_held_and_its_deletes_go_out_once) {
+    Pair p("empty_c1_all");
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore f = h.applyAsOf(kBeforeEverything, "", ao);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.movedToDeleted, uint64_t(3));
+    CHECK(filesOf(p.a.root).empty());
+    CHECK(p.a.recordFile());  // written by the restore itself, before the first removal
+    CHECK(!p.a.holdFile());
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(!r.value.held);
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(3));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    CHECK_EQ(driveFiles(p.w.mem), size_t(0));
+    CHECK(!p.a.recordFile());
+    CHECK(!p.a.dev->held());
+    r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    CHECK(p.b.dev->pull().ok());
+    CHECK(filesOf(p.b.root).empty());
+    // Once it is over, an emptied folder is asked about again as any other.
+    writeFile(p.a.root / "n.txt", randomBytes(9, 300));
+    CHECK(p.a.dev->publish().ok());
+    fs::remove(p.a.root / "n.txt");
+    CHECK(p.a.dev->publish().value.held);
+}
+
+// The runner looks at the folder before a pull: a restore's removals waiting for their publish are no emptiness to hold.
+TEST(empty_the_look_before_a_pull_does_not_hold_a_restores_removals) {
+    Pair p("empty_c1_look");
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    CHECK(h.applyAsOf(kBeforeEverything, "", ao).status.ok());
+    uint64_t n = 0;
+    CHECK(!p.a.dev->emptyNow(n));
+    CHECK(!p.a.dev->held());
+    CHECK(p.a.recordFile());
+    CHECK_EQ(p.a.dev->publish().value.deletesJournaled, uint64_t(3));
+}
+
+// A stop between writing the record, the removals, and the publish: the deletes go out once, or none go out when no file was removed.
+TEST(empty_a_restore_stopped_at_every_step_journals_each_delete_at_most_once) {
+    enum Where { BeforeFirstRemoval, AfterFirstRemoval, AfterLastRemoval, PublishAfterPacks, PublishBeforeSnapshot, PublishBeforeRemoval, Steps };
+    for (int where = 0; where < Steps; ++where) {
+        Pair p("empty_c1_kill_" + std::to_string(where));
+        History h(*p.a.dev);
+        ApplyOptions ao;
+        ao.removeNewer = true;
+        if (where == BeforeFirstRemoval) h.killAt = [](const std::string &at, const std::string &path) { return at == "removing" && path == "a.txt"; };
+        if (where == AfterFirstRemoval) h.killAt = [](const std::string &at, const std::string &path) { return at == "removed" && path == "a.txt"; };
+        if (where == AfterLastRemoval) h.killAt = [](const std::string &at, const std::string &path) { return at == "removed" && path == "sub/c.txt"; };
+        FolderRestore f = h.applyAsOf(kBeforeEverything, "", ao);
+        const bool killedInRestore = where <= AfterLastRemoval;
+        CHECK_EQ(f.cancelled, killedInRestore);
+        CHECK(p.a.recordFile());  // written before the first removal
+        if (where == PublishAfterPacks) p.a.dev->hooks.stopAfterPacks = [] { return true; };
+        if (where == PublishBeforeSnapshot) p.a.dev->hooks.stopBeforeSnapshot = [] { return true; };
+        if (where == PublishBeforeRemoval) p.a.dev->hooks.stopBeforeDeleteAllRemoval = [] { return true; };
+        if (!killedInRestore) CHECK(!p.a.dev->publish().ok());
+        p.a.restart();
+        const size_t removed = where == BeforeFirstRemoval ? 0 : where == AfterFirstRemoval ? 1 : 3;
+        CHECK_EQ(filesOf(p.a.root).size(), 3 - removed);
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK(!r.value.held);
+        CHECK(!p.a.recordFile());
+        CHECK_EQ(deletesIn(p.w.mem), removed);  // each removed file once, whatever was stopped; none for a file still there
+        CHECK_EQ(driveFiles(p.w.mem), 3 - removed);
+        CHECK(!p.a.dev->held());
+        CHECK(!p.a.holdFile());
+        CHECK(p.a.dev->publish().ok());
+        CHECK_EQ(deletesIn(p.w.mem), removed);
+    }
+}
+
+// Files the restore leaves in the folder: the record has nothing to do and goes at once.
+TEST(empty_a_restore_that_leaves_files_leaves_no_record) {
+    Pair p("empty_c1_some");
+    p.a.dev->hooks.clock = [] { return realNowMs() + 100000; };
+    writeFile(p.a.root / "later.txt", randomBytes(70, 400));
+    CHECK(p.a.dev->publish().ok());
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    FolderRestore f = h.applyAsOf(realNowMs() + 50000, "", ao);
+    CHECK(f.status.ok());
+    CHECK_EQ(f.movedToDeleted, uint64_t(1));
+    CHECK(!fs::exists(p.a.root / "later.txt"));
+    CHECK_EQ(filesOf(p.a.root).size(), size_t(3));
+    CHECK(!p.a.recordFile());
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(1));
+}
+
+// A restore into a folder that was already held, or is found empty where files are recorded, is refused.
+TEST(empty_a_restore_into_a_held_or_empty_folder_is_refused_and_writes_no_record) {
+    for (int held = 0; held < 2; ++held) {
+        Pair p("empty_c1_refused_" + std::to_string(held));
+        p.unplug();
+        if (held) CHECK(p.a.dev->publish().value.held);
+        writeFile(p.a.root / "x.txt", randomBytes(4, 100));  // (a file nothing records: it ends no hold)
+        if (!held) fs::remove(p.a.root / "x.txt");
+        History h(*p.a.dev);
+        ApplyOptions ao;
+        ao.removeNewer = true;
+        FolderRestore f = h.applyAsOf(kBeforeEverything, "", ao);
+        CHECK(!f.status.ok());
+        CHECK_EQ(f.movedToDeleted, uint64_t(0));
+        CHECK(!p.a.recordFile());
+        CHECK(p.a.dev->held());
+        CHECK_EQ(fs::exists(p.a.root / "x.txt"), held == 1);
+        auto r = p.a.dev->publish();
+        CHECK(r.ok() && r.value.held);
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        CHECK_EQ(driveFiles(p.w.mem), size_t(3));
+    }
+}
