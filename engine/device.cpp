@@ -1644,7 +1644,9 @@ void Device::fold(Snapshot &s, const Batch &b, bool replay) {
             e.unverified = replay;  // made from the journal, not from a file that was seen
             s.files[c.path] = std::move(e);
         } else if (c.kind == Change::Delete) {
-            s.files.erase(c.path);
+            // A file's Delete always names the version it replaces. One with no base is a folder record's removal: a file
+            // recorded at that path (the folder was replaced by a file) is not touched.
+            if (!c.base.none()) s.files.erase(c.path);
             s.dropFolder(c.path);
         } else {
             s.addFolder(c.path, replay);  // a replay made it from the journal, not from a folder that was seen

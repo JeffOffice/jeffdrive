@@ -1098,3 +1098,30 @@ TEST(stale_v_a_same_bytes_new_version_adopt_leaves_the_entry_verified_and_one_de
     CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
     CHECK_EQ(deletesIn(w.mem), size_t(1));
 }
+
+// A folder's removal (a Delete with no base) retracts the folder's record only. A folder that a file replaced is retracted after
+// the file is already recorded: the file's record stays, so the unchanged file is not put again as new.
+TEST(stale_a_folder_retraction_met_by_a_file_at_the_same_path_leaves_the_files_record) {
+    World w("stale_retract_file");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "a.txt", randomBytes(1, 800));
+    writeFile(a.root / "b.txt", randomBytes(2, 900));
+    writeFile(a.root / "sub/c.txt", randomBytes(3, 1000));
+    fs::create_directories(a.root / "d1");
+    a.sync();
+    b.sync();
+    CHECK(fs::is_directory(b.root / "d1"));
+    fs::remove_all(a.root / "d1");
+    writeFile(a.root / "d1", randomBytes(77, 1500));
+    // the listing breaks after d1 (before "sub"): the file is put, and the folder's retraction waits for a whole look
+    a.dev->hooks.breakListing = [](const std::string &rel, size_t listed) { return rel.empty() && listed == 3; };
+    CHECK(a.dev->publish().ok());
+    a.dev->hooks.breakListing = nullptr;
+    writeFile(b.root / "d1/e.bin", randomBytes(5, 900));
+    CHECK(b.dev->publish().ok());
+    for (int round = 0; round < 3; ++round) CHECK(a.dev->publish().ok());
+    size_t filePuts = 0;
+    for (const Batch &bt : allBatches(w.mem))
+        for (const Change &c : bt.changes) filePuts += c.kind == Change::Put && c.path == "d1";
+    CHECK_EQ(filePuts, size_t(1));  // the file is journaled once
+}
