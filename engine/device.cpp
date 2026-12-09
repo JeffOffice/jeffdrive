@@ -332,6 +332,7 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder)
 Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Options options)
     : store_(new Counted(store)), folder_(std::move(folder)), state_(std::move(stateFolder)),
       options_(std::move(options)) {
+    loadHold();
     if (options_.changesPerBatch == 0) options_.changesPerBatch = 1;
     if (options_.changesPerBatch > kMaxChangesPerBatch) options_.changesPerBatch = kMaxChangesPerBatch;
     if (options_.maxReplacesPerBatch == 0) options_.maxReplacesPerBatch = 1;
@@ -1789,6 +1790,7 @@ Status Device::open() {
     if (unannouncedDirty_) saveUnannounced();
     savePackIndex();
     schedule_ = PollSchedule(clockMs());
+    if (held_ && snap_.files.empty()) endHold();  // a hold from before a stop: nothing is recorded now, so nothing is held
     opened_ = true;
     return Status::good();
 }
@@ -2325,31 +2327,62 @@ Status Device::recordDeleteAll(uint64_t shown) {
     return writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));
 }
 
+// The hold is one small file in the state folder ("JDHOLD1", when it began, the count shown), written when the hold begins and
+// removed when it ends, so a restart does not forget it. Read when the device is made; a hold that nothing is recorded for any more
+// (the snapshot was saved and the stop came before the removal) is ended by open().
+Status Device::beginHold(uint64_t files) {
+    held_ = true;
+    heldSinceMs_ = clockMs();
+    heldFiles_ = files;
+    const std::string t = "JDHOLD1 " + std::to_string(heldSinceMs_) + " " + std::to_string(files) + "\n";
+    return writeAtomic(state_ / "hold", Bytes(t.begin(), t.end()));
+}
+
+void Device::endHold() {
+    if (!held_) return;
+    held_ = false;
+    heldSinceMs_ = 0;
+    std::error_code ec;
+    fs::remove(state_ / "hold", ec);
+    syncFolder(state_);
+}
+
+void Device::loadHold() {
+    Bytes raw;
+    if (!readWhole(state_ / "hold", raw)) return;
+    const std::string t(raw.begin(), raw.end());
+    char tag[16] = {0};
+    unsigned long long files = 0;
+    long long at = 0;
+    if (std::sscanf(t.c_str(), "%15s %lld %llu", tag, &at, &files) != 3 || std::string(tag) != "JDHOLD1") return;
+    held_ = true;
+    heldSinceMs_ = at;
+    heldFiles_ = files;
+}
+
 bool Device::emptyNow(uint64_t &wouldDelete) {
     wouldDelete = heldFiles_;
     if (!opened_) return held_;  // (the next publish opens the device and looks: the snapshot is not loaded yet)
     wouldDelete = 0;
     if (snap_.files.empty()) {
-        held_ = false;
+        endHold();
         return false;
     }
     if (held_) {
         const int present = recordedPresent();
         if (present == 1) {
-            held_ = false;
-            heldSinceMs_ = 0;
+            endHold();
             return false;
         }
         wouldDelete = heldFiles_ = wouldDeleteCount(currentState(), {});
         return true;  // (0 or not known: still held)
     }
+    if (readDeleteAll().present) return false;  // the person's own removal (a restore) or choice is waiting for the publish
     std::string found;
     if (firstFile(found) != 0) return false;
     wouldDelete = wouldDeleteCount(currentState(), {});
     if (wouldDelete == 0) return false;
-    heldFiles_ = wouldDelete;
-    held_ = true;
-    heldSinceMs_ = clockMs();
+    beginHold(wouldDelete);
     return true;
 }
 
@@ -2375,8 +2408,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // the person chose is in force while the folder still holds no recorded file.
     DeleteAllRecord answer = readDeleteAll();
     if (snap_.files.empty()) {  // nothing is recorded: nothing to hold, nothing to delete
-        held_ = false;
-        heldSinceMs_ = 0;
+        endHold();
         if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }
     }
     if (answer.present && held_ && answer.atMs < heldSinceMs_) { dropDeleteAll(); answer = DeleteAllRecord(); }  // not an answer to this hold
@@ -2384,8 +2416,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     if (held_ || answer.present) {
         const int present = recordedPresent();
         if (present == 1) {
-            held_ = false;
-            heldSinceMs_ = 0;
+            endHold();
             if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }  // the files are back: the choice is not used
         } else if (answer.present && present == 0) {
             deleteAllInForce = true;
@@ -2606,11 +2637,9 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         driveRead = true;
         const uint64_t n = wouldDeleteCount(currentState(), leaveOut);
         if (n > 0) {
-            held_ = true;
-            heldSinceMs_ = clockMs();
             sum.held = true;
-            sum.heldFiles = heldFiles_ = n;
-            return Status::good();
+            sum.heldFiles = n;
+            return beginHold(n);
         }
     }
     // A folder record whose folder this scan saw is verified again (the folder's own listing is how it was seen).
@@ -2969,11 +2998,9 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         const int any = firstFile(found);
         if (any < 0) return io("cannot read the folder " + folder_.string());  // not known: nothing goes out
         if (any == 0) {
-            held_ = true;
-            heldSinceMs_ = clockMs();
             sum.held = true;
-            sum.heldFiles = heldFiles_ = wouldDeleteCount(drive, leaveOut);  // (all that is recorded: a file seen before the loss counts too)
-            return Status::good();
+            sum.heldFiles = wouldDeleteCount(drive, leaveOut);  // (all that is recorded: a file seen before the loss counts too)
+            return beginHold(sum.heldFiles);
         }
     }
     for (size_t at = 0; at < units.size();) {
@@ -3049,8 +3076,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         }
         dropDeleteAll();
     }
-    held_ = false;
-    heldSinceMs_ = 0;
+    endHold();
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
     // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).

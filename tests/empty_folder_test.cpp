@@ -81,6 +81,7 @@ struct Node {
     void sync() { CHECK(dev->sync().ok()); }
     auto *entry(const std::string &p) { return DeviceEmptyAccess::entry(*dev, p); }
     bool recordFile() const { return fs::exists(state / "delete-all"); }
+    bool holdFile() const { return fs::exists(state / "hold"); }
 };
 
 struct World {
@@ -569,4 +570,108 @@ TEST(empty_only_the_programs_own_names_do_not_count_as_files) {
     writeFile(p.a.root / "scratch.tmp", randomBytes(6, 100));  // a left-out file is no recorded path: still held
     CHECK(p.a.dev->publish().value.held);
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// ---- C2: the hold is durable
+
+TEST(empty_a_hold_survives_a_restart_and_a_new_file_does_not_end_it) {
+    Pair p("empty_c2_restart");
+    CHECK(!p.a.holdFile());
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    CHECK(p.a.holdFile());  // written when the hold began
+    p.a.restart();
+    CHECK(p.a.dev->held());  // before anything has been looked at
+    writeFile(p.a.root / "new.txt", randomBytes(90, 400));
+    const size_t before = changesIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(r.value.heldFiles, uint64_t(3));
+    CHECK_EQ(changesIn(p.w.mem), before);  // not put, and nothing deleted
+    CHECK(p.a.holdFile());
+    p.a.restart();
+    CHECK(p.a.dev->held());
+    CHECK(p.a.dev->publish().value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+TEST(empty_after_a_restart_a_recorded_file_ends_the_hold_and_removes_its_file) {
+    Pair p("empty_c2_back");
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    p.a.restart();
+    writeFile(p.a.root / "b.txt", randomBytes(2, 900));  // the very bytes it had
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK(!p.a.dev->held());
+    CHECK(!p.a.holdFile());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));  // a.txt and sub/c.txt are gone: an ordinary publish
+    for (const Batch &b : allBatches(p.w.mem))
+        for (const Change &c : b.changes) CHECK(!(c.kind == Change::Delete && c.path == "b.txt"));
+    p.a.restart();
+    CHECK(!p.a.dev->held());
+}
+
+TEST(empty_after_a_restart_delete_all_still_deletes_the_recorded_files_once) {
+    Pair p("empty_c2_deleteall");
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    p.a.restart();
+    CHECK(p.a.dev->recordDeleteAll(3).ok());  // the click reaches a device that has not looked yet
+    p.a.restart();                            // and a kill before the publish
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(!r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    CHECK_EQ(driveFiles(p.w.mem), size_t(0));
+    CHECK(!p.a.holdFile());
+    CHECK(!p.a.recordFile());
+    p.a.restart();
+    CHECK(!p.a.dev->held());
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+}
+
+// The stop after the snapshot was saved and before the hold's file was removed: nothing is recorded any more, so nothing is held.
+TEST(empty_a_hold_file_left_by_a_stop_after_the_save_ends_at_the_next_start) {
+    Pair p("empty_c2_left");
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    p.a.dev->hooks.stopBeforeDeleteAllRemoval = [] { return true; };
+    CHECK(!p.a.dev->publish().ok());
+    CHECK(p.a.holdFile());
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(!p.a.dev->held());
+    CHECK(!p.a.holdFile());
+    writeFile(p.a.root / "n.txt", randomBytes(9, 300));
+    CHECK(p.a.dev->publish().ok());
+    fs::remove(p.a.root / "n.txt");
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);  // a new hold, asked again
+}
+
+// A Delete All older than the hold that is now on is no answer to it, across a restart too.
+TEST(empty_a_delete_all_older_than_the_hold_is_discarded_after_a_restart) {
+    Pair p("empty_c2_old");
+    int64_t now = 1000000;
+    p.a.dev->hooks.clock = [&] { return now; };
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);  // the hold began at 1000000
+    now += 5000;
+    p.a.restart();
+    p.a.dev->hooks.clock = [&] { return now; };
+    std::ofstream(p.a.state / "delete-all") << "JDDELETEALL1 3 " << int64_t(999000) << "\n";
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK(!p.a.recordFile());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    // A click made after the restart is newer than the hold, and is used.
+    now += 100;
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
 }

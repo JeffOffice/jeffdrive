@@ -571,6 +571,9 @@ private:
     };
     DeleteAllRecord readDeleteAll() const;
     void dropDeleteAll();
+    Status beginHold(uint64_t files);
+    void endHold();
+    void loadHold();
     Status verifyInner(VerifySummary &sum);
     // The newest checkpoint against this computer's own folded state (read from the journals in full).
     Status verifyCheckpoint(VerifySummary &sum);
