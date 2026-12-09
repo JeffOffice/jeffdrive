@@ -56,7 +56,10 @@ int main(int argc, char **argv) {
     if (!r.ok) std::printf("%s\n", r.report.c_str());
     std::printf("%s\n", r.summary.c_str());
     if (!o.plant.empty()) std::printf("plant %s: %s\n", o.plant.c_str(), r.plantNote.c_str());
-    if (o.printExempt) std::printf("exempt-puts %llu\n", (unsigned long long)r.exemptPuts);
+    if (o.printExempt) {
+        std::printf("exempt-puts %llu\n", (unsigned long long)r.exemptPuts);
+        std::printf("exempt-hidden-puts %llu\n", (unsigned long long)r.exemptHiddenPuts);
+    }
     if (o.printHash) std::printf("state %s\n", r.stateHash.c_str());
     return r.ok ? 0 : 1;
 }

@@ -94,6 +94,7 @@ struct RunResult {
     std::string report;   // on failure: the seed, step, check, path, and the last steps
     std::string summary;  // one line of what the run did
     uint64_t steps = 0;
+    uint64_t exemptHiddenPuts = 0;  // puts that clause (iii) let pass for the second exemption: no readable record mentions the name, and the deletion or newer version sits in a record that could not be read
     uint64_t exemptPuts = 0;  // puts that clause (iii) of no-stale-put let pass: the drive's file at the path had the put's bytes and flag
     std::string stateHash;  // with Options::printHash: 16 hex digits over the final bucket and every computer's folder
     std::vector<std::string> names;  // every name in the pool of file and folder names
@@ -101,5 +102,8 @@ struct RunResult {
 };
 
 RunResult run(const Options &options);
+
+// A check of the second no-stale-put exemption on small journals made inside; "" when it behaves, else what was wrong.
+std::string selfTestHiddenExemption();
 
 }  // namespace jdsim

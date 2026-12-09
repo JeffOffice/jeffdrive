@@ -14,6 +14,7 @@
 #include "history.h"
 #include "memstore.h"
 #include "platform.h"
+#include "sim/sim.h"
 
 namespace jd {
 // Tests only: the entries of a device's snapshot.
@@ -1035,6 +1036,14 @@ TEST(put_the_same_bytes_with_another_flag_on_a_computer_in_doubt_beside_a_damage
     CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(1, 900));
     CHECK(readFile(p.a.root / "f1.txt").empty() == false || !fs::exists(p.a.root / "f1.txt"));
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// The simulator's second no-stale-put exemption (a put whose deletion or newer version is in a record the computer could not read)
+// fires only when no readable record mentions the name; a readable record that mentions it makes the put a failure of the check.
+TEST(put_the_simulators_hidden_record_exemption_does_not_fire_when_a_readable_record_mentions_the_name) {
+    const std::string why = jdsim::selfTestHiddenExemption();
+    if (!why.empty()) std::printf("  %s\n", why.c_str());
+    CHECK(why.empty());
 }
 
 // ---- S4: a path the system will not describe is not a path that is gone

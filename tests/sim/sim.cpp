@@ -255,6 +255,35 @@ private:
     jdtest::MemStore &m_;
 };
 
+// The second exemption of no-stale-put (a put the engine could not have known to be stale): from the bucket as the simulator knows it,
+// `all` the journal batches as they were written (what `truth` reads) and `flipped` the keys of the batches a bit flip hides right now.
+// A journal is read as the prefix before its first flipped batch, so every batch of that journal from there on is unreadable. True
+// only when BOTH hold: (1) no readable batch (the batch the put is judged in left out) has a change at `path`, and (2) `pointed`, the
+// version of the deletion or newer file the check complains about, is in a batch that is unreadable now.
+bool hiddenPastExempts(const std::vector<Batch> &all, const std::set<std::string> &flipped, const std::string &path, const DeviceId &exceptDevice,
+                       uint64_t exceptSequence, const VersionId &pointed) {
+    if (pointed.none()) return false;
+    std::map<DeviceId, uint64_t> firstFlipped;
+    for (const Batch &b : all)
+        if (flipped.count(journalKey(b.device, b.sequence))) {
+            auto it = firstFlipped.find(b.device);
+            if (it == firstFlipped.end() || b.sequence < it->second) firstFlipped[b.device] = b.sequence;
+        }
+    auto readable = [&](const Batch &b) {
+        const auto it = firstFlipped.find(b.device);
+        return it == firstFlipped.end() || b.sequence < it->second;
+    };
+    bool pointedHidden = false;
+    for (const Batch &b : all) {
+        if (b.device == exceptDevice && b.sequence == exceptSequence) continue;
+        if (b.device == pointed.device && b.sequence == pointed.sequence) pointedHidden = !readable(b);
+        if (!readable(b)) continue;
+        for (const Change &c : b.changes)
+            if (c.path == path) return false;  // a readable record mentions the name
+    }
+    return pointedHidden;
+}
+
 // ---------------------------------------------------------------- helpers
 
 Bytes readFile(const fs::path &p) {
@@ -1121,7 +1150,7 @@ struct Sim {
     // What the drive shows at `path` from the bucket's journals, leaving out the one batch (device, sequence) a put is judged in:
     // the visible file's bytes key and flag, and whether the path's newest event is a Delete. Read from the journals the simulator
     // keeps (truth), never from a computer's engine.
-    struct DriveAtPath { bool visible = false; std::string key; bool exec = false; bool newestIsDelete = false; };
+    struct DriveAtPath { bool visible = false; std::string key; bool exec = false; bool newestIsDelete = false; VersionId version; };  // version: of the visible file, or of the newest delete
     DriveAtPath driveAtPath(const std::string &path, const DeviceId &exceptDevice, uint64_t exceptSequence) {
         DriveState ds;
         JournalReader reader(truth, cr());
@@ -1141,10 +1170,12 @@ struct Sim {
             r.visible = true;
             r.key = keyOfRecipe(f->second.recipe());
             r.exec = f->second.executable;
+            r.version = f->second.version;
             return r;
         }
         const std::vector<HistoryEntry> h = ds.history(path);
         r.newestIsDelete = !h.empty() && h.back().kind == Change::Delete;
+        if (r.newestIsDelete) r.version = h.back().version;
         return r;
     }
     // The one exemption of clause (iii): the file the drive shows at the path already has the put's bytes and flag (a harmless repeat).
@@ -1152,6 +1183,26 @@ struct Sim {
         return drive.visible && drive.key == putKey && drive.exec == putExec;
     }
     uint64_t nExemptPuts = 0;  // puts that clause (iii) let pass because repeatsDriveFile was true
+    // The second exemption of clause (iii), decided from the simulator's own knowledge of the bucket (truth and truth.over, never the
+    // engine): no readable record mentions the put's name at that moment, and the deletion or newer version the check points to sits in
+    // a record that could not be read. (A flipped batch makes its own journal unreadable from that batch on; see hiddenPastExempts.)
+    bool hiddenExempt(const std::string &path, const DeviceId &exceptDevice, uint64_t exceptSequence, const DriveAtPath &drive) {
+        if (!drive.visible && !drive.newestIsDelete) return false;  // nothing is pointed to (the "other" cell is never exempt)
+        std::vector<Batch> all;
+        JournalReader reader(truth, cr());
+        auto ids = reader.devices();
+        if (!ids.ok()) return false;
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) return false;
+            for (Batch &b : got.value) all.push_back(std::move(b));
+        }
+        std::set<std::string> flipped;
+        for (const auto &kv : truth.over) flipped.insert(kv.first);
+        return hiddenPastExempts(all, flipped, path, exceptDevice, exceptSequence, drive.version);
+    }
+    uint64_t nExemptHidden = 0;  // puts that clause (iii) let pass because hiddenExempt was true
 
     // A computer's journal object is in the bucket: every put in it is judged now, and what is found is reported by the next settleAndCheck.
     void noteJournalPut(Dev &d, const std::string &objectKey, const Bytes &bytes) {
@@ -1188,6 +1239,7 @@ struct Sim {
                 if (!fresh) {
                     const DriveAtPath drive = driveAtPath(c.path, b.device, b.sequence);  // the drive as it stood before this batch
                     if (repeatsDriveFile(drive, k, c.executable)) ++nExemptPuts;
+                    else if (hiddenExempt(c.path, b.device, b.sequence, drive)) ++nExemptHidden;
                     else {
                         const char *cell = drive.visible ? "older bytes over a newer version (the drive's file at that path has other bytes)"
                                          : drive.newestIsDelete ? "brings back a removed file (the newest event at that path is a delete)"
@@ -3083,7 +3135,8 @@ struct Sim {
                         bool fresh = false;
                         for (const Wrote &w : userWrote[dp->idx][f]) fresh = fresh || (w.key == k && w.tick > last);
                         if (k == now || fresh) continue;
-                        if (repeatsDriveFile(driveAtPath(f, DeviceId{}, 0), k, kv.second.exec)) continue;  // that put would be exempt
+                        const DriveAtPath there = driveAtPath(f, DeviceId{}, 0);
+                        if (repeatsDriveFile(there, k, kv.second.exec) || hiddenExempt(f, DeviceId{}, 0, there)) continue;  // that put would be exempt
                         std::ofstream o(dp->root / f, std::ios::binary | std::ios::trunc);
                         o.write(reinterpret_cast<const char *>(old.data()), std::streamsize(old.size()));
                         o.close();
@@ -3836,6 +3889,41 @@ struct Sim {
 
 }  // namespace
 
+// A check of the exemption's two conditions on small journals made here: it fires when the name appears only in unreadable batches and
+// the version pointed to is one of them, and it does not fire when a readable record mentions the name, when the pointed version is
+// readable, or when nothing is pointed to. Returns "" or what was wrong.
+std::string selfTestHiddenExemption() {
+    DeviceId a{}, b{};
+    a[0] = 1;
+    b[0] = 2;
+    auto batch = [](const DeviceId &d, uint64_t seq, const std::string &path, Change::Kind kind) {
+        Batch x;
+        x.device = d;
+        x.sequence = seq;
+        Change c;
+        c.kind = kind;
+        c.path = path;
+        x.changes.push_back(c);
+        return x;
+    };
+    // journal a: 1 puts "x", 2 deletes "f" (flipped), 3 puts "g"; journal b: 1 puts "f" (readable), 2 puts "h"
+    const std::vector<Batch> all = {batch(a, 1, "x", Change::Put), batch(a, 2, "f", Change::Delete), batch(a, 3, "g", Change::Put),
+                                    batch(b, 1, "f", Change::Put), batch(b, 2, "h", Change::Put)};
+    const std::set<std::string> flipped = {journalKey(a, 2)};
+    const VersionId deletion{a, 2, 0}, laterInSameJournal{a, 3, 0}, readableVersion{b, 2, 0};
+    std::string why;
+    if (hiddenPastExempts(all, flipped, "f", DeviceId{}, 0, deletion)) why += "fired although a readable record (journal b, batch 1) mentions f; ";
+    if (!hiddenPastExempts(all, flipped, "g", b, 2, deletion)) why += "did not fire for g, mentioned only in an unreadable batch, with the deletion unreadable; ";
+    if (hiddenPastExempts(all, flipped, "h", DeviceId{}, 0, deletion)) why += "fired although a readable record mentions h; ";
+    if (!hiddenPastExempts(all, flipped, "zz", DeviceId{}, 0, laterInSameJournal)) why += "did not fire for a version behind the first flipped batch; ";
+    if (hiddenPastExempts(all, flipped, "zz", DeviceId{}, 0, readableVersion)) why += "fired although the version pointed to is readable; ";
+    if (hiddenPastExempts(all, flipped, "zz", DeviceId{}, 0, VersionId{})) why += "fired with nothing pointed to; ";
+    if (hiddenPastExempts(all, std::set<std::string>(), "zz", DeviceId{}, 0, deletion)) why += "fired with no batch flipped; ";
+    // the batch the put is judged in does not count as a record that mentions the name
+    if (!hiddenPastExempts([&] { auto v = all; v.push_back(batch(b, 3, "k", Change::Put)); return v; }(), flipped, "k", b, 3, deletion)) why += "counted the judged batch as a readable mention; ";
+    return why;
+}
+
 RunResult run(const Options &options) {
     RunResult res;
     if (!rotAllLostSelfCheck()) {
@@ -3900,6 +3988,7 @@ RunResult run(const Options &options) {
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;
+    res.exemptHiddenPuts = sim.nExemptHidden;
     if (o.printHash) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)sim.stateHash());
