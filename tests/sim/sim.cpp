@@ -1492,6 +1492,16 @@ struct Sim {
         }
         return true;
     }
+    // A person's own step that leaves the computer's folder with no file (the last file deleted, a folder tree removed) is a person
+    // emptying it on purpose: the person answers the program's question with Delete All, through the engine entry the app uses.
+    // (Never called after a fault: the simulator has no fault that makes a disk vanish.)
+    void personChoosesDeleteAllIfEmptied(Dev &d) {
+        for (const auto &kv : scan(d.root)) { (void)kv; return; }
+        if (!d.dev) makeDevice(d);
+        if (!d.dev->open().ok()) return;
+        uint64_t files = 0;
+        if (d.dev->emptyNow(files)) d.dev->recordDeleteAll(files);
+    }
     void stamp(const fs::path &p) { setModifiedTime(p, 1700000000000LL + int64_t(++stamps) * 1000 + 123); }
     bool writeUser(Dev &d, const std::string &rel, const Bytes &b, bool exec) {
         std::error_code ec;
@@ -1575,6 +1585,7 @@ struct Sim {
             ledgerErase(d, p);
             logUserDeleted(d, was, "delete");
             logDev(d, "deletes " + p);
+            personChoosesDeleteAllIfEmptied(d);
             return;
         }
         if (r < 51) {  // make a folder
@@ -1593,6 +1604,7 @@ struct Sim {
                 fs::remove_all(d.root / p, ec);
                 ledgerErase(d, p);
                 logUserDeleted(d, was, "folder-tree-removal");
+                personChoosesDeleteAllIfEmptied(d);
             }
             else fs::remove(d.root / p, ec);  // only if empty
             logDev(d, std::string(all ? "removes folder tree " : "removes folder ") + p);
@@ -1671,6 +1683,7 @@ struct Sim {
             ledgerErase(d, p);
             logUserDeleted(d, was, "delete");
             logDev(d, "deletes conflict copy " + p);
+            personChoosesDeleteAllIfEmptied(d);
         } else {
             std::string to = join(parentOf(p), pick(leaves));
             if (to == p || fileFacts(d.root / to).kind == FileFacts::Folder) return;
