@@ -1504,7 +1504,7 @@ struct Sim {
     }
     // A person's own step that leaves the computer's folder with no file (the last file deleted, a folder tree removed) is a person
     // emptying it on purpose: the person answers the program's question with Delete All, through the engine entry the app uses.
-    // (Never called after a fault: the simulator has no fault that makes a disk vanish.)
+    // Called after every person step, never after an injected fault: the simulator has no fault that makes a disk vanish.
     void personChoosesDeleteAllIfEmptied(Dev &d) {
         for (const auto &kv : scan(d.root))
             if (!kv.second.dir && !isTempName(kv.first)) return;  // a file is there: the folder is not empty
@@ -1600,7 +1600,6 @@ struct Sim {
             ledgerErase(d, p);
             logUserDeleted(d, was, "delete");
             logDev(d, "deletes " + p);
-            personChoosesDeleteAllIfEmptied(d);
             return;
         }
         if (r < 51) {  // make a folder
@@ -1619,7 +1618,6 @@ struct Sim {
                 fs::remove_all(d.root / p, ec);
                 ledgerErase(d, p);
                 logUserDeleted(d, was, "folder-tree-removal");
-                personChoosesDeleteAllIfEmptied(d);
             }
             else fs::remove(d.root / p, ec);  // only if empty
             logDev(d, std::string(all ? "removes folder tree " : "removes folder ") + p);
@@ -1698,7 +1696,6 @@ struct Sim {
             ledgerErase(d, p);
             logUserDeleted(d, was, "delete");
             logDev(d, "deletes conflict copy " + p);
-            personChoosesDeleteAllIfEmptied(d);
         } else {
             std::string to = join(parentOf(p), pick(leaves));
             if (to == p || fileFacts(d.root / to).kind == FileFacts::Folder) return;
@@ -3043,7 +3040,7 @@ struct Sim {
             }
         }
         uint64_t r = rnd(100);
-        if (r < 63) { ++nUser; userStep(d); return; }
+        if (r < 63) { ++nUser; userStep(d); personChoosesDeleteAllIfEmptied(d); return; }
         r -= 63;
         ++nSync;
         if (r < 12) net(d, 's', Fault::None);
