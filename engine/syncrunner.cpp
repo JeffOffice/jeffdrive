@@ -472,6 +472,10 @@ void SyncRunner::absorb(const WatchChanges &c, int64_t now) {
         touch(p.path, p.folder);
     }
     if (real) sched_.localChange(now);
+    if (real && emptyHeld_) {  // news in a held folder: the next look is soon, and the waits start over
+        heldStepMs_ = 0;
+        nextHeldLookMs_ = std::min(nextHeldLookMs_, now + opt_.emptyLookMs);
+    }
 }
 
 // The gate for a pass: under the lock, so a stop() or pause() either comes first (the pass does not start) or
@@ -924,7 +928,9 @@ void SyncRunner::setEmptyHeld(uint64_t files) {
         heldNoticeId_ = hold;
     }
     emptyHeld_ = true;
-    nextHeldLookMs_ = clock_->nowMs() + opt_.emptyLookMs;
+    // A look that finds the same thing as the one before waits twice as long (up to emptyLookMaxMs); anything new starts over.
+    heldStepMs_ = changed || heldStepMs_ == 0 ? opt_.emptyLookMs : std::min(heldStepMs_ * 2, std::max(opt_.emptyLookMs, opt_.emptyLookMaxMs));
+    nextHeldLookMs_ = clock_->nowMs() + heldStepMs_;
     Problem p;
     p.kind = ProblemKind::FolderEmpty;
     p.path = opt_.folder.u8string();
@@ -944,6 +950,7 @@ void SyncRunner::forgetClick() {
 
 void SyncRunner::clearEmptyHeld() {
     emptyHeld_ = false;
+    heldStepMs_ = 0;
     forgetClick();  // the hold the click answered has ended: for any reason, the click goes with it
     setProblems(ProblemKind::FolderEmpty, {});
     emit();
@@ -962,7 +969,7 @@ void SyncRunner::heldLook(int64_t now) {
     }
     if (click)
         if (Status s = device_->recordDeleteAll(shown, hold); !s.ok()) return failed(s, now);  // (a hold that is over takes no record)
-    nextHeldLookMs_ = now + opt_.emptyLookMs;
+    nextHeldLookMs_ = now + std::max(heldStepMs_, opt_.emptyLookMs);
     fullSync(now);
 }
 
@@ -1111,6 +1118,7 @@ bool SyncRunner::publishDue(int64_t now, int64_t &next) {
 
 void SyncRunner::setRootLost(bool lost) {
     rootLost_ = lost;
+    heldStepMs_ = 0;  // gone or back: the held looks start over
     if (lost) {
         emptyHeld_ = false;  // a folder that is gone is a worse thing than one that is empty
         forgetClick();
@@ -1230,6 +1238,7 @@ void SyncRunner::loop() {
                 click = deleteAllNow_;
             }
             if (now >= nextHeldLookMs_ || retryNow || recheck || click) {
+                if (retryNow || recheck || click) heldStepMs_ = 0;  // asked by the person or the network: the waits start over
                 guarded([&] { heldLook(now); });
                 if (retryNow || recheck) emit();  // looked at: say so
                 continue;

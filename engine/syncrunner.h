@@ -128,6 +128,7 @@ struct RunnerOptions {
     int64_t backoffMaxMs = 5 * 60 * 1000;
     int64_t heldRecheckMs = 30000;           // how often "may I sync now?" is asked again while it says no
     int64_t emptyLookMs = 5000;              // how often an empty folder (FolderEmpty) is looked at again: a new mount may hide the old watch
+    int64_t emptyLookMaxMs = 60000;          // ... doubling to this while nothing changes (a look reads every recorded file); a change in the folder, a click, the network, or the folder coming back starts over
     std::function<void(const RunnerStatus &)> onStatus;
     // Tests only: called on the runner's thread each time the walk for names the drive refuses has looked at
     // another few entries (and so may be asked to stop).
@@ -313,6 +314,7 @@ private:
     uint64_t lastSkippedNames_ = 0;
     bool rootLost_ = false;
     bool emptyHeld_ = false;         // runner thread only: the last publish said the folder is empty where files are recorded
+    int64_t heldStepMs_ = 0;         // the wait before the next held look; 0: start over at emptyLookMs (runner thread only)
     int64_t nextHeldLookMs_ = 0;     // runner thread only
     bool deleteAllNow_ = false;      // under m_: Delete All was chosen (shown: deleteAllShown_), on the notice of the hold deleteAllHold_
     uint64_t deleteAllShown_ = 0;

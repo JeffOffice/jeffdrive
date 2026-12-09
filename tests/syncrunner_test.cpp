@@ -2488,3 +2488,46 @@ TEST(runner_a_drive_file_blocked_by_a_folder_of_left_out_files_is_a_problem_to_f
     CHECK(said);
     a->runner->stop();
 }
+
+// G4: a held folder is looked at every 5 s at first, then less often while nothing changes (a look reads every recorded file); a change
+// in the folder, a click, or Try Again makes the next look soon.
+TEST(runner_a_held_look_backs_off_and_starts_over_on_news) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_backoff_a");
+    writeFile(a->folder / "one.txt", body(1, 1000));
+    writeFile(a->folder / "two.txt", body(2, 1000));
+    CHECK(startAndSettle(*a));
+    fs::remove(a->folder / "one.txt");
+    fs::remove(a->folder / "two.txt");
+    a->manual->push("one.txt");
+    CHECK(a->clock->advance(2000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    uint64_t before = a->st().publishPasses;
+    CHECK(a->clock->advance(600000));  // ten minutes: 120 looks at one every 5 s
+    uint64_t looks = a->st().publishPasses - before;
+    CHECK(looks >= 8);
+    CHECK(looks <= 20);
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    // Quiet: a look is not due within the first 6 s (the wait is a minute by now).
+    before = a->st().publishPasses;
+    CHECK(a->clock->advance(6000));
+    CHECK_EQ(a->st().publishPasses, before);
+    // News in the folder: the next look is within 5 s.
+    writeFile(a->folder / "new.txt", body(3, 400));
+    a->manual->push("new.txt");
+    CHECK(a->clock->advance(6000));
+    CHECK(untilTrue([&] { return a->st().publishPasses > before; }));
+    // A click on a notice that shows another number, and the network coming back, are asked for: a look at once.
+    CHECK(a->clock->advance(600000));
+    before = a->st().publishPasses;
+    a->runner->deleteAll(99);
+    CHECK(a->clock->awaitIdle());
+    CHECK(untilTrue([&] { return a->st().publishPasses > before; }));
+    CHECK(a->clock->advance(600000));
+    before = a->st().publishPasses;
+    a->runner->networkBack();
+    CHECK(a->clock->awaitIdle());
+    CHECK(untilTrue([&] { return a->st().publishPasses > before; }));
+    a->runner->stop();
+}
