@@ -119,6 +119,12 @@ size_t changesIn(ObjectStore &store) {
     return n;
 }
 
+size_t driveFolders(ObjectStore &store) {
+    DriveState ds;
+    for (Batch &b : allBatches(store)) ds.addBatch(std::move(b));
+    return ds.state().folders.size();
+}
+
 size_t driveFiles(ObjectStore &store) {
     DriveState ds;
     for (Batch &b : allBatches(store)) ds.addBatch(std::move(b));
@@ -805,4 +811,101 @@ TEST(empty_a_restore_into_a_held_or_empty_folder_is_refused_and_writes_no_record
         CHECK_EQ(deletesIn(p.w.mem), size_t(0));
         CHECK_EQ(driveFiles(p.w.mem), size_t(3));
     }
+}
+
+// ---- What the engine itself does while not held
+
+// Another computer deleted every file (by its person's Delete All) and this one pulls: the folder is empty because the drive's state
+// arrived, not because a disk is away. The pull updates the snapshot, so nothing is recorded, nothing is held, nothing is journaled.
+TEST(empty_a_pull_that_removes_the_last_files_is_not_a_missing_disk) {
+    Pair p("empty_pull_all_gone");
+    for (const char *n : kNames) fs::remove(p.b.root / n);
+    fs::remove(p.b.root / "sub");
+    CHECK(p.b.dev->publish().value.held);  // B's own emptying asks
+    CHECK(p.b.dev->recordDeleteAll(3).ok());
+    CHECK(p.b.dev->publish().ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    const size_t before = changesIn(p.w.mem);
+    CHECK(p.a.dev->pull().ok());
+    CHECK(filesOf(p.a.root).empty());
+    CHECK_EQ(DeviceEmptyAccess::recorded(*p.a.dev), size_t(0));
+    uint64_t n = 0;
+    CHECK(!p.a.dev->emptyNow(n));
+    CHECK(!p.a.dev->held());
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(!r.value.held);
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(changesIn(p.w.mem), before);
+    CHECK(!p.a.holdFile());
+    p.a.restart();  // and after a restart too
+    CHECK(!p.a.dev->held());
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(changesIn(p.w.mem), before);
+}
+
+// The same, one pull at a time: the pull removes the files one batch after another, and the folder is empty only at the end.
+TEST(empty_a_pull_that_removes_files_over_several_passes_never_holds) {
+    Pair p("empty_pull_steps", 1);
+    p.b.perBatch = 1;
+    p.b.restart();
+    for (const char *n : kNames) fs::remove(p.b.root / n);
+    fs::remove(p.b.root / "sub");
+    CHECK(p.b.dev->publish().value.held);
+    CHECK(p.b.dev->recordDeleteAll(3).ok());
+    CHECK(p.b.dev->publish().ok());
+    const size_t before = changesIn(p.w.mem);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(p.a.dev->pull().ok());
+        auto r = p.a.dev->publish();
+        CHECK(r.ok() && !r.value.held);
+    }
+    CHECK(filesOf(p.a.root).empty());
+    CHECK_EQ(changesIn(p.w.mem), before);
+}
+
+// ---- Delete every file, through Delete All (the behaviors that used to need no question)
+
+TEST(empty_delete_all_of_a_one_file_folder_deletes_that_file_once) {
+    World w("empty_da_one");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "only.txt", randomBytes(5, 300));
+    a.sync();
+    b.sync();
+    fs::remove(a.root / "only.txt");
+    CHECK(a.dev->publish().value.held);
+    CHECK_EQ(deletesIn(w.mem), size_t(0));
+    CHECK(a.dev->recordDeleteAll(1).ok());
+    auto r = a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(1));
+    CHECK_EQ(deletesIn(w.mem), size_t(1));
+    CHECK_EQ(driveFiles(w.mem), size_t(0));
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(deletesIn(w.mem), size_t(1));
+    b.sync();
+    CHECK(!fs::exists(b.root / "only.txt"));
+}
+
+// Every folder the disk had goes with its files: nothing is left on the drive, and nothing comes back to the other computer.
+TEST(empty_delete_all_takes_the_folders_with_the_files) {
+    Pair p("empty_da_folders");
+    fs::create_directories(p.a.root / "empty-one");
+    p.a.sync();
+    p.b.sync();
+    CHECK_EQ(driveFolders(p.w.mem), size_t(2));
+    p.unplug();
+    fs::remove(p.a.root / "empty-one");
+    CHECK(p.a.dev->publish().value.held);
+    CHECK_EQ(driveFolders(p.w.mem), size_t(2));
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    CHECK_EQ(driveFiles(p.w.mem), size_t(0));
+    CHECK_EQ(driveFolders(p.w.mem), size_t(0));
+    p.b.sync();
+    p.a.sync();
+    CHECK(filesOf(p.b.root).empty());
+    CHECK(!fs::exists(p.b.root / "sub") && !fs::exists(p.b.root / "empty-one"));
+    CHECK(filesOf(p.a.root).empty());
 }

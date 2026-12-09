@@ -1862,9 +1862,9 @@ TEST(history_reports_the_file_about_to_start_a_typed_stale_plan_and_the_total_of
     // The folder restore reports what it will restore before the first file.
     Pair p("hist_total");
     uint64_t bytes = 0;
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     for (int i = 0; i < 7; ++i) {
         put(p.root(0) / ("proj/f" + std::to_string(i)), bytesOf(40 + uint64_t(i), 100 + size_t(i) * 50));
-        put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
         bytes += 100 + uint64_t(i) * 50;
     }
     p.sync(0);
