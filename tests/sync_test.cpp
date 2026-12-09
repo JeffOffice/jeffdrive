@@ -573,6 +573,7 @@ struct Swap {
     Bytes aBytes = randomBytes(20, 900), yBytes = randomBytes(21, 400);
     explicit Swap(const std::string &name, bool aFirst) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
         writeFile(a.root / "d3/x", randomBytes(1, 300));
+        writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
         a.sync();
         b.sync();
         fs::remove_all(a.root / "d3");
@@ -608,7 +609,7 @@ TEST(sync_a_file_and_a_folder_made_at_one_name_on_two_computers_end_the_same) {
         const std::string name = c.copy();
         CHECK(name.size() > 11 && name.compare(0, 18, "d3 (changed on A, ") == 0);
         CHECK(readFile(c.a.root / name) == c.aBytes && readFile(c.b.root / name) == c.aBytes);
-        CHECK_EQ(c.a.image().files.size(), size_t(2));
+        CHECK_EQ(c.a.image().files.size(), size_t(3));  // (the copy, d3/y, and the file that keeps the folder from being emptied)
         checkStateIsFolder(c.w.mem, c.a.root, "swap");
         // quiet: the untouched copy is never journaled
         const size_t batches = journalObjects(c.w.mem);
@@ -724,6 +725,7 @@ TEST(sync_deleting_the_main_file_while_a_copy_exists_keeps_the_copy) {
         World w(unheld ? "sync_keep_del_unheld" : "sync_keep_del");
         Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
         writeFile(a.root / "f.txt", randomBytes(1, 1000));
+        writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
         a.sync();
         b.sync();
         const Bytes a1 = randomBytes(10, 1200), b1 = randomBytes(11, 1300);
@@ -747,7 +749,7 @@ TEST(sync_deleting_the_main_file_while_a_copy_exists_keeps_the_copy) {
         CHECK_EQ(copies.size(), size_t(1));
         if (copies.size() == 1) CHECK(readFile(a.root / copies[0]) == b1 && readFile(b.root / copies[0]) == b1);
         State s = stateOf(w.mem);
-        CHECK_EQ(s.files.size(), size_t(1));  // only the copy, an ordinary file now
+        CHECK_EQ(s.files.size(), size_t(2));  // only the copy, an ordinary file now, and the file that keeps the folder from being emptied
         for (const auto &kv : s.files) CHECK(!kv.second.conflictCopy);
         const size_t batches = journalObjects(w.mem);
         b.sync();
@@ -1468,6 +1470,7 @@ struct GapWorld {
     Bytes v1 = randomBytes(1, 2000), v2 = randomBytes(2, 3000);
     explicit GapWorld(const std::string &name, bool bHasIt = true) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
         writeFile(a.root / "f", v1);
+        writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
         a.sync();
         if (bHasIt) b.sync();
     }
@@ -1769,6 +1772,7 @@ TEST(sync_a_pause_ends_the_waiting_for_held_files_at_once) {
 TEST(sync_a_pause_ends_the_waiting_for_held_deletes_at_once) {
     World w("sync_busy_pause_del");
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     const int n = 300;
     HeldAlways held;
     for (int i = 0; i < n; ++i) {
@@ -2339,6 +2343,7 @@ TEST(sync_a_file_named_like_a_conflict_copy_is_not_taken_for_a_kept_one) {
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
     const std::string name = "report (changed on Monday).txt";
     writeFile(a.root / name, randomBytes(1, 600));
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     CHECK(a.sync().ok());
     CHECK(b.sync().ok());
     writeFile(b.root / name, randomBytes(2, 650));

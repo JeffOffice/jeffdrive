@@ -1322,6 +1322,7 @@ TEST(device_pull_waits_for_an_edit_that_keeps_the_size_and_time) {
         MemStore mem;
         Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
         writeFile(a.root / "f.txt", randomBytes(1, 4000));
+        writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
         CHECK(da.publish().ok());
         CHECK(db.pull().ok());
         // B's user restores an older copy: other bytes, same size and time. Meanwhile A changes the file.
@@ -1681,6 +1682,7 @@ TEST(device_a_delete_names_the_hidden_twin_it_read) {
     Rig a("dev_d3");
     MemStore mem;
     writeFile(a.root / "f.txt", randomBytes(301, 800));
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     Device da(mem, a.root, a.state, smallReserve());
     CHECK(da.publish().ok());
     const State s0 = stateOf(mem);
@@ -1707,6 +1709,7 @@ TEST(device_a_restore_of_a_deleted_path_has_the_earliest_delete_as_base_and_repo
     MemStore mem;
     const Bytes x = randomBytes(401, 800);
     writeFile(a.root / "f.txt", x);
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     Device da(mem, a.root, a.state, smallReserve());
     std::vector<std::pair<std::string, Device::Note>> notes;
     da.observer.published = [&](const std::string &path, Device::Note n) { notes.push_back({path, n}); };
@@ -1736,7 +1739,7 @@ TEST(device_a_restore_of_a_deleted_path_has_the_earliest_delete_as_base_and_repo
     const State s = stateOf(mem);
     CHECK(s.files.count("f.txt") == 1);
     CHECK_EQ(copiesIn(s), size_t(0));
-    CHECK_EQ(s.files.size(), size_t(1));
+    CHECK_EQ(s.files.size(), size_t(2));  // (f.txt and the file that keeps the folder from being emptied)
 }
 
 // Three puts name four hidden twins each; with at most 5 ids to a batch, each goes in a batch of its own.
@@ -1842,6 +1845,7 @@ TEST(device_a_stale_rescan_after_a_delete_follows_the_drive_and_does_not_bring_t
     Rig a("dev_d7a"), b("dev_d7b"), b2("dev_d7c");
     MemStore mem;
     writeFile(a.root / "f.txt", randomBytes(801, 800));
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     Device da(mem, a.root, a.state, smallReserve()), db(mem, b.root, b.state, smallReserve());
     CHECK(da.publish().ok());
     CHECK(db.pull().ok());

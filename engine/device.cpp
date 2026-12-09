@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <chrono>
 #include <thread>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
@@ -2228,6 +2229,131 @@ Result<PullSummary> Device::pull() {
     return r;
 }
 
+// What a record that the disk no longer shows leads to. Agrees: the drive no longer has the file either (the disk and the drive
+// agree: this is what a pull that was stopped after a delete leaves). Stale: no scan has seen this file since the record was made
+// from the journal, or the drive has since replaced the version, so it is no deletion by a person (the record is erased, nothing
+// is journaled; the next pull puts the file back if the drive has it). Journal: a Delete. A Delete names the version it replaces:
+// it is journaled only if the drive knows that version and it is a current put head (at whatever path it was put: a conflict
+// copy's version belongs to the original path).
+Device::GoneFate Device::goneFate(const std::string &path, const State &drive) const {
+    auto it = snap_.files.find(path);
+    if (it == snap_.files.end() || !drive.files.count(path)) return GoneFate::Agrees;
+    if (it->second.unverified) return GoneFate::Stale;
+    std::string versionPath;
+    if (drive_->pathOf(it->second.version, versionPath))
+        for (const HeadRef &h : drive_->heads(versionPath))
+            if (h.kind == Change::Put && h.version == it->second.version) return GoneFate::Journal;
+    return GoneFate::Stale;
+}
+
+// How many files a Delete All would delete when none is on the disk: the Deletes a walk would journal for them, counted the same way.
+uint64_t Device::wouldDeleteCount(const State &drive, const std::set<std::string> &leaveOut) const {
+    uint64_t n = 0;
+    for (const auto &kv : snap_.files)
+        if (!leaveOut.count(kv.first) && !parked_.count(kv.first) && goneFate(kv.first, drive) == GoneFate::Journal) ++n;
+    return n;
+}
+
+// The first file under the folder, by the walk's own rules (the program's `.jd-` names, names on the Leave Out list, and names
+// the path rules refuse are not files; folders may be there and hold none). A listing that fails, or a name the system will not
+// describe, is not "no file": -1.
+int Device::firstFile(std::string &found) {
+    const std::shared_ptr<const LeaveOutList> left = leaveOut();
+    std::vector<std::string> pending{std::string()};
+    bool unknown = false;
+    while (!pending.empty()) {
+        const std::string rel = std::move(pending.back());
+        pending.pop_back();
+        std::error_code ec;
+        fs::directory_iterator it(rel.empty() ? folder_ : folder_ / fs::u8path(rel), ec), end;
+        if (ec) {
+            if (rel.empty()) return -1;
+            unknown = true;
+            continue;
+        }
+        for (; it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().u8string();
+            const std::string childRel = rel.empty() ? name : rel + "/" + name;
+            if (ignoredName(name) || (!left->empty() && left->matches(name)) || pathFault(childRel) != PathFault::None) continue;
+            const FileFacts facts = fileFacts(it->path());
+            if (facts.kind == FileFacts::Folder) pending.push_back(childRel);
+            else if (facts.kind == FileFacts::File) { found = childRel; return 1; }
+            else if (facts.kind == FileFacts::Unknown) unknown = true;
+        }
+        if (ec) unknown = true;
+    }
+    return unknown ? -1 : 0;
+}
+
+int Device::recordedPresent() {
+    std::string first;
+    const int any = firstFile(first);
+    if (any <= 0) return any;
+    if (snap_.files.count(first)) return 1;
+    for (const auto &kv : snap_.files)  // a file is there that nothing recorded: are the recorded ones?
+        if (fileFacts(folder_ / fs::u8path(kv.first)).kind == FileFacts::File) return 1;
+    return 0;
+}
+
+// The person's choice, as one file in the state folder that only a publish reads: "JDDELETEALL1", the count shown, the time.
+Device::DeleteAllRecord Device::readDeleteAll() const {
+    DeleteAllRecord r;
+    Bytes raw;
+    if (!readWhole(state_ / "delete-all", raw)) return r;
+    const std::string t(raw.begin(), raw.end());
+    char tag[16] = {0};
+    unsigned long long shown = 0;
+    long long at = 0;
+    if (std::sscanf(t.c_str(), "%15s %llu %lld", tag, &shown, &at) != 3 || std::string(tag) != "JDDELETEALL1") return r;
+    r.present = true;
+    r.shown = shown;
+    r.atMs = at;
+    return r;
+}
+
+void Device::dropDeleteAll() {
+    std::error_code ec;
+    fs::remove(state_ / "delete-all", ec);
+    syncFolder(state_);
+}
+
+bool Device::deleteAllRecorded() const { return readDeleteAll().present; }
+
+Status Device::recordDeleteAll(uint64_t shown) {
+    // Only an answer to a hold that is on: a click on a notice that is gone does nothing.
+    if (!held_) return Status::good();
+    const std::string t = "JDDELETEALL1 " + std::to_string(shown) + " " + std::to_string(clockMs()) + "\n";
+    return writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));
+}
+
+bool Device::emptyNow(uint64_t &wouldDelete) {
+    wouldDelete = heldFiles_;
+    if (!opened_) return held_;  // (the next publish opens the device and looks: the snapshot is not loaded yet)
+    wouldDelete = 0;
+    if (snap_.files.empty()) {
+        held_ = false;
+        return false;
+    }
+    if (held_) {
+        const int present = recordedPresent();
+        if (present == 1) {
+            held_ = false;
+            heldSinceMs_ = 0;
+            return false;
+        }
+        wouldDelete = heldFiles_ = wouldDeleteCount(currentState(), {});
+        return true;  // (0 or not known: still held)
+    }
+    std::string found;
+    if (firstFile(found) != 0) return false;
+    wouldDelete = wouldDeleteCount(currentState(), {});
+    if (wouldDelete == 0) return false;
+    heldFiles_ = wouldDelete;
+    held_ = true;
+    heldSinceMs_ = clockMs();
+    return true;
+}
+
 Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &leaveOut) {
     // Left out for now: symbolic links and special files (skipped), and the
     // rules that differ between systems (letter case, Unicode forms of a name).
@@ -2243,6 +2369,33 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     std::vector<Change> puts;
     std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
     bool pausedScan = false;
+    size_t filesFound = 0;  // files the walk found (of any name it looks at), whether or not it stored them
+
+    // The empty-folder guard (docs/design.md, "An empty folder is not a deletion"). A hold that is on ends here only when a path the
+    // snapshot records is a file again; until then nothing is walked, stored, or journaled, whatever else has appeared. A Delete All
+    // the person chose is in force while the folder still holds no recorded file.
+    DeleteAllRecord answer = readDeleteAll();
+    if (snap_.files.empty()) {  // nothing is recorded: nothing to hold, nothing to delete
+        held_ = false;
+        heldSinceMs_ = 0;
+        if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }
+    }
+    if (answer.present && held_ && answer.atMs < heldSinceMs_) { dropDeleteAll(); answer = DeleteAllRecord(); }  // not an answer to this hold
+    bool deleteAllInForce = false;
+    if (held_ || answer.present) {
+        const int present = recordedPresent();
+        if (present == 1) {
+            held_ = false;
+            heldSinceMs_ = 0;
+            if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }  // the files are back: the choice is not used
+        } else if (answer.present && present == 0) {
+            deleteAllInForce = true;
+        } else if (held_) {  // (a listing that fails is not "a recorded file is back")
+            sum.held = true;
+            sum.heldFiles = heldFiles_ = wouldDeleteCount(currentState(), leaveOut);
+            return Status::good();
+        }
+    }
 
     // What the drive held when this device last read it. A file that differs
     // from the snapshot but is exactly the drive's current version of its
@@ -2315,6 +2468,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 continue;
             }
             ++children;
+            ++filesFound;
             if (!leaveOut.empty() && leaveOut.count(childRel)) {
                 seenOther.insert(childRel);  // held back by the caller: not looked at, not gone
                 doubtSkipped.insert(childRel);
@@ -2443,6 +2597,22 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         sum.peakPacksHeld = fstore.peakPacksHeld();
         return flushed;
     }
+    // A walk that found no file, where the snapshot records files a Delete All would delete: the disk may be away and an empty
+    // folder left in its place. Nothing is journaled and nothing from this walk is kept (no scanner is told the files are gone, no
+    // doubt marker shrinks, no seen state is saved). A listing that failed (`blocked`) is not "no file".
+    bool driveRead = false;  // the drive was read for the guard: the read below is not made again
+    if (filesFound == 0 && blocked.empty() && !deleteAllInForce && !snap_.files.empty()) {
+        if (Status s = refresh(true, false, false); !s.ok()) return s;
+        driveRead = true;
+        const uint64_t n = wouldDeleteCount(currentState(), leaveOut);
+        if (n > 0) {
+            held_ = true;
+            heldSinceMs_ = clockMs();
+            sum.held = true;
+            sum.heldFiles = heldFiles_ = n;
+            return Status::good();
+        }
+    }
     // A folder record whose folder this scan saw is verified again (the folder's own listing is how it was seen).
     for (auto it = snap_.unverifiedFolders.begin(); it != snap_.unverifiedFolders.end();) {
         if (dirs.count(*it)) { it = snap_.unverifiedFolders.erase(it); dirty_ = true; }
@@ -2467,7 +2637,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         for (const std::string &f : goneFolders) observer.walked(f, none);
     }
     // Only now is the drive read again: a round with nothing to say makes no request.
-    if (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty())
+    if (!driveRead && (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty()))
         if (Status s = refresh(true, false, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it (no roster: this runs beside uploads)
     const State &drive = currentState();
 
@@ -2613,29 +2783,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     std::vector<Change> fileDeletes, folderDeletes, folders;
     for (const std::string &path : goneFiles) {
         auto it = snap_.files.find(path);
-        // The drive no longer has it either: the disk and the drive agree
-        // (this is what a pull that was stopped after a delete leaves).
-        if (!drive.files.count(path)) {
-            snap_.files.erase(it);
-            dirty_ = true;
-            continue;
-        }
-        // No scan has seen this file since the record was made from the journal: it may be stale, so it is no
-        // deletion by a person. Erased, nothing journaled; the next pull puts the file back if the drive has it.
-        if (it->second.unverified) {
-            snap_.files.erase(it);
-            dirty_ = true;
-            continue;
-        }
-        // A Delete names the version it replaces: it is journaled only if the drive knows that version and it is a current
-        // put head (at whatever path it was put: a conflict copy's version belongs to the original path). A version the
-        // drive has since replaced, or does not know, is a stale record, not a person's deletion: erased, nothing journaled.
-        bool head = false;
-        std::string versionPath;
-        if (drive_->pathOf(it->second.version, versionPath))
-            for (const HeadRef &h : drive_->heads(versionPath))
-                if (h.kind == Change::Put && h.version == it->second.version) { head = true; break; }
-        if (!head) {
+        if (goneFate(path, drive) != GoneFate::Journal) {
             snap_.files.erase(it);
             dirty_ = true;
             continue;
@@ -2722,6 +2870,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         c.path = f;
         folders.push_back(std::move(c));
     }
+    const size_t fileDeleteCount = fileDeletes.size();
     auto byPath = [](const Change &a, const Change &b) { return a.path < b.path; };
     for (auto *v : {&fileDeletes, &folderDeletes, &folders, &puts}) std::sort(v->begin(), v->end(), byPath);
 
@@ -2813,6 +2962,20 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             return io("this computer's journal differs from its local cache");
         }
     }
+    // The last look before a Delete goes out: the disk may have gone away during the walk (its files then read as gone one by one).
+    // The folder is listed again; a folder that holds no file now discards everything this walk decided, and the hold begins.
+    if (fileDeleteCount > 0 && !deleteAllInForce) {
+        std::string found;
+        const int any = firstFile(found);
+        if (any < 0) return io("cannot read the folder " + folder_.string());  // not known: nothing goes out
+        if (any == 0) {
+            held_ = true;
+            heldSinceMs_ = clockMs();
+            sum.held = true;
+            sum.heldFiles = heldFiles_ = wouldDeleteCount(drive, leaveOut);  // (all that is recorded: a file seen before the loss counts too)
+            return Status::good();
+        }
+    }
     for (size_t at = 0; at < units.size();) {
         std::vector<Change> chunk;
         size_t ids = 0;  // replaced versions named in the chunk so far
@@ -2877,6 +3040,17 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         dirty_ = false;
         snapshotLost_ = false;
     }
+    // The walk reached its end: a hold is over, and the person's Delete All (carried out, or not needed) has done its work. The
+    // snapshot is saved first: a stop in between leaves a record that a later publish finds nothing to delete for.
+    if (answer.present) {
+        if (hooks.stopBeforeDeleteAllRemoval && hooks.stopBeforeDeleteAllRemoval()) {
+            killed_ = true;
+            return io("stopped before the Delete All record was removed (test)");
+        }
+        dropDeleteAll();
+    }
+    held_ = false;
+    heldSinceMs_ = 0;
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
     // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).

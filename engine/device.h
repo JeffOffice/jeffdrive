@@ -71,6 +71,11 @@ struct PublishSummary {
     // Drive checkpoints (docs/format.md): written now, and not written because the object would pass the limit.
     uint64_t checkpointsWritten = 0;
     uint64_t checkpointsTooLarge = 0;
+    // The folder holds no file anywhere under it, and the snapshot records files a Delete All would delete: nothing was journaled
+    // and nothing was recorded from this walk. `heldFiles` is how many files a Delete All would delete (docs/design.md,
+    // "An empty folder is not a deletion").
+    bool held = false;
+    uint64_t heldFiles = 0;
 };
 
 // A drive path left alone because the disk holds, at that place, an entry spelled differently (Q.dat for q.dat on a disk that ignores letter case).
@@ -253,6 +258,7 @@ public:
         std::function<void(const std::string &path)> afterStore;  // file stored, not yet re-checked
         std::function<bool(size_t batchesWritten)> stopAfterBatch;  // true: stop here, as if killed
         std::function<bool()> stopBeforeSnapshot;                   // true: stop here, as if killed (publish and pull)
+        std::function<bool()> stopBeforeDeleteAllRemoval;           // true: stop after the snapshot is saved, before the Delete All record is removed
         std::function<void()> snapshotSaved;                        // the snapshot was written (counts the saves)
         // publish(): every pack is uploaded and no batch is written yet. true: stop here, as if killed.
         std::function<bool()> stopAfterPacks;
@@ -445,11 +451,26 @@ public:
     // that runs the passes, between passes.
     uint64_t knownFileCount() { return drive_ ? currentState().files.size() : 0; }
 
+    // The empty-folder guard. Call these only from the thread that runs the passes, between passes.
+    // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded path is a
+    // file again or the person's Delete All is carried out. While it is true no publish journals anything and nothing writes into
+    // the folder.
+    bool held() const { return held_; }
+    // Looks at the folder now (nothing is changed on disk or in the snapshot): true if it holds no file anywhere under it and
+    // files a Delete All would delete are recorded; `wouldDelete` says how many. A listing that fails is not "empty": false.
+    // Starts the hold when it is true, and ends it when a recorded path is a file again.
+    bool emptyNow(uint64_t &wouldDelete);
+    // The person chose Delete All having been shown `shown` files. One durable record (state/delete-all): it is used by the
+    // publish that journals the Deletes, and by no other.
+    Status recordDeleteAll(uint64_t shown);
+    bool deleteAllRecorded() const;
+
 private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
     friend struct DevicePinAccess;  // tests: raisePinTo
     friend struct DeviceStaleAccess;  // tests: the snapshot's entries and their unverified flag
     friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
+    friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
@@ -536,6 +557,20 @@ private:
     // for each list: this computer stops looking at them. Nothing is journaled, deleted, or moved; the drive keeps its copy.
     void forgetLeftOut(const LeaveOutList &list);
     Status publishInner(PublishSummary &sum, const std::set<std::string> &leaveOut);
+    // The empty-folder guard's parts. firstFile: 1 a file is under the folder (`found` is the first), 0 none, -1 a listing failed.
+    int firstFile(std::string &found);
+    // 1: a path the snapshot records is a file now; 0: none is; -1: not known (a listing failed).
+    int recordedPresent();
+    enum class GoneFate { Agrees, Stale, Journal };
+    GoneFate goneFate(const std::string &path, const State &drive) const;
+    uint64_t wouldDeleteCount(const State &drive, const std::set<std::string> &leaveOut) const;
+    struct DeleteAllRecord {
+        bool present = false;
+        uint64_t shown = 0;
+        int64_t atMs = 0;
+    };
+    DeleteAllRecord readDeleteAll() const;
+    void dropDeleteAll();
     Status verifyInner(VerifySummary &sum);
     // The newest checkpoint against this computer's own folded state (read from the journals in full).
     Status verifyCheckpoint(VerifySummary &sum);
@@ -658,6 +693,9 @@ private:
     Status writePlacing();
     Status applyPlacing();
     bool snapshotLost_ = false;  // loadSnapshot found no usable snapshot
+    bool held_ = false;          // see held()
+    uint64_t heldFiles_ = 0;     // what the last look at the hold counted
+    int64_t heldSinceMs_ = 0;    // when the hold began (a Delete All recorded before that is not the person's answer to this one)
     // The paths whose records say nothing about the files on the disk (no snapshot, a retired identity, a damaged record of
     // a pull): decided from the drive, not from dates. `doubtDone_`: paths this program has itself put or pulled since.
     bool doubtOn_ = false, doubtAll_ = false;

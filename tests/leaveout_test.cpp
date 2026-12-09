@@ -379,6 +379,7 @@ TEST(leaveout_a_drive_file_with_a_left_out_name_is_not_downloaded_and_its_delete
     // A file this computer synced before the name was on its list is not removed by another's delete either.
     Pair q("lo_c2");
     put(q.root(0) / "s.tmp", bytesOf(24, 3000));
+    put(q.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     q.both();
     q.dev(1).setLeaveOut(kTmp);
     q.tick();
@@ -393,6 +394,7 @@ TEST(leaveout_a_drive_file_with_a_left_out_name_is_not_downloaded_and_its_delete
 TEST(leaveout_a_deleted_folder_stays_while_it_holds_left_out_files) {
     Pair p("lo_d", kTmp);
     put(p.root(0) / "proj/a.txt", bytesOf(30, 2000));
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     put(p.root(0) / "proj/sub/b.txt", bytesOf(31, 2000));
     p.both();
     CHECK(fs::exists(p.root(1) / "proj/sub/b.txt"));
@@ -406,11 +408,11 @@ TEST(leaveout_a_deleted_folder_stays_while_it_holds_left_out_files) {
     // The synced files are gone as usual; the folders that hold left-out files stay, with them, and nothing else appeared.
     CHECK(!fs::exists(p.root(0) / "proj/a.txt"));
     CHECK(!fs::exists(p.root(0) / "proj/sub/b.txt"));
-    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"proj/scratch.tmp", "proj/sub/more.tmp"}));
+    CHECK(filesUnder(p.root(0)) == std::set<std::string>({"proj/scratch.tmp", "proj/sub/more.tmp", "zz-keep.txt"}));
     CHECK(slurp(p.root(0) / "proj/scratch.tmp") == bytesOf(32, 100));
     // No conflict copy, and no delete was undone: the drive does not have the folder, and this computer did not journal it back.
     const State s = p.dev(1).knownDriveState();
-    CHECK(s.files.empty());
+    CHECK_EQ(s.files.size(), size_t(1));  // (zz-keep.txt)
     CHECK(!s.folders.count("proj"));
     CHECK(!s.folders.count("proj/sub"));
     CHECK(!fs::exists(p.root(1) / "proj"));
@@ -912,6 +914,7 @@ TEST(leaveout_a_single_file_restore_is_in_the_way_of_a_drive_folder_it_cannot_se
 TEST(leaveout_a_drive_folder_with_no_live_file_does_not_block_a_restore) {
     Pair p("lo_hidden3", {}, {"*.gz"});
     put(p.root(0) / "d0", bytesOf(150, 3000));
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     p.both();
     p.tick(1000);
     const int64_t then = p.now;

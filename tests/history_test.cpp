@@ -244,6 +244,7 @@ struct CopyRig {
 TEST(history_lists_the_versions_of_a_path_newest_first) {
     Pair p("hist_versions");
     put(p.root(0) / "f.txt", bytesOf(1, 5000));
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     p.sync(0);
     p.tick(5000);
     put(p.root(0) / "f.txt", bytesOf(2, 6000));
@@ -392,6 +393,7 @@ TEST(history_lists_deleted_files_and_leaves_out_recreated_ones) {
     Pair p("hist_deleted");
     for (int i = 0; i < 5; ++i) put(p.root(0) / "docs" / ("n" + std::to_string(i) + ".txt"), bytesOf(50 + uint64_t(i), 1000 + size_t(i)));
     put(p.root(0) / "other.txt", bytesOf(60, 900));
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     p.sync(0);
     p.tick(10000);
     for (int i = 0; i < 5; ++i) {
@@ -1546,6 +1548,7 @@ TEST(history_remove_newer_a_file_taken_out_by_a_stopped_run_is_not_reported_kept
     Pair p("hist_newer_folder_back");
     const Bytes x1 = bytesOf(910, 3000), x2 = bytesOf(911, 3100), asFile = bytesOf(912, 3200);
     put(p.root(0) / "d0/x1.bin", x1);
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     put(p.root(0) / "d0/x2.bin", x2);
     p.sync(0);
     p.tick(1000);
@@ -1861,6 +1864,7 @@ TEST(history_reports_the_file_about_to_start_a_typed_stale_plan_and_the_total_of
     uint64_t bytes = 0;
     for (int i = 0; i < 7; ++i) {
         put(p.root(0) / ("proj/f" + std::to_string(i)), bytesOf(40 + uint64_t(i), 100 + size_t(i) * 50));
+        put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
         bytes += 100 + uint64_t(i) * 50;
     }
     p.sync(0);
@@ -2520,6 +2524,7 @@ TEST(history_a_conflict_copy_has_its_own_versions_and_the_original_keeps_its_own
 TEST(history_a_deleted_then_recreated_path_lists_both_lines_in_time_order_and_is_not_deleted) {
     Pair p("hist_recreate");
     put(p.root(0) / "f.txt", bytesOf(620, 5000));
+    put(p.root(0) / "zz-keep.txt", bytesOf(99, 100));  // (a folder that loses its last file is asked about)
     p.sync(0);
     p.tick(2000);
     fs::remove(p.root(0) / "f.txt");

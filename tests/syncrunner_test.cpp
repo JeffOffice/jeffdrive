@@ -901,7 +901,7 @@ TEST(runner_with_the_scanning_watcher_a_file_made_before_the_first_sync_and_remo
     mo.manualWatcher = false;
     mo.scanningWatcher = true;
     Computer *ap = nullptr;
-    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(70, 2000)); };
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(70, 2000)); writeFile(ap->folder / "zz-keep.txt", body(98, 300)); };
     auto a = makeComputer("Alpha", bucket, "runner_race_gone_a", mo);
     ap = a.get();
     auto b = makeComputer("Bravo", bucket, "runner_race_gone_b");
@@ -929,7 +929,7 @@ TEST(runner_with_the_system_watcher_a_file_made_before_the_first_sync_and_remove
     MakeOptions mo;
     mo.manualWatcher = false;
     Computer *ap = nullptr;
-    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(75, 2000)); };
+    mo.afterWatcherStart = [&] { writeFile(ap->folder / "race.txt", body(75, 2000)); writeFile(ap->folder / "zz-keep.txt", body(97, 300)); };
     auto a = makeComputer("Alpha", bucket, "runner_race_native_a", mo);
     ap = a.get();
     auto b = makeComputer("Bravo", bucket, "runner_race_native_b");
@@ -986,6 +986,7 @@ TEST(runner_with_the_scanning_watcher_a_file_published_by_a_later_full_sync_and_
     mo.scanningWatcher = true;
     auto a = makeComputer("Alpha", bucket, "runner_late_gone_a", mo);
     auto b = makeComputer("Bravo", bucket, "runner_late_gone_b");
+    writeFile(a->folder / "zz-keep.txt", body(96, 300));  // (a folder that loses its last file is asked about)
     CHECK(startAndSettle(*a));
     CHECK(startAndSettle(*b));
     CHECK(a->clock->advance(30000));  // a scan: the watcher's picture is fresh
@@ -2144,6 +2145,7 @@ TEST(runner_pause_and_stop_reach_a_restore_that_is_running) {
         MemStore bucket;
         auto a = makeComputer("Alpha", bucket, "runner_restore_cancel" + std::to_string(how));
         for (int i = 0; i < 5; ++i) writeFile(a->folder / ("f" + std::to_string(i) + ".txt"), body(600 + i, 3000));
+        writeFile(a->folder / "zz-keep.txt", body(95, 300));  // (a folder that loses its last file is asked about)
         CHECK(startAndSettle(*a));
         for (int i = 0; i < 5; ++i) {
             fs::remove(a->folder / ("f" + std::to_string(i) + ".txt"));

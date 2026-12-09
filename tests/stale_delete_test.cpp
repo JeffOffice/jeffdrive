@@ -372,6 +372,7 @@ TEST(stale_a_version_that_retire_rewrites_is_not_deleted_when_the_file_the_pull_
     World w("stale_retire");
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
     writeFile(a.root / "f.txt", randomBytes(1, 1000));
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     a.sync();
     b.sync();
     writeFile(a.root / "f.txt", randomBytes(2, 1200));  // P: A's put
@@ -802,6 +803,7 @@ TEST(stale_p_a_whole_folder_deleted_right_after_a_rebuild_journals_nothing_comes
     fs::create_directories(a.root / "d");
     a.sync();  // d has its own record
     writeFile(a.root / "d/a.txt", randomBytes(41, 1000));
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     writeFile(a.root / "d/b.txt", randomBytes(42, 1100));
     a.sync();
     b.sync();
@@ -866,6 +868,7 @@ TEST(stale_guard_a_person_removing_a_folder_with_files_journals_the_files_delete
     fs::create_directories(a.root / "d");
     a.sync();
     writeFile(a.root / "d/a.txt", randomBytes(51, 1000));
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     writeFile(a.root / "d/b.txt", randomBytes(52, 1100));
     a.sync();
     b.sync();
@@ -955,6 +958,7 @@ TEST(stale_s_a_pull_that_empties_a_folder_in_step_one_and_is_cut_off_does_not_de
     a.sync();  // A has a record for e
     CHECK(fs::is_directory(a.root / "e"));
     writeFile(b.root / "e/x.txt", kX);
+    writeFile(b.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     b.sync();
     a.sync();
     CHECK(fs::exists(a.root / "e/x.txt"));
@@ -1078,6 +1082,7 @@ TEST(stale_v_a_same_bytes_new_version_adopt_leaves_the_entry_verified_and_one_de
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
     const Bytes v1 = randomBytes(95, 1500);
     writeFile(a.root / "f.txt", v1);
+    writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));  // (a folder that loses its last file is asked about)
     a.sync();
     b.sync();
     a.entry("f.txt")->unverified = true;

@@ -125,6 +125,8 @@ inline void buildLongDrive(IdleRig &r, int batches) {
     for (int i = 0; i < batches; ++i) {
         const size_t pc = size_t(i % 3);
         auto &mine = made[pc];
+        // A computer that deletes its last file is asked about it (an empty folder is not a deletion): each keeps one file.
+        if (i < 3) idleWrite(r.pcs[pc].root / "keep.txt", idleBytes(uint64_t(i) + 9000, 300));
         if (i % 5 != 0 && mine.empty()) {
             std::filesystem::create_directories(r.pcs[pc].root / ("e" + std::to_string(i)));  // a folder record, no pack
         } else if (i % 5 == 0) {

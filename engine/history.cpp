@@ -495,6 +495,16 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
         out[i].result = RestoreResult::Cancelled;
         out[i].path = wants[i].target;
     }
+    // Nothing may be written into a folder that is empty where files are recorded: the disk is probably away, and what is put there
+    // would be put on the wrong disk, and would end the hold on the other files (docs/design.md, "An empty folder is not a deletion").
+    uint64_t wouldDelete = 0;
+    if (d_.held_ || d_.emptyNow(wouldDelete)) {
+        for (RestoreOutcome &o : out) {
+            o.result = RestoreResult::Failed;
+            o.detail = "This folder is empty. If the disk is disconnected, reconnect it. To delete these files from the drive, choose Delete All.";
+        }
+        return;
+    }
     const fs::path tmpDir = d_.state_ / "restore";
     std::error_code ec;
     fs::remove_all(tmpDir, ec);  // what a stopped restore left (one restore runs at a time on the device's thread)
