@@ -1730,6 +1730,94 @@ TEST(runner_a_missing_folder_publishes_nothing_and_is_resumed_when_it_returns) {
     b->runner->stop();
 }
 
+// An emptied folder (a mount point, or a blank disk) stops the sync, deletes nothing, pulls nothing, and asks.
+TEST(runner_an_emptied_folder_asks_and_deletes_nothing_and_pulls_nothing) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_empty_a");
+    auto b = makeComputer("Bravo", bucket, "runner_empty_b");
+    const std::string keep = body(1, 2000), deep = body(2, 3000);
+    writeFile(a->folder / "keep.txt", keep);
+    writeFile(a->folder / "sub" / "deep.txt", deep);
+    CHECK(startAndSettle(*a));
+    const int puts = bucketPuts(*a);
+    fs::remove_all(a->folder / "sub");
+    fs::remove(a->folder / "keep.txt");
+    a->manual->push("keep.txt");
+    a->manual->push("sub/deep.txt");
+    CHECK(a->clock->advance(2000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    uint64_t shown = 0;
+    for (const Problem &p : a->st().problems)
+        if (p.kind == ProblemKind::FolderEmpty) shown = p.count;
+    CHECK_EQ(shown, uint64_t(2));
+    // Another computer adds a file: a pull would put it into the empty folder. It must not.
+    CHECK(startAndSettle(*b));
+    writeFile(b->folder / "new.txt", body(3, 500));
+    b->manual->push("new.txt");
+    CHECK(b->clock->advance(2000));
+    CHECK(b->clock->awaitIdle());
+    const uint64_t pulls = a->st().pullPasses, polls = a->st().pollPasses;
+    for (int i = 0; i < 6; ++i) CHECK(a->clock->advance(31000));
+    CHECK_EQ(a->st().pullPasses, pulls);
+    CHECK_EQ(a->st().pollPasses, polls);
+    CHECK(!fs::exists(a->folder / "new.txt"));
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    CHECK(a->st().state == RunState::NeedsAttention);
+    CHECK_EQ(bucketPuts(*a), puts);
+    // Nothing was deleted from the drive.
+    CHECK(readFile(b->folder / "keep.txt") == keep);
+    CHECK(readFile(b->folder / "sub" / "deep.txt") == deep);
+    // A click that shows another number is a click on a notice that is gone: nothing happens.
+    a->runner->deleteAll(99);
+    CHECK(a->clock->advance(6000));
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    // The disk comes back: the notice goes by itself and nothing is deleted.
+    writeFile(a->folder / "keep.txt", keep);
+    writeFile(a->folder / "sub" / "deep.txt", deep);
+    a->manual->push("keep.txt");
+    CHECK(a->clock->advance(6000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(!a->has(ProblemKind::FolderEmpty));
+    CHECK(untilTrue([&] { return a->st().state == RunState::UpToDate; }));
+    CHECK(untilTrue([&] { return fs::exists(a->folder / "new.txt"); }));  // the pull is back
+    CHECK(fs::exists(a->folder / "keep.txt"));
+    a->runner->stop();
+    b->runner->stop();
+}
+
+TEST(runner_delete_all_deletes_the_drives_files_once_and_syncing_is_normal_again) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_delall_a");
+    auto b = makeComputer("Bravo", bucket, "runner_delall_b");
+    writeFile(a->folder / "one.txt", body(1, 1000));
+    writeFile(a->folder / "two.txt", body(2, 1000));
+    CHECK(startAndSettle(*a));
+    CHECK(startAndSettle(*b));
+    fs::remove(a->folder / "one.txt");
+    fs::remove(a->folder / "two.txt");
+    a->manual->push("one.txt");
+    CHECK(a->clock->advance(2000));
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->has(ProblemKind::FolderEmpty));
+    a->runner->deleteAll(2);
+    CHECK(a->clock->awaitIdle());
+    CHECK(untilTrue([&] { return !a->has(ProblemKind::FolderEmpty); }));
+    CHECK(!fs::exists(a->state / "delete-all"));
+    CHECK(b->clock->advance(30000));
+    CHECK(untilTrue([&] { return !fs::exists(b->folder / "one.txt") && !fs::exists(b->folder / "two.txt"); }));
+    // Normal again: a new file goes out, and another computer's file comes in.
+    writeFile(b->folder / "three.txt", body(3, 500));
+    b->manual->push("three.txt");
+    CHECK(b->clock->advance(2000));
+    CHECK(a->clock->advance(30000));
+    CHECK(untilTrue([&] { return fs::exists(a->folder / "three.txt"); }));
+    CHECK(!a->has(ProblemKind::FolderEmpty));
+    a->runner->stop();
+    b->runner->stop();
+}
+
 // A publish that writes a batch is followed by a pull in the same cycle: from outside it is one pass, never "up to date" in between.
 TEST(runner_a_publish_and_the_pull_after_it_are_one_pass_from_outside) {
     if (!jdtest::canMakeName(runnerDir("name_probe"), "bad:name.txt")) return jdtest::skip("runner_a_publish_and_the_pull_after_it_are_one_pass_from_outside", "this system cannot hold a file named bad:name.txt");

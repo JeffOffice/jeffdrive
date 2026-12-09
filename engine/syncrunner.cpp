@@ -40,7 +40,7 @@ int64_t realMs() {
 
 bool kindIsAttention(ProblemKind k) {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other ||
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::Other ||
            k == ProblemKind::FileNoPermission || k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
 }
 
@@ -269,6 +269,18 @@ void SyncRunner::resume() {
         retryNow_ = true;
         st_.pausedByUser = false;
         st_.pausedUntilMs = 0;
+    }
+    clock_->kick(*watcher_);
+}
+
+void SyncRunner::deleteAll(uint64_t shown) {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        bool shownNow = false;
+        for (const Problem &p : st_.problems) shownNow = shownNow || (p.kind == ProblemKind::FolderEmpty && p.count == shown);
+        if (!shownNow) return;
+        deleteAllNow_ = true;
+        deleteAllShown_ = shown;
     }
     clock_->kick(*watcher_);
 }
@@ -839,6 +851,12 @@ void SyncRunner::doPublish(int64_t now) {
     }
     succeeded();
     publishOk(r.value);
+    if (r.value.held) {  // the folder is empty where files are recorded: nothing was journaled, and nothing is pulled
+        setEmptyHeld(r.value.heldFiles);
+        fullScan_ = true;  // when the hold ends, everything is looked at once more
+        return;
+    }
+    if (emptyHeld_) clearEmptyHeld();
     // What was waiting has been looked at; what is still in use stays on the list.
     for (auto it = dirty_.begin(); it != dirty_.end();) {
         if (ignoredBusy_.count(it->first)) ++it;
@@ -876,7 +894,57 @@ void SyncRunner::serviceWatcher(int64_t now) {
     ranOutFlag_ = watcher_->ranOutOfWatches();
 }
 
+// The check before every pull (also the one that follows a publish): a disk lost since the publish must not have the drive's files
+// written onto the computer's own disk in its place.
+bool SyncRunner::emptyBeforePull() {
+    uint64_t files = 0;
+    if (!device_->emptyNow(files)) return false;
+    setEmptyHeld(files);
+    fullScan_ = true;
+    return true;
+}
+
+void SyncRunner::setEmptyHeld(uint64_t files) {
+    bool changed = !emptyHeld_;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        for (const Problem &p : st_.problems) changed = changed || (p.kind == ProblemKind::FolderEmpty && p.count != files);
+    }
+    emptyHeld_ = true;
+    nextHeldLookMs_ = clock_->nowMs() + opt_.emptyLookMs;
+    Problem p;
+    p.kind = ProblemKind::FolderEmpty;
+    p.path = opt_.folder.u8string();
+    p.count = files;
+    p.message = "the folder is empty, and held files at the last sync";
+    setProblems(ProblemKind::FolderEmpty, {p});
+    if (changed) emit();
+}
+
+void SyncRunner::clearEmptyHeld() {
+    emptyHeld_ = false;
+    setProblems(ProblemKind::FolderEmpty, {});
+    emit();
+}
+
+// While the folder is held: the person's answer first, then the same publish as any other (it ends the hold, or says held again).
+void SyncRunner::heldLook(int64_t now) {
+    bool click = false;
+    uint64_t shown = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        click = deleteAllNow_;
+        shown = deleteAllShown_;
+        deleteAllNow_ = false;
+    }
+    if (click)
+        if (Status s = device_->recordDeleteAll(shown); !s.ok()) return failed(s, now);
+    nextHeldLookMs_ = now + opt_.emptyLookMs;
+    fullSync(now);
+}
+
 void SyncRunner::doPull(int64_t now) {
+    if (emptyHeld_ || emptyBeforePull()) return;
     if (!beginPass(false, 0, 0)) {
         fullScan_ = true;  // what made it due is not forgotten: the next start or resume does everything in order
         return;
@@ -943,12 +1011,20 @@ void SyncRunner::fullSync(int64_t now) {
     if (!a.ok()) return failed(a.status, now);
     if (a.value.paused) return;
     publishOk(a.value);
+    if (a.value.held) {  // the folder is empty where files are recorded: nothing was journaled, and nothing is pulled
+        succeeded();
+        endPass(false);
+        setEmptyHeld(a.value.heldFiles);
+        return;  // (fullScan_ stays set: when the hold ends, everything is looked at once more)
+    }
+    if (emptyHeld_) clearEmptyHeld();
     // What was waiting has been looked at; what is still in use stays on the list (it was left out).
     for (auto it = dirty_.begin(); it != dirty_.end();) {
         if (ignoredBusy_.count(it->first)) ++it;
         else it = dirty_.erase(it);
     }
     updateInUse();
+    if (emptyBeforePull()) { endPass(false); return; }  // lost since the publish
     if (!beginPass(false, 0, 0)) return;  // fullScan_ stays set: the pull is made when this starts again
     ownWrites_.clear();
     Result<PullSummary> b = device_->pull();
@@ -1013,6 +1089,8 @@ bool SyncRunner::publishDue(int64_t now, int64_t &next) {
 void SyncRunner::setRootLost(bool lost) {
     rootLost_ = lost;
     if (lost) {
+        emptyHeld_ = false;  // a folder that is gone is a worse thing than one that is empty
+        setProblems(ProblemKind::FolderEmpty, {});
         Problem p;
         p.kind = ProblemKind::FolderMissing;
         p.message = "the drive's folder is not there";
@@ -1036,6 +1114,8 @@ void SyncRunner::loop() {
     }
     bool watching = false;
     fullScan_ = true;
+    emptyHeld_ = false;  // (the device says again, at the first publish)
+    setProblems(ProblemKind::FolderEmpty, {});
     // A pass that ends on an exception (a file call that throws, an allocation that fails) is a failed pass, tried
     // again after the usual wait: it must never end this thread, which would stop the whole program.
     auto guarded = [&](auto &&pass) {
@@ -1112,6 +1192,24 @@ void SyncRunner::loop() {
             if (retryNow || recheck) emit();
         } else if (!watching || retryAt_ > now) {
             deadline = retryAt_;
+        } else if (emptyHeld_) {
+            // Held: no pull, no poll, no publish of events. The folder is looked at again by the same publish that held it, now and then
+            // (a new mount may hide the old watch), and at once after Try Again or a click on Delete All.
+            if (announcedPause_) {
+                announcedPause_ = false;
+                emit();
+            }
+            bool click;
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                click = deleteAllNow_;
+            }
+            if (now >= nextHeldLookMs_ || retryNow || recheck || click) {
+                guarded([&] { heldLook(now); });
+                if (retryNow || recheck) emit();  // looked at: say so
+                continue;
+            }
+            deadline = nextHeldLookMs_;
         } else {
             if (announcedPause_) {
                 announcedPause_ = false;

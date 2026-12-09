@@ -47,6 +47,7 @@ enum class ProblemKind {
     BucketGone,           // the service says the bucket does not exist
     StorageFull,          // the service says the account's storage is full (quota)
     FolderMissing,        // the drive's folder itself is gone (deleted, moved, unmounted): nothing is synced until it is back
+    FolderEmpty,          // the folder is there and holds no file, but files were recorded at the last sync (count: how many a Delete All would delete): nothing is deleted, pulled, or restored until files known from the last sync are back or the person chooses Delete All
     DamagedPiece,         // a piece or journal in the bucket failed its check
     NameClash,            // the drive's file is not here: this disk holds another spelling of its name (path: wanted; otherPath: held; count: all such files)
     ConflictKept,         // both versions of a file were kept (information): path and otherPath
@@ -126,6 +127,7 @@ struct RunnerOptions {
     int64_t backoffStartMs = 5000;           // after a failure, doubling
     int64_t backoffMaxMs = 5 * 60 * 1000;
     int64_t heldRecheckMs = 30000;           // how often "may I sync now?" is asked again while it says no
+    int64_t emptyLookMs = 5000;              // how often an empty folder (FolderEmpty) is looked at again: a new mount may hide the old watch
     std::function<void(const RunnerStatus &)> onStatus;
     // Tests only: called on the runner's thread each time the walk for names the drive refuses has looked at
     // another few entries (and so may be asked to stop).
@@ -167,6 +169,9 @@ public:
     void pause(int64_t untilMs = 0);
     // Also tries again at once after a failure.
     void resume();
+    // The person chose Delete All on the FolderEmpty notice that showed `shown` files. Acts only while that notice stands with that number
+    // (a click on a notice that is gone does nothing). Any thread.
+    void deleteAll(uint64_t shown);
     // The network came back (a hint from the app): try again at once after a failure.
     void networkBack();
     // Asks "may I sync now?" again now.
@@ -226,6 +231,10 @@ private:
     void pullOk(const PullSummary &s);
     void softRetry(int64_t now);
     void setRootLost(bool lost);
+    void setEmptyHeld(uint64_t files);
+    void clearEmptyHeld();
+    bool emptyBeforePull();           // true: the folder is empty where files are recorded (held): no pull
+    void heldLook(int64_t now);
     void findBadNames();
     struct Unreadable {
         uint64_t expected = 0;            // entries the engine leaves out on purpose (its own names, links, special files)
@@ -302,6 +311,10 @@ private:
     std::map<std::string, Own> ownWrites_;    // what a pull put in place, so the watcher's echo of it is dropped
     uint64_t lastSkippedNames_ = 0;
     bool rootLost_ = false;
+    bool emptyHeld_ = false;         // runner thread only: the last publish said the folder is empty where files are recorded
+    int64_t nextHeldLookMs_ = 0;     // runner thread only
+    bool deleteAllNow_ = false;      // under m_: Delete All was chosen (shown: deleteAllShown_)
+    uint64_t deleteAllShown_ = 0;
     // Files the engine could not read: a problem, and a try again on a timer of their own (the rest goes on).
     int64_t skipRetryAt_ = 0, skipBackoffMs_ = 0;
     uint64_t benignSkips_ = 0;     // leftovers of the engine's own skips that a walk found nothing wrong with
