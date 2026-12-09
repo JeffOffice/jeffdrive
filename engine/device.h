@@ -37,6 +37,7 @@ struct PublishSummary {
     uint64_t filesStored = 0;  // read through the cutter (new or changed on disk)
     uint64_t filesRechecked = 0;  // read again only to compare with the record (nothing uploaded)
     uint64_t putsJournaled = 0;
+    uint64_t keptCopies = 0;  // files the drive had never seen, on a computer in doubt, moved to "name (kept copy N)"
     uint64_t deletesJournaled = 0;
     uint64_t foldersJournaled = 0;  // folder records written or removed
     uint64_t batchesWritten = 0;
@@ -432,6 +433,11 @@ public:
         // tell later whether the file was touched again since.
         std::function<void(const std::string &path, Note kind, const std::string &byComputer, const std::string &copyOf,
                            uint64_t size, int64_t mtimeMs)> applied;
+        // publish(): a file this computer could not show to be a person's latest edit was moved to a visible name beside its own
+        // ("name (kept copy N).ext", `keptAs`): the drive's file takes the name, and the same bytes are journaled at the new one.
+        // `becauseCutView`: the put was an edit of the drive's own file, and the copy was made only because a journal of another
+        // computer is damaged (the drive's record may be cut); false: the drive's file at the name is not what the put was made from.
+        std::function<void(const std::string &path, const std::string &keptAs, bool becauseCutView)> kept;
     };
     Observer observer;
     const Progress &progress() const { return progress_; }
@@ -443,6 +449,7 @@ private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
     friend struct DevicePinAccess;  // tests: raisePinTo
     friend struct DeviceStaleAccess;  // tests: the snapshot's entries and their unverified flag
+    friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
@@ -642,6 +649,27 @@ private:
     uint64_t ownCachedSeq_ = 0;
     Bytes ownCachedBytes_;
     bool ownVerified_ = false;
+    // ---- evidence against a stale put (docs/design.md, "Publishing only what a person wrote")
+    // What a pull wrote down, durably, before it renamed the files of a group into place: the next start finds the files it
+    // placed that no saved snapshot knows. Kept until a snapshot save that holds the entries has succeeded.
+    struct Placed { std::string path; VersionId version; uint64_t size = 0; int64_t mtimeMs = 0; uint64_t inode = 0; bool executable = false; };
+    mutable std::vector<Placed> placing_;
+    mutable bool placingOpen_ = false;  // a group has written its record and not yet made its entries: a save does not cover it
+    Status writePlacing();
+    Status applyPlacing();
+    bool snapshotLost_ = false;  // loadSnapshot found no usable snapshot
+    // The paths whose records say nothing about the files on the disk (no snapshot, a retired identity, a damaged record of
+    // a pull): decided from the drive, not from dates. `doubtDone_`: paths this program has itself put or pulled since.
+    bool doubtOn_ = false, doubtAll_ = false;
+    std::set<std::string> doubtSet_, doubtDone_;  // doubtSet_: files, and folders ending in '/' (when not all)
+    std::string doubtOnDisk_;                     // the text of the doubt file as written ("" none)
+    void loadDoubt();
+    Status flushDoubt();
+    Status setDoubtAll();
+    bool doubtful(const std::string &path) const;
+    void doubtSettled(const std::string &path);
+    // History: a person's own restore of `path` was just put in place: no longer in doubt.
+    void personActed(const std::string &path);
     bool cacheSuspect_ = false;     // the next open() reads everything from the bucket
     bool dropSnapshot_ = false;     // ... and starts the snapshot over
     bool ownDiverged_ = false;      // publish() found its journal and its cache disagree

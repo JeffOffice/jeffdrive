@@ -534,6 +534,7 @@ TEST(stale_guard_a_persons_delete_of_a_same_bytes_twin_ends_with_the_file_gone_e
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
     const Bytes same = randomBytes(5, 1000);
     writeFile(a.root / "t.txt", same);
+    CHECK(b.dev->publish().ok());  // (B's first look at its folder ends its doubt: a computer in doubt does not put the drive's own bytes again)
     writeFile(b.root / "t.txt", same);
     // B stores its file; before B looks at the drive again, A publishes the same bytes: both puts are on the drive, neither
     // names the other

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <unordered_set>
 #include "checkpoint.h"
+#include "history.h"
 #include "nameclash.h"
 #include "platform.h"
 
@@ -108,20 +109,40 @@ bool quarantineLeaf(const std::string &name, const std::string &idPrefix, std::s
 
 // Moves a file to a visible name beside `dest` ("name (kept copy 1).ext"); the
 // user's next publish takes it as a new file. False if that was not possible.
-bool keepBeside(const fs::path &file, const fs::path &dest) {
+bool keepBeside(const fs::path &file, const fs::path &dest, fs::path *made = nullptr, const std::function<bool(const fs::path &)> &taken = nullptr) {
     const std::string stem = dest.stem().u8string(), ext = dest.extension().u8string();
     for (int n = 1; n < 1000; ++n) {
         const fs::path target = dest.parent_path() / fs::u8path(stem + " (kept copy " + std::to_string(n) + ")" + ext);
+        if (taken && taken(target)) continue;  // a name the drive or this computer's records already hold
         MoveResult m = renameNoReplace(file, target);
         if (m == MoveResult::NotSupported && fileFacts(target).kind == FileFacts::Missing) {
             std::error_code ec;
             fs::rename(file, target, ec);
             m = ec ? MoveResult::Failed : MoveResult::Moved;
         }
-        if (m == MoveResult::Moved) return true;
+        if (m == MoveResult::Moved) {
+            if (made) *made = target;
+            return true;
+        }
         if (m != MoveResult::Exists && m != MoveResult::NotSupported) return false;
     }
     return false;
+}
+
+// True for a name that is already a kept copy ("name (kept copy 3).ext"): a kept copy is never kept again.
+bool isKeptCopyName(const std::string &path) {
+    const size_t slash = path.rfind('/');
+    const std::string leaf = slash == std::string::npos ? path : path.substr(slash + 1);
+    const size_t dot = leaf.rfind('.');
+    const std::string stem = dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot);
+    const std::string mark = " (kept copy ";
+    const size_t at = stem.rfind(mark);
+    if (at == std::string::npos || stem.back() != ')') return false;
+    const std::string digits = stem.substr(at + mark.size(), stem.size() - at - mark.size() - 1);
+    if (digits.empty()) return false;
+    for (char ch : digits)
+        if (ch < '0' || ch > '9') return false;
+    return true;
 }
 
 bool sameRecipe(const Recipe &a, const Recipe &b) {
@@ -330,9 +351,12 @@ void Device::forgetLeftOut(const LeaveOutList &list) {
     // A name that stopped being left out: its entry comes back, to be read and compared once (recordedAtMs 0), so an unchanged
     // file is still exactly an old synced version. A file that is gone or is no longer a file was deleted or swapped while it was
     // left out: leaving out never deletes, so the entry is discarded and nothing is journaled for it.
+    bool again = false;  // an entry kept parked because the system would not say what its path is
     for (auto it = snap_.parked.begin(); it != snap_.parked.end();) {
         if (!list.empty() && list.matchesPath(it->first)) { ++it; continue; }
-        if (fileFacts(folder_ / fs::u8path(it->first)).kind == FileFacts::File) {
+        const FileFacts::Kind there = fileFacts(folder_ / fs::u8path(it->first)).kind;
+        if (there == FileFacts::Unknown) { again = true; ++it; continue; }  // not shown is not gone: the entry waits, and is looked at again
+        if (there == FileFacts::File) {
             Entry e = std::move(it->second);
             e.recordedAtMs = 0;
             snap_.files.insert_or_assign(it->first, std::move(e));
@@ -340,6 +364,7 @@ void Device::forgetLeftOut(const LeaveOutList &list) {
         it = snap_.parked.erase(it);
         dirty_ = true;
     }
+    if (again) leaveOutApplied_ = 0;  // the next call looks at those entries again
     if (list.empty()) return;
     for (auto it = snap_.files.begin(); it != snap_.files.end();) {
         if (list.matchesPath(it->first)) {
@@ -578,6 +603,8 @@ Status Device::retireIdentity(const std::string &damagedKey) {
             from = from * 10 + uint64_t(ch - '0');
         }
     }
+    // What the entries say about the files is no evidence from here on (they may name the lost part): written first.
+    if (Status st = setDoubtAll(); !st.ok()) return st;
     const State &known = currentState();
     std::set<std::string> retired = retiredIds();
     retired.insert(toHex(old));
@@ -646,6 +673,7 @@ Status Device::retireIdentity(const std::string &damagedKey) {
 void Device::loadSnapshot() {
     leaveOutApplied_ = 0;  // what this snapshot holds of the left-out names has not been dropped yet
     snap_ = Snapshot();
+    snapshotLost_ = true;  // until a snapshot has been read to its end
     savedUnverifiedFiles_.clear();
     savedUnverifiedFolders_.clear();
     Bytes raw;
@@ -722,6 +750,7 @@ void Device::loadSnapshot() {
     }
     if (in.bad || in.left() != 0) return;  // damaged: start from the journal
     snap_ = std::move(s);
+    snapshotLost_ = false;
 }
 
 Status Device::saveSnapshot() const {
@@ -769,6 +798,13 @@ Status Device::saveSnapshot() const {
     }
     const Status written = writeAtomic(state_ / "snapshot", o);
     if (written.ok()) {
+        // The entries of the files a pull placed are in this snapshot: its record has done its work. (A group that has written
+        // its record and not made its entries yet is not covered by a save in between.)
+        if (!placing_.empty() && !placingOpen_) {
+            placing_.clear();
+            std::error_code pec;
+            fs::remove(state_ / "placing", pec);
+        }
         savedUnverifiedFiles_.clear();
         savedUnverifiedFolders_.clear();
         for (const auto &kv : snap_.files)
@@ -777,6 +813,200 @@ Status Device::saveSnapshot() const {
         if (hooks.snapshotSaved) hooks.snapshotSaved();
     }
     return written;
+}
+
+// ---- what a pull placed, written down before it renamed (see applyPlacing)
+
+const char kPlaceMagic[8] = {'J', 'D', 'P', 'L', 'A', 'C', 0x01, '\n'};
+
+Status Device::writePlacing() {
+    Bytes o(kPlaceMagic, kPlaceMagic + 8);
+    put64(o, placing_.size());
+    for (const Placed &p : placing_) {
+        putStr(o, p.path);
+        o.insert(o.end(), p.version.device.begin(), p.version.device.end());
+        put64(o, p.version.sequence);
+        put32(o, p.version.index);
+        put64(o, p.size);
+        put64(o, uint64_t(p.mtimeMs));
+        put64(o, p.inode);
+        put32(o, p.executable ? 1u : 0u);
+    }
+    return writeAtomic(state_ / "placing", withChecksum(std::move(o)));
+}
+
+// What a pull did before it was stopped, as far as the snapshot does not say: a file it placed whose entry was not saved. The pull
+// wrote each placement down (version, size, time, identity) before it renamed the file; a file on the disk that is exactly what was
+// written down is the file the pull placed, so its entry is made from that, and nothing is guessed from dates. The entry is
+// unverified and never trusted: the file is read once and stamped by the next scan. The record goes away only once a snapshot that
+// holds the entries has been saved.
+Status Device::applyPlacing() {
+    std::error_code ec;
+    if (fileFacts(state_ / "placing").kind == FileFacts::Missing) return Status::good();
+    Bytes raw;
+    bool changed = false;
+    // A record that cannot be read says nothing about what the pull placed: every path is in doubt (written before the
+    // record goes away).
+    if (!readWhole(state_ / "placing", raw) || !checksumOk(raw) || std::memcmp(raw.data(), kPlaceMagic, 8) != 0) {
+        if (Status st = setDoubtAll(); !st.ok()) return st;
+        fs::remove(state_ / "placing", ec);
+        return Status::good();
+    }
+    {
+        In in{raw, 8};
+        const uint64_t n = in.u64();
+        for (uint64_t i = 0; i < n && !in.bad; ++i) {
+            Placed p;
+            p.path = in.str();
+            if (in.bad || in.left() < 28 + 8 * 3 + 4) { in.bad = true; break; }
+            std::memcpy(p.version.device.data(), &raw[in.at], 16);
+            in.at += 16;
+            p.version.sequence = in.u64();
+            p.version.index = in.u32();
+            p.size = in.u64();
+            p.mtimeMs = int64_t(in.u64());
+            p.inode = in.u64();
+            p.executable = in.u32() != 0;
+            if (in.bad) break;
+            auto have = snap_.files.find(p.path);
+            if (have != snap_.files.end() && have->second.version == p.version) continue;  // the snapshot already says it
+            const FileFacts f = fileFacts(folder_ / fs::u8path(p.path));
+            if (f.kind != FileFacts::File || f.size != p.size || f.mtimeMs != p.mtimeMs) continue;
+            if (p.inode != 0 && f.inode != 0 && f.inode != p.inode) continue;
+            if (hasExecutableFlag() && f.executable != p.executable) continue;
+            VersionRef vr;
+            if (!drive_->findVersion(p.version, vr) || vr.kind != Change::Put || vr.change().recipe.size != p.size) continue;
+            Entry e;
+            e.mtimeMs = f.mtimeMs;
+            e.executable = hasExecutableFlag() ? f.executable : vr.change().executable;
+            e.version = p.version;
+            e.recipe = vr.change().recipe;
+            const State &st = currentState();
+            auto fe = st.files.find(p.path);
+            e.conflictCopy = fe != st.files.end() && fe->second.version == p.version && fe->second.conflictCopy;
+            e.recordedAtMs = 0;   // never trusted: the file is read again and compared
+            e.unverified = true;  // made from a record, not from a look: a deletion before the next look is not a person's
+            snap_.files[p.path] = std::move(e);
+            changed = true;
+        }
+    }
+    if (!changed) {  // nothing to cover (no file matched)
+        fs::remove(state_ / "placing", ec);
+        return Status::good();
+    }
+    dirty_ = true;
+    placing_.clear();
+    if (saveSnapshot().ok()) {  // (the save takes the record away)
+        dirty_ = false;
+        fs::remove(state_ / "placing", ec);
+    }
+    return Status::good();
+}
+
+// ---- the doubt marker (state/doubt)
+//
+// When nothing says what the files on the disk are (no snapshot, a retired identity, a record of a pull that cannot be read), what
+// the entries say is no evidence that a person wrote the bytes that are there. The marker names the paths in that state: all of
+// them, or a list of files and folders (folders end in '/'). It is written before anything is decided from the entries, kept
+// until a walk of the folder that ends has decided each path (what the walk could not look at stays), and rewritten only when
+// its text changes. A path this program has itself put or pulled since (`doubtDone_`) is no longer in doubt.
+
+constexpr size_t kDoubtMax = 5000;  // names in the file; more than this and all of them stay in doubt
+const char kDoubtHead[] = "JDDOUBT 1\n";
+const char kDoubtUnreadable[] = "\x01unreadable";
+
+void Device::loadDoubt() {
+    doubtOn_ = doubtAll_ = false;
+    doubtSet_.clear();
+    doubtDone_.clear();
+    doubtOnDisk_.clear();
+    const fs::path file = state_ / "doubt";
+    if (fileFacts(file).kind == FileFacts::Missing) return;
+    doubtOn_ = true;
+    Bytes raw;
+    if (!readWhole(file, raw)) {  // cannot be read: all of it
+        doubtAll_ = true;
+        doubtOnDisk_ = kDoubtUnreadable;
+        return;
+    }
+    const std::string text(raw.begin(), raw.end());
+    doubtOnDisk_ = text;
+    doubtAll_ = true;  // until it is read to its end
+    const size_t headLen = sizeof(kDoubtHead) - 1;
+    if (text.compare(0, headLen, kDoubtHead) != 0) return;
+    size_t at = headLen;
+    bool all = false, set = false, ended = false;
+    std::set<std::string> in, done;
+    while (at < text.size() && !ended) {
+        const size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) return;  // torn
+        const std::string line = text.substr(at, nl - at);
+        at = nl + 1;
+        if (line == "end") ended = true;
+        else if (line == "all") all = true;
+        else if (line == "set") set = true;
+        else if (!line.empty() && line[0] == '+') in.insert(line.substr(1));
+        else if (!line.empty() && line[0] == '-') done.insert(line.substr(1));
+        else return;  // not a line of this file
+    }
+    if (!ended || at != text.size() || all == set) return;
+    doubtAll_ = all;
+    if (set) doubtSet_ = std::move(in);
+    doubtDone_ = std::move(done);
+}
+
+// Writes the file if what it should say differs from what it says (nothing is written for a marker that did not change).
+Status Device::flushDoubt() {
+    std::string text;
+    if (doubtOn_) {
+        text = kDoubtHead;
+        text += doubtAll_ ? "all\n" : "set\n";
+        if (!doubtAll_)
+            for (const std::string &p : doubtSet_) text += "+" + p + "\n";
+        for (const std::string &p : doubtDone_) text += "-" + p + "\n";
+        text += "end\n";
+    }
+    if (text == doubtOnDisk_) return Status::good();
+    const fs::path file = state_ / "doubt";
+    if (!doubtOn_) {
+        std::error_code ec;
+        fs::remove(file, ec);
+        syncFolder(state_);
+        if (fileFacts(file).kind != FileFacts::Missing) return io("cannot remove " + file.string());
+        doubtOnDisk_.clear();
+        return Status::good();
+    }
+    if (Status st = writeAtomic(file, Bytes(text.begin(), text.end())); !st.ok()) return st;
+    doubtOnDisk_ = text;
+    return Status::good();
+}
+
+// Every path is in doubt, whatever was said before (the paths this program put or pulled are in doubt again too).
+Status Device::setDoubtAll() {
+    doubtOn_ = doubtAll_ = true;
+    doubtSet_.clear();
+    doubtDone_.clear();
+    return flushDoubt();
+}
+
+bool Device::doubtful(const std::string &path) const {
+    if (!doubtOn_ || doubtDone_.count(path)) return false;
+    if (doubtAll_ || doubtSet_.count(path)) return true;
+    for (size_t at = path.find('/'); at != std::string::npos; at = path.find('/', at + 1))
+        if (doubtSet_.count(path.substr(0, at + 1))) return true;
+    return false;
+}
+
+void Device::personActed(const std::string &path) {
+    doubtSettled(path);
+    if (doubtOn_) (void)flushDoubt();
+}
+
+// This program has itself put, pulled, or been told by a person to bring back `path`: it is no longer in doubt. (Written with
+// the next flush; a name the file cannot hold, or past its limit, stays in doubt after a stop, never the other way.)
+void Device::doubtSettled(const std::string &path) {
+    if (!doubtOn_ || path.find('\n') != std::string::npos || doubtDone_.size() >= kDoubtMax) return;
+    doubtDone_.insert(path);
 }
 
 // ---- the packs written and not announced yet
@@ -1400,6 +1630,14 @@ Status Device::open() {
         dropSnapshot_ = false;
     }
     loadSnapshot();
+    loadDoubt();
+    if (snapshotLost_) {
+        // No usable snapshot (never made, lost, or damaged; dropped for a cache that disagreed): no record says what the
+        // files on the disk are. Written before anything is decided from them.
+        if (Status st = setDoubtAll(); !st.ok()) return st;
+    }
+    placing_.clear();
+    placingOpen_ = false;
     dirty_ = false;
     damaged_.clear();
     keepCandidates_.clear();
@@ -1508,6 +1746,7 @@ Status Device::open() {
         if (Status st = retireIdentity(own->second); !st.ok()) return st;
         return open();  // as the new id: nothing of its own to be damaged
     }
+    if (Status st = applyPlacing(); !st.ok()) return st;
     if (unannouncedDirty_) saveUnannounced();
     savePackIndex();
     schedule_ = PollSchedule(clockMs());
@@ -1962,6 +2201,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     forgetLeftOut(*left);
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
+    std::set<std::string> doubtSkipped;  // what this walk could not decide (held back, left out, unreadable, changed while read)
     std::vector<Change> puts;
     std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
     bool pausedScan = false;
@@ -2003,6 +2243,8 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (!left->empty() && left->matches(name)) {
                 ++children;  // the folder holds something: it is not an empty folder, and is never recorded as one
                 ++sum.skippedLeftOut;
+                doubtSkipped.insert(childRel);
+                doubtSkipped.insert(childRel + "/");  // (a left-out folder: everything under it)
                 continue;
             }
             if (const PathFault fault = pathFault(childRel); fault != PathFault::None) {
@@ -2037,6 +2279,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             ++children;
             if (!leaveOut.empty() && leaveOut.count(childRel)) {
                 seenOther.insert(childRel);  // held back by the caller: not looked at, not gone
+                doubtSkipped.insert(childRel);
                 continue;
             }
             if (observer.walked) observer.walked(childRel, facts);
@@ -2059,13 +2302,14 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 if (trusted(known->second, facts)) { known->second.unverified = false; continue; }
                 ++sum.filesRechecked;
                 Result<Recipe> cut = cutRecipe(entry, crypto());
-                if (!cut.ok()) { ++sum.skipped; countWhy(sum, entry); continue; }  // not readable now; try again next round
+                if (!cut.ok()) { ++sum.skipped; countWhy(sum, entry); doubtSkipped.insert(childRel); continue; }  // not readable now; try again next round
                 if (sameRecipe(cut.value, known->second.recipe)) {
                     const FileFacts after = fileFacts(entry);
                     if (after.kind != FileFacts::File || after.size != facts.size || after.mtimeMs != facts.mtimeMs ||
                         after.changeNs != facts.changeNs || after.inode != facts.inode) {
                         ++sum.skipped;  // it moved while we read; the next round takes it
                         ++sum.skippedChangedWhileReading;
+                        doubtSkipped.insert(childRel);
                         continue;
                     }
                     stamp(known->second, after, looked);
@@ -2077,6 +2321,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (whyUnreadable(entry) != ReadFault::None) {
                 ++sum.skipped;  // not readable now; try again next round
                 countWhy(sum, entry);
+                doubtSkipped.insert(childRel);
                 continue;
             }
             progress_.setCurrentFile(childRel);
@@ -2086,6 +2331,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 if (whyUnreadable(entry) != ReadFault::None) {
                     ++sum.skipped;  // it went away or was locked while we read
                     countWhy(sum, entry);
+                    doubtSkipped.insert(childRel);
                     continue;
                 }
                 return stored.status;  // the store failed
@@ -2102,6 +2348,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 again.changeNs != facts.changeNs || again.inode != facts.inode || stored.value.size != facts.size) {
                 ++sum.skipped;
                 ++sum.skippedChangedWhileReading;
+                doubtSkipped.insert(childRel);
                 continue;
             }
             auto drive = onDrive;
@@ -2185,6 +2432,131 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     if (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty())
         if (Status s = refresh(true, false, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it (no roster: this runs beside uploads)
     const State &drive = currentState();
+
+    // A put at a path whose record is in doubt (nothing says a person wrote these bytes, because the snapshot was lost, the
+    // identity retired, or a pull's record cannot be read) is decided from what the drive holds, never from dates:
+    //   1. the bytes (and flag) are the drive's file at that name: nothing is put; the record becomes that version;
+    //   2. the bytes are an older version of this path whose pieces are safe in the bucket: follow the drive, quietly: the
+    //      record becomes that version, nothing is journaled, and the pull brings the head (or removes the file);
+    //   3. otherwise the bytes are ones the drive has never seen. If the drive shows another file at the name, and this put
+    //      is not an edit of that file (or a journal is damaged, so the drive's record may be cut), the bytes are moved
+    //      to "name (kept copy N)" and journaled there, in this same batch, and the drive's file keeps the name; else the
+    //      bytes are put at their name as any new or edited file is.
+    // Nothing here journals a Delete, and a person's bytes are always left in a visible file.
+    if (doubtOn_ && !puts.empty()) {
+        std::vector<Change> rest, toKeep;
+        std::map<VersionId, Availability> held;  // the versions of one path whose pieces the bucket has (asked once per path)
+        std::string heldFor;
+        std::vector<std::string> keepNow;
+        std::set<std::string> keepForCutView;
+        // Is the drive's record cut by a damaged journal that is not this computer's own old one? (A retired identity's lost part
+        // is what the retire already set right: its entries went back to the last version the drive can read.)
+        bool cutView = false;
+        if (!damaged_.empty()) {
+            const std::set<std::string> retired = retiredIds();
+            for (const auto &kv : damaged_) cutView = cutView || retired.count(toHex(kv.first)) == 0;
+        }
+        for (Change &c : puts) {
+            const auto pf = putFacts.find(c.path);
+            if (!doubtful(c.path) || pf == putFacts.end()) { rest.push_back(std::move(c)); continue; }
+            auto setRecord = [&](const VersionId &v, const Recipe &r, bool vx, bool copyOf) {
+                Entry e;
+                e.mtimeMs = pf->second.first.mtimeMs;
+                e.executable = hasExecutableFlag() ? pf->second.first.executable : vx;
+                e.version = v;
+                e.recipe = r;
+                e.conflictCopy = copyOf;
+                stamp(e, pf->second.first, pf->second.second);
+                snap_.files[c.path] = std::move(e);
+                dirty_ = true;
+                ++sum.adopted;
+                doubtSettled(c.path);
+            };
+            const auto shown = drive.files.find(c.path);
+            if (shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe) && shown->second.executable == c.executable) {
+                setRecord(shown->second.version, shown->second.recipe(), shown->second.executable, shown->second.conflictCopy);
+                continue;
+            }
+            // An older version of this path with these bytes and flag whose pieces the bucket still has.
+            const VersionRef *older = nullptr;
+            const std::vector<VersionRef> refs = drive_->versionRefs(c.path);
+            for (const VersionRef &v : refs)
+                if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && v.change().executable == c.executable) {
+                    if (heldFor != c.path) {
+                        heldFor = c.path;
+                        held.clear();
+                        HistoryOptions ho;
+                        ho.packsExist = ho.searchPacks = true;
+                        History asking(*this, ho);
+                        auto page = asking.versions(c.path, 0, size_t(1) << 20);
+                        if (page.ok()) for (const VersionInfo &vi : page.value.items) held[vi.id] = vi.available;
+                    }
+                    auto at = held.find(v.version);
+                    if (at != held.end() && at->second == Availability::Yes) { older = &v; break; }
+                }
+            if (older) {
+                setRecord(older->version, older->change().recipe, older->change().executable, false);
+                continue;
+            }
+            // Bytes the drive has never seen.
+            const bool sameBytes = shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe);  // (only the flag differs)
+            if (shown != drive.files.end() && !sameBytes && !isKeptCopyName(c.path) && (c.base != shown->second.version || cutView)) {
+                keepNow.push_back(c.path);
+                if (c.base == shown->second.version) keepForCutView.insert(c.path);
+                toKeep.push_back(std::move(c));
+                continue;
+            }
+            rest.push_back(std::move(c));
+        }
+        if (!toKeep.empty()) {
+            // The entries of the names about to be moved are flagged and saved first: a stop or a failure after the rename and
+            // before the snapshot must leave no verified entry for a name whose file is gone, which a later walk would
+            // journal as a Delete that nobody made.
+            bool flagged = false;
+            for (const std::string &p : keepNow) {
+                auto it = snap_.files.find(p);
+                if (it != snap_.files.end() && !it->second.unverified) {
+                    it->second.unverified = true;
+                    flagged = true;
+                }
+            }
+            if (flagged) {
+                if (Status s = saveSnapshot(); !s.ok()) return s;
+                dirty_ = false;
+            }
+            for (Change &c : toKeep) {
+                const auto pf = putFacts.find(c.path);
+                fs::path made;
+                const fs::path disk = folder_ / fs::u8path(c.path);
+                const std::function<bool(const fs::path &)> taken = [&](const fs::path &t) {
+                    const std::string rel = fs::relative(t, folder_).generic_u8string();
+                    return snap_.files.count(rel) != 0 || drive.files.count(rel) != 0 || seenFiles.count(rel) != 0;
+                };
+                if (!keepBeside(disk, disk, &made, taken)) {  // no name, or the system refused: put as before
+                    rest.push_back(std::move(c));
+                    continue;
+                }
+                // The file stands at a visible name of its own and is journaled there in this very batch (a new file with the same
+                // bytes). The old name is the drive's: its record is dropped, and the next pull brings the drive's file.
+                snap_.files.erase(c.path);
+                dirty_ = true;
+                ++sum.keptCopies;
+                const std::string keptRel = fs::relative(made, folder_).generic_u8string();
+                if (observer.kept) observer.kept(c.path, keptRel, keepForCutView.count(c.path) != 0);
+                const FileFacts nowFacts = fileFacts(made);
+                Change k;
+                k.kind = Change::Put;
+                k.path = keptRel;
+                k.recipe = c.recipe;
+                k.mtimeMs = c.mtimeMs;
+                k.executable = c.executable;
+                putFacts[keptRel] = {nowFacts.kind == FileFacts::File ? nowFacts : pf->second.first, pf->second.second};
+                seenFiles.insert(keptRel);
+                rest.push_back(std::move(k));
+            }
+        }
+        puts = std::move(rest);
+    }
 
     std::vector<Change> fileDeletes, folderDeletes, folders;
     for (const std::string &path : goneFiles) {
@@ -2417,7 +2789,9 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (keptNotHeld.count(c.path)) { snap_.files.erase(c.path); continue; }  // not on the disk
             auto pf = putFacts.find(c.path);
             if (pf != putFacts.end()) stamp(snap_.files[c.path], pf->second.first, pf->second.second);
+            doubtSettled(c.path);  // put by this program: no longer in doubt
         }
+        if (doubtOn_) (void)flushDoubt();
         dirty_ = true;
         addToDrive(w.value);
         readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
@@ -2446,6 +2820,31 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     if (dirty_) {
         if (Status s = saveSnapshot(); !s.ok()) return s;
         dirty_ = false;
+    }
+    // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
+    // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
+    // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).
+    if (doubtOn_) {
+        std::set<std::string> still;
+        bool all = false;
+        for (const std::string &p : doubtSkipped) {
+            if (doubtful(p)) still.insert(p);
+            if (!doubtAll_ && !p.empty() && p.back() == '/')  // a folder skipped as a whole: what was in doubt under it stays so
+                for (auto at = doubtSet_.lower_bound(p); at != doubtSet_.end() && at->compare(0, p.size(), p) == 0; ++at) still.insert(*at);
+        }
+        for (const std::string &b : blocked) {  // a folder that would not list, or a file the system would not describe
+            if (b.empty()) { all = true; continue; }
+            still.insert(b);
+            still.insert(b + "/");
+        }
+        for (const std::string &p : still)
+            if (p.find('\n') != std::string::npos) all = true;
+        if (still.size() > kDoubtMax) all = true;
+        doubtDone_.clear();
+        doubtAll_ = all;
+        doubtSet_ = all ? std::set<std::string>() : std::move(still);
+        doubtOn_ = all || !doubtSet_.empty();
+        (void)flushDoubt();  // a marker that stays larger than the memory is the safe side
     }
     return Status::good();
 }
@@ -2518,6 +2917,7 @@ Status Device::pullInner(PullSummary &sum) {
         sum.nameClashes.clear();
         for (const auto &kv : clashes.detail()) sum.nameClashes.push_back({kv.first, kv.second});
         if (!st.ok() && !killed && dirty_ && saveSnapshot().ok()) dirty_ = false;
+        if (!killed && doubtOn_) (void)flushDoubt();  // the paths this pull placed are no longer in doubt
         return st;
     };
     const Status kStopped = io("stopped during a pull (test)");
@@ -2882,6 +3282,24 @@ Status Device::pullInner(PullSummary &sum) {
             groupStatus = io("cannot make the restored files durable");
             return true;
         }
+        // Written down before any of them takes its name: what each file is (version, size, time, identity), so that a stop
+        // between the rename and the snapshot leaves the next start knowing what this pull placed. A write that fails stops
+        // the group before it renames anything, like a failed sync.
+        if (!synced.empty()) {
+            const size_t before = placing_.size();
+            for (const Pending &w : synced) {
+                const FileFacts tf = fileFacts(w.tmp);
+                placing_.push_back({w.path, w.fe->version, tf.size, tf.mtimeMs, tf.inode, tf.executable});
+            }
+            placingOpen_ = true;
+            if (Status ws = writePlacing(); !ws.ok()) {
+                placing_.resize(before);
+                placingOpen_ = false;
+                for (const Pending &w : synced) fs::remove(w.tmp, ec);
+                groupStatus = ws;
+                return true;
+            }
+        }
         if (hooks.stopAfterGroupDurable && hooks.stopAfterGroupDurable()) {
             groupStatus = kStopped;
             groupKilled = true;
@@ -2988,6 +3406,7 @@ Status Device::pullInner(PullSummary &sum) {
             e.conflictCopy = fe.conflictCopy;
             stamp(e, now, clockMs());
             snap_.files[path] = std::move(e);
+            doubtSettled(path);
             ++sum.fetched;
             ++progress_.filesDone;
             progress_.bytesDone += fe.recipe().size;
@@ -2998,6 +3417,7 @@ Status Device::pullInner(PullSummary &sum) {
                 observer.applied(path, w.old ? Note::Changed : Note::Added, fe.batch ? fe.batch->deviceName : std::string(), fe.conflictCopy ? fe.conflictOf : std::string(), now.size, now.mtimeMs);
             ++renamed;
         }
+        placingOpen_ = false;  // every entry of the group is made: the next save covers the record
         // The renames are made durable before the snapshot may say they happened.
         for (const fs::path &d : parentsToSync) syncFolder(d);
         for (size_t i = 0; i < renamed; ++i)
@@ -3133,6 +3553,7 @@ Status Device::pullInner(PullSummary &sum) {
             have->second.baseRecorded = false;
             have->second.base = VersionId();
             have->second.conflictCopy = fe.conflictCopy;
+            doubtSettled(path);
             ++sum.adopted;
             if (Status st = applied(); !st.ok()) return finish(st, false);
             continue;

@@ -1835,9 +1835,10 @@ TEST(device_names_are_chosen_before_the_first_batch_is_written) {
     if (it != s.files.end()) CHECK(!it->second.conflictCopy && it->second.size == qBytes.size());
 }
 
-// A computer with no entry for a file whose delete it never read puts it again: the put takes the delete as its base, and
-// the file returns on every computer (a limit, as before).
-TEST(device_a_stale_rescan_after_a_delete_still_brings_the_file_back) {
+// A computer with no entry for a file whose delete it never read does not put it again: it has no snapshot, so its bytes
+// are an older version the drive holds, and it follows the drive: nothing is journaled, and its file goes (the bytes stay
+// in History). (Before the doubt marker this was a limit: the put took the delete as its base and the file returned.)
+TEST(device_a_stale_rescan_after_a_delete_follows_the_drive_and_does_not_bring_the_file_back) {
     Rig a("dev_d7a"), b("dev_d7b"), b2("dev_d7c");
     MemStore mem;
     writeFile(a.root / "f.txt", randomBytes(801, 800));
@@ -1857,10 +1858,11 @@ TEST(device_a_stale_rescan_after_a_delete_still_brings_the_file_back) {
     Device stale(mem, b.root, b2.state, smallReserve());
     CHECK(stale.publish().ok());
     const std::vector<Batch> staleJournal = journalOf(mem, stale.id());
-    const Change *c = changeAt(staleJournal, "f.txt", Change::Put);
-    CHECK(c != nullptr);
-    if (c) CHECK(c->base == del);
-    CHECK(stateOf(mem).files.count("f.txt") == 1);
+    CHECK(changeAt(staleJournal, "f.txt", Change::Put) == nullptr);
+    CHECK(stateOf(mem).files.count("f.txt") == 0);
+    CHECK(stale.pull().ok());
+    CHECK(!fs::exists(b.root / "f.txt"));
+    (void)del;
 }
 
 // Whether this disk treats Q.dat and q.dat as one name. Windows and macOS disks do: the test fails there if the probe says otherwise,

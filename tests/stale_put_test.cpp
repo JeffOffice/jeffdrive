@@ -1,0 +1,822 @@
+// A computer publishes what a person wrote and nothing else. After a stop in the middle of a pull, a lost snapshot or journal
+// cache, or a new identity, what the snapshot says about a file may be older than the file: these tests cover the records
+// that say so (the placement record, the doubt marker) and what a publish does with a file it cannot show a person wrote.
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include "check.h"
+#include "device.h"
+#include "drivestate.h"
+#include "history.h"
+#include "memstore.h"
+#include "platform.h"
+
+namespace jd {
+// Tests only: the entries of a device's snapshot.
+struct DevicePutAccess {
+    static Device::Entry *entry(Device &d, const std::string &p) {
+        auto it = d.snap_.files.find(p);
+        return it == d.snap_.files.end() ? nullptr : &it->second;
+    }
+    static Status save(Device &d) { return d.saveSnapshot(); }
+};
+}  // namespace jd
+
+using namespace jd;
+using jdtest::MemStore;
+namespace fs = std::filesystem;
+
+namespace {
+
+fs::path freshDir(const std::string &name) {
+    fs::path p = fs::path(JD_TEST_TMP) / name;
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    fs::create_directories(p);
+    return p;
+}
+
+Bytes randomBytes(uint64_t seed, size_t n) {
+    std::mt19937_64 g(seed);
+    Bytes b(n);
+    for (size_t i = 0; i < n; ++i) b[i] = uint8_t(g() >> 24);
+    return b;
+}
+
+void writeFile(const fs::path &p, const Bytes &b) {
+    static int counter = 0;
+    fs::create_directories(p.parent_path());
+    {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+    }
+    setModifiedTime(p, 1700000000000LL + int64_t(++counter) * 1000 + 123);
+}
+
+Bytes readFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+struct Node {
+    fs::path root, state;
+    ObjectStore *store;
+    std::unique_ptr<Device> dev;
+    Node(const fs::path &base, const std::string &name, ObjectStore &s) : root(base / name / "folder"), state(base / name / "state"), store(&s) {
+        fs::create_directories(root);
+        restart();
+    }
+    void restart() {
+        Device::Options o;
+        o.displayName = root.parent_path().filename().string();
+        o.reserveBytes = 1 << 20;
+        dev.reset(new Device(*store, root, state, o));
+    }
+    void sync() { CHECK(dev->sync().ok()); }
+    auto *entry(const std::string &p) { return DevicePutAccess::entry(*dev, p); }
+    bool placingFile() const { return fs::exists(state / "placing"); }
+};
+
+struct World {
+    fs::path base;
+    MemStore mem;
+    explicit World(const std::string &name) : base(freshDir(name)) {}
+    ~World() {
+        std::error_code ec;
+        fs::remove_all(base, ec);
+    }
+};
+
+std::vector<Batch> allBatches(ObjectStore &store) {
+    std::vector<Batch> out;
+    JournalReader reader(store);
+    auto devs = reader.devices();
+    CHECK(devs.ok());
+    for (const DeviceId &d : devs.value) {
+        auto got = reader.readAfter(d, 0);
+        for (Batch &b : got.value) out.push_back(std::move(b));
+    }
+    return out;
+}
+
+size_t deletesIn(ObjectStore &store) {
+    size_t n = 0;
+    for (const Batch &b : allBatches(store))
+        for (const Change &c : b.changes) n += c.kind == Change::Delete;
+    return n;
+}
+
+size_t putsIn(ObjectStore &store) {
+    size_t n = 0;
+    for (const Batch &b : allBatches(store))
+        for (const Change &c : b.changes) n += c.kind == Change::Put;
+    return n;
+}
+
+std::set<std::string> filesOf(const fs::path &root) {
+    std::set<std::string> out;
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file()) out.insert(fs::relative(it->path(), root).generic_string());
+    return out;
+}
+
+// The version of the path the drive shows.
+VersionId driveVersion(ObjectStore &store, const std::string &path) {
+    DriveState ds;
+    for (Batch &b : allBatches(store)) ds.addBatch(std::move(b));
+    auto it = ds.state().files.find(path);
+    return it == ds.state().files.end() ? VersionId() : it->second.version;
+}
+
+// A and B with three synced files.
+struct Pair {
+    World w;
+    Node a, b;
+    explicit Pair(const std::string &name) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
+        writeFile(a.root / "f1.txt", randomBytes(1, 900));
+        writeFile(a.root / "f2.txt", randomBytes(2, 1100));
+        writeFile(a.root / "f3.txt", randomBytes(3, 1300));
+        a.sync();
+        b.sync();
+        a.sync();
+    }
+    // B edits `path`; A has not heard of it yet.
+    void bEdits(const std::string &path, uint64_t seed) {
+        writeFile(b.root / path, randomBytes(seed, 1000 + seed));
+        b.sync();
+    }
+};
+
+}  // namespace
+
+// ---- S1: the placement record
+
+// A pull that was stopped after it renamed a file and before it saved the snapshot: the file is the drive's newer version, and
+// the snapshot still names the older one. Without the record the next publish takes the newer bytes for an edit of the older
+// version and puts them as that.
+TEST(put_a_pull_stopped_after_a_rename_is_known_at_the_next_open_and_nothing_is_put) {
+    Pair p("put_s1_after_rename");
+    p.bEdits("f1.txt", 10);
+    const VersionId newest = driveVersion(p.w.mem, "f1.txt");
+    p.a.dev->hooks.afterDiskChange = [](const std::string &) { return true; };
+    CHECK(!p.a.dev->pull().ok());
+    CHECK(p.a.placingFile());
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(10, 1010));
+    const size_t puts = putsIn(p.w.mem);
+    p.a.restart();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(putsIn(p.w.mem), puts);
+    CHECK(p.a.entry("f1.txt") && p.a.entry("f1.txt")->version == newest);
+    CHECK(!p.a.entry("f1.txt")->unverified);  // the scan looked at the file and stamped it
+    CHECK(!p.a.placingFile());
+    p.a.sync();
+    p.b.sync();
+    CHECK(filesOf(p.a.root) == filesOf(p.b.root));
+    for (const std::string &f : filesOf(p.a.root)) CHECK(f.find("(changed on") == std::string::npos);
+}
+
+TEST(put_a_stop_before_any_rename_leaves_no_trace_and_the_record_is_dropped) {
+    for (int where = 0; where < 2; ++where) {
+        Pair p(where ? "put_s1_durable" : "put_s1_restored");
+        p.bEdits("f1.txt", 11);
+        const VersionId old = p.a.entry("f1.txt")->version;
+        if (where) p.a.dev->hooks.stopAfterGroupDurable = [] { return true; };
+        else p.a.dev->hooks.stopAfterGroupRestored = [] { return true; };
+        CHECK(!p.a.dev->pull().ok());
+        CHECK_EQ(p.a.placingFile(), where == 1);  // the record is written once the group is durable, before the first rename
+        p.a.restart();
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+        CHECK(p.a.entry("f1.txt")->version == old);  // the file was never replaced: the record matches nothing
+        CHECK(readFile(p.a.root / "f1.txt") == randomBytes(1, 900));
+        CHECK(!p.a.placingFile());
+        p.a.sync();
+        CHECK(readFile(p.a.root / "f1.txt") == randomBytes(11, 1011));
+    }
+}
+
+// Two files in one group, stopped after the first rename: each file is judged by its own record.
+TEST(put_a_group_stopped_between_two_renames_records_the_first_and_ignores_the_second) {
+    Pair p("put_s1_two");
+    writeFile(p.b.root / "f1.txt", randomBytes(21, 1021));
+    writeFile(p.b.root / "f2.txt", randomBytes(22, 1022));
+    p.b.sync();
+    const VersionId new1 = driveVersion(p.w.mem, "f1.txt"), old2 = p.a.entry("f2.txt")->version;
+    p.a.dev->hooks.afterDiskChange = [](const std::string &) { return true; };
+    CHECK(!p.a.dev->pull().ok());
+    p.a.restart();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK(p.a.entry("f1.txt")->version == new1);
+    CHECK(p.a.entry("f2.txt")->version == old2);
+    CHECK(readFile(p.a.root / "f2.txt") == randomBytes(2, 1100));
+}
+
+TEST(put_a_record_whose_file_has_another_time_or_identity_is_ignored) {
+    for (int how = 0; how < 2; ++how) {
+        Pair p(how ? "put_s1_identity" : "put_s1_time");
+        p.bEdits("f1.txt", 31);
+        const VersionId old = p.a.entry("f1.txt")->version;
+        p.a.dev->hooks.afterDiskChange = [](const std::string &) { return true; };
+        CHECK(!p.a.dev->pull().ok());
+        if (how == 0) {
+            setModifiedTime(p.a.root / "f1.txt", 1600000000000LL);  // another time: not the file the pull placed
+        } else {
+            const Bytes mine = readFile(p.a.root / "f1.txt");  // a new file of the same size and time: another identity
+            const int64_t at = fileFacts(p.a.root / "f1.txt").mtimeMs;
+            { std::ofstream o(p.a.root / "f1.new", std::ios::binary); o.write(reinterpret_cast<const char *>(mine.data()), std::streamsize(mine.size())); }
+            setModifiedTime(p.a.root / "f1.new", at);
+            fs::rename(p.a.root / "f1.new", p.a.root / "f1.txt");  // (while the old file still lives, so the number is another)
+        }
+        p.a.restart();
+        CHECK(p.a.dev->open().ok());
+        CHECK(p.a.entry("f1.txt")->version == old);
+        CHECK(!p.a.placingFile());
+    }
+}
+
+// The record is removed only after a snapshot holding its entries has been saved.
+TEST(put_the_record_stays_until_the_snapshot_that_holds_its_entries_is_saved) {
+    Pair p("put_s1_kept");
+    p.bEdits("f1.txt", 41);
+    const VersionId newest = driveVersion(p.w.mem, "f1.txt");
+    p.a.dev->hooks.afterDiskChange = [](const std::string &) { return true; };
+    CHECK(!p.a.dev->pull().ok());
+    fs::create_directory(p.a.state / "snapshot.tmp");  // the save cannot be written
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(p.a.entry("f1.txt")->version == newest);  // known in memory
+    CHECK(p.a.placingFile());                        // and still written down: the snapshot on the disk does not hold it
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());                     // a second stop: the entry is made again from the record
+    CHECK(p.a.entry("f1.txt")->version == newest);
+    fs::remove_all(p.a.state / "snapshot.tmp");
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(p.a.entry("f1.txt")->version == newest);
+    CHECK(!p.a.placingFile());
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(p.a.entry("f1.txt")->version == newest);  // the snapshot on the disk now holds it
+}
+
+// A record that cannot be written stops the group before it renames anything.
+TEST(put_a_record_that_cannot_be_written_stops_the_group_before_any_rename) {
+    Pair p("put_s1_unwritable");
+    p.bEdits("f1.txt", 51);
+    fs::create_directory(p.a.state / "placing.tmp");
+    CHECK(!p.a.dev->pull().ok());
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(1, 900));
+    for (const auto &e : fs::directory_iterator(p.a.root)) CHECK(e.path().filename().string().compare(0, 4, ".jd-") != 0);
+    fs::remove_all(p.a.state / "placing.tmp");
+    p.a.sync();
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(51, 1051));
+}
+
+// A computer that is not stopped never has the record after a pull, and a sync with nothing to do writes none.
+TEST(put_a_healthy_pull_leaves_no_record_and_a_quiet_sync_makes_none) {
+    Pair p("put_s1_healthy");
+    p.bEdits("f1.txt", 61);
+    p.a.sync();
+    CHECK(!p.a.placingFile());
+    p.a.sync();
+    CHECK(!p.a.placingFile());
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(61, 1061));
+}
+
+// ---- S2: the doubt marker
+
+namespace {
+
+std::string textOf(const fs::path &p) {
+    const Bytes b = readFile(p);
+    return std::string(b.begin(), b.end());
+}
+
+bool markerAll(const fs::path &state) { return textOf(state / "doubt").find("\nall\n") != std::string::npos; }
+
+// The bytes of the batch objects of one computer, damaged in the middle of the newest.
+void damageNewestBatch(MemStore &mem, const DeviceId &d) {
+    const std::string prefix = journalPrefix(d);
+    std::string last;
+    for (const auto &kv : mem.objects)
+        if (kv.first.compare(0, prefix.size(), prefix) == 0) last = std::max(last, kv.first);
+    CHECK(!last.empty());
+    Bytes &b = mem.objects[last];
+    b[b.size() / 2] ^= 0x55;
+}
+
+}  // namespace
+
+TEST(put_a_computer_that_finds_no_usable_snapshot_writes_the_marker_before_any_decision_and_one_walk_ends_it) {
+    for (int how = 0; how < 3; ++how) {
+        Pair p("put_s2_lost_" + std::to_string(how));
+        CHECK(!fs::exists(p.a.state / "doubt"));  // healthy: never made
+        if (how == 0) fs::remove(p.a.state / "snapshot");
+        else if (how == 1) { std::ofstream o(p.a.state / "snapshot", std::ios::binary); o << "JDSNAP not a snapshot"; }
+        else { Bytes s = readFile(p.a.state / "snapshot"); s.resize(s.size() - 7); std::ofstream o(p.a.state / "snapshot", std::ios::binary | std::ios::trunc); o.write(reinterpret_cast<const char *>(s.data()), std::streamsize(s.size())); }
+        p.a.restart();
+        CHECK(p.a.dev->open().ok());
+        CHECK(fs::exists(p.a.state / "doubt") && markerAll(p.a.state));
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));  // (nothing was written by a person)
+        CHECK(!fs::exists(p.a.state / "doubt"));  // every path was decided
+    }
+}
+
+TEST(put_a_retired_identity_puts_every_path_in_doubt_before_the_entries_are_rewritten) {
+    Pair p("put_s2_retire");
+    writeFile(p.a.root / "g.txt", randomBytes(70, 800));
+    p.a.sync();
+    const DeviceId old = p.a.dev->id();
+    damageNewestBatch(p.w.mem, old);
+    p.a.restart();
+    CHECK(p.a.dev->verify().ok());  // (reads every journal again, the cache too)
+    CHECK(p.a.dev->id() != old);
+    CHECK(fs::exists(p.a.state / "doubt") && markerAll(p.a.state));
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!fs::exists(p.a.state / "doubt"));
+}
+
+TEST(put_a_record_of_a_pull_or_a_marker_that_cannot_be_read_puts_every_path_in_doubt) {
+    for (int how = 0; how < 4; ++how) {
+        Pair p("put_s2_unreadable_" + std::to_string(how));
+        if (how == 0) { std::ofstream o(p.a.state / "placing", std::ios::binary); o << "garbage that is no record"; }
+        else if (how == 1) { std::ofstream o(p.a.state / "doubt", std::ios::binary); o << "JDDOUBT 1\nset\n+f1.txt\n"; }  // torn: no end
+        else if (how == 2) { std::ofstream o(p.a.state / "doubt", std::ios::binary); o << "something else"; }
+        else fs::create_directory(p.a.state / "doubt");  // a name that cannot be read as a file
+        p.a.restart();
+        CHECK(p.a.dev->open().ok());
+        if (how == 0) { CHECK(markerAll(p.a.state)); CHECK(!fs::exists(p.a.state / "placing")); }
+        else CHECK(fs::exists(p.a.state / "doubt"));  // (kept as it was until a walk has decided every path)
+        // (what a damaged marker means is in force: every path is in doubt)
+        writeFile(p.a.root / "f2.txt", randomBytes(95, 1195));  // a person's edit, with another computer's newer file at the name
+        writeFile(p.b.root / "f2.txt", randomBytes(96, 1196));
+        p.b.sync();
+        CHECK(p.a.dev->publish().ok());
+        CHECK(fs::exists(p.a.root / "f2 (kept copy 1).txt"));
+        // it ends only when a walk has decided every path
+        CHECK(p.a.dev->publish().ok());
+        CHECK(!fs::exists(p.a.state / "doubt"));
+    }
+}
+
+TEST(put_a_healthy_computer_never_makes_the_marker_and_a_quiet_sync_writes_nothing_in_the_state_folder) {
+    Pair p("put_s2_healthy");
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(!fs::exists(p.a.state / "doubt") && !fs::exists(p.a.state / "placing"));
+    p.a.sync();
+    const Bytes snap = readFile(p.a.state / "snapshot");
+    const uint64_t inode = fileFacts(p.a.state / "snapshot").inode;
+    std::set<std::string> names;
+    for (const auto &e : fs::directory_iterator(p.a.state)) names.insert(e.path().filename().string());
+    p.a.sync();
+    p.a.sync();
+    CHECK(!fs::exists(p.a.state / "doubt") && !fs::exists(p.a.state / "placing"));
+    CHECK(readFile(p.a.state / "snapshot") == snap && fileFacts(p.a.state / "snapshot").inode == inode);
+    std::set<std::string> after;
+    for (const auto &e : fs::directory_iterator(p.a.state)) after.insert(e.path().filename().string());
+    CHECK(after == names);
+}
+
+// What a walk could not look at stays in doubt; the rest ends. The marker is not rewritten when nothing in it changes.
+TEST(put_a_path_the_walk_could_not_decide_stays_in_doubt_and_ends_when_a_later_walk_decides_it) {
+    Pair p("put_s2_per_path");
+    writeFile(p.a.root / "d/x.dat", randomBytes(80, 700));
+    writeFile(p.a.root / "e/y.dat", randomBytes(81, 700));
+    p.a.sync();
+    auto lose = [&] {
+        fs::remove(p.a.state / "snapshot");
+        p.a.restart();
+    };
+    // held back by the caller
+    lose();
+    CHECK(p.a.dev->publish({"f1.txt"}).ok());
+    CHECK(textOf(p.a.state / "doubt").find("+f1.txt\n") != std::string::npos && !markerAll(p.a.state));
+    CHECK(textOf(p.a.state / "doubt").find("f2.txt") == std::string::npos);
+    const uint64_t inode = fileFacts(p.a.state / "doubt").inode;
+    CHECK(p.a.dev->publish({"f1.txt"}).ok());
+    CHECK_EQ(fileFacts(p.a.state / "doubt").inode, inode);  // not rewritten: nothing in it changed
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!fs::exists(p.a.state / "doubt"));
+    // a folder left out, then a folder that will not list
+    lose();
+    p.a.dev->setLeaveOut({"d"});
+    CHECK(p.a.dev->publish().ok());
+    CHECK(textOf(p.a.state / "doubt").find("+d/\n") != std::string::npos);
+    CHECK(textOf(p.a.state / "doubt").find("e/") == std::string::npos);
+    p.a.dev->setLeaveOut({});
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!fs::exists(p.a.state / "doubt"));
+    lose();
+    p.a.dev->hooks.breakListing = [](const std::string &rel, size_t listed) { return rel == "e" && listed == 0; };
+    CHECK(p.a.dev->publish().ok());
+    CHECK(textOf(p.a.state / "doubt").find("+e/\n") != std::string::npos);
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!fs::exists(p.a.state / "doubt"));
+    // a listing of the top folder that breaks keeps all of it
+    lose();
+    p.a.dev->hooks.breakListing = [](const std::string &rel, size_t listed) { return rel.empty() && listed == 1; };
+    CHECK(p.a.dev->publish().ok());
+    CHECK(markerAll(p.a.state));
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!fs::exists(p.a.state / "doubt"));
+}
+
+// A path this program pulled in the window is no longer in doubt (it is kept in the file until a walk has ended it).
+TEST(put_a_path_this_program_pulled_or_put_since_is_no_longer_in_doubt) {
+    Pair p("put_s2_done");
+    p.bEdits("f1.txt", 90);
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    CHECK(p.a.dev->pull().ok());
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(90, 1090));
+    CHECK(textOf(p.a.state / "doubt").find("-f1.txt\n") != std::string::npos);
+    CHECK(markerAll(p.a.state));
+    p.a.restart();  // (the snapshot was saved by the pull: nothing is lost this time)
+    CHECK(p.a.dev->open().ok());
+    CHECK(markerAll(p.a.state) && textOf(p.a.state / "doubt").find("-f1.txt\n") != std::string::npos);
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!fs::exists(p.a.state / "doubt"));
+}
+
+// ---- S3: what a publish does with a file it cannot show a person wrote
+
+namespace {
+
+// The first version of a path with this many bytes, as the drive holds it.
+VersionId versionWithSize(ObjectStore &store, const std::string &path, uint64_t size) {
+    for (const Batch &b : allBatches(store))
+        for (uint32_t i = 0; i < b.changes.size(); ++i) {
+            const Change &c = b.changes[i];
+            if (c.kind != Change::Put || c.path != path || c.recipe.size != size) continue;
+            VersionId v;
+            v.device = b.device;
+            v.sequence = b.sequence;
+            v.index = i;
+            return v;
+        }
+    return VersionId();
+}
+
+size_t keptCopiesIn(const fs::path &root) {
+    size_t n = 0;
+    for (const std::string &f : filesOf(root)) n += f.find("(kept copy") != std::string::npos;
+    return n;
+}
+
+bool anyNested(const fs::path &root) {
+    for (const std::string &f : filesOf(root)) {
+        const size_t a = f.find("(kept copy");
+        if (a != std::string::npos && f.find("(kept copy", a + 1) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// A holds the first edit of f1 (1010 bytes) and has lost its snapshot; the drive's f1 is newer (v2, 1020 bytes) or deleted.
+struct Lost {
+    Pair p;
+    explicit Lost(const std::string &name, bool deleted = false) : p(name) {
+        p.bEdits("f1.txt", 10);  // v1 (1010 bytes)
+        p.a.sync();              // A has v1
+        if (deleted) {
+            fs::remove(p.b.root / "f1.txt");
+            p.b.sync();
+        } else {
+            p.bEdits("f1.txt", 20);  // v2 (1020 bytes)
+        }
+        fs::remove(p.a.state / "snapshot");
+        p.a.restart();
+    }
+};
+
+}  // namespace
+
+// enc 5: the snapshot is gone, the file is an older version the drive still holds, and another computer deleted the path.
+TEST(put_enc5_a_lost_snapshot_does_not_bring_back_a_file_another_computer_deleted) {
+    Lost l("put_s3_enc5", true);
+    const size_t puts = putsIn(l.p.w.mem);
+    auto r = l.p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(l.p.w.mem), puts);
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK(l.p.a.dev->pull().ok());
+    CHECK(!fs::exists(l.p.a.root / "f1.txt"));  // followed the drive: the file goes (its bytes are in History)
+    l.p.b.sync();
+    CHECK(!fs::exists(l.p.b.root / "f1.txt"));
+    CHECK(filesOf(l.p.a.root) == filesOf(l.p.b.root));
+    CHECK_EQ(deletesIn(l.p.w.mem), size_t(1));
+}
+
+// O2, and "a person restores an old copy by hand": older bytes the drive holds are replaced by the drive's file, quietly.
+TEST(put_a_person_restoring_an_old_copy_by_hand_in_a_doubt_window_is_followed_to_the_drives_file) {
+    Lost l("put_s3_by_hand");
+    const size_t puts = putsIn(l.p.w.mem);
+    auto r = l.p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(l.p.w.mem), puts);
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK(l.p.a.dev->pull().ok());
+    CHECK(readFile(l.p.a.root / "f1.txt") == randomBytes(20, 1020));
+    CHECK_EQ(keptCopiesIn(l.p.a.root), size_t(0));
+    // the older bytes are still in History
+    const VersionId v1 = versionWithSize(l.p.w.mem, "f1.txt", 1010);
+    CHECK(!v1.none());
+    History h(*l.p.a.dev);
+    auto page = h.versions("f1.txt", 0, 10);
+    CHECK(page.ok());
+    bool found = false;
+    for (const VersionInfo &vi : page.value.items) found = found || vi.id == v1;
+    CHECK(found);
+}
+
+// The same file on a computer with a trusted entry and no doubt: today's rules (a person's edit is put).
+TEST(put_a_computer_not_in_doubt_publishes_an_edit_to_old_bytes_as_today) {
+    Pair p("put_s3_healthy_old");
+    p.bEdits("f1.txt", 10);
+    p.a.sync();  // A has v1
+    p.bEdits("f1.txt", 20);
+    writeFile(p.a.root / "f1.txt", randomBytes(1, 900));  // a person writes the very first bytes back
+    const size_t puts = putsIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(p.w.mem), puts + 1);
+    CHECK(!fs::exists(p.a.state / "doubt"));
+}
+
+// O1: bytes equal to the drive's file at that name are not put.
+TEST(put_bytes_equal_to_the_drives_file_are_not_put_and_the_record_becomes_that_version) {
+    Lost l("put_s3_o1");
+    writeFile(l.p.a.root / "f1.txt", randomBytes(20, 1020));  // a copy of the drive's newest, made by hand
+    const size_t puts = putsIn(l.p.w.mem);
+    auto r = l.p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(l.p.w.mem), puts);
+    CHECK_EQ(r.value.adopted, uint64_t(1));
+    CHECK(l.p.a.entry("f1.txt") && l.p.a.entry("f1.txt")->version == driveVersion(l.p.w.mem, "f1.txt"));
+    CHECK(l.p.a.dev->pull().ok());
+    CHECK(readFile(l.p.a.root / "f1.txt") == randomBytes(20, 1020));
+}
+
+// Equal bytes with another executable flag are not the same file: they are put.
+TEST(put_equal_bytes_with_another_flag_are_put_not_followed) {
+    if (!hasExecutableFlag()) return;
+    Lost l("put_s3_flag");
+    writeFile(l.p.a.root / "f1.txt", randomBytes(20, 1020));
+    setExecutable(l.p.a.root / "f1.txt", true);
+    const size_t puts = putsIn(l.p.w.mem);
+    auto r = l.p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(l.p.w.mem), puts + 1);
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+}
+
+// B6: an older version whose pieces the bucket no longer has is no safe copy: the bytes are the person's, and are kept.
+TEST(put_older_bytes_whose_pieces_are_gone_from_the_bucket_are_kept_not_followed) {
+    Lost l("put_s3_b6");
+    const VersionId v1 = versionWithSize(l.p.w.mem, "f1.txt", 1010);
+    for (const Batch &b : allBatches(l.p.w.mem))
+        for (const Change &c : b.changes)
+            if (c.kind == Change::Put && c.path == "f1.txt" && c.recipe.size == 1010)
+                for (const Fingerprint &n : b.packs) l.p.w.mem.objects.erase(packKeyOfName(n));
+    CHECK(!v1.none());
+    const size_t puts = putsIn(l.p.w.mem);
+    auto r = l.p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+    CHECK_EQ(putsIn(l.p.w.mem), puts + 1);  // the bytes, at the kept name
+    CHECK(readFile(l.p.a.root / "f1 (kept copy 1).txt") == randomBytes(10, 1010));
+    CHECK(l.p.a.dev->pull().ok());
+    CHECK(readFile(l.p.a.root / "f1.txt") == randomBytes(20, 1020));
+}
+
+// O5: bytes the drive has never seen, another file at the name: the drive's file keeps the name, the bytes become a kept copy.
+TEST(put_new_bytes_on_a_computer_in_doubt_beside_a_different_drive_file_become_a_kept_copy) {
+    Pair p("put_s3_o5");
+    p.bEdits("f1.txt", 10);                                 // the drive's f1 is B's
+    writeFile(p.a.root / "f1.txt", randomBytes(77, 777));   // A's own edit of the older f1, never published
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    std::vector<std::pair<std::string, std::string>> told;
+    p.a.dev->observer.kept = [&](const std::string &path, const std::string &as, bool cut) { told.push_back({path, as}); CHECK(!cut); };
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+    CHECK_EQ(told.size(), size_t(1));
+    CHECK(told.size() == 1 && told[0].first == "f1.txt" && told[0].second == "f1 (kept copy 1).txt");
+    CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(77, 777));
+    CHECK(!fs::exists(p.a.root / "f1.txt"));
+    CHECK(p.a.dev->pull().ok());
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(10, 1010));
+    p.b.sync();
+    p.a.sync();
+    CHECK(filesOf(p.a.root) == filesOf(p.b.root));
+    CHECK(readFile(p.b.root / "f1 (kept copy 1).txt") == randomBytes(77, 777));
+    for (const std::string &f : filesOf(p.a.root)) CHECK(f.find("(changed on") == std::string::npos);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// An ordinary edit of the drive's own file, on a computer in doubt and no journal damaged: put as always.
+TEST(put_an_edit_of_the_drives_current_file_on_a_computer_in_doubt_is_put_at_its_name) {
+    Pair p("put_s3_edit");
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    writeFile(p.a.root / "f1.txt", randomBytes(78, 778));
+    const size_t puts = putsIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK_EQ(putsIn(p.w.mem), puts + 1);
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(78, 778));
+}
+
+// B1 and O6: a damaged journal alone makes no kept copy; a new name nobody knows is put as a new file.
+TEST(put_a_damaged_journal_alone_never_makes_a_kept_copy_and_a_new_name_is_put) {
+    Pair p("put_s3_o6");
+    writeFile(p.b.root / "bb.txt", randomBytes(5, 500));
+    p.b.sync();
+    damageNewestBatch(p.w.mem, p.b.dev->id());  // A has not read it: its journal is damaged where A will meet it
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    writeFile(p.a.root / "brand-new.txt", randomBytes(79, 790));
+    const size_t puts = putsIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(!r.value.damagedJournalKeys.empty());
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK_EQ(putsIn(p.w.mem), puts + 1);
+    CHECK(fs::exists(p.a.root / "brand-new.txt"));
+    // with a damaged journal, an edit of a file the drive shows is kept beside it (the drive's record may be cut)
+    writeFile(p.a.root / "f1.txt", randomBytes(80, 801));
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+}
+
+// B3: a kept copy is never kept again, and a retry after a failed publish reuses the copy already made.
+TEST(put_a_kept_copy_is_never_kept_again_and_a_retry_reuses_the_copy_already_made) {
+    Pair p("put_s3_nest");
+    p.bEdits("f1.txt", 10);
+    writeFile(p.a.root / "f1.txt", randomBytes(81, 811));
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    p.a.dev->hooks.stopAfterPacks = [] { return true; };  // the batch is never written: the publish fails after the rename
+    CHECK(!p.a.dev->publish().ok());
+    CHECK(fs::exists(p.a.root / "f1 (kept copy 1).txt"));
+    for (int round = 0; round < 3; ++round) {
+        p.a.restart();
+        p.a.dev->hooks.stopAfterPacks = [] { return true; };
+        CHECK(!p.a.dev->publish().ok());
+        CHECK(!anyNested(p.a.root));
+        CHECK_EQ(keptCopiesIn(p.a.root), size_t(1));
+    }
+    p.a.restart();
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(keptCopiesIn(p.a.root), size_t(1));
+    CHECK(!anyNested(p.a.root));
+    CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(81, 811));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// B2: a stop at any point between the rename, the batch, and the snapshot journals no Delete nobody made.
+TEST(put_a_stop_at_any_point_of_a_kept_copy_journals_no_delete) {
+    for (int where = 0; where < 4; ++where) {
+        Pair p("put_s3_b2_" + std::to_string(where));
+        writeFile(p.b.root / "bb.txt", randomBytes(5, 500));
+        p.b.sync();
+        damageNewestBatch(p.w.mem, p.b.dev->id());          // the drive's record may be cut: an edit beside the drive's file is kept
+        { std::ofstream o(p.a.state / "placing", std::ios::binary); o << "garbage"; }  // every path in doubt, entries verified
+        p.a.restart();
+        writeFile(p.a.root / "f1.txt", randomBytes(82, 821));  // edit of the drive's own current file
+        if (where == 0) p.a.dev->hooks.stopAfterPacks = [] { return true; };
+        else if (where == 1) p.a.dev->hooks.stopBeforeCacheWrite = [] { return true; };
+        else if (where == 2) p.a.dev->hooks.stopAfterBatch = [](size_t) { return true; };
+        else p.a.dev->hooks.stopBeforeSnapshot = [] { return true; };
+        CHECK(!p.a.dev->publish().ok());
+        CHECK(fs::exists(p.a.root / "f1 (kept copy 1).txt"));
+        p.a.restart();
+        for (int i = 0; i < 3; ++i) {
+            CHECK(p.a.dev->publish().ok());
+            CHECK(p.a.dev->pull().ok());
+        }
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        CHECK_EQ(keptCopiesIn(p.a.root), size_t(1));
+        CHECK(!anyNested(p.a.root));
+        CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(82, 821));
+        CHECK(readFile(p.a.root / "f1.txt") == randomBytes(1, 900));  // the drive's file has the name
+        p.b.sync();
+        CHECK(readFile(p.b.root / "f1 (kept copy 1).txt") == randomBytes(82, 821));
+    }
+}
+
+// enc 38: a retired identity, an edit behind the damaged batch, another computer's newer head: the edit is a kept copy.
+TEST(put_enc38_an_edit_lost_behind_a_damaged_batch_is_kept_beside_another_computers_newer_file) {
+    Pair p("put_s3_enc38");
+    writeFile(p.a.root / "x.txt", randomBytes(30, 800));
+    p.a.sync();
+    p.b.sync();
+    p.bEdits("x.txt", 31);
+    writeFile(p.a.root / "x.txt", randomBytes(32, 1500));
+    damageNewestBatch(p.w.mem, p.a.dev->id());  // A's put of x.txt is behind a damaged batch
+    const DeviceId old = p.a.dev->id();
+    p.a.restart();
+    CHECK(p.a.dev->verify().ok());  // (reads every journal again, the cache too: the damaged batch is met)
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(p.a.dev->id() != old);
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+    CHECK(readFile(p.a.root / "x (kept copy 1).txt") == randomBytes(32, 1500));
+    CHECK(p.a.dev->pull().ok());
+    CHECK(readFile(p.a.root / "x.txt") == randomBytes(31, 1031));
+    p.b.sync();
+    p.a.sync();
+    CHECK(filesOf(p.a.root) == filesOf(p.b.root));
+    for (const std::string &f : filesOf(p.a.root)) CHECK(f.find("(changed on") == std::string::npos);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// plain 11: a pull stopped after a rename, then another computer deletes the file: nothing of A's brings it back.
+TEST(put_plain11_a_pull_stopped_after_a_rename_never_puts_its_bytes_over_a_later_delete) {
+    Pair p("put_s3_plain11");
+    p.bEdits("f1.txt", 10);
+    p.a.dev->hooks.afterDiskChange = [](const std::string &) { return true; };
+    CHECK(!p.a.dev->pull().ok());
+    fs::remove(p.b.root / "f1.txt");
+    p.b.sync();
+    const size_t puts = putsIn(p.w.mem);
+    p.a.restart();
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(putsIn(p.w.mem), puts);
+    p.a.sync();
+    p.b.sync();
+    CHECK(!fs::exists(p.a.root / "f1.txt") && !fs::exists(p.b.root / "f1.txt"));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(1));
+}
+
+// B4: a restore the person asks for in a doubt window is the person's act: it is put, not followed away.
+TEST(put_a_restore_in_a_doubt_window_is_the_persons_act_and_is_published) {
+    Pair p("put_s3_b4");
+    writeFile(p.a.root / "f1.txt", randomBytes(90, 1090));
+    p.a.sync();
+    const VersionId first = versionWithSize(p.w.mem, "f1.txt", 900);
+    CHECK(!first.none());
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(markerAll(p.a.state));
+    History h(*p.a.dev);
+    auto out = h.restoreVersion("f1.txt", first);
+    CHECK(out.result == RestoreResult::Restored);
+    CHECK(textOf(p.a.state / "doubt").find("-f1.txt\n") != std::string::npos);
+    const size_t puts = putsIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(p.w.mem), puts + 1);  // the restored bytes are the newest version
+    CHECK(p.a.dev->pull().ok());
+    CHECK(readFile(p.a.root / "f1.txt") == randomBytes(1, 900));
+    CHECK_EQ(keptCopiesIn(p.a.root), size_t(0));
+}
+
+// ---- S4: a path the system will not describe is not a path that is gone
+
+// A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back
+// when the file can be seen. (platform.h: Unknown is never Missing.)
+TEST(put_a_parked_entry_whose_file_the_system_will_not_describe_stays_parked_and_is_looked_at_again) {
+    Pair p("put_s4_unknown");
+    p.a.dev->setLeaveOut({"f1.*"});
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!p.a.entry("f1.txt"));  // parked
+    fs::remove(p.b.root / "f1.txt");  // another computer deletes it while it is left out here
+    p.b.sync();
+    const size_t puts = putsIn(p.w.mem);
+    p.a.dev->setLeaveOut({});
+    const fs::path f1 = p.a.root / "f1.txt";
+    setFactsFault([&](const fs::path &q) { return q == f1; });
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    setFactsFault({});
+    CHECK_EQ(putsIn(p.w.mem), puts);
+    r = p.a.dev->publish();  // the file can be seen now: its record is back, and it is the very file that was synced
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(p.w.mem), puts);
+    CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+    CHECK(p.a.entry("f1.txt") != nullptr);
+    CHECK(p.a.dev->pull().ok());
+    CHECK(!fs::exists(f1));  // the drive's deletion arrives
+    CHECK_EQ(deletesIn(p.w.mem), size_t(1));
+}

@@ -136,6 +136,7 @@ add_executable(drivetests
   tests/enc_device_test.cpp
   tests/sync_test.cpp
   tests/stale_delete_test.cpp
+  tests/stale_put_test.cpp
   tests/sigv4_test.cpp
   tests/s3store_test.cpp
   tests/partupload_test.cpp

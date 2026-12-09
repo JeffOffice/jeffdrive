@@ -789,6 +789,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         o.detail = "the file is not in place";
         return o;
     }
+    d_.personActed(w.target);  // a restore is the person's act: the path is no longer in doubt (see Device::doubtful)
     const FileFacts in = fileFacts(dest);
     if (in.kind != FileFacts::File || in.size != c.recipe.size) {
         o.result = RestoreResult::Failed;
