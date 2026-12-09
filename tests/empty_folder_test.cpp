@@ -1,6 +1,7 @@
 // An empty folder is not a deletion. When the folder holds no file anywhere under it and the snapshot records files, the disk is
 // probably away and an empty folder stands in its place: no publish journals a Delete, and the person is asked. These tests cover
 // the engine's part: when a walk holds, when the hold ends, and the person's Delete All (one durable record, used once).
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -81,6 +82,7 @@ struct Node {
     void sync() { CHECK(dev->sync().ok()); }
     auto *entry(const std::string &p) { return DeviceEmptyAccess::entry(*dev, p); }
     bool recordFile() const { return fs::exists(state / "delete-all"); }
+    bool restoreRecordFile() const { return fs::exists(state / "own-removal"); }
     bool holdFile() const { return fs::exists(state / "hold"); }
 };
 
@@ -165,6 +167,11 @@ struct Pair {
 };
 
 Bytes snapshotBytes(const Node &n) { return readFile(n.state / "snapshot"); }
+
+std::string textOfFile(const fs::path &p) {
+    const Bytes b = readFile(p);
+    return std::string(b.begin(), b.end());
+}
 
 }  // namespace
 
@@ -255,11 +262,13 @@ TEST(empty_one_new_file_while_held_does_not_end_the_hold) {
     CHECK(r.ok());
     CHECK(r.value.held);
     CHECK_EQ(r.value.heldFiles, uint64_t(3));
-    CHECK_EQ(changesIn(p.w.mem), before);  // the new file is not put, and nothing is deleted
+    CHECK_EQ(changesIn(p.w.mem), before + 1);  // the new file is put (D6), and nothing is deleted
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
     // A new file in a new folder, and a file where the recorded folder was, are no recorded path either.
     writeFile(p.a.root / "other/deep/er.txt", randomBytes(91, 400));
     CHECK(p.a.dev->publish().value.held);
-    CHECK_EQ(changesIn(p.w.mem), before);
+    CHECK_EQ(changesIn(p.w.mem), before + 2);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
 }
 
 TEST(empty_a_recorded_file_back_ends_the_hold_and_the_others_are_deleted_only_if_absent) {
@@ -381,8 +390,7 @@ TEST(empty_a_restore_is_refused_while_held) {
     HistoryOptions ho;
     History h(*p.a.dev, ho);
     auto o = h.restoreDeleted("a.txt");
-    CHECK(o.result == RestoreResult::Failed);
-    CHECK(o.detail.find("This folder is empty") == 0);
+    CHECK(o.result == RestoreResult::FolderEmpty);  // (the app words it, translated, and says where to act)
     CHECK(filesOf(p.a.root).empty());
     CHECK(!fs::exists(p.a.root / "a.txt"));
 }
@@ -594,7 +602,8 @@ TEST(empty_a_hold_survives_a_restart_and_a_new_file_does_not_end_it) {
     CHECK(r.ok());
     CHECK(r.value.held);
     CHECK_EQ(r.value.heldFiles, uint64_t(3));
-    CHECK_EQ(changesIn(p.w.mem), before);  // not put, and nothing deleted
+    CHECK_EQ(changesIn(p.w.mem), before + 1);  // put (D6), and nothing deleted
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
     CHECK(p.a.holdFile());
     p.a.restart();
     CHECK(p.a.dev->held());
@@ -698,7 +707,7 @@ TEST(empty_a_restore_that_removes_every_newer_file_is_not_held_and_its_deletes_g
     CHECK(f.status.ok());
     CHECK_EQ(f.movedToDeleted, uint64_t(3));
     CHECK(filesOf(p.a.root).empty());
-    CHECK(p.a.recordFile());  // written by the restore itself, before the first removal
+    CHECK(p.a.restoreRecordFile());  // written by the restore itself, before the first removal
     CHECK(!p.a.holdFile());
     auto r = p.a.dev->publish();
     CHECK(r.ok());
@@ -706,7 +715,7 @@ TEST(empty_a_restore_that_removes_every_newer_file_is_not_held_and_its_deletes_g
     CHECK_EQ(r.value.deletesJournaled, uint64_t(3));
     CHECK_EQ(deletesIn(p.w.mem), size_t(3));
     CHECK_EQ(driveFiles(p.w.mem), size_t(0));
-    CHECK(!p.a.recordFile());
+    CHECK(!p.a.restoreRecordFile());
     CHECK(!p.a.dev->held());
     r = p.a.dev->publish();
     CHECK(r.ok() && !r.value.held);
@@ -730,7 +739,7 @@ TEST(empty_the_look_before_a_pull_does_not_hold_a_restores_removals) {
     uint64_t n = 0;
     CHECK(!p.a.dev->emptyNow(n));
     CHECK(!p.a.dev->held());
-    CHECK(p.a.recordFile());
+    CHECK(p.a.restoreRecordFile());
     CHECK_EQ(p.a.dev->publish().value.deletesJournaled, uint64_t(3));
 }
 
@@ -748,7 +757,7 @@ TEST(empty_a_restore_stopped_at_every_step_journals_each_delete_at_most_once) {
         FolderRestore f = h.applyAsOf(kBeforeEverything, "", ao);
         const bool killedInRestore = where <= AfterLastRemoval;
         CHECK_EQ(f.cancelled, killedInRestore);
-        CHECK(p.a.recordFile());  // written before the first removal
+        CHECK(p.a.restoreRecordFile());  // written before the first removal
         if (where == PublishAfterPacks) p.a.dev->hooks.stopAfterPacks = [] { return true; };
         if (where == PublishBeforeSnapshot) p.a.dev->hooks.stopBeforeSnapshot = [] { return true; };
         if (where == PublishBeforeRemoval) p.a.dev->hooks.stopBeforeDeleteAllRemoval = [] { return true; };
@@ -758,8 +767,18 @@ TEST(empty_a_restore_stopped_at_every_step_journals_each_delete_at_most_once) {
         CHECK_EQ(filesOf(p.a.root).size(), 3 - removed);
         auto r = p.a.dev->publish();
         CHECK(r.ok());
+        CHECK(!p.a.restoreRecordFile());
+        if (where == AfterLastRemoval) {
+            // Stopped inside the restore, with nothing left in the folder: the restore did not say it was done, so the folder looks
+            // like a disk that went away. Nothing goes out until the person says so.
+            CHECK(r.value.held);
+            CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+            CHECK(p.a.dev->recordDeleteAll(3).ok());
+            CHECK(p.a.dev->publish().ok());
+            CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+            continue;
+        }
         CHECK(!r.value.held);
-        CHECK(!p.a.recordFile());
         CHECK_EQ(deletesIn(p.w.mem), removed);  // each removed file once, whatever was stopped; none for a file still there
         CHECK_EQ(driveFiles(p.w.mem), 3 - removed);
         CHECK(!p.a.dev->held());
@@ -802,6 +821,7 @@ TEST(empty_a_restore_into_a_held_or_empty_folder_is_refused_and_writes_no_record
         ao.removeNewer = true;
         FolderRestore f = h.applyAsOf(kBeforeEverything, "", ao);
         CHECK(!f.status.ok());
+        CHECK(f.folderEmpty);
         CHECK_EQ(f.movedToDeleted, uint64_t(0));
         CHECK(!p.a.recordFile());
         CHECK(p.a.dev->held());
@@ -809,7 +829,7 @@ TEST(empty_a_restore_into_a_held_or_empty_folder_is_refused_and_writes_no_record
         auto r = p.a.dev->publish();
         CHECK(r.ok() && r.value.held);
         CHECK_EQ(deletesIn(p.w.mem), size_t(0));
-        CHECK_EQ(driveFiles(p.w.mem), size_t(3));
+        CHECK_EQ(driveFiles(p.w.mem), size_t(3 + held));  // (x.txt, made while held, is put)
     }
 }
 
@@ -908,4 +928,470 @@ TEST(empty_delete_all_takes_the_folders_with_the_files) {
     CHECK(filesOf(p.b.root).empty());
     CHECK(!fs::exists(p.b.root / "sub") && !fs::exists(p.b.root / "empty-one"));
     CHECK(filesOf(p.a.root).empty());
+}
+
+// ---- Code review fixes (D7, D8, D3, D4): each of these failed before its fix
+
+// D7: Device::pull() itself refuses while held, whoever calls it (the runner checks too), and after a restart before any look.
+TEST(empty_review_pull_refuses_while_held) {
+    for (int restart = 0; restart < 2; ++restart) {
+        Pair p("empty_d7_pull_" + std::to_string(restart));
+        writeFile(p.b.root / "from-b.txt", randomBytes(31, 500));
+        p.b.sync();
+        p.unplug();
+        CHECK(p.a.dev->publish().value.held);
+        if (restart) p.a.restart();  // the device has not looked at anything yet
+        CHECK(p.a.dev->pull().ok());
+        CHECK(filesOf(p.a.root).empty());  // nothing is written into the folder
+        CHECK(p.a.dev->held());
+        CHECK(p.a.dev->sync().ok());
+        CHECK(filesOf(p.a.root).empty());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    }
+}
+
+// D8: a hold that ends by itself takes any Delete All record for it with it, in the same step.
+TEST(empty_review_a_hold_that_ends_without_delete_all_removes_its_record) {
+    Pair p("empty_d8_record");
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    CHECK(p.a.recordFile());
+    p.plugIn();  // the disk comes back (the very bytes, other times)
+    uint64_t n = 0;
+    CHECK(!p.a.dev->emptyNow(n));  // the look before a pull ends the hold
+    CHECK(!p.a.dev->held());
+    CHECK(!p.a.holdFile());
+    CHECK(!p.a.recordFile());
+    // The disk flaps: gone again before the next publish. The old click is no answer to this.
+    p.unplug();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK(!p.a.recordFile());
+}
+
+// D3: a hold whose Delete All would delete nothing is no question at all: it ends at once, also after a restart.
+TEST(empty_review_a_hold_with_nothing_to_delete_ends) {
+    for (int restart = 0; restart < 2; ++restart) {
+        Pair p("empty_d3_zero_" + std::to_string(restart));
+        int64_t now = 5000000;
+        p.a.dev->hooks.clock = [&] { return now; };
+        p.unplug();
+        CHECK(p.a.dev->publish().value.held);
+        p.b.dev->pull();
+        for (const char *n : kNames) fs::remove(p.b.root / n);
+        fs::remove(p.b.root / "sub");
+        CHECK(p.b.dev->publish().value.held);
+        CHECK(p.b.dev->recordDeleteAll(3).ok());
+        CHECK(p.b.dev->publish().ok());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+        if (restart) p.a.restart();
+        else now += 60000;  // a held look reads the drive about as often as a poll
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK(!r.value.held);
+        CHECK(!p.a.dev->held());
+        CHECK(!p.a.holdFile());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(3));  // nothing more went out
+        // the same through the look before a pull
+        uint64_t n = 0;
+        CHECK(!p.a.dev->emptyNow(n));
+    }
+}
+
+// D4: a subfolder that cannot be listed (a root-owned lost+found) is no evidence of files.
+namespace {
+// Takes the right to list `dir` away; false where this system will not (Windows, or a user who may list anything).
+bool makeUnlistable(const fs::path &dir) {
+    fs::permissions(dir, fs::perms::none, fs::perm_options::replace);
+    std::error_code ec;
+    fs::directory_iterator it(dir, ec);
+    if (ec) return true;
+    fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace);
+    return false;
+}
+}  // namespace
+
+TEST(empty_review_an_unlistable_subfolder_does_not_stop_the_hold) {
+    Pair p("empty_d4_lostfound");
+    p.unplug();
+    fs::create_directories(p.a.root / "lost+found");
+    if (!makeUnlistable(p.a.root / "lost+found")) { jdtest::skip("empty_review_an_unlistable_subfolder_does_not_stop_the_hold", "cannot make a folder unlistable here"); return; }
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(r.value.heldFiles, uint64_t(3));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    uint64_t n = 0;
+    CHECK(p.a.dev->emptyNow(n));
+    CHECK_EQ(n, uint64_t(3));
+    fs::permissions(p.a.root / "lost+found", fs::perms::owner_all, fs::perm_options::replace);
+}
+
+// Files recorded under the unreadable folder are blocked, never counted as gone.
+TEST(empty_review_files_under_an_unlistable_folder_are_not_counted_as_gone) {
+    Pair p("empty_d4_under");
+    fs::remove(p.a.root / "a.txt");
+    fs::remove(p.a.root / "b.txt");
+    if (!makeUnlistable(p.a.root / "sub")) { jdtest::skip("empty_review_files_under_an_unlistable_folder_are_not_counted_as_gone", "cannot make a folder unlistable here"); return; }
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(r.value.heldFiles, uint64_t(2));  // a.txt and b.txt; sub/c.txt is not known to be gone
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    // The person's Delete All deletes those two and never sub/c.txt.
+    CHECK(p.a.dev->recordDeleteAll(2).ok());
+    r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));
+    CHECK_EQ(driveFiles(p.w.mem), size_t(1));
+    fs::permissions(p.a.root / "sub", fs::perms::owner_all, fs::perm_options::replace);
+}
+
+// The root itself that cannot be listed stays unknown (A7).
+TEST(empty_review_an_unlistable_root_is_unknown_not_empty) {
+    Pair p("empty_d4_root");
+    p.unplug();
+    if (!makeUnlistable(p.a.root)) { jdtest::skip("empty_review_an_unlistable_root_is_unknown_not_empty", "cannot make a folder unlistable here"); return; }
+    auto r = p.a.dev->publish();
+    fs::permissions(p.a.root, fs::perms::owner_all, fs::perm_options::replace);
+    CHECK(!r.ok());
+    CHECK(!r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// ---- D2: a recorded name is back only when the file looks like the recorded one
+
+// A different file that takes a recorded name ends nothing: a blank replacement disk gets a Thumbs.db or a notes.txt that were once
+// synced names, and every other recorded file would be deleted without a question.
+TEST(empty_review_a_different_file_with_a_recorded_name_does_not_end_the_hold) {
+    for (int restart = 0; restart < 2; ++restart) {
+        Pair p("empty_d2_name_" + std::to_string(restart));
+        p.unplug();
+        CHECK(p.a.dev->publish().value.held);
+        if (restart) p.a.restart();
+        writeFile(p.a.root / "a.txt", randomBytes(777, 50));  // other bytes, other size
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK(r.value.held);
+        CHECK(p.a.dev->held());
+        CHECK(p.a.holdFile());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        uint64_t n = 0;
+        CHECK(p.a.dev->emptyNow(n));
+        // The same size, even the very modification time, but other bytes: still not the recorded file.
+        const int64_t mtime = p.a.entry("a.txt")->mtimeMs;
+        const size_t size = p.a.entry("a.txt")->recipe.size;
+        writeFile(p.a.root / "a.txt", randomBytes(778, size));
+        setModifiedTime(p.a.root / "a.txt", mtime);
+        r = p.a.dev->publish();
+        CHECK(r.ok() && r.value.held);
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        CHECK(p.a.dev->emptyNow(n));
+    }
+}
+
+// The recorded file itself, made again elsewhere (other times, another identity): its bytes are the recorded version.
+TEST(empty_review_a_copy_of_the_recorded_file_ends_the_hold_whatever_its_times) {
+    Pair p("empty_d2_copy");
+    const int64_t mtime = p.a.entry("b.txt")->mtimeMs;
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    writeFile(p.a.root / "b.txt", randomBytes(2, 900));  // the very bytes; writeFile gives it other times
+    CHECK(fileFacts(p.a.root / "b.txt").mtimeMs != mtime);
+    uint64_t n = 0;
+    CHECK(!p.a.dev->emptyNow(n));
+    CHECK(!p.a.dev->held());
+}
+
+// A file the program put while held (D6) is never taken for one that was recorded.
+TEST(empty_review_the_hold_is_judged_against_the_snapshot_of_the_hold) {
+    Pair p("empty_d2_frozen");
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    CHECK(fs::exists(p.a.state / "hold-snapshot"));
+    p.a.restart();
+    CHECK(p.a.dev->held());
+    CHECK(fs::exists(p.a.state / "hold-snapshot"));
+    writeFile(p.a.root / "a.txt", randomBytes(1, 800));  // the recorded bytes: back
+    CHECK(p.a.dev->publish().ok());
+    CHECK(!p.a.dev->held());
+    CHECK(!fs::exists(p.a.state / "hold-snapshot"));
+}
+
+// ---- D1: a Delete All record never lets a Delete out by count alone, and never outlives what it answers
+
+// The review's scenario: a restore killed before its first removal, a reboot, and the disk not yet mounted. The record the restore
+// wrote must not let the three Deletes out.
+TEST(empty_review_a_restore_killed_before_its_first_removal_then_a_vanished_disk_deletes_nothing) {
+    Pair p("empty_d1_scenario");
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    h.killAt = [](const std::string &at, const std::string &path) { return at == "removing" && path == "a.txt"; };
+    FolderRestore f = h.applyAsOf(kBeforeEverything, "", ao);
+    CHECK(f.cancelled);
+    CHECK_EQ(filesOf(p.a.root).size(), size_t(3));  // nothing was removed
+    p.a.restart();
+    p.unplug();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK_EQ(driveFiles(p.w.mem), size_t(3));
+    CHECK(!p.a.restoreRecordFile());
+}
+
+// A kill at every point inside the restore, then the disk is gone at the reboot: a restore that did not finish lets nothing out.
+TEST(empty_review_a_restore_killed_inside_then_a_vanished_disk_never_lets_a_delete_out) {
+    for (int where = 0; where < 3; ++where) {
+        Pair p("empty_d1_kill_" + std::to_string(where));
+        History h(*p.a.dev);
+        ApplyOptions ao;
+        ao.removeNewer = true;
+        if (where == 0) h.killAt = [](const std::string &at, const std::string &path) { return at == "removing" && path == "a.txt"; };
+        if (where == 1) h.killAt = [](const std::string &at, const std::string &path) { return at == "removed" && path == "a.txt"; };
+        if (where == 2) h.killAt = [](const std::string &at, const std::string &path) { return at == "removed" && path == "sub/c.txt"; };
+        CHECK(h.applyAsOf(kBeforeEverything, "", ao).cancelled);
+        p.a.restart();
+        p.unplug();  // what the restore left is gone as well
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK(r.value.held);
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        CHECK(!p.a.restoreRecordFile());
+        // The person's own choice then lets all of them out, once.
+        CHECK(p.a.dev->recordDeleteAll(3).ok());
+        CHECK(p.a.dev->publish().ok());
+        CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    }
+}
+
+// A restore's record lets out the Deletes of the paths it lists, and of no other path.
+TEST(empty_review_a_restores_record_covers_only_its_own_paths) {
+    for (int all = 0; all < 2; ++all) {
+        Pair p("empty_d1_paths_" + std::to_string(all));
+        History h(*p.a.dev);
+        ApplyOptions ao;
+        ao.removeNewer = true;
+        CHECK(h.applyAsOf(kBeforeEverything, "", ao).status.ok());
+        CHECK(p.a.restoreRecordFile());
+        CHECK(filesOf(p.a.root).empty());
+        if (!all) {  // a recorded file the restore did not list is gone too (the record is cut down to two paths)
+            std::string text = "JDOWNREMOVAL1 1 " + std::to_string(realNowMs()) + "\na.txt\nb.txt\n";
+            std::ofstream(p.a.state / "own-removal", std::ios::binary | std::ios::trunc) << text;
+        }
+        p.a.restart();
+        auto r = p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(r.value.held, all == 0);  // sub/c.txt is gone and not listed: not the restore's, so asked
+        CHECK_EQ(deletesIn(p.w.mem), all ? size_t(3) : size_t(0));
+        if (all) CHECK(!p.a.restoreRecordFile());
+    }
+}
+
+// A click is bound to the hold it answers: a record of another hold, or of none, lets nothing out.
+TEST(empty_review_a_click_of_another_hold_lets_nothing_out) {
+    Pair p("empty_d1_click");
+    int64_t now = 1000000;  // the clock stands still: the times of two holds are the same
+    p.a.dev->hooks.clock = [&] { return now; };
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    const Bytes click = readFile(p.a.state / "delete-all");
+    CHECK(!click.empty());
+    p.plugIn();
+    CHECK(p.a.dev->publish().ok());  // the hold ends
+    CHECK(!p.a.recordFile());
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);  // another hold
+    {
+        std::ofstream o(p.a.state / "delete-all", std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(click.data()), std::streamsize(click.size()));
+    }
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK(!p.a.recordFile());
+    // A record that names no hold at all (the count alone) is no answer either.
+    std::ofstream(p.a.state / "delete-all", std::ios::binary | std::ios::trunc) << "JDDELETEALL1 3 " << now << "\n";
+    r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK(!p.a.recordFile());
+    // And the click of this hold still works.
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+}
+
+// ---- D6: while held, only Deletes and what writes into the folder are held; the person's new work goes out
+
+namespace {
+// Every file of the state folder with its size and times: a pass that writes nothing leaves all of it as it was.
+std::string stateFingerprint(const fs::path &state) {
+    std::string out;
+    std::vector<fs::path> names;
+    for (auto it = fs::directory_iterator(state); it != fs::directory_iterator(); ++it) names.push_back(it->path());
+    std::sort(names.begin(), names.end());
+    for (const fs::path &n : names) {
+        const FileFacts f = fileFacts(n);
+        out += n.filename().string() + ":" + std::to_string(f.size) + ":" + std::to_string(f.mtimeMs) + ":" + std::to_string(f.changeNs) + "\n";
+    }
+    return out;
+}
+
+size_t putsOf(ObjectStore &store, const std::string &path) {
+    size_t n = 0;
+    for (const Batch &b : allBatches(store))
+        for (const Change &c : b.changes) n += c.kind == Change::Put && c.path == path;
+    return n;
+}
+}  // namespace
+
+TEST(empty_review_a_new_file_and_a_new_version_are_uploaded_while_held) {
+    Pair p("empty_d6_upload");
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    writeFile(p.a.root / "new.txt", randomBytes(90, 400));
+    writeFile(p.a.root / "a.txt", randomBytes(777, 650));  // a recorded name with other bytes: a new version of a.txt
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(r.value.putsJournaled, uint64_t(2));
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(putsOf(p.w.mem, "new.txt"), size_t(1));
+    CHECK_EQ(putsOf(p.w.mem, "a.txt"), size_t(2));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK_EQ(r.value.heldFiles, uint64_t(2));  // a.txt is no longer gone: a Delete All would delete b.txt and sub/c.txt
+    CHECK(p.a.dev->held());
+    CHECK(p.a.holdFile());
+    // Once is enough, and what the person made does not end the hold on the others.
+    r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(r.value.putsJournaled, uint64_t(0));
+    CHECK_EQ(putsOf(p.w.mem, "new.txt"), size_t(1));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    // Another computer sees it.
+    CHECK(p.b.dev->pull().ok());
+    CHECK(fs::exists(p.b.root / "new.txt"));
+    // Delete All deletes the two that are gone, once, and not the files the person made.
+    CHECK(p.a.dev->recordDeleteAll(2).ok());
+    r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));
+    CHECK_EQ(driveFiles(p.w.mem), size_t(2));  // new.txt and the new a.txt
+    CHECK(fs::exists(p.a.root / "new.txt") && fs::exists(p.a.root / "a.txt"));
+}
+
+// A pass that has nothing to do writes nothing, held or not.
+TEST(empty_review_a_held_pass_with_nothing_to_do_writes_nothing) {
+    Pair p("empty_d6_quiet");
+    int64_t now = 2000000;
+    p.a.dev->hooks.clock = [&] { return now; };
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    const std::string before = stateFingerprint(p.a.state);
+    const Bytes snap = snapshotBytes(p.a);
+    const size_t changes = changesIn(p.w.mem);
+    for (int i = 0; i < 3; ++i) {
+        now += 5000;  // (inside a poll interval: no read of the drive either)
+        auto r = p.a.dev->publish();
+        CHECK(r.ok() && r.value.held);
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+        CHECK_EQ(r.value.storeRequests, uint64_t(0));
+        CHECK_EQ(r.value.bytesUploaded, uint64_t(0));
+    }
+    CHECK(stateFingerprint(p.a.state) == before);
+    CHECK(snapshotBytes(p.a) == snap);
+    CHECK_EQ(changesIn(p.w.mem), changes);
+    // A new file changes only what its put changes: the hold, its snapshot, and the doubt marker stay as they were.
+    const std::string holdBefore = textOfFile(p.a.state / "hold");
+    const std::string frozenBefore = textOfFile(p.a.state / "hold-snapshot");
+    writeFile(p.a.root / "new.txt", randomBytes(90, 400));
+    CHECK(p.a.dev->publish().ok());
+    CHECK(textOfFile(p.a.state / "hold") == holdBefore);
+    CHECK(textOfFile(p.a.state / "hold-snapshot") == frozenBefore);
+}
+
+// A held walk settles only what it put. It does not shrink the doubt marker, and it makes no kept copy.
+TEST(empty_review_a_held_walk_does_not_shrink_the_doubt_and_makes_no_kept_copy) {
+    Pair p("empty_d6_doubt");
+    writeFile(p.b.root / "n.txt", randomBytes(60, 300));  // another computer's file, not yet pulled here
+    p.b.sync();
+    p.unplug();
+    CHECK(p.a.dev->publish().value.held);
+    { std::ofstream o(p.a.state / "doubt", std::ios::binary | std::ios::trunc); o << "something else"; }  // a marker that cannot be read: every path in doubt
+    p.a.restart();
+    CHECK(p.a.dev->held());
+    writeFile(p.a.root / "n.txt", randomBytes(61, 310));  // the same name here, other bytes: a kept copy, were it not held
+    writeFile(p.a.root / "own.txt", randomBytes(62, 200));
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK(fs::exists(p.a.state / "doubt"));  // (not shrunk: the paths it did not decide are still in doubt)
+    CHECK_EQ(filesOf(p.a.root).size(), size_t(2));  // no "(kept copy)" file, nothing pulled
+    CHECK(fs::exists(p.a.root / "n.txt") && fs::exists(p.a.root / "own.txt"));
+    CHECK_EQ(putsOf(p.w.mem, "n.txt"), size_t(1));  // only B's
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    // The recorded files come back: an ordinary walk decides everything, and the marker goes.
+    p.plugIn();
+    r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK(!fs::exists(p.a.state / "doubt"));
+}
+
+// A stop between any two steps of a held upload: the file is on the drive once, nothing is deleted, the hold stays.
+TEST(empty_review_a_held_upload_stopped_at_every_step_goes_out_once) {
+    enum Where { AfterPacks, AfterBatch, BeforeSnapshot, Steps };
+    for (int where = 0; where < Steps; ++where) {
+        Pair p("empty_d6_kill_" + std::to_string(where));
+        p.unplug();
+        CHECK(p.a.dev->publish().value.held);
+        writeFile(p.a.root / "new.txt", randomBytes(90, 400));
+        if (where == AfterPacks) p.a.dev->hooks.stopAfterPacks = [] { return true; };
+        if (where == AfterBatch) p.a.dev->hooks.stopAfterBatch = [](size_t n) { return n >= 1; };
+        if (where == BeforeSnapshot) p.a.dev->hooks.stopBeforeSnapshot = [] { return true; };
+        CHECK(!p.a.dev->publish().ok());
+        p.a.restart();
+        CHECK(p.a.dev->held());
+        auto r = p.a.dev->publish();
+        CHECK(r.ok() && r.value.held);
+        CHECK_EQ(putsOf(p.w.mem, "new.txt"), size_t(1));
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        CHECK_EQ(driveFiles(p.w.mem), size_t(4));
+        CHECK(p.a.holdFile());
+    }
+}
+
+// ---- D10: the notice's count is read from the drive while held (a poll interval apart)
+
+TEST(empty_review_the_count_is_refreshed_while_held) {
+    Pair p("empty_d10_count");
+    int64_t now = 3000000;
+    p.a.dev->hooks.clock = [&] { return now; };
+    p.unplug();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(r.value.heldFiles, uint64_t(3));
+    // Another computer, whose folder is not empty, deletes one file.
+    p.b.dev->pull();
+    fs::remove(p.b.root / "b.txt");
+    CHECK(p.b.dev->publish().ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(1));
+    now += 5000;  // inside the interval: the drive is not read again
+    r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(r.value.heldFiles, uint64_t(3));
+    CHECK_EQ(r.value.storeRequests, uint64_t(0));
+    now += 60000;
+    r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(r.value.heldFiles, uint64_t(2));
+    uint64_t n = 0;
+    now += 60000;
+    CHECK(p.a.dev->emptyNow(n));  // the look before a pull reads it too
+    CHECK_EQ(n, uint64_t(2));
 }

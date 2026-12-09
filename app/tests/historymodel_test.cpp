@@ -245,9 +245,10 @@ private Q_SLOTS:
         QCOMPARE(say(R::Failed, "", "the disk said no"), QString("“Budget 2027.xlsx” could not be restored: the disk said no"));
         QCOMPARE(say(R::Failed), QString("“Budget 2027.xlsx” could not be restored."));
         QCOMPARE(say(R::LeftOut), QString("This name is on this computer's Leave Out list. Remove it from the list in Settings to restore the file here."));
+        QCOMPARE(say(R::FolderEmpty), QString("This folder is empty, so nothing can be restored into it. Reconnect the disk, or choose Delete All on the Drives page."));
         QCOMPARE(say(R::Cancelled), QString("Stopped before “Budget 2027.xlsx” was restored."));
         QCOMPARE(say(R::Killed), QString("Stopped before “Budget 2027.xlsx” was restored."));
-        for (R r : {R::Restored, R::AlreadyThere, R::NoSuchVersion, R::MissingPiece, R::NoSpace, R::NameNotAllowed, R::OutsideFolder, R::InTheWay, R::Failed, R::Cancelled, R::Killed})
+        for (R r : {R::Restored, R::AlreadyThere, R::NoSuchVersion, R::MissingPiece, R::NoSpace, R::NameNotAllowed, R::OutsideFolder, R::InTheWay, R::Failed, R::FolderEmpty, R::Cancelled, R::Killed})
             QVERIFY(!say(r).contains("(s)") && !say(r).isEmpty());
     }
 

@@ -7,6 +7,7 @@
 #pragma once
 #include <filesystem>
 #include <functional>
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -76,6 +77,7 @@ struct PublishSummary {
     // "An empty folder is not a deletion").
     bool held = false;
     uint64_t heldFiles = 0;
+    uint64_t holdId = 0;  // which hold (Device::holdId)
 };
 
 // A drive path left alone because the disk holds, at that place, an entry spelled differently (Q.dat for q.dat on a disk that ignores letter case).
@@ -88,6 +90,9 @@ constexpr size_t kBusyListMax = 100;
 
 // What pull() did.
 struct PullSummary {
+    // The folder is held (docs/design.md, "An empty folder is not a deletion"): nothing was pulled and nothing was written into it.
+    bool held = false;
+    uint64_t heldFiles = 0;
     uint64_t fetched = 0;
     uint64_t deleted = 0;
     uint64_t adopted = 0;  // disk already had the right bytes: only the record changed
@@ -208,6 +213,9 @@ public:
         size_t maxReplacesPerBatch = kMaxReplacesPerBatch;
         size_t packTarget = kPackTarget;  // small in tests, to make many packs
         size_t saveEvery = 200;           // pull() saves its snapshot after this many applied files
+        // While the folder is held (an empty folder where files are recorded) the drive is read again, for the count the notice shows,
+        // at most this often. 0: the poll interval (30 seconds).
+        int64_t heldReadMs = 0;
         // pull() fetches a file only if that leaves at least this much of the
         // disk free. 0 is the rule: the larger of 1 GB or 5% of the disk.
         uint64_t reserveBytes = 0;
@@ -452,18 +460,23 @@ public:
     uint64_t knownFileCount() { return drive_ ? currentState().files.size() : 0; }
 
     // The empty-folder guard. Call these only from the thread that runs the passes, between passes.
-    // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded path is a
-    // file again or the person's Delete All is carried out. While it is true no publish journals anything and nothing writes into
-    // the folder.
+    // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded file is back
+    // (it looks like the recorded one), a Delete All would delete nothing, or the person's Delete All is carried out. While it is
+    // true no publish journals a Delete, and no pull or restore writes into the folder; a publish still puts the person's new files
+    // and new versions.
     bool held() const { return held_; }
     // Looks at the folder now (nothing is changed on disk or in the snapshot): true if it holds no file anywhere under it and
     // files a Delete All would delete are recorded; `wouldDelete` says how many. A listing that fails is not "empty": false.
-    // Starts the hold when it is true, and ends it when a recorded path is a file again.
+    // Starts the hold when it is true, and ends it when a recorded file is back or nothing is left to delete (it may read the drive,
+    // at most once in a poll interval).
     bool emptyNow(uint64_t &wouldDelete);
-    // The person chose Delete All having been shown `shown` files. One durable record (state/delete-all): it is used by the
-    // publish that journals the Deletes, and by no other.
-    Status recordDeleteAll(uint64_t shown);
+    // The person chose Delete All having been shown `shown` files, on the notice of the hold `holdId` (0: the hold that is on now).
+    // One durable record (state/delete-all), bound to that hold: it is used by the publish that journals the Deletes, and by no
+    // other; a click on a hold that is over (or another one) leaves nothing behind.
+    Status recordDeleteAll(uint64_t shown, uint64_t holdId = 0);
     bool deleteAllRecorded() const;
+    // Which hold is on (0: none); a new hold has a new number, so an answer to an earlier one is no answer to it.
+    uint64_t holdId() const { return held_ ? holdId_ : 0; }
 
 private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
@@ -558,24 +571,46 @@ private:
     void forgetLeftOut(const LeaveOutList &list);
     Status publishInner(PublishSummary &sum, const std::set<std::string> &leaveOut);
     // The empty-folder guard's parts. firstFile: 1 a file is under the folder (`found` is the first), 0 none, -1 a listing failed.
-    int firstFile(std::string &found);
+    // A subfolder that cannot be listed (a root-owned lost+found) is no evidence of files and no unknown: its name goes to `unlistable`
+    // (when given), and the files recorded under it are never counted as gone. The folder itself that cannot be listed is -1.
+    int firstFile(std::string &found, std::vector<std::string> *unlistable = nullptr);
     // 1: a path the snapshot records is a file now; 0: none is; -1: not known (a listing failed).
-    int recordedPresent();
+    // (A recorded path counts only if the file there looks like the recorded one: see looksRecorded.)
+    int recordedPresent(std::vector<std::string> *unlistable = nullptr);
+    bool looksRecorded(const std::string &path, const Entry &e, const FileFacts &f);
     enum class GoneFate { Agrees, Stale, Journal };
     GoneFate goneFate(const std::string &path, const State &drive) const;
-    uint64_t wouldDeleteCount(const State &drive, const std::set<std::string> &leaveOut) const;
+    uint64_t wouldDeleteCount(const State &drive, const std::set<std::string> &leaveOut, const std::vector<std::string> &unlistable = {}) const;
     struct DeleteAllRecord {
         bool present = false;
+        uint64_t hold = 0;  // the hold it answers
         uint64_t shown = 0;
         int64_t atMs = 0;
     };
     DeleteAllRecord readDeleteAll() const;
     void dropDeleteAll();
+    // A restore that removes files writes down which (state/own-removal) before it removes the first, and again, finished, when it
+    // has ended; only a finished record lets out Deletes, and only for the paths it lists, and only while the folder holds no file.
+    struct OwnRemoval {
+        bool present = false;
+        bool finished = false;
+        std::vector<std::string> paths;
+    };
+    OwnRemoval readOwnRemoval() const;
+    void dropOwnRemoval();
+    // The listed paths of a finished record that are not files now (those are the ones whose Deletes it lets out).
+    std::set<std::string> ownRemovedPaths();
+    // True when every Delete a Delete All would let out is one of `own`'s paths.
+    bool ownCovers(const std::set<std::string> &own, const State &drive, const std::set<std::string> &leaveOut, const std::vector<std::string> &unlistable) const;
     Status beginHold(uint64_t files);
     void endHold();
+    Status refreshHeld();  // reads the drive for the count a held look shows: at most once in a poll interval, and once for a new hold
     void loadHold();
-    Status recordOwnRemoval(uint64_t files);  // History: a restore that removes files (see device.cpp)
-    void settleOwnRemoval();
+    Status recordOwnRemoval(const std::vector<std::string> &paths);  // History: a restore that removes files (see device.cpp)
+    void finishOwnRemoval(const std::vector<std::string> &paths);
+    static Bytes encodeSnapshot(const Snapshot &s, bool old);
+    static bool decodeSnapshot(const Bytes &raw, Snapshot &out);
+    Status writeSnapshotBytes(const Bytes &o) const;
     Status verifyInner(VerifySummary &sum);
     // The newest checkpoint against this computer's own folded state (read from the journals in full).
     Status verifyCheckpoint(VerifySummary &sum);
@@ -699,8 +734,17 @@ private:
     Status applyPlacing();
     bool snapshotLost_ = false;  // loadSnapshot found no usable snapshot
     bool held_ = false;          // see held()
+    uint64_t holdId_ = 0;        // which hold: random, new for each (state/hold)
     uint64_t heldFiles_ = 0;     // what the last look at the hold counted
     int64_t heldSinceMs_ = 0;    // when the hold began (a Delete All recorded before that is not the person's answer to this one)
+    // The snapshot's files as they were when the hold began (state/hold-snapshot, read when the device is made): what "a recorded
+    // file is back" is judged against, so that a file the program put while held is never taken for one that was recorded.
+    std::map<std::string, Entry> frozen_;
+    bool frozenKnown_ = false;
+    // Paths whose look-alike was read and was not the recorded file, with what the system said of that file then (size, modification
+    // time, change time, identity): it is not read again until one of those changes.
+    std::map<std::string, std::array<int64_t, 4>> notBack_;
+    int64_t heldReadMs_ = 0;     // when the drive was last read for the notice's count (a held look reads it about as often as a poll)
     // The paths whose records say nothing about the files on the disk (no snapshot, a retired identity, a damaged record of
     // a pull): decided from the drive, not from dates. `doubtDone_`: paths this program has itself put or pulled since.
     bool doubtOn_ = false, doubtAll_ = false;

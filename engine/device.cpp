@@ -694,11 +694,19 @@ void Device::loadSnapshot() {
     savedUnverifiedFiles_.clear();
     savedUnverifiedFolders_.clear();
     Bytes raw;
-    if (!readWhole(state_ / "snapshot", raw) || raw.size() < 8) return;
+    if (!readWhole(state_ / "snapshot", raw)) return;
+    Snapshot s;
+    if (!decodeSnapshot(raw, s)) return;  // damaged: start from the journal
+    snap_ = std::move(s);
+    snapshotLost_ = false;
+}
+
+bool Device::decodeSnapshot(const Bytes &raw, Snapshot &out) {
+    if (raw.size() < 8) return false;
     const bool v5 = std::memcmp(raw.data(), kSnapMagic, 8) == 0;
     const bool v4 = v5 || std::memcmp(raw.data(), kSnapMagic4, 8) == 0;
     const bool v3 = v4 || std::memcmp(raw.data(), kSnapMagic3, 8) == 0;
-    if (!v3 && std::memcmp(raw.data(), kSnapMagic2, 8) != 0) return;
+    if (!v3 && std::memcmp(raw.data(), kSnapMagic2, 8) != 0) return false;
     In in{raw, 8};
     Snapshot s;
     s.lastSequence = in.u64();
@@ -765,16 +773,20 @@ void Device::loadSnapshot() {
             if (s.folders.count(f)) s.unverifiedFolders.insert(std::move(f));
         }
     }
-    if (in.bad || in.left() != 0) return;  // damaged: start from the journal
-    snap_ = std::move(s);
-    snapshotLost_ = false;
+    if (in.bad || in.left() != 0) return false;
+    out = std::move(s);
+    return true;
 }
 
 Status Device::saveSnapshot() const {
-    const bool old = hooks.oldSnapshotFormat;
+    const Bytes o = encodeSnapshot(snap_, hooks.oldSnapshotFormat);
+    return writeSnapshotBytes(o);
+}
+
+Bytes Device::encodeSnapshot(const Snapshot &snap, bool old) {
     Bytes o(old ? kSnapMagic3 : kSnapMagic, (old ? kSnapMagic3 : kSnapMagic) + 8);
-    put64(o, snap_.lastSequence);
-    put64(o, snap_.lamport);
+    put64(o, snap.lastSequence);
+    put64(o, snap.lamport);
     auto writeEntries = [&](const std::map<std::string, Entry> &from) {
     put64(o, from.size());
     for (const auto &kv : from) {
@@ -803,16 +815,21 @@ Status Device::saveSnapshot() const {
         put32(o, b.index);
     }
     };
-    writeEntries(snap_.files);
-    put64(o, snap_.folders.size());
-    for (const std::string &f : snap_.folders) putStr(o, f);
-    put64(o, snap_.dirs.size());
-    for (const std::string &f : snap_.dirs) putStr(o, f);
-    if (!old) writeEntries(snap_.parked);
-    if (!old && !snap_.unverifiedFolders.empty()) {
-        put64(o, snap_.unverifiedFolders.size());
-        for (const std::string &f : snap_.unverifiedFolders) putStr(o, f);
+    writeEntries(snap.files);
+    put64(o, snap.folders.size());
+    for (const std::string &f : snap.folders) putStr(o, f);
+    put64(o, snap.dirs.size());
+    for (const std::string &f : snap.dirs) putStr(o, f);
+    if (!old) writeEntries(snap.parked);
+    if (!old && !snap.unverifiedFolders.empty()) {
+        put64(o, snap.unverifiedFolders.size());
+        for (const std::string &f : snap.unverifiedFolders) putStr(o, f);
     }
+    return o;
+}
+
+Status Device::writeSnapshotBytes(const Bytes &o) const {
+    const bool old = hooks.oldSnapshotFormat;
     const Status written = writeAtomic(state_ / "snapshot", o);
     if (written.ok()) {
         // The entries of the files a pull placed are in this snapshot: its record has done its work. (A group that has written
@@ -1791,6 +1808,7 @@ Status Device::open() {
     savePackIndex();
     schedule_ = PollSchedule(clockMs());
     if (held_ && snap_.files.empty()) endHold();  // a hold from before a stop: nothing is recorded now, so nothing is held
+    (void)ownRemovedPaths();                      // a restore that was stopped before it ended answers nothing: its record goes
     opened_ = true;
     return Status::good();
 }
@@ -2211,11 +2229,20 @@ Result<PullSummary> Device::pull() {
     const bool justOpened = !opened_;
     beginProgress(2);
     Status st = opened_ ? Status::good() : open();
+    // A folder that is empty where files are recorded takes nothing from the drive: the disk is probably away, and what a pull put
+    // there would land on the wrong disk (docs/design.md). The runner asks too, but the engine does not rely on it.
+    bool heldNow = false;
+    if (st.ok()) {
+        uint64_t files = 0;
+        heldNow = emptyNow(files);
+        r.value.held = heldNow;
+        r.value.heldFiles = files;
+    }
     // After a poll that found something, the journals were just read: pull applies that, without asking again.
-    const bool polled = pollFound_;
-    pollFound_ = false;
-    if (st.ok() && !justOpened && !polled) st = refresh(true, false);
-    if (st.ok()) st = pullInner(r.value);
+    const bool polled = heldNow ? false : pollFound_;
+    if (!heldNow) pollFound_ = false;
+    if (st.ok() && !heldNow && !justOpened && !polled) st = refresh(true, false);
+    if (st.ok() && !heldNow) st = pullInner(r.value);
     if (!st.ok()) opened_ = false;
     saveBadList();
     savePackIndex();
@@ -2248,18 +2275,26 @@ Device::GoneFate Device::goneFate(const std::string &path, const State &drive) c
     return GoneFate::Stale;
 }
 
-// How many files a Delete All would delete when none is on the disk: the Deletes a walk would journal for them, counted the same way.
-uint64_t Device::wouldDeleteCount(const State &drive, const std::set<std::string> &leaveOut) const {
+// How many files a Delete All would delete: the recorded files that are not on the disk, for which a walk would journal a Delete,
+// counted the same way (a file there now, made while held, is not one of them).
+uint64_t Device::wouldDeleteCount(const State &drive, const std::set<std::string> &leaveOut, const std::vector<std::string> &unlistable) const {
     uint64_t n = 0;
-    for (const auto &kv : snap_.files)
-        if (!leaveOut.count(kv.first) && !parked_.count(kv.first) && goneFate(kv.first, drive) == GoneFate::Journal) ++n;
+    for (const auto &kv : snap_.files) {
+        if (leaveOut.count(kv.first) || parked_.count(kv.first) || goneFate(kv.first, drive) != GoneFate::Journal) continue;
+        bool blocked = false;  // under a folder that could not be listed: not known to be gone
+        for (const std::string &u : unlistable)
+            blocked = blocked || (kv.first.size() > u.size() && kv.first.compare(0, u.size(), u) == 0 && kv.first[u.size()] == '/');
+        if (blocked) continue;
+        const FileFacts f = fileFacts(folder_ / fs::u8path(kv.first));
+        if (f.kind == FileFacts::Missing || f.kind == FileFacts::Folder) ++n;  // (a file that is there is not one a Delete All deletes)
+    }
     return n;
 }
 
 // The first file under the folder. Every regular file counts, whatever its name (a left-out file or one the path rules refuse
 // proves the disk is there); only the program's own `.jd-` names do not, and folders may be there and hold none. A listing that
 // fails, or a name the system will not describe, is not "no file": -1.
-int Device::firstFile(std::string &found) {
+int Device::firstFile(std::string &found, std::vector<std::string> *unlistable) {
     std::vector<std::string> pending{std::string()};
     bool unknown = false;
     while (!pending.empty()) {
@@ -2269,7 +2304,8 @@ int Device::firstFile(std::string &found) {
         fs::directory_iterator it(rel.empty() ? folder_ : folder_ / fs::u8path(rel), ec), end;
         if (ec) {
             if (rel.empty()) return -1;
-            unknown = true;
+            if (unlistable) unlistable->push_back(rel);
+            else unknown = true;
             continue;
         }
         for (; it != end; it.increment(ec)) {
@@ -2281,32 +2317,61 @@ int Device::firstFile(std::string &found) {
             else if (facts.kind == FileFacts::File) { found = childRel; return 1; }
             else if (facts.kind == FileFacts::Unknown) unknown = true;
         }
-        if (ec) unknown = true;
+        if (ec) {
+            if (rel.empty() || !unlistable) unknown = true;
+            else unlistable->push_back(rel);  // the names after the break are unseen: nothing under it counts as gone
+        }
     }
     return unknown ? -1 : 0;
 }
 
-int Device::recordedPresent() {
-    std::string first;
-    const int any = firstFile(first);
-    if (any <= 0) return any;
-    if (snap_.files.count(first)) return 1;
-    for (const auto &kv : snap_.files)  // a file is there that nothing recorded: are the recorded ones?
-        if (fileFacts(folder_ / fs::u8path(kv.first)).kind == FileFacts::File) return 1;
-    return 0;
+// Does the file at a recorded path look like the recorded one? The snapshot's own stamp for that path decides: the size equals the
+// recorded size, the modification time (to the millisecond, as recorded: no rounding) and the executable flag equal the recorded ones,
+// and the change time and identity agree with what was recorded (trusted(): the same file that was looked at then). Anything less is
+// settled by reading the file and comparing its bytes with the recorded version (its recipe), so a file of the same size that was
+// made since is not the recorded file, and a copy of the recorded file made elsewhere (other times, another identity, a file system
+// with coarse times) is. A different file that merely takes a recorded name does not count.
+bool Device::looksRecorded(const std::string &path, const Entry &e, const FileFacts &f) {
+    if (f.kind != FileFacts::File || f.size != e.recipe.size) return false;
+    if (f.mtimeMs == e.mtimeMs && (!hasExecutableFlag() || f.executable == e.executable) && trusted(e, f)) return true;
+    const std::array<int64_t, 4> key = {int64_t(f.size), f.mtimeMs, f.changeNs, int64_t(f.inode)};
+    auto known = notBack_.find(path);
+    if (known != notBack_.end() && known->second == key) return false;
+    Result<Recipe> cut = cutRecipe(folder_ / fs::u8path(path), crypto());
+    if (!cut.ok()) return false;  // not readable now: tried again at the next look
+    if (sameRecipe(cut.value, e.recipe)) return true;
+    notBack_[path] = key;
+    return false;
 }
 
-// The person's choice, as one file in the state folder that only a publish reads: "JDDELETEALL1", the count shown, the time.
+// 1: a path recorded when the hold began is a file again, and looks like the recorded file; 0: none is; -1: not known.
+int Device::recordedPresent(std::vector<std::string> *unlistable) {
+    std::string first;
+    const int any = firstFile(first, unlistable);
+    if (any <= 0) return any;
+    bool unknown = false;
+    const std::map<std::string, Entry> &recorded = held_ && frozenKnown_ ? frozen_ : snap_.files;
+    for (const auto &kv : recorded) {
+        const FileFacts f = fileFacts(folder_ / fs::u8path(kv.first));
+        if (f.kind == FileFacts::Unknown) unknown = true;
+        else if (looksRecorded(kv.first, kv.second, f)) return 1;
+    }
+    return unknown ? -1 : 0;
+}
+
+// The person's choice, as one file in the state folder that only a publish reads: "JDDELETEALL2", the hold it answers, the count
+// shown, the time. A record of another format (or the count alone) names no hold and lets nothing out.
 Device::DeleteAllRecord Device::readDeleteAll() const {
     DeleteAllRecord r;
     Bytes raw;
     if (!readWhole(state_ / "delete-all", raw)) return r;
     const std::string t(raw.begin(), raw.end());
     char tag[16] = {0};
-    unsigned long long shown = 0;
+    unsigned long long hold = 0, shown = 0;
     long long at = 0;
-    if (std::sscanf(t.c_str(), "%15s %llu %lld", tag, &shown, &at) != 3 || std::string(tag) != "JDDELETEALL1") return r;
-    r.present = true;
+    r.present = true;  // (a record of another format names no hold: hold 0, and the publish drops it)
+    if (std::sscanf(t.c_str(), "%15s %llu %llu %lld", tag, &hold, &shown, &at) != 4 || std::string(tag) != "JDDELETEALL2") return r;
+    r.hold = hold;
     r.shown = shown;
     r.atMs = at;
     return r;
@@ -2320,35 +2385,123 @@ void Device::dropDeleteAll() {
 
 bool Device::deleteAllRecorded() const { return readDeleteAll().present; }
 
-Status Device::recordDeleteAll(uint64_t shown) {
-    // Only an answer to a hold that is on: a click on a notice that is gone does nothing.
-    if (!held_) return Status::good();
-    const std::string t = "JDDELETEALL1 " + std::to_string(shown) + " " + std::to_string(clockMs()) + "\n";
+Status Device::recordDeleteAll(uint64_t shown, uint64_t holdId) {
+    // Only an answer to the hold that is on: a click on a notice that is gone, or on another hold's, does nothing.
+    if (!held_ || (holdId != 0 && holdId != holdId_)) return Status::good();
+    const std::string t = "JDDELETEALL2 " + std::to_string(holdId_) + " " + std::to_string(shown) + " " + std::to_string(clockMs()) + "\n";
     return writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));
 }
 
-// A restore to an earlier moment that takes out the files that did not exist then is the person's own act: before it removes
-// the first file it writes the same record as a click on Delete All (with the count of files it may remove), so the publish that
-// follows journals those Deletes and is not held. It is no answer to a hold (a restore into a held or empty folder is refused). A
-// restore that ends with files left in the folder has nothing for the record to do, and it goes.
-Status Device::recordOwnRemoval(uint64_t files) {
-    const std::string t = "JDDELETEALL1 " + std::to_string(files) + " " + std::to_string(clockMs()) + "\n";
-    return writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));
+// A restore to an earlier moment that takes out the files that did not exist then is the person's own act. Before it removes the
+// first file it writes down which files it may remove (the record is not finished); when it has ended it writes the record again,
+// finished, with those of the paths that are gone. Only a finished record means anything: a record found at a start or at a publish
+// that is not finished (the restore was stopped) is dropped, because the files may be gone for another reason, and a restore never
+// leaves the folder holding nothing unless every recorded file was in its list. A finished record lets out the Deletes of its paths
+// when the folder holds no file, and of no other path; the publish that journals them removes it.
+Status Device::recordOwnRemoval(const std::vector<std::string> &paths) {
+    std::string t = "JDOWNREMOVAL1 0 " + std::to_string(clockMs()) + "\n";
+    for (const std::string &p : paths) t += p + "\n";
+    return writeAtomic(state_ / "own-removal", Bytes(t.begin(), t.end()));
 }
 
-void Device::settleOwnRemoval() {
-    std::string found;
-    if (readDeleteAll().present && firstFile(found) != 0) dropDeleteAll();
+void Device::finishOwnRemoval(const std::vector<std::string> &paths) {
+    std::vector<std::string> gone;
+    for (const std::string &p : paths)
+        if (fileFacts(folder_ / fs::u8path(p)).kind == FileFacts::Missing) gone.push_back(p);
+    if (gone.empty()) {
+        dropOwnRemoval();  // nothing was removed: nothing to answer for
+        return;
+    }
+    std::string t = "JDOWNREMOVAL1 1 " + std::to_string(clockMs()) + "\n";
+    for (const std::string &p : gone) t += p + "\n";
+    (void)writeAtomic(state_ / "own-removal", Bytes(t.begin(), t.end()));  // (not written: unfinished stays, and nothing is let out)
 }
 
-// The hold is one small file in the state folder ("JDHOLD1", when it began, the count shown), written when the hold begins and
+Device::OwnRemoval Device::readOwnRemoval() const {
+    OwnRemoval r;
+    Bytes raw;
+    if (!readWhole(state_ / "own-removal", raw)) return r;
+    const std::string t(raw.begin(), raw.end());
+    size_t eol = t.find('\n');
+    if (eol == std::string::npos) return r;
+    char tag[16] = {0};
+    int finished = 0;
+    long long at = 0;
+    if (std::sscanf(t.substr(0, eol).c_str(), "%15s %d %lld", tag, &finished, &at) != 3 || std::string(tag) != "JDOWNREMOVAL1") return r;
+    r.present = true;
+    r.finished = finished == 1;
+    for (size_t from = eol + 1; from < t.size();) {
+        size_t end = t.find('\n', from);
+        if (end == std::string::npos) end = t.size();
+        if (end > from) r.paths.push_back(t.substr(from, end - from));
+        from = end + 1;
+    }
+    return r;
+}
+
+void Device::dropOwnRemoval() {
+    std::error_code ec;
+    fs::remove(state_ / "own-removal", ec);
+    syncFolder(state_);
+}
+
+std::set<std::string> Device::ownRemovedPaths() {
+    std::set<std::string> out;
+    OwnRemoval r = readOwnRemoval();
+    if (r.present && !r.finished) {  // a restore that was stopped: no answer to anything
+        dropOwnRemoval();
+        return out;
+    }
+    if (!r.present) return out;
+    for (const std::string &p : r.paths)
+        if (fileFacts(folder_ / fs::u8path(p)).kind == FileFacts::Missing) out.insert(p);
+    if (out.empty()) dropOwnRemoval();  // every listed path is a file again: the restore's removals are over, and it answers nothing
+    return out;
+}
+
+bool Device::ownCovers(const std::set<std::string> &own, const State &drive, const std::set<std::string> &leaveOut, const std::vector<std::string> &unlistable) const {
+    if (own.empty()) return false;
+    for (const auto &kv : snap_.files) {
+        if (leaveOut.count(kv.first) || parked_.count(kv.first) || goneFate(kv.first, drive) != GoneFate::Journal) continue;
+        bool blocked = false;
+        for (const std::string &u : unlistable)
+            blocked = blocked || (kv.first.size() > u.size() && kv.first.compare(0, u.size(), u) == 0 && kv.first[u.size()] == '/');
+        if (blocked || own.count(kv.first)) continue;
+        const FileFacts f = fileFacts(folder_ / fs::u8path(kv.first));
+        if (f.kind == FileFacts::Missing || f.kind == FileFacts::Folder) return false;
+    }
+    return true;
+}
+
+// The hold is one small file in the state folder ("JDHOLD2", its number, when it began, the count shown), written when the hold begins and
 // removed when it ends, so a restart does not forget it. Read when the device is made; a hold that nothing is recorded for any more
 // (the snapshot was saved and the stop came before the removal) is ended by open().
+Status Device::refreshHeld() {
+    const int64_t now = clockMs();
+    const int64_t every = options_.heldReadMs > 0 ? options_.heldReadMs : kPollActiveMs;
+    if (heldReadMs_ != 0 && now - heldReadMs_ >= 0 && now - heldReadMs_ < every) return Status::good();
+    Status st = refresh(true, false, false);
+    if (st.ok()) heldReadMs_ = now;
+    return st;
+}
+
 Status Device::beginHold(uint64_t files) {
     held_ = true;
+    {
+        const DeviceId r = randomDeviceId();
+        std::memcpy(&holdId_, r.data(), sizeof holdId_);
+        if (holdId_ == 0) holdId_ = 1;
+    }
     heldSinceMs_ = clockMs();
+    heldReadMs_ = heldSinceMs_;  // (the walk that began the hold had just read the drive)
     heldFiles_ = files;
-    const std::string t = "JDHOLD1 " + std::to_string(heldSinceMs_) + " " + std::to_string(files) + "\n";
+    frozen_ = snap_.files;
+    frozenKnown_ = true;
+    notBack_.clear();
+    Snapshot only;  // (the files are all that is kept: written before the hold, so a hold is never without them)
+    only.files = frozen_;
+    if (Status st = writeAtomic(state_ / "hold-snapshot", encodeSnapshot(only, false)); !st.ok()) return st;
+    const std::string t = "JDHOLD2 " + std::to_string(holdId_) + " " + std::to_string(heldSinceMs_) + " " + std::to_string(files) + "\n";
     return writeAtomic(state_ / "hold", Bytes(t.begin(), t.end()));
 }
 
@@ -2356,9 +2509,15 @@ void Device::endHold() {
     if (!held_) return;
     held_ = false;
     heldSinceMs_ = 0;
+    holdId_ = 0;
     std::error_code ec;
+    fs::remove(state_ / "delete-all", ec);  // a click answers the hold it was made for: it goes with it, in the same step
     fs::remove(state_ / "hold", ec);
+    fs::remove(state_ / "hold-snapshot", ec);
     syncFolder(state_);
+    frozen_.clear();
+    frozenKnown_ = false;
+    notBack_.clear();
 }
 
 void Device::loadHold() {
@@ -2366,12 +2525,19 @@ void Device::loadHold() {
     if (!readWhole(state_ / "hold", raw)) return;
     const std::string t(raw.begin(), raw.end());
     char tag[16] = {0};
-    unsigned long long files = 0;
+    unsigned long long id = 0, files = 0;
     long long at = 0;
-    if (std::sscanf(t.c_str(), "%15s %lld %llu", tag, &at, &files) != 3 || std::string(tag) != "JDHOLD1") return;
+    if (std::sscanf(t.c_str(), "%15s %llu %lld %llu", tag, &id, &at, &files) != 4 || std::string(tag) != "JDHOLD2" || id == 0) return;
     held_ = true;
+    holdId_ = id;
     heldSinceMs_ = at;
     heldFiles_ = files;
+    Bytes frozenRaw;
+    Snapshot only;
+    if (readWhole(state_ / "hold-snapshot", frozenRaw) && decodeSnapshot(frozenRaw, only)) {
+        frozen_ = std::move(only.files);
+        frozenKnown_ = true;
+    }  // (without it the snapshot's own files are what is judged against)
 }
 
 bool Device::emptyNow(uint64_t &wouldDelete) {
@@ -2383,19 +2549,31 @@ bool Device::emptyNow(uint64_t &wouldDelete) {
         return false;
     }
     if (held_) {
-        const int present = recordedPresent();
+        std::vector<std::string> unlistable;
+        const int present = recordedPresent(&unlistable);
         if (present == 1) {
             endHold();
             return false;
         }
-        wouldDelete = heldFiles_ = wouldDeleteCount(currentState(), {});
-        return true;  // (0 or not known: still held)
+        (void)refreshHeld();  // (a drive that cannot be read now keeps the count of the last look)
+        const uint64_t n = wouldDeleteCount(currentState(), {}, unlistable);
+        if (n == 0) {  // a Delete All would delete nothing (another computer took the files off the drive): nothing is in question
+            endHold();
+            return false;
+        }
+        wouldDelete = heldFiles_ = n;
+        return true;  // (no recorded file is there, or not known: still held)
     }
-    if (readDeleteAll().present) return false;  // the person's own removal (a restore) or choice is waiting for the publish
     std::string found;
-    if (firstFile(found) != 0) return false;
-    wouldDelete = wouldDeleteCount(currentState(), {});
+    std::vector<std::string> unlistable;
+    if (firstFile(found, &unlistable) != 0) return false;
+    wouldDelete = wouldDeleteCount(currentState(), {}, unlistable);
     if (wouldDelete == 0) return false;
+    // A restore's own removals, waiting for their publish, are the person's act: no hold, when they are all there is to delete.
+    if (ownCovers(ownRemovedPaths(), currentState(), {}, unlistable)) {
+        wouldDelete = 0;
+        return false;
+    }
     beginHold(wouldDelete);
     return true;
 }
@@ -2411,6 +2589,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     forgetLeftOut(*left);
     std::unordered_set<std::string> seenFiles, seenOther, dirs, leaves;
     std::vector<std::string> blocked;
+    std::vector<std::string> unlistable;  // the part of `blocked` that is a subfolder the system would not list
     std::set<std::string> doubtSkipped;  // what this walk could not decide (held back, left out, unreadable, changed while read)
     std::vector<Change> puts;
     std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
@@ -2421,23 +2600,42 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // snapshot records is a file again; until then nothing is walked, stored, or journaled, whatever else has appeared. A Delete All
     // the person chose is in force while the folder still holds no recorded file.
     DeleteAllRecord answer = readDeleteAll();
+    std::set<std::string> own = ownRemovedPaths();  // (a restore that was stopped is dropped here)
     if (snap_.files.empty()) {  // nothing is recorded: nothing to hold, nothing to delete
         endHold();
         if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }
+        if (!own.empty()) { dropOwnRemoval(); own.clear(); }
     }
-    if (answer.present && held_ && answer.atMs < heldSinceMs_) { dropDeleteAll(); answer = DeleteAllRecord(); }  // not an answer to this hold
+    // A click answers the hold it was made for; a record of a hold that is over, or another one, or of none, lets nothing out.
+    if (answer.present && !(held_ && answer.hold == holdId_)) { dropDeleteAll(); answer = DeleteAllRecord(); }
+    if (held_) own.clear();  // (a restore into a held folder is refused: a record found now answers nothing)
     bool deleteAllInForce = false;
-    if (held_ || answer.present) {
-        const int present = recordedPresent();
+    // While the folder is held (docs/design.md, "An empty folder is not a deletion") only Deletes, and everything that writes into
+    // the folder, are held: a new file and a new version of a file are walked, stored, and journaled as in any walk, so the person's
+    // work reaches the drive and its History. What the walk below does not do while held: journal a Delete or a folder record; erase
+    // a record of a file or folder it did not see; tell a scanner that a file is gone; make a conflict or kept copy; shrink the doubt
+    // marker (it settles only the paths it put); end the hold or use a Delete All. The snapshot and the journal change only for the
+    // files it put.
+    bool heldWalk = false;
+    std::vector<std::string> heldUnlistable;
+    if (held_) {
+        if (Status s = refreshHeld(); !s.ok()) return s;
+        std::vector<std::string> unlistable;
+        const int present = recordedPresent(&unlistable);
         if (present == 1) {
-            endHold();
-            if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }  // the files are back: the choice is not used
-        } else if (answer.present && present == 0) {
-            deleteAllInForce = true;
-        } else if (held_) {  // (a listing that fails is not "a recorded file is back")
-            sum.held = true;
-            sum.heldFiles = heldFiles_ = wouldDeleteCount(currentState(), leaveOut);
-            return Status::good();
+            endHold();  // (takes the click with it)
+            answer = DeleteAllRecord();
+        } else {
+            const uint64_t n = wouldDeleteCount(currentState(), leaveOut, unlistable);
+            if (n == 0) {  // a Delete All would delete nothing: nothing is in question (the walk below is an ordinary one)
+                endHold();
+                answer = DeleteAllRecord();
+            } else if (answer.present && present == 0) {
+                deleteAllInForce = true;
+            } else {  // (a listing that fails is not "a recorded file is back")
+                heldWalk = true;  // walked and uploaded as usual; nothing that is a Delete, and nothing that writes into the folder
+                heldUnlistable = unlistable;
+            }
         }
     }
 
@@ -2458,6 +2656,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (rel.empty()) return io("cannot read the folder " + folder_.string());
             ++sum.skipped;
             blocked.push_back(rel);  // not looked into, so nothing under it counts as gone
+            unlistable.push_back(rel);
             continue;
         }
         size_t children = 0, listed = 0;
@@ -2643,17 +2842,21 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     }
     // A walk that found no file, where the snapshot records files a Delete All would delete: the disk may be away and an empty
     // folder left in its place. Nothing is journaled and nothing from this walk is kept (no scanner is told the files are gone, no
-    // doubt marker shrinks, no seen state is saved). A listing that failed (`blocked`) is not "no file".
+    // doubt marker shrinks, no seen state is saved). A listing that failed (`blocked`) is not "no file", except a subfolder the
+    // system would not list (`unlistable`): it is no evidence of files, and the files recorded under it are not counted as gone.
     bool driveRead = false;  // the drive was read for the guard: the read below is not made again
     std::string anyFile;  // (a left-out name or one the path rules refuse is a file too: the walk did not count it)
-    if (filesFound == 0 && blocked.empty() && !deleteAllInForce && !snap_.files.empty() && firstFile(anyFile) == 0) {
+    std::vector<std::string> unlistableNow;
+    if (!heldWalk && filesFound == 0 && blocked.size() == unlistable.size() && !deleteAllInForce && !snap_.files.empty() && firstFile(anyFile, &unlistableNow) == 0) {
         if (Status s = refresh(true, false, false); !s.ok()) return s;
         driveRead = true;
-        const uint64_t n = wouldDeleteCount(currentState(), leaveOut);
-        if (n > 0) {
+        const uint64_t n = wouldDeleteCount(currentState(), leaveOut, unlistableNow);
+        if (n > 0 && !ownCovers(own, currentState(), leaveOut, unlistableNow)) {
             sum.held = true;
             sum.heldFiles = n;
-            return beginHold(n);
+            Status begun = beginHold(n);
+            sum.holdId = holdId_;
+            return begun;
         }
     }
     // A folder record whose folder this scan saw is verified again (the folder's own listing is how it was seen).
@@ -2674,6 +2877,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (!dirs.count(f) && !isBlocked(f)) goneFolders.push_back(f);
     for (const std::string &f : leaves)
         if (!snap_.folders.count(f)) newLeaves.push_back(f);
+    if (heldWalk) {  // nothing is said about what is not there, and no folder record is made or retracted
+        goneFiles.clear();
+        goneFolders.clear();
+        newLeaves.clear();
+    }
     if (observer.walked) {
         const FileFacts none;  // kind Missing
         for (const std::string &f : goneFiles) observer.walked(f, none);
@@ -2761,6 +2969,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 forCut = keep && (c.base == shown->second.version || sameBytes);
             } else if (anyDamaged && (!refs.empty() || snap_.files.count(c.path))) {
                 keep = forCut = true;
+            }
+            if (keep && heldWalk) {  // a kept copy writes into the folder: not while held. The file stays as it is, in doubt, not put.
+                doubtSkipped.insert(c.path);
+                ++sum.skipped;
+                continue;
             }
             if (keep && !keptCopyBase(c.path).empty()) {
                 keepNow.push_back(c.path);
@@ -3009,12 +3222,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // The folder is listed again; a folder that holds no file now discards everything this walk decided, and the hold begins.
     if (fileDeleteCount > 0 && !deleteAllInForce) {
         std::string found;
-        const int any = firstFile(found);
+        std::vector<std::string> unlistableLast;
+        const int any = firstFile(found, &unlistableLast);
         if (any < 0) return io("cannot read the folder " + folder_.string());  // not known: nothing goes out
-        if (any == 0) {
+        if (any == 0 && !ownCovers(own, drive, leaveOut, unlistableLast)) {
             sum.held = true;
-            sum.heldFiles = wouldDeleteCount(drive, leaveOut);  // (all that is recorded: a file seen before the loss counts too)
-            return beginHold(sum.heldFiles);
+            sum.heldFiles = wouldDeleteCount(drive, leaveOut, unlistableLast);  // (all that is recorded: a file seen before the loss counts too)
+            Status begun = beginHold(sum.heldFiles);
+            sum.holdId = holdId_;
+            return begun;
         }
     }
     for (size_t at = 0; at < units.size();) {
@@ -3081,14 +3297,28 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         dirty_ = false;
         snapshotLost_ = false;
     }
+    if (heldWalk) {
+        // Nothing here ended the hold, used a click, or shrank the doubt: only what was put is settled. The count is what a Delete All
+        // would delete now (a name the person made again, with other bytes, is no longer gone).
+        const uint64_t n = wouldDeleteCount(currentState(), leaveOut, heldUnlistable);
+        if (n == 0) {
+            endHold();  // nothing is in question any more
+            return Status::good();
+        }
+        sum.held = true;
+        sum.heldFiles = heldFiles_ = n;
+        sum.holdId = holdId_;
+        return Status::good();
+    }
     // The walk reached its end: a hold is over, and the person's Delete All (carried out, or not needed) has done its work. The
     // snapshot is saved first: a stop in between leaves a record that a later publish finds nothing to delete for.
-    if (answer.present) {
+    if (answer.present || !own.empty()) {
         if (hooks.stopBeforeDeleteAllRemoval && hooks.stopBeforeDeleteAllRemoval()) {
             killed_ = true;
             return io("stopped before the Delete All record was removed (test)");
         }
-        dropDeleteAll();
+        if (answer.present) dropDeleteAll();
+        if (!own.empty()) dropOwnRemoval();
     }
     endHold();
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not

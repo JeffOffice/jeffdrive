@@ -201,6 +201,7 @@ public:
     static std::vector<PreviewLine> previewLines(const DayPreview &p, quint64 goBack, quint64 bringBack, quint64 newer, quint64 newerKept, quint64 unavailable,
                                                  bool newerMoves, const QLocale &locale);
     static QString outcomeSentence(const RestoreOutcome &o);
+    static QString folderEmptySentence();  // a restore into a folder that is empty where files are recorded is refused
     static QString fateSentence(Fate fate, const QString &detail = QString());
 
 Q_SIGNALS:

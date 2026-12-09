@@ -154,7 +154,8 @@ enum class RestoreResult {
     Killed,           // a test stopped the run here, as if the program had been killed
     MovedToDeleted,   // applyAsOf with removeNewer: a file that did not exist then was taken out of the folder (its bytes are in the drive)
     NewerKept,        // applyAsOf with removeNewer: a file that did not exist then stays, because its bytes are not safe in the drive
-    LeftOut           // the name is on this computer's Leave Out list (leaveout.h): nothing was put on this disk, and nothing was changed
+    LeftOut,          // the name is on this computer's Leave Out list (leaveout.h): nothing was put on this disk, and nothing was changed
+    FolderEmpty       // the folder holds no file where files are recorded (docs/design.md, "An empty folder is not a deletion"): nothing may be written into it
 };
 
 struct RestoreOutcome {
@@ -186,6 +187,7 @@ struct FolderRestore {
     uint64_t leftOut = 0;          // files skipped, in either direction, because their names are on this computer's Leave Out list
     uint64_t filesTotal = 0, bytesTotal = 0;   // restoreDeletedFolder: what it set out to restore
     bool cancelled = false;
+    bool folderEmpty = false;  // refused: the folder is empty where files are recorded (status says so; nothing was written or removed)
     bool driveChanged = false; // refused: checkStamp was set and the plan no longer fits the drive (it changed, or the plan is for another moment)
     std::string resumeAfter;   // the last path that was dealt with (apply again with this to go on)
     bool resumeInRemovals = false;   // resumeAfter is in the removals of newer files: pass it back as ApplyOptions::afterInRemovals

@@ -320,8 +320,14 @@ QString HistoryModel::outcomeSentence(const RestoreOutcome &o)
     case RestoreResult::MovedToDeleted: return tr("%1 moved to Deleted Files.").arg(name);
     case RestoreResult::NewerKept: return tr("%1 has changes that are not saved to the drive yet, so it stays in place.").arg(name);
     case RestoreResult::LeftOut: return tr("This name is on this computer's Leave Out list. Remove it from the list in Settings to restore the file here.");
+    case RestoreResult::FolderEmpty: return folderEmptySentence();
     }
     return tr("%1 could not be restored.").arg(name);
+}
+
+QString HistoryModel::folderEmptySentence()
+{
+    return tr("This folder is empty, so nothing can be restored into it. Reconnect the disk, or choose Delete All on the Drives page.");
 }
 
 QString HistoryModel::outOfDateText() const
@@ -698,6 +704,9 @@ RestoreReport buildReport(RestoreReport::Kind kind, Fate fate, const QString &de
         if (f.driveChanged) {
             rep.state = RestoreReport::State::Refused;
             rep.headline = tr("Your drive changed after the preview, so nothing was restored. Preview again, then restore.");
+        } else if (f.folderEmpty) {
+            rep.state = RestoreReport::State::Refused;
+            rep.headline = HistoryModel::folderEmptySentence();
         } else if (f.status.code == Status::Paused) {
             rep.state = RestoreReport::State::NotRunning;
             rep.headline = HistoryModel::fateSentence(Fate::NotRunning);

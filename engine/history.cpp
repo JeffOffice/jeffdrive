@@ -500,8 +500,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     uint64_t wouldDelete = 0;
     if (d_.held_ || d_.emptyNow(wouldDelete)) {
         for (RestoreOutcome &o : out) {
-            o.result = RestoreResult::Failed;
-            o.detail = "This folder is empty. If the disk is disconnected, reconnect it. To delete these files from the drive, choose Delete All.";
+            o.result = RestoreResult::FolderEmpty;
         }
         return;
     }
@@ -1113,17 +1112,20 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         // found empty where files are recorded, takes none.
         uint64_t wouldDelete = 0;
         if (d_.held_ || d_.emptyNow(wouldDelete)) {
-            f.status = Status::error(Status::BadArgument, "This folder is empty. If the disk is disconnected, reconnect it. To delete these files from the drive, choose Delete All.");
+            f.status = Status::error(Status::BadArgument, "the folder is empty, and held files at the last sync");
+            f.folderEmpty = true;
         } else {
-            uint64_t candidates = 0;
+            std::vector<std::string> candidates;  // the files this restore may remove: written down before the first goes
             for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
                 if (!from.empty() && b->first.compare(0, from.size(), from) != 0) break;
                 if (then.files.count(b->first) || (!left->empty() && left->matchesPath(b->first))) continue;
-                ++candidates;
+                candidates.push_back(b->first);
             }
-            if (candidates == 0 || (f.status = d_.recordOwnRemoval(candidates)).ok()) {
+            if (candidates.empty() || (f.status = d_.recordOwnRemoval(candidates)).ok()) {
                 removeNewerFiles(then, now, folder, options, control, f, &removed);
-                if (!f.cancelled) d_.settleOwnRemoval();
+                // A restore that ran to its end says which of them went. One that was stopped leaves the record unfinished, and an
+                // unfinished record lets nothing out (the next start drops it).
+                if (!f.cancelled && !candidates.empty()) d_.finishOwnRemoval(candidates);
             }
         }
     }
