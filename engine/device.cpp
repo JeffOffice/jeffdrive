@@ -2330,10 +2330,12 @@ int Device::firstFile(std::string &found, std::vector<std::string> *unlistable) 
 // and the change time and identity agree with what was recorded (trusted(): the same file that was looked at then). Anything less is
 // settled by reading the file and comparing its bytes with the recorded version (its recipe), so a file of the same size that was
 // made since is not the recorded file, and a copy of the recorded file made elsewhere (other times, another identity, a file system
-// with coarse times) is. A different file that merely takes a recorded name does not count.
+// with coarse times) is. A different file that merely takes a recorded name does not count, and neither does an empty file whose
+// stamp differs: the same (no) bytes prove nothing.
 bool Device::looksRecorded(const std::string &path, const Entry &e, const FileFacts &f) {
     if (f.kind != FileFacts::File || f.size != e.recipe.size) return false;
     if (f.mtimeMs == e.mtimeMs && (!hasExecutableFlag() || f.executable == e.executable) && trusted(e, f)) return true;
+    if (e.recipe.size == 0) return false;  // an empty file has no bytes to compare: only its own stamp says it is the recorded one
     const std::array<int64_t, 4> key = {int64_t(f.size), f.mtimeMs, f.changeNs, int64_t(f.inode)};
     auto known = notBack_.find(path);
     if (known != notBack_.end() && known->second == key) return false;

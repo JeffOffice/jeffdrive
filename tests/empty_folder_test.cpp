@@ -1395,3 +1395,31 @@ TEST(empty_review_the_count_is_refreshed_while_held) {
     CHECK(p.a.dev->emptyNow(n));  // the look before a pull reads it too
     CHECK_EQ(n, uint64_t(2));
 }
+
+// ---- G1: a recorded file of zero bytes never ends a hold by its content
+
+// Anything on a blank disk can make an empty file with a recorded name (.gitkeep, __init__.py): its bytes are the recorded bytes, which
+// is no evidence of anything. It is a new file, and the other recorded files are not deleted.
+TEST(empty_fix_a_recorded_empty_file_made_again_does_not_end_the_hold) {
+    World w("empty_g1_zero");
+    Node a(w.base, "A", w.mem);
+    writeFile(a.root / "a.txt", randomBytes(1, 800));
+    writeFile(a.root / "keep.txt", Bytes());
+    a.sync();
+    CHECK_EQ(a.entry("keep.txt")->recipe.size, size_t(0));
+    fs::remove(a.root / "a.txt");
+    fs::remove(a.root / "keep.txt");
+    CHECK(a.dev->publish().value.held);
+    for (int restart = 0; restart < 2; ++restart) {
+        if (restart) a.restart();
+        writeFile(a.root / "keep.txt", Bytes());  // other times, another identity
+        auto r = a.dev->publish();
+        CHECK(r.ok());
+        CHECK(r.value.held);
+        CHECK(a.dev->held());
+        CHECK_EQ(deletesIn(w.mem), size_t(0));
+        uint64_t n = 0;
+        CHECK(a.dev->emptyNow(n));
+    }
+}
+
