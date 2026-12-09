@@ -1017,6 +1017,26 @@ TEST(put_a_computer_with_no_snapshot_file_ends_its_first_walk_with_one_and_a_sec
     CHECK(!fs::exists(a.state / "doubt"));
 }
 
+// F7: the same bytes with another executable flag, on a computer in doubt with a cut view: kept beside, not put over the flag.
+TEST(put_the_same_bytes_with_another_flag_on_a_computer_in_doubt_beside_a_damaged_journal_are_kept) {
+    if (!hasExecutableFlag()) return;
+    Pair p("put_f7");
+    writeFile(p.b.root / "bb.txt", randomBytes(5, 500));
+    p.b.sync();
+    damageNewestBatch(p.w.mem, p.b.dev->id());
+    fs::remove(p.a.state / "snapshot");
+    p.a.restart();
+    setExecutable(p.a.root / "f1.txt", true);  // the drive's bytes, the other flag
+    const size_t puts = putsIn(p.w.mem);
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+    CHECK_EQ(putsIn(p.w.mem), puts + 1);  // at the kept name
+    CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(1, 900));
+    CHECK(readFile(p.a.root / "f1.txt").empty() == false || !fs::exists(p.a.root / "f1.txt"));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
 // ---- S4: a path the system will not describe is not a path that is gone
 
 // A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back
