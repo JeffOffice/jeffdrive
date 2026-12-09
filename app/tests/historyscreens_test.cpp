@@ -126,6 +126,7 @@ private Q_SLOTS:
         const QString odd = "&lt;b&gt;x&lt;&#47;b&gt;.txt";
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
         put(a, b, odd, randomBytes(100, 1));
+        put(a, b, QStringLiteral("zz-keep.txt"), QByteArray("keeps the folder from being emptied"));
         gone(a, b, odd);
         HistoryModel m(a.runner(), opts(10));
         DeletedFilesPage page;
@@ -358,6 +359,7 @@ private Q_SLOTS:
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
         const char *names[] = {"Old/one.txt", "Old/two.txt", "three.txt"};
         for (const char *n : names) put(a, b, n, randomBytes(2048, 5));
+ put(a, b, QStringLiteral("zz-keep.txt"), QByteArray("keeps the folder from being emptied"));
         for (const char *n : names) gone(a, b, n);
         HistoryModel m(a.runner(), opts(10));
         DeletedFilesPage page;
@@ -391,6 +393,7 @@ private Q_SLOTS:
     {
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
         for (int i = 1; i <= 5; ++i) put(a, b, QString("d/f%1.txt").arg(i), randomBytes(1000, unsigned(i)));
+ put(a, b, QStringLiteral("zz-keep.txt"), QByteArray("keeps the folder from being emptied"));
         for (int i = 1; i <= 5; ++i) gone(a, b, QString("d/f%1.txt").arg(i));
         HistoryModel m(a.runner(), opts(2));   // two rows to a page: the list is not all here
         DeletedFilesPage page;

@@ -23,7 +23,7 @@ std::filesystem::path pathOf(const QString &p) { return std::filesystem::u8path(
 bool needsThePerson(ProblemKind k)
 {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::Other || k == ProblemKind::FileNoPermission ||
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::Other || k == ProblemKind::FileNoPermission ||
            k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
 }
 
@@ -105,6 +105,11 @@ void RunnerBridge::start()
     m_quit = false;
     m_refresh.start();
     m_runner->start();
+}
+
+void RunnerBridge::deleteAll(qint64 shown)
+{
+    m_runner->deleteAll(uint64_t(shown));
 }
 
 void RunnerBridge::tryAgain()

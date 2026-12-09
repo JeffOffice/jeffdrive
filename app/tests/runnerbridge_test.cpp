@@ -237,10 +237,11 @@ private Q_SLOTS:
         jd::RunnerStatus st;
         st.state = jd::RunState::NeedsAttention;
         st.problems.push_back({jd::ProblemKind::FolderMissing, "", "", "", 0});
+        st.problems.push_back({jd::ProblemKind::FolderEmpty, "", "", "", 1240});          // stands for 1,240 files, one problem
         st.problems.push_back({jd::ProblemKind::NameNotAllowedHere, "a:b", "", "", 3});   // stands for 3 files, still one problem
         st.problems.push_back({jd::ProblemKind::ConflictKept, "c", "d", "", 0});          // information
         st.problems.push_back({jd::ProblemKind::FileInUse, "e", "", "", 0});              // waits by itself
-        QCOMPARE(RunnerBridge::toStatus(st, 0, QDateTime()).problemCount, 2);
+        QCOMPARE(RunnerBridge::toStatus(st, 0, QDateTime()).problemCount, 3);
     }
     void aTimedPauseBecomesATimeOnTheAppsClock()
     {

@@ -436,6 +436,7 @@ private Q_SLOTS:
     {
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
         put(a, b, "d/a.txt", data(110, 1));
+        put(a, b, QStringLiteral("zz-keep.txt"), QByteArray("keeps the folder from being emptied"));
         put(a, b, "d/b.txt", data(120, 2));
         put(a, b, "c.txt", data(130, 3));
         gone(a, b, "d/a.txt");

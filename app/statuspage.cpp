@@ -451,6 +451,7 @@ void StatusPage::act(RowAction action, const ProblemRow &row)
     case RowAction::None: break;
     case RowAction::TryAgain: requestRetry(); break;
     case RowAction::EnterKeys: Q_EMIT reenterKeysRequested(); break;
+    case RowAction::DeleteAll: Q_EMIT deleteAllRequested(row.count); break;
     case RowAction::OpenFolder:
         // (the model decides: one file shows that file's folder, many or none the drive's)
         if (row.target.isEmpty() || m_controller->folder().isEmpty()) Q_EMIT openFolderRequested();

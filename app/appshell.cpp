@@ -40,6 +40,9 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_menu, &TrayMenu::setUpRequested, this, [this] { showSetup(); });
     connect(&m_window, &MainWindow::setUpRequested, this, [this] { showSetup(); });
     connect(&m_window, &MainWindow::reenterKeysRequested, this, [this] { showSetup(true); });
+    connect(&m_window, &MainWindow::deleteAllRequested, this, [this](qint64 shown) {
+        if (m_bridge) m_bridge->deleteAll(shown);
+    });
     connect(&m_window, &MainWindow::retryRequested, this, [this] {
         if (m_bridge) m_bridge->tryAgain();   // a running drive tries its trouble again; one that never started starts
         else retryStart();

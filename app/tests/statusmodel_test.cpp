@@ -540,6 +540,22 @@ private Q_SLOTS:
         QCOMPARE(cases.size(), 15);   // every IssueKind
         QCOMPARE(int(IssueKind::ConflictKept) + 1, 15);
     }
+    void anEmptyFolderSaysHowManyFilesItHeldAndOffersDeleteAll()
+    {
+        const QString tryAgain = "Try Again";
+        auto row = [&](qint64 n) { return StatusModel::problemRows({issue(IssueKind::FolderEmpty, QString(), n)}, folder, en)[0]; };
+        ProblemRow r = row(1240);
+        QCOMPARE(r.sentence, QString("This folder is empty."));
+        QCOMPARE(r.file, folder);
+        QCOMPARE(r.advice, QString("It held 1,240 files at the last sync. If the disk is disconnected, reconnect it. To delete these files from the drive, choose Delete All."));
+        QCOMPARE(labels(r), QStringList({tryAgain, "Delete All"}));
+        QCOMPARE(r.actions[1].action, RowAction::DeleteAll);
+        QCOMPARE(r.count, qint64(1240));
+        QVERIFY(r.needsYou);
+        QCOMPARE(row(1).advice, QString("It held 1 file at the last sync. If the disk is disconnected, reconnect it. To delete this file from the drive, choose Delete All."));
+        QCOMPARE(row(1).count, qint64(1));
+        QVERIFY(StatusModel::needsThePerson(IssueKind::FolderEmpty));
+    }
     void theActionsMeanWhatTheyDo()
     {
         const auto keys = StatusModel::problemRows({issue(IssueKind::AccessDenied)}, folder, en)[0];

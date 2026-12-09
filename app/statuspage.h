@@ -39,6 +39,8 @@ Q_SIGNALS:
     void retryRequested();
     void setUpRequested();
     void reenterKeysRequested();
+    // Delete All on the empty-folder notice that showed this many files.
+    void deleteAllRequested(qint64 shown);
 
 protected:
     void changeEvent(QEvent *e) override;

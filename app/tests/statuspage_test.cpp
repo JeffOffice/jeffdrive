@@ -208,6 +208,16 @@ private Q_SLOTS:
         s.issues = {issue(IssueKind::FolderMissing)};
         c.setStatus(s);
         QCOMPARE(button(&page, "problemAction0")->text(), QString("Try Again"));
+        // The empty folder: Try Again is the main button, Delete All says how many files the person was shown.
+        QSignalSpy deleteAll(&page, &StatusPage::deleteAllRequested);
+        s.issues = {issue(IssueKind::FolderEmpty, QString(), 1240)};
+        c.setStatus(s);
+        QCOMPARE(button(&page, "problemAction0")->text(), QString("Try Again"));
+        QCOMPARE(button(&page, "problemAction1")->text(), QString("Delete All"));
+        QCOMPARE(label(&page, "problemSentence")->text(), QString("This folder is empty."));
+        button(&page, "problemAction1")->click();
+        QCOMPARE(deleteAll.count(), 1);
+        QCOMPARE(deleteAll.at(0).at(0).toLongLong(), qint64(1240));
     }
     void recentListsTheLastFilesAndAClickShowsTheirFolder()
     {

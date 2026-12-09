@@ -77,6 +77,7 @@ Q_SIGNALS:
     void retryRequested();
     void setUpRequested();
     void reenterKeysRequested();
+    void deleteAllRequested(qint64 shown);
     void disconnectRequested();   // the person confirmed Disconnect This Computer on the Drives tab
 
 protected:

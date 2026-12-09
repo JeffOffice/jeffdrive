@@ -126,6 +126,7 @@ private Q_SLOTS:
             {"could-not-read", issue(IssueKind::CouldNotRead, "Trip photos/IMG_0412.jpg", 12)},
             {"name-not-allowed", issue(IssueKind::NameNotAllowed, "Notes: draft?.txt")},
             {"folder-missing", issue(IssueKind::FolderMissing)},
+            {"folder-empty", issue(IssueKind::FolderEmpty, QString(), 1240)},
             {"access-denied", issue(IssueKind::AccessDenied)},
             {"storage-full", issue(IssueKind::StorageFull)},
             {"bucket-gone", issue(IssueKind::BucketGone)},

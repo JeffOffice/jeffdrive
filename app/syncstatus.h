@@ -13,7 +13,7 @@ namespace jd {
 // app tells apart itself: a file the engine could not read for no reason it knows, and no more folder watches).
 enum class IssueKind {
     AccessDenied, StorageFull, BucketGone, FolderMissing, DiskFull, DamagedPiece, CouldNotRead, FileNoPermission, NameNotAllowed, Other,
-    TooManyFiles, FileInUse, FileLocked, FileLockedIncoming, ConflictKept, NameClash
+    TooManyFiles, FileInUse, FileLocked, FileLockedIncoming, ConflictKept, NameClash, FolderEmpty
 };
 struct Issue {
     IssueKind kind = IssueKind::Other;

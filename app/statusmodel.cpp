@@ -44,6 +44,7 @@ ActionButton button(RowAction a)
     case RowAction::OpenFolder: b.label = QCoreApplication::translate("jd::StatusModel", "Open Folder"); break;
     case RowAction::TryAgain: b.label = QCoreApplication::translate("jd::StatusModel", "Try Again"); break;
     case RowAction::EnterKeys: b.label = QCoreApplication::translate("jd::StatusModel", "Enter the Keys Again…"); break;
+    case RowAction::DeleteAll: b.label = QCoreApplication::translate("jd::StatusModel", "Delete All"); break;
     case RowAction::None: break;
     }
     return b;
@@ -78,6 +79,12 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
         r.sentence = QCoreApplication::translate("jd::StatusModel", "The JeffDrive folder is missing.");
         r.advice = QCoreApplication::translate("jd::StatusModel", "It may have been moved, renamed, or deleted, or its disk may be unplugged. Put it back where it was, and syncing will start again.");
         r.actions = {button(RowAction::TryAgain)};
+        break;
+    case IssueKind::FolderEmpty:
+        r.sentence = QCoreApplication::translate("jd::StatusModel", "This folder is empty.");
+        r.advice = one ? QCoreApplication::translate("jd::StatusModel", "It held 1 file at the last sync. If the disk is disconnected, reconnect it. To delete this file from the drive, choose Delete All.")
+                       : QCoreApplication::translate("jd::StatusModel", "It held %1 files at the last sync. If the disk is disconnected, reconnect it. To delete these files from the drive, choose Delete All.").arg(num);
+        r.actions = {button(RowAction::TryAgain), button(RowAction::DeleteAll)};   // (the safe one is the main one)
         break;
     case IssueKind::DiskFull:
         r.sentence = QCoreApplication::translate("jd::StatusModel", "This computer is out of space.");
@@ -257,7 +264,7 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         const qint64 n = std::max<qint64>(1, std::max<qint64>(g.count, g.paths.size()));
         ProblemRow r = rowFor(kind, n, locale);
         if (!g.paths.isEmpty()) r.file = n > 1 ? QCoreApplication::translate("jd::StatusModel", "%1 and %2 more").arg(g.paths.first(), locale.toString(n - 1)) : g.paths.first();
-        else if (kind == IssueKind::FolderMissing) r.file = folder;
+        else if (kind == IssueKind::FolderMissing || kind == IssueKind::FolderEmpty) r.file = folder;
         if (n == 1 && g.paths.size() == 1 && !folder.isEmpty()) r.target = folder + QLatin1Char('/') + g.paths.first();
         rows.push_back(std::move(r));
     }
