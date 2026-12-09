@@ -2549,10 +2549,9 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             bool flagged = false;
             for (const std::string &p : keepNow) {
                 auto it = snap_.files.find(p);
-                if (it != snap_.files.end() && !it->second.unverified) {
-                    it->second.unverified = true;
-                    flagged = true;
-                }
+                if (it == snap_.files.end()) continue;
+                it->second.unverified = true;
+                if (!savedUnverifiedFiles_.count(p)) flagged = true;  // (also an entry flagged in memory that no save holds)
             }
             if (flagged) {
                 if (Status s = saveSnapshot(); !s.ok()) return s;

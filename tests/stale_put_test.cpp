@@ -896,6 +896,49 @@ TEST(put_a_placement_entry_that_matches_nothing_makes_that_path_doubtful) {
     for (const std::string &f : filesOf(p.a.root)) CHECK(f.find("(changed on") == std::string::npos);
 }
 
+// F3: the flag on the entry of a name about to be kept is saved before the rename, also when it was set in memory by an earlier
+// walk and never saved. A stop before the rename leaves the file at its name, the flag on the disk, and nothing journaled.
+TEST(put_the_unverified_flag_of_a_kept_name_is_saved_before_the_rename_in_every_case) {
+    struct Stopped {};
+    for (int how = 0; how < 2; ++how) {
+        Pair p("put_f3_" + std::to_string(how));
+        writeFile(p.b.root / "bb.txt", randomBytes(5, 500));
+        p.b.sync();
+        damageNewestBatch(p.w.mem, p.b.dev->id());  // the drive's record may be cut: an edit beside the drive's file is kept
+        { std::ofstream o(p.a.state / "placing", std::ios::binary); o << "garbage"; }  // every path in doubt, entries verified
+        p.a.restart();
+        CHECK(p.a.dev->open().ok());
+        if (how == 1) {  // flagged in memory by an earlier step, never saved
+            auto *e = p.a.entry("f1.txt");
+            CHECK(e != nullptr);
+            if (e) e->unverified = true;
+        }
+        writeFile(p.a.root / "f1.txt", randomBytes(83, 831));
+        // the program is stopped as the first snapshot save of the publish ends (a throw: nothing after it runs)
+        p.a.dev->hooks.snapshotSaved = [] { throw Stopped(); };
+        bool stopped = false;
+        try {
+            (void)p.a.dev->publish();
+        } catch (const Stopped &) {
+            stopped = true;
+        }
+        CHECK(stopped);
+        CHECK(!fs::exists(p.a.root / "f1 (kept copy 1).txt"));  // the save was made before the rename
+        CHECK(fs::exists(p.a.root / "f1.txt"));
+        p.a.restart();
+        CHECK(p.a.dev->open().ok());
+        auto *e = p.a.entry("f1.txt");
+        CHECK(e != nullptr && e->unverified);  // the flag is what the disk says
+        for (int i = 0; i < 3; ++i) {
+            CHECK(p.a.dev->publish().ok());
+            CHECK(p.a.dev->pull().ok());
+        }
+        CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        CHECK_EQ(keptCopiesIn(p.a.root), size_t(1));
+        CHECK(readFile(p.a.root / "f1 (kept copy 1).txt") == randomBytes(83, 831));
+    }
+}
+
 // ---- S4: a path the system will not describe is not a path that is gone
 
 // A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back
