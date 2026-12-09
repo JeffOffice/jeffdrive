@@ -871,6 +871,31 @@ TEST(put_a_restore_whose_settle_cannot_be_written_changes_nothing) {
     for (const auto &e : fs::directory_iterator(l.p.a.root)) CHECK(e.path().filename().string().compare(0, 4, ".jd-") != 0);
 }
 
+// F2: an entry of a placement record that matches no file is doubt for that path, written before the record goes away.
+TEST(put_a_placement_entry_that_matches_nothing_makes_that_path_doubtful) {
+    Pair p("put_f2");
+    p.bEdits("f1.txt", 31);
+    p.a.dev->hooks.afterDiskChange = [](const std::string &) { return true; };
+    CHECK(!p.a.dev->pull().ok());
+    CHECK(p.a.placingFile());
+    setModifiedTime(p.a.root / "f1.txt", 1600000000000LL);  // a tool changed the time: not the file the pull placed
+    p.a.restart();
+    CHECK(p.a.dev->open().ok());
+    CHECK(!p.a.placingFile());
+    CHECK(textOf(p.a.state / "doubt").find("+f1.txt\n") != std::string::npos && !markerAll(p.a.state));
+    CHECK(textOf(p.a.state / "doubt").find("f2.txt") == std::string::npos);  // only the path that matched nothing
+    // the bytes are the drive's newer file: not a person's edit over the older version
+    const size_t puts = putsIn(p.w.mem);
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(putsIn(p.w.mem), puts);
+    CHECK_EQ(keptCopiesIn(p.a.root), size_t(0));
+    CHECK(!fs::exists(p.a.state / "doubt"));  // the walk decided it
+    p.a.sync();
+    p.b.sync();
+    CHECK(filesOf(p.a.root) == filesOf(p.b.root));
+    for (const std::string &f : filesOf(p.a.root)) CHECK(f.find("(changed on") == std::string::npos);
+}
+
 // ---- S4: a path the system will not describe is not a path that is gone
 
 // A parked entry (a name that was left out) whose file the system will not describe keeps its record; the record comes back

@@ -817,6 +817,7 @@ Status Device::saveSnapshot() const {
 
 // ---- what a pull placed, written down before it renamed (see applyPlacing)
 
+constexpr size_t kDoubtMax = 5000;  // names in the doubt file; more than this and all of them stay in doubt
 const char kPlaceMagic[8] = {'J', 'D', 'P', 'L', 'A', 'C', 0x01, '\n'};
 
 Status Device::writePlacing() {
@@ -852,6 +853,8 @@ Status Device::applyPlacing() {
         fs::remove(state_ / "placing", ec);
         return Status::good();
     }
+    std::set<std::string> uncovered;  // paths of the record that no entry could be made for: the file may be the pulled one
+    bool torn = false;
     {
         In in{raw, 8};
         const uint64_t n = in.u64();
@@ -871,11 +874,11 @@ Status Device::applyPlacing() {
             auto have = snap_.files.find(p.path);
             if (have != snap_.files.end() && have->second.version == p.version) continue;  // the snapshot already says it
             const FileFacts f = fileFacts(folder_ / fs::u8path(p.path));
-            if (f.kind != FileFacts::File || f.size != p.size || f.mtimeMs != p.mtimeMs) continue;
-            if (p.inode != 0 && f.inode != 0 && f.inode != p.inode) continue;
-            if (hasExecutableFlag() && f.executable != p.executable) continue;
+            if (f.kind != FileFacts::File || f.size != p.size || f.mtimeMs != p.mtimeMs) { uncovered.insert(p.path); continue; }
+            if (p.inode != 0 && f.inode != 0 && f.inode != p.inode) { uncovered.insert(p.path); continue; }
+            if (hasExecutableFlag() && f.executable != p.executable) { uncovered.insert(p.path); continue; }
             VersionRef vr;
-            if (!drive_->findVersion(p.version, vr) || vr.kind != Change::Put || vr.change().recipe.size != p.size) continue;
+            if (!drive_->findVersion(p.version, vr) || vr.kind != Change::Put || vr.change().recipe.size != p.size) { uncovered.insert(p.path); continue; }
             Entry e;
             e.mtimeMs = f.mtimeMs;
             e.executable = hasExecutableFlag() ? f.executable : vr.change().executable;
@@ -889,6 +892,21 @@ Status Device::applyPlacing() {
             snap_.files[p.path] = std::move(e);
             changed = true;
         }
+        torn = in.bad;
+    }
+    // A path whose entry could not be made may still hold the pulled file (the entry is old or missing): it is in doubt, and the
+    // marker is written before the record goes away. A record read only in part says that of every path.
+    if (torn) {
+        if (Status st = setDoubtAll(); !st.ok()) return st;
+    } else if (!uncovered.empty() && !(doubtOn_ && doubtAll_)) {
+        doubtOn_ = true;
+        for (const std::string &u : uncovered) {
+            doubtDone_.erase(u);
+            if (u.find('\n') != std::string::npos || doubtSet_.size() >= kDoubtMax) { doubtAll_ = true; break; }
+            doubtSet_.insert(u);
+        }
+        if (doubtAll_) { doubtSet_.clear(); doubtDone_.clear(); }
+        if (Status st = flushDoubt(); !st.ok()) return st;
     }
     if (!changed) {  // nothing to cover (no file matched)
         fs::remove(state_ / "placing", ec);
@@ -911,7 +929,6 @@ Status Device::applyPlacing() {
 // until a walk of the folder that ends has decided each path (what the walk could not look at stays), and rewritten only when
 // its text changes. A path this program has itself put or pulled since (`doubtDone_`) is no longer in doubt.
 
-constexpr size_t kDoubtMax = 5000;  // names in the file; more than this and all of them stay in doubt
 const char kDoubtHead[] = "JDDOUBT 1\n";
 const char kDoubtUnreadable[] = "\x01unreadable";
 
