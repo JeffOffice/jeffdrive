@@ -727,6 +727,7 @@ struct Dev {
     LeaveOutList left;                    // this computer's Leave Out list now (also in opts.leaveOut, for a program that starts again)
     // Faults of the system under this computer's program.
     std::map<std::string, int> refused;  // paths the system will not describe, with network steps left
+    bool emptiedWhileOff = false;        // the person emptied the folder while no program was looking: the answer is due at the next publish that holds
     bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
     bool checkKnown = false;             // the program has started again: its next successful pull is checked against the bucket
     int listBreakK = 0;
@@ -1508,12 +1509,17 @@ struct Sim {
     void personChoosesDeleteAllIfEmptied(Dev &d) {
         for (const auto &kv : scan(d.root))
             if (!kv.second.dir && !isTempName(kv.first)) return;  // a file is there: the folder is not empty
-        if (!d.dev) return;  // no program is running here: nothing is asked (a device made now would drop the running one's unsaved state)
+        if (!d.dev) {  // no program is running here: nothing is asked now (a device made now would drop the running one's unsaved state)
+            d.emptiedWhileOff = true;  // the question comes when the program starts, and the person answers it then (syncClean)
+            return;
+        }
         uint64_t files = 0;
         if (d.dev->emptyNow(files)) {
             ++nHolds;
             ++nClicks;
             d.dev->recordDeleteAll(files);
+        } else {
+            d.emptiedWhileOff = true;  // a program that has not looked yet (it stopped, and opens on its next publish): answered then
         }
     }
     void stamp(const fs::path &p) { setModifiedTime(p, 1700000000000LL + int64_t(++stamps) * 1000 + 123); }
@@ -3509,6 +3515,19 @@ struct Sim {
         d.store->arm(0, false, 0);
         auto p = d.dev->publish();
         if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
+        if (p.value.held && d.emptiedWhileOff) {
+            // The person emptied this folder while the program was off and answers its question now that it runs: Delete All.
+            // (Only after a person's step, never after a fault.)
+            uint64_t files = 0;
+            if (d.dev->emptyNow(files)) {
+                ++nHolds;
+                ++nClicks;
+                d.dev->recordDeleteAll(files);
+                p = d.dev->publish();
+                if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
+            }
+        }
+        d.emptiedWhileOff = false;
         if (p.value.held) {
             ++nHeldPublishes;
             commitLedgerSaved(d);
