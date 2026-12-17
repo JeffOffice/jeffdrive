@@ -713,3 +713,49 @@ A share link is a whole, readable copy of one file, kept apart from the drive. I
 ## What a reader does about a recipe that is too big for the disk
 
 A put names a file by its pieces, and a piece may be named many times in one recipe (a large file of zeros is one stored piece repeated), so a small journal object can describe a very large file. A reader cannot refuse repeats. Before it restores a group of files it adds up their sizes and compares them with the room on the disk that holds the folder. A file that would leave less than a reserve free is not fetched in that round, and is counted. The reserve is the larger of 1 GB (1,073,741,824 bytes) or 5% of the size of the disk. When the room grows, a later round fetches it. The size a put states must always equal the sum of its piece lengths; a batch where it does not is refused whole.
+
+## The folder policy and the freed-files index (online-only files)
+
+Two files that belong to one computer and are never written to the bucket. They are read only by a computer for which the online-only feature has been started (`Device::oo()`); a computer that never used it has neither, and its pin file says `JDPIN 1`.
+
+### The pin and the switch
+
+The pin file's first line is `JDPIN 1` or `JDPIN 2`. A computer raises it to `JDPIN 2` the first time it uses the feature, and never lowers it; a program that does not know pin 2 refuses to open the state folder. The feature is on (`oo()`) if any one of these is true, so that losing one file cannot turn it off:
+
+1. the pin says 2;
+2. `state/policy` exists, even if it is damaged;
+3. a batch of this computer's own id, or of an id it has given up (`state/retired`), that holds Free records (journal version 4) was read, from the bucket, the journal cache, or a checkpoint;
+4. `.jd-freed/index.<id8>` exists in the data folder for this computer's id or a retired one.
+
+When one of them is true and the pin says 1, the next open raises the pin. A computer whose pin says 2 and whose `state/policy` is missing or fails its check has **lost its policy**: it must not remove, queue, or download anything as "not kept" until the person answers the setup question again, and the answer writes `state/policy`. Files already on the disk keep syncing.
+
+### `state/policy`
+
+```
+JDPOLICY 1
+default keep            (or: default off)
+keep Documents          (a rule line: `keep` or `off`, one space, a folder path)
+off Photos/2026/raw
+sha256 <64 lowercase hex digits>
+```
+
+A folder path is a journal path (see "Paths") with no `/` at either end. Rule lines are sorted by byte order of the folder and each folder appears once, at most 10,000 of them. The last line holds the SHA-256 of every byte before it, and the file ends with that line's newline; a file with any other shape, a wrong checksum, or a byte after the last newline is not a policy. The rule of a path is that of the longest rule folder that is the path's own folder or one above it, cut at a `/` (so `Documents` does not cover `Documents2`); with none, the default. A file is covered by the folders above it; a folder is also covered by a rule of its own. The file is written whole (to a temporary name, flushed, renamed). The first time the feature is used, the policy is written first and the pin is raised second.
+
+### `.jd-freed/index.<id8>`
+
+The reserved folder `.jd-freed` is in the synced folder, and its name begins with `.jd-`, so no scan, pull, or watcher treats it as a file of the drive. Inside it, `index.<id8>` (the first 8 hex digits of the computer's id) is the record of what this computer freed, placed, and kept. It is in the data folder, not the state folder, so that restoring the state folder from a backup cannot rewind it.
+
+It is text and append-only. The first line is `JDSPARE 1`. Every other line is one record, fields separated by a tab, and the last field is the CRC-32 (the usual one, polynomial 0xEDB88320) of every byte of the line before the tab that precedes it, in 8 lowercase hex digits:
+
+| Kind | Fields (after the kind) | Meaning |
+|---|---|---|
+| `F` | atMs, path, version, spare, recipeKey | a file about to be freed, with the name of its planned spare; flushed before the Free batch is written |
+| `H` | atMs, path, version, size, mtimeMs | a file a pull or hydrate may be about to place; flushed before the first rename of its group |
+| `M` | atMs, path, spare, size, mtimeMs, changeNs, inode, recipeKey | the file was moved to the spare |
+| `C` | atMs, path | cancelled: the path was planned or placed no more |
+| `D` | atMs, path, spare | the spare was removed, or rescued |
+| `R` | atMs, id8, path | a rescued copy of a spare, at this path |
+
+`atMs` is milliseconds since 1970. A version is `<32 hex digits of the device id>.<sequence>.<index>`; a recipeKey is 64 lowercase hex digits; a spare is a name inside `.jd-freed` (no `/`, no control character, at most 255 bytes); a path is a journal path. A reader skips a complete line that fails its checksum or its shape and counts it; a last line that is cut short, or whole with a wrong checksum, is a torn line: it is ignored, and the next append cuts it off before it writes. A file whose first line is not the head is not an index and is never replaced.
+
+The file is never deleted, not when it holds nothing and not by a compaction, because the start-up reconcile reads old lines to tell a freed file from a deleted one. A compaction (not built yet) may drop a path's lines only 30 days after they all became dead, and keeps every dead `F`, `M`, and `D` line until then. Appends are flushed (file, and the folder when the file is new) before they return.
