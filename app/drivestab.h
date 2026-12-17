@@ -46,6 +46,12 @@ public:
     static QString retentionText(quint64 days);   // "7 days", "30 days", "1 year", "Forever"
     // A shorter choice asks first (Cancel, then Change). `days` is one of the four choices.
     void askToShorten(quint64 days);
+    // What cleanup would do, asked for with the button under the setting: "Can be freed now", "Held by pieces still in use", or the pause
+    // of a drive with a computer whose records cannot be read (with "This computer is gone for good", which asks first: Cancel, then Mark).
+    // Nothing here removes anything; the line says so.
+    void setCleanup(const CleanupView &view);
+    void askToRetire();
+    static QString waitingText(int why);
 
 Q_SIGNALS:
     void openFolderRequested();
@@ -53,6 +59,8 @@ Q_SIGNALS:
     void retentionChosen(quint64 days, quint64 seenDays);   // a longer choice at once, a shorter one after its question; `seenDays`: what the row showed when it was made
     void retentionUndoRequested(const QByteArray &newestDevice, quint64 newestNumber);   // names the newest setting the row saw
     void retentionRefreshRequested();     // the tab is shown: the answer is wanted
+    void cleanupCheckRequested();         // "Check What Could Be Freed": reads the whole drive
+    void retireRequested(const QByteArray &device);   // "This computer is gone for good", confirmed
 
 protected:
     void changeEvent(QEvent *e) override;
@@ -72,6 +80,11 @@ private:
     QComboBox *m_retention = nullptr;
     QLabel *m_retentionNote = nullptr, *m_retentionProblem = nullptr, *m_retentionLabel = nullptr;
     QPushButton *m_retentionUndo = nullptr;
+    QPushButton *m_cleanupCheck = nullptr, *m_cleanupRetire = nullptr;
+    QLabel *m_cleanupNote = nullptr, *m_cleanupPaused = nullptr;
+    CleanupView m_cleanup;
+    QPointer<QMessageBox> m_retireQuestion;
+    bool m_cleanupBusy = false;   // a check or a retire is under way
     RetentionView m_view;
     bool m_applyingRetention = false;
     bool m_retentionBusy = false;   // a change or Undo is under way: the combo and Undo wait for its answer

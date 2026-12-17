@@ -8,6 +8,8 @@
 #include "settingspage.h"
 
 #include <QComboBox>
+#include <QDirIterator>
+#include <QFile>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
@@ -17,6 +19,7 @@
 #include <QTest>
 
 using namespace histrig;
+using jd::CleanupView;
 using jd::RetentionModel;
 using jd::RetentionView;
 
@@ -81,6 +84,65 @@ private Q_SLOTS:
         v = next(changed);
         QCOMPARE(v.chosenDays, jd::kForeverDays);
         QVERIFY(!v.pending);
+    }
+    // What cleanup would free is read when asked; a computer whose records cannot be read pauses it, and "gone for good" lets it go on.
+    void checkingWhatCouldBeFreedReadsTheDriveAndAPausedDriveCanBeUnpausedByRetiringTheComputer()
+    {
+        const QString b = bucket();
+        Comp a(m_dir.filePath("r6"), "Desk", b);
+        RetentionModel m(a.runner());
+        QSignalSpy cleanup(&m, &RetentionModel::cleanupChanged);
+        m.checkCleanup();
+        QVERIFY(cleanup.wait(jdtest::kWait));
+        CleanupView v = qvariant_cast<CleanupView>(cleanup.takeFirst().at(0));
+        QVERIFY(v.known);
+        QVERIFY(v.figuresKnown);
+        QCOMPARE(v.freeableBytes, quint64(0));
+        QCOMPARE(v.heldBytes, quint64(0));
+        QVERIFY(!v.paused);
+        // Another computer's first batch is cut short: the drive is paused, and the answer names that computer.
+        const QString dir = b + "/journal/" + QString(32, QLatin1Char('a'));
+        QDir().mkpath(dir);
+        QFile f(dir + "/000000000001");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArray(40, 'x'));
+        f.close();
+        m.checkCleanup();
+        QVERIFY(cleanup.wait(jdtest::kWait));
+        v = qvariant_cast<CleanupView>(cleanup.takeFirst().at(0));
+        QVERIFY(v.known);
+        QVERIFY(v.refused && v.paused);
+        QVERIFY(!v.figuresKnown);
+        QCOMPARE(v.device.size(), 16);
+        QCOMPARE(int(static_cast<unsigned char>(v.device[0])), 0xaa);
+        // Retire it (the bucket gains retired/<id> and nothing else changes): the answer is no longer paused.
+        const std::map<QString, QByteArray> before = [&] {
+            std::map<QString, QByteArray> all;
+            QDirIterator it(b, QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) { it.next(); QFile g(it.filePath()); g.open(QIODevice::ReadOnly); all[it.filePath()] = g.readAll(); }
+            return all;
+        }();
+        m.retireComputer(v.device);
+        QVERIFY(cleanup.wait(jdtest::kWait));
+        v = qvariant_cast<CleanupView>(cleanup.takeFirst().at(0));
+        QVERIFY(v.known);
+        QVERIFY(!v.paused);
+        QVERIFY(v.figuresKnown);
+        int added = 0;
+        QDirIterator it(b, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            if (before.count(it.filePath()) == 0) {
+                ++added;
+                QVERIFY2(it.filePath().contains("/retired/") || it.filePath().contains("/stamp/"), qPrintable(it.filePath()));
+            } else {
+                QFile g(it.filePath());
+                QVERIFY(g.open(QIODevice::ReadOnly));
+                QCOMPARE(g.readAll(), before.at(it.filePath()));   // (nothing that was there is changed or removed)
+            }
+        }
+        QVERIFY(added >= 1);
+        QCOMPARE(before.size() <= 100, true);
     }
     void noRunnerOrAStoppedOneSaysSo()
     {

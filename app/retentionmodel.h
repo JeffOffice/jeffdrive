@@ -3,6 +3,7 @@
 // sync runner's own thread (a request to the bucket never blocks the window) and its answer comes back on the window's thread. Nothing here
 // removes anything from the bucket.
 
+#include "cleanplan.h"
 #include "policy.h"
 #include "syncrunner.h"
 
@@ -33,6 +34,20 @@ struct RetentionView {
     quint64 unreadable = 0;           // settings of computers that could not be read: the drive keeps everything until they can
 };
 
+// What cleanup would do on this drive (engine/cleanplan.h), asked for by the person and read from the bucket: nothing is removed.
+struct CleanupView {
+    bool known = false;               // false: the drive could not be read
+    bool figuresKnown = false;        // the figures below are real (every computer's records could be read)
+    quint64 freeableBytes = 0;        // "Can be freed now"
+    quint64 heldBytes = 0;            // "Held by pieces still in use"
+    bool refused = false;             // a plan would be refused, and why (a jd::Why as an int)
+    int why = 0;
+    bool paused = false;              // cleanup is paused for the whole drive until a computer is marked as gone
+    QString computer;                 // the computer it is about (paused)
+    QByteArray device;                // ... and its id, for "This computer is gone for good"
+    QDateTime since;                  // from when its records cannot be read, when known
+};
+
 class RetentionModel : public QObject {
     Q_OBJECT
 public:
@@ -48,13 +63,18 @@ public:
     void choose(quint64 days, quint64 seenDays);
     // Writes the value before the pending shorter choice again, if the newest setting is still the one the view named; answers like choose().
     void undo(const QByteArray &newestDevice, quint64 newestNumber);
+    // Reads the whole drive to say what cleanup would free (it may take a while on a big drive); answers with cleanupChanged(). Reads only.
+    void checkCleanup();
+    // "This computer is gone for good" (O4): marks another computer as retired (retired/<id>), then checks again and answers with cleanupChanged().
+    void retireComputer(const QByteArray &device);
 
 Q_SIGNALS:
     void changed(const jd::RetentionView &view);
+    void cleanupChanged(const jd::CleanupView &view);
     void failed(const QString &why);
 
 private:
-    enum class Op { Read, Set, Undo };
+    enum class Op { Read, Set, Undo, Cleanup, Retire };
     void start(Op op, quint64 days, quint64 seenDays, const QByteArray &device, quint64 number);
     SyncRunner *m_runner;
     std::shared_ptr<bool> m_alive;
@@ -68,3 +88,4 @@ private:
 } // namespace jd
 
 Q_DECLARE_METATYPE(jd::RetentionView)
+Q_DECLARE_METATYPE(jd::CleanupView)

@@ -112,6 +112,27 @@ DrivesTab::DrivesTab(const DriveConfig &drive, QWidget *parent) : QWidget(parent
     m_retentionProblem->setWordWrap(true);
     m_retentionProblem->hide();
     kg->addWidget(m_retentionProblem, 2, 0, 1, 2);
+    // What cleanup would do (nothing is removed yet): asked for, because it reads the whole drive.
+    m_cleanupCheck = new QPushButton(say("Check What Could Be Freed"), keep);
+    m_cleanupCheck->setObjectName(QStringLiteral("cleanupCheck"));
+    m_cleanupCheck->setAccessibleName(say("Check What Could Be Freed"));
+    kg->addWidget(m_cleanupCheck, 3, 0, 1, 2, Qt::AlignLeft);
+    m_cleanupNote = plainLabel(QString(), keep, "cleanupNote");
+    m_cleanupNote->setWordWrap(true);
+    m_cleanupNote->hide();
+    kg->addWidget(m_cleanupNote, 4, 0, 1, 2);
+    auto *pausedRow = new QHBoxLayout;
+    pausedRow->setSpacing(8);
+    m_cleanupPaused = plainLabel(QString(), keep, "cleanupPaused");
+    m_cleanupPaused->setWordWrap(true);
+    m_cleanupPaused->hide();
+    m_cleanupRetire = new QPushButton(say("This computer is gone for good"), keep);
+    m_cleanupRetire->setObjectName(QStringLiteral("cleanupRetire"));
+    m_cleanupRetire->setAccessibleName(say("This computer is gone for good"));
+    m_cleanupRetire->hide();
+    pausedRow->addWidget(m_cleanupPaused, 1);
+    pausedRow->addWidget(m_cleanupRetire, 0);
+    kg->addLayout(pausedRow, 5, 0, 1, 2);
     v->addWidget(keep);
 
     // The one button that cannot be taken back: alone, on the left, in red.
@@ -141,6 +162,15 @@ DrivesTab::DrivesTab(const DriveConfig &drive, QWidget *parent) : QWidget(parent
         showRetentionRow();
         Q_EMIT retentionUndoRequested(m_view.newestDevice, m_view.newestNumber);
     });
+    connect(m_cleanupCheck, &QPushButton::clicked, this, [this] {
+        if (m_cleanupBusy) return;
+        m_cleanupBusy = true;
+        m_cleanupCheck->setEnabled(false);
+        m_cleanupNote->setText(say("Checking your drive…"));
+        m_cleanupNote->show();
+        Q_EMIT cleanupCheckRequested();
+    });
+    connect(m_cleanupRetire, &QPushButton::clicked, this, &DrivesTab::askToRetire);
     setDrive(drive);
     recolor();
 }
@@ -272,8 +302,97 @@ void DrivesTab::showRetentionRow()
     m_retentionUndo->setEnabled(!m_retentionBusy);
 }
 
+QString DrivesTab::waitingText(int why)
+{
+    switch (static_cast<Why>(why)) {
+    case Why::NotStamped: return say("Cleanup is waiting until every computer has opened the drive with this version of JeffDrive.");
+    case Why::TimeMissing:
+    case Why::TimeFarFromLocal:
+    case Why::TimeBeforeModified:
+    case Why::TimeBeforeIntent: return say("Cleanup is waiting because the clock of your storage service and this computer's clock do not agree.");
+    case Why::PolicyUnreadable:
+    case Why::GcUnreadable:
+    case Why::HoldUnreadable:
+    case Why::Unreadable: return say("Cleanup is waiting because something on your drive could not be read.");
+    case Why::RetiredIsActive: return say("Cleanup is waiting because a computer marked as gone has written to the drive again.");
+    case Why::OverTheCap: return say("Cleanup is waiting: more could be freed at once than one cleanup removes.");
+    default: return QString();   // (not turned on yet: nothing to add)
+    }
+}
+
+// Shows what the check found. Cleanup removes nothing yet, and the line says so.
+void DrivesTab::setCleanup(const CleanupView &view)
+{
+    m_cleanup = view;
+    m_cleanupBusy = false;
+    m_cleanupCheck->setEnabled(true);
+    m_cleanupRetire->setEnabled(true);
+    if (!view.known) {
+        m_cleanupNote->hide();
+        m_cleanupPaused->hide();
+        m_cleanupRetire->hide();
+        return;
+    }
+    QStringList lines;
+    if (view.figuresKnown) {
+        lines << say("Can be freed now: %1. Held by pieces still in use: %2.")
+                     .arg(QLocale().formattedDataSize(qint64(view.freeableBytes), 1), QLocale().formattedDataSize(qint64(view.heldBytes), 1));
+        lines << say("Nothing is removed yet.");
+    }
+    if (view.refused && !view.paused) {
+        const QString w = waitingText(view.why);
+        if (!w.isEmpty()) lines << w;
+    }
+    m_cleanupNote->setText(lines.join(QLatin1Char(' ')));
+    m_cleanupNote->setVisible(!lines.isEmpty());
+    const bool paused = view.refused && view.paused;
+    if (paused) {
+        const QString who = view.computer.isEmpty() ? say("A computer") : view.computer;
+        m_cleanupPaused->setText(view.since.isValid() ? say("Cleanup is paused: %1's records cannot be read since %2.").arg(who, dayText(view.since))
+                                                      : say("Cleanup is paused: %1's records cannot be read.").arg(who));
+    }
+    m_cleanupPaused->setVisible(paused);
+    m_cleanupRetire->setVisible(paused && !view.device.isEmpty());
+}
+
+void DrivesTab::askToRetire()
+{
+    if (m_retireQuestion || m_cleanupBusy) return;
+    const QString who = m_cleanup.computer.isEmpty() ? say("this computer") : m_cleanup.computer;
+    auto *box = new QMessageBox(QMessageBox::Question, say("This Computer Is Gone for Good"),
+                                say("Mark %1 as gone for good? Cleanup will stop waiting for it. Anything it had not finished saving to your drive is not protected. This cannot be undone.").arg(who),
+                                QMessageBox::NoButton, this);
+    m_retireQuestion = box;
+    box->setObjectName(QStringLiteral("retireQuestion"));
+    box->setTextFormat(Qt::PlainText);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setWindowModality(Qt::WindowModal);
+    QPushButton *cancel = box->addButton(say("Cancel"), QMessageBox::ActionRole);   // (Cancel, then the action)
+    QPushButton *go = box->addButton(say("Mark as Gone"), QMessageBox::ActionRole);
+    cancel->setObjectName(QStringLiteral("retireCancel"));
+    go->setObjectName(QStringLiteral("retireConfirm"));
+    box->setDefaultButton(cancel);
+    box->setEscapeButton(cancel);
+    const QByteArray device = m_cleanup.device;
+    connect(go, &QPushButton::clicked, this, [this, device] {
+        if (m_cleanupBusy) return;
+        m_cleanupBusy = true;
+        m_cleanupRetire->setEnabled(false);
+        m_cleanupCheck->setEnabled(false);
+        Q_EMIT retireRequested(device);
+    });
+    box->open();
+}
+
 void DrivesTab::showRetentionProblem(const QString &problem)
 {
+    if (m_cleanupBusy) {   // (the failure may be that of a check or a retire: the buttons work again)
+        m_cleanupBusy = false;
+        m_cleanupCheck->setEnabled(true);
+        m_cleanupRetire->setEnabled(true);
+        if (m_cleanup.known) setCleanup(m_cleanup);
+        else m_cleanupNote->hide();
+    }
     m_retentionBusy = false;
     showRetentionRow();   // (a choice that was not saved is put back)
     m_retentionProblem->setText(problem);

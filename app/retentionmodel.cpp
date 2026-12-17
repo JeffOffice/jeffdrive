@@ -35,6 +35,7 @@ RetentionView viewOf(const RetentionState &s)
 RetentionModel::RetentionModel(SyncRunner *runner, QObject *parent) : QObject(parent), m_runner(runner), m_alive(std::make_shared<bool>(true))
 {
     qRegisterMetaType<jd::RetentionView>();
+    qRegisterMetaType<jd::CleanupView>();
 }
 
 RetentionModel::~RetentionModel()
@@ -61,6 +62,13 @@ void RetentionModel::undo(const QByteArray &newestDevice, quint64 newestNumber)
     start(Op::Undo, 0, 0, newestDevice, newestNumber);
 }
 
+void RetentionModel::checkCleanup() { start(Op::Cleanup, 0, 0, QByteArray(), 0); }
+void RetentionModel::retireComputer(const QByteArray &device)
+{
+    if (m_writing) return;
+    start(Op::Retire, 0, 0, device, 0);
+}
+
 void RetentionModel::start(Op op, quint64 days, quint64 seenDays, const QByteArray &device, quint64 number)
 {
     if (!m_runner) {
@@ -68,10 +76,11 @@ void RetentionModel::start(Op op, quint64 days, quint64 seenDays, const QByteArr
         return;
     }
     auto done = std::make_shared<std::atomic<bool>>(false);
-    if (op != Op::Read) m_writing = true;
+    if (op != Op::Read && op != Op::Cleanup) m_writing = true;
     std::thread th([this, op, days, seenDays, device, number, done, alive = m_alive] {
         struct Answer {
             RetentionView view;
+            CleanupView cleanup;
             QString problem;
         };
         auto answer = std::make_shared<Answer>();
@@ -80,6 +89,37 @@ void RetentionModel::start(Op op, quint64 days, quint64 seenDays, const QByteArr
             std::string failure;
             const TaskResult t = m_runner->runTask(
                 [&](Device &dev) {
+                    if (op == Op::Cleanup || op == Op::Retire) {
+                        if (op == Op::Retire) {
+                            DeviceId other{};
+                            if (device.size() != int(other.size())) return;
+                            std::copy(device.begin(), device.end(), other.begin());
+                            if (!dev.retireComputer(other).ok()) {
+                                answer->problem = say("The computer could not be marked as gone. Try again.");
+                                return;
+                            }
+                        }
+                        auto rep = dev.cleanupReport();
+                        if (!rep.ok()) {
+                            answer->problem = say("JeffDrive could not check what could be freed. Try again.");
+                            return;
+                        }
+                        CleanupView &c = answer->cleanup;
+                        c.known = true;
+                        c.figuresKnown = rep.value.figures.known;
+                        c.freeableBytes = rep.value.figures.freeableBytes;
+                        c.heldBytes = rep.value.figures.heldBytes;
+                        c.refused = rep.value.refused;
+                        if (c.refused) {
+                            const Refused &x = rep.value.refusal;
+                            c.why = int(x.why);
+                            c.paused = x.paused;
+                            c.computer = QString::fromStdString(x.computer);
+                            if (x.hasDevice) c.device = QByteArray(reinterpret_cast<const char *>(x.device.data()), int(x.device.size()));
+                            if (x.since != kNoTime) c.since = QDateTime::fromSecsSinceEpoch(x.since);
+                        }
+                        return;
+                    }
                     bool changedElsewhere = false;
                     if (op == Op::Set) {
                         Status s = dev.setRetention(days, seenDays, &changedElsewhere);
@@ -111,9 +151,10 @@ void RetentionModel::start(Op op, quint64 days, quint64 seenDays, const QByteArr
             QMetaObject::invokeMethod(
                 app, [this, alive, answer, op] {
                     if (!*alive) return;
-                    if (op != Op::Read) m_writing = false;
+                    if (op != Op::Read && op != Op::Cleanup) m_writing = false;
                     if (!answer->problem.isEmpty()) Q_EMIT failed(answer->problem);
                     if (answer->view.known) Q_EMIT changed(answer->view);
+                    if (answer->cleanup.known) Q_EMIT cleanupChanged(answer->cleanup);
                 },
                 Qt::QueuedConnection);
         }

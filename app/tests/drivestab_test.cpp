@@ -299,6 +299,82 @@ private Q_SLOTS:
         v.now = QDateTime(QDate(2026, 12, 17), QTime(9, 0));   // the drive's own time, not this computer's
         return v;
     }
+    // The cleanup line under the setting: figures when every computer's records could be read, the pause with its way out when not.
+    void theCleanupLineShowsTheFiguresOrThePauseAndItsWayOut()
+    {
+        jd::DriveConfig d;
+        d.folder = "/home/me/Drive";
+        d.endpoint = "https://s3.garage.example:3900";
+        d.bucket = "b";
+        jd::DrivesTab tab(d);
+        tab.resize(700, 500);
+        tab.show();
+        auto *check = tab.findChild<QPushButton *>("cleanupCheck");
+        auto *note = tab.findChild<QLabel *>("cleanupNote");
+        auto *paused = tab.findChild<QLabel *>("cleanupPaused");
+        auto *retire = tab.findChild<QPushButton *>("cleanupRetire");
+        QVERIFY(check && note && paused && retire);
+        QVERIFY(check->isEnabled());
+        QVERIFY(!note->isVisibleTo(&tab) && !paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
+        QSignalSpy asked(&tab, &jd::DrivesTab::cleanupCheckRequested);
+        check->click();
+        QCOMPARE(asked.count(), 1);
+        QVERIFY(!check->isEnabled());   // (it waits for the answer)
+        jd::CleanupView v;
+        v.known = true;
+        v.figuresKnown = true;
+        v.freeableBytes = 3ull << 30;
+        v.heldBytes = 1ull << 20;
+        tab.setCleanup(v);
+        QVERIFY(check->isEnabled());
+        QVERIFY(note->isVisibleTo(&tab));
+        QVERIFY2(note->text().startsWith("Can be freed now: "), qPrintable(note->text()));
+        QVERIFY(note->text().contains("Held by pieces still in use: "));
+        QVERIFY(note->text().contains("Nothing is removed yet."));
+        QVERIFY(!paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
+        // Paused: no figures, the computer and the day named, and the way out asks first (Cancel, then the action).
+        jd::CleanupView p;
+        p.known = true;
+        p.refused = true;
+        p.paused = true;
+        p.why = int(jd::Why::DamagedBatch);
+        p.computer = "Old Laptop";
+        p.device = QByteArray(16, '\x07');
+        p.since = QDateTime(QDate(2026, 12, 8), QTime(12, 0));
+        tab.setCleanup(p);
+        QVERIFY(paused->isVisibleTo(&tab));
+        QCOMPARE(paused->text(), QString("Cleanup is paused: Old Laptop's records cannot be read since December 8, 2026."));
+        QVERIFY(!note->isVisibleTo(&tab));
+        QVERIFY(retire->isVisibleTo(&tab));
+        QCOMPARE(retire->text(), QString("This computer is gone for good"));
+        QSignalSpy retired(&tab, &jd::DrivesTab::retireRequested);
+        retire->click();
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = tab.findChild<QMessageBox *>("retireQuestion")) != nullptr, kWait);
+        QCOMPARE(box->defaultButton() ? box->defaultButton()->objectName() : QString(), QString("retireCancel"));
+        box->findChild<QPushButton *>("retireCancel")->click();
+        QCOMPARE(retired.count(), 0);
+        retire->click();
+        QTRY_VERIFY_WITH_TIMEOUT((box = tab.findChild<QMessageBox *>("retireQuestion")) != nullptr, kWait);
+        box->findChild<QPushButton *>("retireConfirm")->click();
+        QCOMPARE(retired.count(), 1);
+        QCOMPARE(retired.takeFirst().at(0).toByteArray(), p.device);
+        QVERIFY(!retire->isEnabled());   // (it waits for the answer)
+        // Other reasons it is waiting say so in words; one that is not for the person to act on says nothing.
+        jd::CleanupView w = v;
+        w.refused = true;
+        w.why = int(jd::Why::NotStamped);
+        tab.setCleanup(w);
+        QVERIFY(note->text().contains("Cleanup is waiting until every computer has opened the drive"));
+        QVERIFY(!paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
+        w.why = int(jd::Why::ListNotProven);
+        tab.setCleanup(w);
+        QVERIFY(!note->text().contains("Cleanup is waiting"));
+        // A check that failed leaves the button working again.
+        check->click();
+        tab.showRetentionProblem("JeffDrive could not check what could be freed. Try again.");
+        QVERIFY(check->isEnabled());
+    }
     void theRetentionRowOffersFourChoicesAndCannotBeChangedUntilTheDriveAnswers()
     {
         jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));

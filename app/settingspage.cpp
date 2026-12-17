@@ -168,6 +168,9 @@ void SettingsPage::wireRetention()
     connect(tab, &DrivesTab::retentionRefreshRequested, model, &RetentionModel::refresh);
     connect(tab, &DrivesTab::retentionChosen, model, &RetentionModel::choose);
     connect(tab, &DrivesTab::retentionUndoRequested, model, &RetentionModel::undo);
+    connect(tab, &DrivesTab::cleanupCheckRequested, model, &RetentionModel::checkCleanup);
+    connect(tab, &DrivesTab::retireRequested, model, &RetentionModel::retireComputer);
+    connect(model, &RetentionModel::cleanupChanged, tab, &DrivesTab::setCleanup);
     connect(model, &RetentionModel::changed, tab, &DrivesTab::setRetention);
     connect(model, &RetentionModel::failed, tab, &DrivesTab::showRetentionProblem);
     if (tab->isVisible()) model->refresh();
