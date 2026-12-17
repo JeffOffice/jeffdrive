@@ -22,6 +22,14 @@
 namespace jd {
 namespace fs = std::filesystem;
 
+// The rules of the doubt block for a file the drive deleted (publish(): M1 to M4 and the person's choice). Off only in the build that
+// plants the old behavior (-DJD_PLANT_NO_COMEBACK, a test of the simulator's promise no-comeback, never shipped).
+#ifdef JD_PLANT_NO_COMEBACK
+constexpr bool kComebackRules = false;
+#else
+constexpr bool kComebackRules = true;
+#endif
+
 // Counts what goes to the store, so publish() can report it.
 class Device::Counted : public ObjectStore {
 public:
@@ -3173,15 +3181,27 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 doubtSettled(c.path);
             };
             const auto shown = drive.files.find(c.path);
-            if (shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe) && shown->second.executable == c.executable) {
+            // Is the path's newest event, in the order the state uses, a Delete of a file? Then no visible file stands at the name, and
+            // the executable flag is no evidence of anything: bytes alone say whether the file is a version the drive deleted. On a
+            // system with no executable flag the flag says nothing at all (it is false for every file here).
+            const std::vector<VersionRef> refs = drive_->versionRefs(c.path);
+            bool deletedHead = false;
+            if (kComebackRules && shown == drive.files.end())
+                for (auto r = refs.rbegin(); r != refs.rend(); ++r) {
+                    if (r->kind == Change::Folder) continue;
+                    deletedHead = r->kind == Change::Delete && !r->change().base.none();
+                    break;
+                }
+            const bool flagFree = kComebackRules && !hasExecutableFlag();
+            auto sameFlag = [&](bool a, bool b) { return a == b || flagFree || deletedHead; };
+            if (shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe) && (shown->second.executable == c.executable || flagFree)) {
                 setRecord(shown->second.version, shown->second.recipe(), shown->second.executable, shown->second.conflictCopy);
                 continue;
             }
             // An older version of this path with these bytes and flag whose pieces the bucket still has.
             const VersionRef *older = nullptr;
-            const std::vector<VersionRef> refs = drive_->versionRefs(c.path);
             for (const VersionRef &v : refs)
-                if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && v.change().executable == c.executable) {
+                if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) {
                     if (heldFor != c.path) {
                         heldFor = c.path;
                         held.clear();
@@ -3198,6 +3218,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 setRecord(older->version, older->change().recipe, older->change().executable, false);
                 continue;
             }
+
             // Bytes the drive has never seen.
             const bool sameBytes = shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe);  // (only the flag differs)
             // The drive's file is not what this put was made from, or a journal that is not this computer's old one is damaged; or

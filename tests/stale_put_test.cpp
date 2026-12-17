@@ -1080,3 +1080,66 @@ TEST(put_a_parked_entry_whose_file_the_system_will_not_describe_stays_parked_and
     CHECK(!fs::exists(f1));  // the drive's deletion arrives
     CHECK_EQ(deletesIn(p.w.mem), size_t(1));
 }
+
+// ---- A file the drive deleted, held by a computer that lost its records (docs: M1-M4, S1-S5 of the comeback amendments)
+
+namespace {
+
+// The platform says there is no executable flag, for the length of the scope.
+struct NoFlag {
+    NoFlag() { setNoExecutableFlag(true); }
+    ~NoFlag() { setNoExecutableFlag(false); }
+};
+
+// B makes f1.txt anew (1010 bytes, with the executable flag when `exec`) and A pulls it; B deletes it; A loses its snapshot and starts
+// again. (A's own journal still holds the first f1.txt: the entry that makes of it is for other bytes.)
+struct Gone {
+    Pair p;
+    Gone(const std::string &name, bool exec) : p(name) {
+        writeFile(p.b.root / "f1.txt", randomBytes(10, 1010));  // (made with its flag: no older version has the other one)
+        if (exec) setExecutable(p.b.root / "f1.txt", true);
+        p.b.sync();
+        p.a.sync();
+        fs::remove(p.b.root / "f1.txt");
+        p.b.sync();
+        fs::remove(p.a.state / "snapshot");
+        p.a.restart();
+    }
+};
+
+}  // namespace
+
+// M1: a computer whose system keeps no executable flag reports false for every file; the deleted version had the flag. The bytes are the
+// deleted version's: the drive is followed, nothing is put, and the pull removes the file.
+TEST(comeback_m1_a_computer_with_no_executable_flag_follows_a_deleted_file_on_bytes_alone) {
+    if (!hasExecutableFlag()) return;
+    Gone g("comeback_m1_noflag", true);
+    const size_t puts = putsIn(g.p.w.mem);
+    {
+        NoFlag noFlag;
+        auto r = g.p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(putsIn(g.p.w.mem), puts);
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+        CHECK(g.p.a.dev->pull().ok());
+    }
+    CHECK(!fs::exists(g.p.a.root / "f1.txt"));
+    g.p.b.sync();
+    CHECK(!fs::exists(g.p.b.root / "f1.txt"));
+    CHECK_EQ(deletesIn(g.p.w.mem), size_t(1));
+}
+
+// M1: where the flag exists but the file has another one than the deleted version (a person changed it, or never had it): still the
+// deleted version's bytes, so the drive is followed.
+TEST(comeback_m1_a_deleted_file_is_followed_whatever_its_executable_flag_is_here) {
+    if (!hasExecutableFlag()) return;
+    Gone g("comeback_m1_flag", true);
+    setExecutable(g.p.a.root / "f1.txt", false);
+    const size_t puts = putsIn(g.p.w.mem);
+    auto r = g.p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(g.p.w.mem), puts);
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK(g.p.a.dev->pull().ok());
+    CHECK(!fs::exists(g.p.a.root / "f1.txt"));
+}
