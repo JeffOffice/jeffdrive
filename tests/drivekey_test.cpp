@@ -785,3 +785,19 @@ TEST(drivekey_a_stop_between_the_write_and_the_remove_is_finished_at_the_next_op
     CHECK_EQ(keyObjects(pn), size_t(1));
     CHECK(openUnencryptedDrive(pn).ok());
 }
+
+TEST(drivekey_two_computers_that_make_the_key_object_of_a_plain_drive_make_the_same_one) {
+    jdtest::MemStore a, b, shared;
+    KeyResult ra = upgradeKeyObject(a, nullptr);
+    KeyResult rb = upgradeKeyObject(b, nullptr);   // (each saw an empty bucket)
+    CHECK(ra.ok() && rb.ok());
+    CHECK(ra.drive.driveId == rb.drive.driveId);
+    CHECK(a.objects == b.objects);   // the same name and the same bytes
+    shared.objects = a.objects;
+    for (const auto &o : b.objects) shared.objects[o.first] = o.second;
+    CHECK_EQ(keyObjects(shared), size_t(1));
+    KeyResult o = openUnencryptedDrive(shared);
+    CHECK(o.ok());
+    CHECK(o.drive.driveId == ra.drive.driveId);
+    CHECK(!upgradeKeyObject(shared, nullptr).upgraded);
+}

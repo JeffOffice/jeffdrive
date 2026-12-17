@@ -1,4 +1,5 @@
 #include "drivekey.h"
+#include "fingerprint.h"
 #include <sodium/core.h>
 #include <sodium/crypto_aead_xchacha20poly1305.h>
 #include <sodium/crypto_auth_hmacsha256.h>
@@ -489,6 +490,28 @@ void removeReplaced(ObjectStore &s, const std::vector<Name> &names, uint64_t seq
     }
 }
 
+// The id and the name of the key object a plain drive gets when it has none. Nothing of the drive is random, so two
+// computers that make it at the same moment write the very same object under the very same name: one object, one id.
+// (Export names such a drive "plain" for the same reason: nothing else about it is known.)
+KeyResult createdPlainObject(ObjectStore &s) {
+    const std::string seed = "jeffdrive plain drive without a key object";
+    const Fingerprint f = fingerprint(reinterpret_cast<const uint8_t *>(seed.data()), seed.size());
+    DriveId id;
+    std::copy(f.begin(), f.begin() + id.size(), id.begin());
+    std::array<uint8_t, 8> suffix;
+    std::copy(f.begin() + 16, f.begin() + 24, suffix.begin());
+    KeyResult r;
+    r.drive.driveId = id;
+    const Bytes o = header(false, id, 0, 0, 1);
+    const std::string name = keyObjectName(1, suffix);
+    if (Status st = s.put(name, o); !st.ok()) return fail(KeyError::Store, st.message);
+    r.drive.sequence = 1;
+    r.drive.name = name;
+    r.drive.object = o;
+    r.upgraded = true;
+    return r;
+}
+
 }  // namespace
 
 KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key) {
@@ -499,9 +522,7 @@ KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key) {
         // A plain drive made before key objects were written for plain drives: it gets one now. (An encrypted drive
         // with no key object is left alone; opening it is the business of the pin and of whoever has the passphrase.)
         if (key) return {};
-        KeyResult made = createUnencryptedDrive(s);
-        made.upgraded = made.ok();
-        return made;
+        return createdPlainObject(s);
     }
     // Only the newest object counts, and it is only acted on when it is read, whole, under this key. Anything else
     // (damaged, made under another key, a copy from another drive) is not looked past and never removed.
