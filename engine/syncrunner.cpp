@@ -403,6 +403,43 @@ RunnerStatus SyncRunner::status() const {
     return s;
 }
 
+void SyncRunner::markDirtyAdd(const std::string &key) {
+    std::lock_guard<std::mutex> lock(m_);
+    markDirty_.insert(key);
+}
+
+void SyncRunner::markDirtyDrop(const std::string &key) {
+    std::lock_guard<std::mutex> lock(m_);
+    markDirty_.erase(key);
+}
+
+MarkSnapshot SyncRunner::markSnapshot(size_t maxPaths) const {
+    std::lock_guard<std::mutex> lock(m_);
+    MarkSnapshot s;
+    s.firstScanDone = everSynced_;
+    s.passRunning = inPass_ || bridging_ || inTask_;
+    s.pullPasses = st_.pullPasses;
+    for (const Problem &p : st_.problems) {
+        if (p.kind == ProblemKind::ConflictKept) {
+            s.attention.push_back(p.path);
+            if (!p.otherPath.empty()) s.attention.push_back(p.otherPath);
+        } else if (p.kind == ProblemKind::FileInUse) {
+            if (!p.path.empty()) s.waiting.push_back(p.path);
+        } else if (!p.path.empty()) {
+            s.problem.push_back(p.path);
+        }
+    }
+    for (const std::string &k : markDirty_) {
+        if (s.syncing.size() >= maxPaths) {
+            s.truncated = true;
+            break;
+        }
+        s.syncing.push_back(k);
+    }
+    if (inPass_ && !device_->progress().currentFile().empty()) s.syncing.push_back(device_->progress().currentFile());
+    return s;
+}
+
 // m_ is held.
 RunState SyncRunner::computeState() const {
     if (paused_ || st_.heldByApp) return RunState::Paused;
@@ -486,6 +523,7 @@ void SyncRunner::absorb(const WatchChanges &c, int64_t now) {
             d.first = d.last = now;
             d.folderLevel = folder;
             dirty_[key] = d;
+            markDirtyAdd(key);
         } else {
             it->second.last = now;
             it->second.folderLevel = it->second.folderLevel && folder;
@@ -906,8 +944,12 @@ void SyncRunner::doPublish(int64_t now) {
     if (emptyHeld_) clearEmptyHeld();
     // What was waiting has been looked at; what is still in use stays on the list.
     for (auto it = dirty_.begin(); it != dirty_.end();) {
-        if (ignoredBusy_.count(it->first)) ++it;
-        else it = dirty_.erase(it);
+        if (ignoredBusy_.count(it->first)) {
+            ++it;
+        } else {
+            markDirtyDrop(it->first);
+            it = dirty_.erase(it);
+        }
     }
     updateInUse();
     finishPass(!pullFollows);
@@ -1084,8 +1126,12 @@ void SyncRunner::fullSync(int64_t now) {
     if (emptyHeld_) clearEmptyHeld();
     // What was waiting has been looked at; what is still in use stays on the list (it was left out).
     for (auto it = dirty_.begin(); it != dirty_.end();) {
-        if (ignoredBusy_.count(it->first)) ++it;
-        else it = dirty_.erase(it);
+        if (ignoredBusy_.count(it->first)) {
+            ++it;
+        } else {
+            markDirtyDrop(it->first);
+            it = dirty_.erase(it);
+        }
     }
     updateInUse();
     if (emptyBeforePull()) { endPass(false); return; }  // lost since the publish
@@ -1292,6 +1338,7 @@ void SyncRunner::loop() {
                 d.first = d.last = now - opt_.settleMs;
                 d.folderLevel = true;
                 dirty_[std::string()] = d;
+                markDirtyAdd(std::string());
             }
             if (fullScan_) {
                 guarded([&] { fullSync(now); });

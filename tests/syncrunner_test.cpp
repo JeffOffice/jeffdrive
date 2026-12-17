@@ -507,6 +507,60 @@ TEST(runner_first_sync_publishes_the_folder_and_ends_up_to_date) {
     a->runner->stop();
 }
 
+// The file manager marks: the runner says which paths are not in sync, and says so only after the first full scan.
+TEST(runner_mark_snapshot_is_empty_and_scanned_once_settled_and_lists_waiting_changes) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_marks");
+    writeFile(a->folder / "one.txt", body(1, 3000));
+    CHECK(!a->runner->markSnapshot().firstScanDone);   // (before the first scan nothing may be called in sync)
+    CHECK(startAndSettle(*a));
+    MarkSnapshot s = a->runner->markSnapshot();
+    CHECK(s.firstScanDone);
+    CHECK(!s.passRunning);
+    CHECK(!s.truncated);
+    CHECK(s.syncing.empty() && s.waiting.empty() && s.attention.empty() && s.problem.empty());
+    // A changed file is listed until it is published, and not after.
+    writeFile(a->folder / "doc.txt", body(3, 2000));
+    a->manual->push("doc.txt");
+    CHECK(a->clock->awaitIdle());   // (the runner has taken it in, and waits for the settle time)
+    s = a->runner->markSnapshot();
+    CHECK_EQ(s.syncing.size(), size_t(1));
+    if (!s.syncing.empty()) CHECK(s.syncing.at(0) == "doc.txt");
+    CHECK(a->clock->advance(1000));
+    s = a->runner->markSnapshot();
+    CHECK(s.syncing.empty());
+    CHECK(s.firstScanDone);
+    // More changed paths than the limit: the first ones, and the flag.
+    for (int i = 0; i < 25; ++i) {
+        writeFile(a->folder / "many" / ("f" + std::to_string(i) + ".txt"), body(i, 100));
+        a->manual->push("many/f" + std::to_string(i) + ".txt");
+    }
+    CHECK(a->clock->awaitIdle());
+    s = a->runner->markSnapshot(10);
+    CHECK_EQ(s.syncing.size(), size_t(10));
+    CHECK(s.truncated);
+    CHECK_EQ(a->runner->markSnapshot().syncing.size(), size_t(25));
+    CHECK(!a->runner->markSnapshot().truncated);
+    CHECK(a->clock->advance(1000));
+    CHECK(a->runner->markSnapshot().syncing.empty());
+    a->runner->stop();
+}
+
+TEST(runner_mark_snapshot_lists_a_path_with_a_problem) {
+    if (!jdtest::canMakeName(runnerDir("marks_name_probe"), "what?.txt")) return jdtest::skip("runner_mark_snapshot_lists_a_path_with_a_problem", "this system cannot hold a file named what?.txt");
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_marks_problem");
+    writeFile(a->folder / "fine.txt", body(80, 500));
+    writeFile(a->folder / "docs" / "what?.txt", body(81, 500));
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    const MarkSnapshot s = a->runner->markSnapshot();
+    CHECK(s.firstScanDone);
+    CHECK_EQ(s.problem.size(), size_t(1));
+    CHECK(s.problem.at(0) == "docs/what?.txt");
+    a->runner->stop();
+}
+
 #ifdef __linux__
 // The bar: a saved file starts publishing within 2 seconds. Measured on the runner's own clock, which the test
 // moves, so a loaded machine cannot fail it; what stays real is that the system's file watcher told the runner

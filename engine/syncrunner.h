@@ -105,6 +105,19 @@ struct RunnerStatus {
     uint64_t driveGeneration = 0;
 };
 
+// What the file manager marks need, copied from the runner in one look (SyncRunner::markSnapshot). Paths are relative to the drive's folder
+// with `/`; "" is the folder itself. A path that is in none of the lists is in sync, but only once firstScanDone and nothing runs.
+struct MarkSnapshot {
+    bool firstScanDone = false;   // a full publish and pull has finished once; before that nothing may be called "in sync"
+    bool passRunning = false;     // a pass is running (or one has just ended and its pull follows): files it has not reached are not in a list
+    bool truncated = false;       // more paths were changed than `maxPaths`: `syncing` holds only the first ones, so some paths are missing
+    uint64_t pullPasses = 0;      // moves when a pull ends (a folder may have come from another computer)
+    std::vector<std::string> syncing;    // changed here and not published yet (a folder-level entry names a folder), and the file in flight
+    std::vector<std::string> waiting;    // FileInUse: changing constantly, waits until still
+    std::vector<std::string> attention;  // ConflictKept: the copy and the file that took the name
+    std::vector<std::string> problem;    // every other problem that names a path
+};
+
 // The clock the runner sleeps by. The real one is the default; a test gives its own so that an hour passes in
 // a moment.
 class RunnerClock {
@@ -199,6 +212,9 @@ public:
     void setLeaveOut(const std::vector<std::string> &patterns);
 
     RunnerStatus status() const;
+    // The paths that are not in sync, for the file manager marks (any thread). Problems and conflicts are all listed (the runner keeps
+    // them few); changed paths are listed up to `maxPaths`, and `truncated` says there were more.
+    MarkSnapshot markSnapshot(size_t maxPaths = 5000) const;
     // Forgets the informational problems (ConflictKept).
     void clearNotices();
     // Forgets the kept-copy notices (KeptCopy): the person dismissed the card. Any thread.
@@ -264,6 +280,8 @@ private:
     void waitUntil(int64_t deadline);
     bool heldByApp();
     void bump(uint64_t RunnerStatus::*counter);
+    void markDirtyAdd(const std::string &key);
+    void markDirtyDrop(const std::string &key);
 
     std::unique_ptr<Device> device_;
     RunnerOptions opt_;
@@ -291,6 +309,7 @@ private:
     bool leaveOutChanged_ = false;  // the list was changed: look at everything once more
     bool bridging_ = false;   // a publish ended and the pull that follows it has not begun: still one pass from outside
     bool everSynced_ = false;
+    std::set<std::string> markDirty_;  // the keys of dirty_, copied for markSnapshot() (dirty_ itself is the runner's thread's)
     std::function<bool()> mayNow_;
     struct Task {
         std::function<void(Device &)> fn;
