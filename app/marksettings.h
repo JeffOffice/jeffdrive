@@ -13,7 +13,7 @@ struct MarkSettings {
     //   EveryFile: every file too (a check on each file in sync), up to maxMarks of them: past that, files in sync are left unmarked.
     enum class Scope { FoldersAndUnsynced, EveryFile };
     Scope scope = Scope::FoldersAndUnsynced;
-    // OWNER CHOICE 2: when the app quits. true: the marks it set are taken off (at most quitRemoveMax at once; the rest at the next
+    // OWNER CHOICE 2: when the app quits. true: the marks it set are taken off (for at most quitDeadlineMs; the rest at the next
     // start). false: they stay, and the next start puts right what changed meanwhile.
     bool removeOnQuit = true;
 
@@ -21,7 +21,8 @@ struct MarkSettings {
     int batchSize = 20;               // writes in a batch
     int batchGapMs = 100;             // the worker rests this long between batches (200 writes a second at most: 100,000 would take over eight minutes, which maxMarks below prevents)
     size_t maxMarks = 20000;          // the most marks held at once; folders and trouble come first, then files in sync
-    size_t quitRemoveMax = 500;       // the most marks taken off while the app quits (without the rest between batches)
+    int quitDeadlineMs = 3000;        // when the app quits, marks are taken off for at most this long in all (without the rest between batches); the rest go at the next start
+    int callTimeoutMs = 3000;         // one write or read of the system's marks that takes longer is cancelled and counts as a failure
     int updateGapMs = 1000;           // at least this long between two looks at what changed
     int rescanGapMs = 30000;          // at least this long between two walks of the folders after a pull
     size_t snapshotMax = 5000;        // changed paths asked of the runner in one look (MarkSnapshot::truncated says there were more)

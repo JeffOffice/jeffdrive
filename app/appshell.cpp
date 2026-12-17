@@ -118,6 +118,7 @@ void AppShell::setAppSettings(AppSettings *settings, Autostart *autostart)
         std::vector<std::string> names;
         for (const QString &n : m_app->leaveOutNames()) names.push_back(n.toStdString());
         m_bridge->runner().setLeaveOut(names);
+        m_bridge->setMarksLeaveOut(names);
     });
 }
 
@@ -307,7 +308,10 @@ void AppShell::shutDown()
     m_export.reset();   // (it stops an export at the end of its round, and lets go of the runner)
     m_window.setHistoryModel(nullptr);
     m_history.reset();   // (it stops a restore at its next file, and lets go of the runner)
-    if (m_bridge) m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
+    if (m_bridge) {
+        m_bridge->quit();   // stops the runner (a transfer in progress is asked to pause) and waits for it
+        m_bridge->waitMarksStopped();   // (the marks come off meanwhile, on their own thread: the program leaves when they are, or after a few seconds)
+    }
     m_window.allowClose();
 }
 

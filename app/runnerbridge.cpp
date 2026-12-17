@@ -137,8 +137,8 @@ void RunnerBridge::quit()
     m_quit = true;
     m_refresh.stop();
     m_flush.stop();
+    if (m_marks) m_marks->stop(m_marks->removeOnQuit());   // (first: they come off on their own thread while the runner ends)
     m_runner->stop();
-    if (m_marks) m_marks->stop(m_marks->removeOnQuit());
 }
 
 void RunnerBridge::enableMarks(const QString &stateFolder, const std::vector<std::string> &leaveOut)
@@ -157,6 +157,16 @@ void RunnerBridge::enableMarks(const QString &stateFolder, const std::vector<std
 void RunnerBridge::stopMarks(bool remove)
 {
     if (m_marks) m_marks->stop(remove);
+}
+
+void RunnerBridge::setMarksLeaveOut(const std::vector<std::string> &leaveOut)
+{
+    if (m_marks) m_marks->setLeaveOut(leaveOut);
+}
+
+void RunnerBridge::waitMarksStopped()
+{
+    if (m_marks) m_marks->waitStopped(MarkSettings().quitDeadlineMs + 500);
 }
 
 void RunnerBridge::offer(const RunnerStatus &st)

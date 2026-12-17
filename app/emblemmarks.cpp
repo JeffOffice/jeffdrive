@@ -6,19 +6,23 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
+#include <unordered_map>
 
 namespace jd {
 
 namespace fs = std::filesystem;
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
 
 constexpr int kDeadAfterFailures = 50;   // this many failed writes in a row, none between: the backend is not working (no session bus, say)
 
@@ -49,172 +53,473 @@ std::string unescaped(const std::string &s)
     return o;
 }
 
+// Cancels the backend's call that has run too long: one thread, armed before a call and disarmed after it.
+class Watchdog {
+public:
+    explicit Watchdog(EmblemBackend &backend) : m_backend(backend), m_thread([this] { loop(); }) {}
+    ~Watchdog()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            m_quit = true;
+        }
+        m_cv.notify_all();
+        m_thread.join();
+    }
+    void arm(int ms)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            m_deadline = Clock::now() + std::chrono::milliseconds(ms);
+            if (m_capped) m_deadline = std::min(m_deadline, m_cap);
+            m_armed = true;
+            ++m_generation;
+        }
+        m_cv.notify_all();
+    }
+    // No call may run past `at`: the one running now, and every one after, is cancelled then.
+    void cap(Clock::time_point at)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            m_cap = at;
+            m_capped = true;
+            if (m_armed) m_deadline = std::min(m_deadline, m_cap);
+            ++m_generation;
+        }
+        m_cv.notify_all();
+    }
+    void disarm()
+    {
+        std::lock_guard<std::mutex> lock(m_m);
+        m_armed = false;
+    }
+
+private:
+    void loop()
+    {
+        std::unique_lock<std::mutex> lock(m_m);
+        while (!m_quit) {
+            if (!m_armed) {
+                m_cv.wait(lock);
+                continue;
+            }
+            const auto deadline = m_deadline;
+            const uint64_t generation = m_generation;
+            if (m_cv.wait_until(lock, deadline, [&] { return m_quit || !m_armed || m_generation != generation; })) continue;
+            m_armed = false;
+            lock.unlock();
+            m_backend.cancel();
+            lock.lock();
+        }
+    }
+
+    EmblemBackend &m_backend;
+    std::mutex m_m;
+    std::condition_variable m_cv;
+    Clock::time_point m_deadline;
+    uint64_t m_generation = 0;
+    Clock::time_point m_cap;
+    bool m_armed = false, m_quit = false, m_capped = false;
+    std::thread m_thread;   // (last: it starts when the rest is ready)
+};
+
+// The worker of one drive that ended last, by the drive's folder: a worker for the same folder begins when the one before it is over (a drive that
+// is stopped and started again, say), so two never write the same marks or the same journal at once.
+std::mutex &lastMutex()
+{
+    static std::mutex m;
+    return m;
+}
+std::map<std::string, std::shared_future<void>> &lastWorkers()
+{
+    static std::map<std::string, std::shared_future<void>> m;
+    return m;
+}
+
 }  // namespace
 
-// The worker: one thread that walks folders and writes marks, a batch at a time.
-class MarkWorker {
+// The worker: one thread that does everything but the first look at the runner's news: reads the journal, walks the folders, works out what each
+// path should show, writes the marks in batches, and takes them off at the end. It owns all it keeps; the other threads hand it things (the inbox,
+// under m_m) and read its counters. The thread holds the worker, so a worker whose owner let go of it (the program is leaving) can end by itself.
+class MarkWorker : public std::enable_shared_from_this<MarkWorker> {
 public:
     struct Walk {
         std::set<std::string> folders, files;
     };
-    struct Failure {
-        std::string path, emblem;
-    };
 
     MarkWorker(std::unique_ptr<EmblemBackend> backend, const MarkSettings &settings, std::string root, std::string journalPath, std::vector<std::string> leaveOut)
-        : m_backend(std::move(backend)), m_s(settings), m_root(std::move(root)), m_journalPath(std::move(journalPath)), m_leaveOut(leaveOut)
+        : m_backend(std::move(backend)), m_s(settings), m_root(std::move(root)), m_journalPath(std::move(journalPath)), m_leaveOut(std::move(leaveOut))
     {
+        m_index.setLeaveOut(m_leaveOut);
+        m_done = m_donePromise.get_future().share();
     }
-    ~MarkWorker() { finish(false); }
 
     void start()
     {
-        if (!m_journalPath.empty()) m_journal.open(m_journalPath, std::ios::app | std::ios::binary);
-        m_thread = std::thread([this] { run(); });
+        {
+            std::lock_guard<std::mutex> lock(lastMutex());
+            auto it = lastWorkers().find(m_root);
+            if (it != lastWorkers().end()) m_before = it->second;
+            lastWorkers()[m_root] = m_done;
+        }
+        m_walkNeeded = true;
+        std::thread([self = shared_from_this()] { self->run(); }).detach();
     }
-    void put(const std::string &rel, const std::string &emblem)
-    {
-        std::lock_guard<std::mutex> lock(m_m);
-        if (m_dead || m_stopping) return;
-        if (m_pending.emplace(rel, emblem).second) m_order.push_back(rel);
-        else m_pending[rel] = emblem;
-        m_work.notify_one();
-    }
-    void dropPending()
-    {
-        std::lock_guard<std::mutex> lock(m_m);
-        m_pending.clear();
-        m_order.clear();
-    }
-    void requestWalk(bool wantFiles, size_t limit)
-    {
-        std::lock_guard<std::mutex> lock(m_m);
-        m_walkReq = true;
-        m_wantFiles = wantFiles;
-        m_limit = limit;
-        m_work.notify_one();
-    }
-    std::optional<Walk> takeWalk()
-    {
-        std::lock_guard<std::mutex> lock(m_m);
-        std::optional<Walk> out = std::move(m_walkOut);
-        m_walkOut.reset();
-        return out;
-    }
-    std::vector<Failure> takeFailed()
-    {
-        std::lock_guard<std::mutex> lock(m_m);
-        std::vector<Failure> out;
-        out.swap(m_failed);
-        return out;
-    }
-    void waitIdle()
-    {
-        std::unique_lock<std::mutex> lock(m_m);
-        m_idle.wait(lock, [this] { return (m_order.empty() && !m_walkReq && !m_busy) || m_dead; });
-    }
-    // Ends the thread: after the writes still waiting (drain), or at once. No gaps between batches from here on.
-    void finish(bool drain)
+    void post(const MarkSnapshot &snapshot, int64_t nowMs)
     {
         {
             std::lock_guard<std::mutex> lock(m_m);
-            if (!drain) {
-                m_pending.clear();
-                m_order.clear();
-            }
-            m_stopping = true;
-            m_work.notify_all();
+            m_inSnapshot = snapshot;
+            m_inNowMs = nowMs;
+            m_inSnapshotNew = true;
         }
-        if (m_thread.joinable()) m_thread.join();
-        if (m_journal.is_open()) m_journal.close();
+        m_work.notify_one();
+    }
+    void setLeaveOut(std::vector<std::string> names)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            m_inLeaveOut = std::move(names);
+            m_inLeaveOutNew = true;
+        }
+        m_work.notify_one();
+    }
+    // Returns at once. The worker ends by itself (taking marks off first, for at most the deadline, when `remove`).
+    void stop(bool remove)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            if (m_stop != Stop::No) return;
+            m_stop = remove ? Stop::Remove : Stop::Keep;
+            m_hardDeadline = Clock::now() + std::chrono::milliseconds(m_s.quitDeadlineMs);
+            m_stopFlag = true;
+            if (m_watchdog) m_watchdog->cap(m_hardDeadline);   // (a call that is running now is cut off at the deadline)
+        }
+        m_work.notify_all();
+    }
+    bool waitStopped(int maxMs) { return m_done.wait_for(std::chrono::milliseconds(maxMs)) == std::future_status::ready; }
+    void waitIdle()
+    {
+        std::unique_lock<std::mutex> lock(m_m);
+        m_idle.wait(lock, [this] { return idleLocked() || m_dead || m_exited; });
+    }
+    std::map<std::string, std::string> shown()
+    {
+        std::lock_guard<std::mutex> lock(m_m);
+        return std::map<std::string, std::string>(m_shown.begin(), m_shown.end());
     }
     uint64_t written() const { return m_written; }
     uint64_t unchanged() const { return m_unchanged; }
     uint64_t failed() const { return m_failedCount; }
+    uint64_t queued() const { return m_queued; }
+    uint64_t walks() const { return m_walks; }
 
 private:
+    enum class Stop { No, Keep, Remove };
+
+    bool idleLocked() const { return !m_busy && m_orderCount == 0 && !m_inSnapshotNew && !m_inLeaveOutNew && !m_walkNeeded; }
+
     void run()
     {
+        if (m_before.valid()) m_before.wait();
+        {
+            Watchdog watchdog(*m_backend);
+            {
+                std::lock_guard<std::mutex> lock(m_m);
+                m_watchdog = &watchdog;
+                if (m_stop != Stop::No) watchdog.cap(m_hardDeadline);
+            }
+            work();
+            std::lock_guard<std::mutex> lock(m_m);
+            m_watchdog = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            m_exited = true;
+            m_idle.notify_all();
+        }
+        m_donePromise.set_value();
+    }
+
+    void work()
+    {
+        loadJournal();
+        writeJournal();   // (the log of earlier runs becomes one line for each mark)
+        if (!m_journalPath.empty()) m_journal.open(m_journalPath, std::ios::app | std::ios::binary);
         for (;;) {
             std::unique_lock<std::mutex> lock(m_m);
-            m_work.wait(lock, [this] { return m_stopping || m_walkReq || !m_order.empty(); });
-            if (m_walkReq && !m_stopping) {
-                const bool files = m_wantFiles;
-                const size_t limit = m_limit;
-                m_busy = true;
-                lock.unlock();
-                Walk w = walk(files, limit);
-                lock.lock();
-                m_walkOut = std::move(w);
-                m_walkReq = false;
-                m_busy = false;
-                m_idle.notify_all();
-                continue;
-            }
-            if (m_order.empty()) {
-                if (m_stopping) break;
-                continue;
-            }
-            std::vector<std::pair<std::string, std::string>> batch;
-            const size_t n = std::max<size_t>(1, size_t(m_s.batchSize));
-            while (batch.size() < n && !m_order.empty()) {
-                const std::string rel = m_order.front();
-                m_order.pop_front();
-                auto it = m_pending.find(rel);
-                if (it == m_pending.end()) continue;
-                batch.emplace_back(rel, it->second);
-                m_pending.erase(it);
-            }
+            m_work.wait(lock, [this] { return m_stop != Stop::No || m_inSnapshotNew || m_inLeaveOutNew || m_walkNeeded || !m_order.empty(); });
+            if (m_stop != Stop::No) break;
             m_busy = true;
+            bool replan = false, walk = m_walkNeeded;
+            std::optional<std::vector<std::string>> leaveOut;
+            if (m_inLeaveOutNew) {
+                leaveOut = std::move(m_inLeaveOut);
+                m_inLeaveOutNew = false;
+                walk = true;
+            }
+            if (m_inSnapshotNew) {
+                m_snapshot = std::move(m_inSnapshot);
+                m_nowMs = m_inNowMs;
+                m_inSnapshotNew = false;
+                m_haveSnapshot = true;
+                replan = true;
+            }
             lock.unlock();
-            // The journal first: a mark that is written is always in it (it may hold one that was not).
-            if (m_journal.is_open()) {
-                for (const auto &j : batch) m_journal << (j.second.empty() ? "-" : j.second) << '\t' << escaped(j.first) << '\n';
-                m_journal.flush();
+            if (leaveOut) {
+                m_leaveOut = std::move(*leaveOut);
+                m_index.setLeaveOut(m_leaveOut);
+                replan = true;
             }
-            std::vector<Failure> bad;
-            for (const auto &j : batch) {
-                const std::string abs = j.first.empty() ? m_root : m_root + "/" + j.first;
-                const EmblemBackend::Result r = m_backend->apply(abs, j.second);
-                if (r == EmblemBackend::Result::Wrote) ++m_written;
-                else if (r == EmblemBackend::Result::Unchanged) ++m_unchanged;
-                else {
-                    ++m_failedCount;
-                    bad.push_back({j.first, j.second});
-                }
-                m_streak = r == EmblemBackend::Result::Failed ? m_streak + 1 : 0;
-                if (m_streak >= kDeadAfterFailures) break;
+            if (walk) {
+                Walk w = takeWalk();
+                if (m_stopFlag) break;   // (a walk that was cut short is not used)
+                m_folders = std::move(w.folders);
+                m_files = std::move(w.files);
+                m_gaveUp.clear();
+                m_lastWalkMs = m_nowMs;
+                ++m_walks;
+                lock.lock();
+                m_walkNeeded = false;
+                lock.unlock();
+                replan = true;
             }
+            if (replan && m_haveSnapshot) plan();
+            writeBatch();
             lock.lock();
-            for (Failure &f : bad) m_failed.push_back(std::move(f));
-            if (m_streak >= kDeadAfterFailures) {
-                m_dead = true;
-                m_pending.clear();
-                m_order.clear();
-            }
+            m_orderCount = m_order.size();
             m_busy = false;
-            if (m_order.empty() || m_dead) m_idle.notify_all();
+            if (idleLocked() || m_dead) m_idle.notify_all();
             // A rest between batches, cut short when the program is ending.
-            if (!m_order.empty() && !m_stopping && m_s.batchGapMs > 0)
-                m_work.wait_for(lock, std::chrono::milliseconds(m_s.batchGapMs), [this] { return m_stopping || m_walkReq; });
+            if (m_orderCount > 0 && m_stop == Stop::No && m_s.batchGapMs > 0)
+                m_work.wait_for(lock, std::chrono::milliseconds(m_s.batchGapMs), [this] { return m_stop != Stop::No; });
         }
-        std::lock_guard<std::mutex> lock(m_m);
-        m_idle.notify_all();
+        Stop how;
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            how = m_stop;
+            m_busy = how != Stop::No;
+        }
+        if (how == Stop::Remove) removeAll();
+        if (m_journal.is_open()) m_journal.close();
+        writeJournal();
+    }
+
+    // What a path should show (relative; "" is the drive's folder): its place in the order the marks are given in, and its emblem.
+    std::string emblemFor(Mark m) const
+    {
+        switch (m) {
+        case Mark::InSync: return m_s.emblemSynced;
+        case Mark::Waiting: case Mark::Syncing: return m_s.emblemSyncing;
+        case Mark::Attention: case Mark::Problem: return m_s.emblemProblem;
+        default: return std::string();
+        }
+    }
+
+    void put(const std::string &rel, const std::string &emblem)
+    {
+        if (m_dead) return;
+        ++m_queued;
+        if (m_pending.emplace(rel, emblem).second) m_order.push_back(rel);
+        else m_pending[rel] = emblem;
+    }
+
+    // One look: what each path should show, against what is shown.
+    void plan()
+    {
+        const MarkSnapshot &snapshot = m_snapshot;
+        m_index.update(snapshot);
+        // A pull may have brought folders from another computer: look again (not more often than the gap, and only when nothing runs).
+        if (snapshot.pullPasses != m_lastPulls) {
+            m_lastPulls = snapshot.pullPasses;
+            m_pullSeen = true;
+        }
+        if (m_pullSeen && m_index.settled() && m_nowMs - m_lastWalkMs >= m_s.rescanGapMs) {
+            std::lock_guard<std::mutex> lock(m_m);
+            if (!m_walkNeeded) {
+                m_pullSeen = false;
+                m_walkNeeded = true;
+            }
+        }
+        // Folders above a path that is listed exist, whatever the last walk saw.
+        m_folders.insert(std::string());
+        for (const auto &kv : m_index.listed()) {
+            const std::string &p = kv.first;
+            for (size_t slash = p.find('/'); slash != std::string::npos; slash = p.find('/', slash + 1)) m_folders.insert(p.substr(0, slash));
+        }
+
+        // What each path should show: trouble first, then folders in sync, then files in sync, up to the cap.
+        std::unordered_map<std::string, std::string> want;
+        auto room = [&] { return want.size() < m_s.maxMarks; };
+        for (const auto &kv : m_index.listed()) {
+            const Mark m = m_index.markOf(kv.first);
+            if (m >= Mark::Waiting && m < Mark::LeftOut && room()) want[kv.first] = emblemFor(m);
+        }
+        for (const std::string &f : m_folders) {
+            const Mark m = m_index.markOf(f);
+            if (m >= Mark::Waiting && m < Mark::LeftOut && room()) want[f] = emblemFor(m);
+        }
+        for (const std::string &f : m_folders) {
+            if (!room()) break;
+            if (m_index.markOf(f) == Mark::InSync) want[f] = emblemFor(Mark::InSync);
+        }
+        if (m_s.scope == MarkSettings::Scope::EveryFile && m_index.settled()) {
+            for (const std::string &f : m_files) {
+                if (!room()) break;
+                if (!want.count(f) && m_index.markOf(f) == Mark::InSync) want[f] = emblemFor(Mark::InSync);
+            }
+        }
+        for (const auto &kv : want) {
+            auto it = m_shown.find(kv.first);
+            if (it != m_shown.end() && it->second == kv.second) continue;
+            if (m_gaveUp.count(kv.first)) continue;
+            put(kv.first, kv.second);
+            m_shown[kv.first] = kv.second;
+        }
+        // What no longer fits comes off, but only when "not listed" means "in sync".
+        if (m_index.settled()) {
+            for (auto it = m_shown.begin(); it != m_shown.end();) {
+                if (want.count(it->first)) {
+                    ++it;
+                    continue;
+                }
+                put(it->first, std::string());
+                it = m_shown.erase(it);
+            }
+        }
+    }
+
+    // One call to the backend, cancelled if it takes longer than `timeoutMs`.
+    EmblemBackend::Result applyOne(const std::string &rel, const std::string &emblem, int timeoutMs)
+    {
+        const std::string abs = rel.empty() ? m_root : m_root + "/" + rel;
+        if (m_watchdog) m_watchdog->arm(std::max(1, timeoutMs));
+        const EmblemBackend::Result r = m_backend->apply(abs, emblem);
+        if (m_watchdog) m_watchdog->disarm();
+        return r;
+    }
+
+    // Counts what the backend said; true when the backend should be given up on.
+    bool count(EmblemBackend::Result r)
+    {
+        if (r == EmblemBackend::Result::Wrote) ++m_written;
+        else if (r == EmblemBackend::Result::Unchanged) ++m_unchanged;
+        else ++m_failedCount;
+        m_streak = r == EmblemBackend::Result::Failed ? m_streak + 1 : 0;
+        return m_streak >= kDeadAfterFailures;
+    }
+
+    void writeBatch()
+    {
+        if (m_order.empty()) return;
+        std::vector<std::pair<std::string, std::string>> batch;
+        const size_t n = std::max<size_t>(1, size_t(m_s.batchSize));
+        while (batch.size() < n && !m_order.empty()) {
+            const std::string rel = m_order.front();
+            m_order.pop_front();
+            auto it = m_pending.find(rel);
+            if (it == m_pending.end()) continue;
+            batch.emplace_back(rel, it->second);
+            m_pending.erase(it);
+        }
+        // The journal first: a mark that is written is always in it (it may hold one that was not).
+        if (m_journal.is_open()) {
+            for (const auto &j : batch) m_journal << (j.second.empty() ? "-" : j.second) << '\t' << escaped(j.first) << '\n';
+            m_journal.flush();
+        }
+        bool dead = false;
+        for (const auto &j : batch) {
+            const EmblemBackend::Result r = applyOne(j.first, j.second, m_s.callTimeoutMs);
+            if (r == EmblemBackend::Result::Failed && !j.second.empty()) {
+                m_shown.erase(j.first);
+                m_gaveUp.insert(j.first);
+            }
+            if (count(r)) {
+                dead = true;
+                break;
+            }
+        }
+        if (dead) {
+            m_pending.clear();
+            m_order.clear();
+            std::lock_guard<std::mutex> lock(m_m);
+            m_dead = true;
+        }
+    }
+
+    // The end of a quit that takes marks off: everything still shown, and removals not yet done, until the deadline. Marks that show trouble go
+    // first (they say something untrue the moment the program is gone), then the checks.
+    void removeAll()
+    {
+        std::vector<std::string> todo;
+        std::set<std::string> seen;
+        for (const std::string &rel : m_order) {
+            auto it = m_pending.find(rel);
+            if (it != m_pending.end() && it->second.empty() && seen.insert(rel).second) todo.push_back(rel);
+        }
+        for (int pass = 0; pass < 2; ++pass)
+            for (const auto &kv : m_shown)
+                if ((kv.second == m_s.emblemSynced) == (pass == 1) && seen.insert(kv.first).second) todo.push_back(kv.first);
+        m_order.clear();
+        m_pending.clear();
+        Clock::time_point deadline;
+        {
+            std::lock_guard<std::mutex> lock(m_m);
+            deadline = m_hardDeadline;
+        }
+        for (const std::string &rel : todo) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            if (left <= 0) break;
+            const EmblemBackend::Result r = applyOne(rel, std::string(), int(std::min<long long>(left, m_s.callTimeoutMs)));
+            if (r != EmblemBackend::Result::Failed) m_shown.erase(rel);
+            if (count(r)) break;
+        }
+    }
+
+    void loadJournal()
+    {
+        if (m_journalPath.empty()) return;
+        std::ifstream in(m_journalPath, std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos || tab == 0) continue;
+            const std::string emblem = line.substr(0, tab), path = unescaped(line.substr(tab + 1));
+            if (emblem == "-") m_shown.erase(path);
+            else m_shown[path] = emblem;
+        }
+    }
+
+    void writeJournal()
+    {
+        if (m_journalPath.empty()) return;
+        const std::string tmp = m_journalPath + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+            for (const auto &kv : m_shown) out << kv.second << '\t' << escaped(kv.first) << '\n';
+            if (!out) return;
+        }
+        std::error_code ec;
+        fs::rename(fs::u8path(tmp), fs::u8path(m_journalPath), ec);
     }
 
     // Folders (and, if wanted, files) of the drive's folder, relative, without links, the engine's own ".jd-" names, and Leave Out names.
-    Walk walk(bool wantFiles, size_t limit)
+    // Ends early, with what it has, when the worker is told to stop (the caller then drops it).
+    Walk takeWalk()
     {
+        const bool wantFiles = m_s.scope == MarkSettings::Scope::EveryFile;
+        const size_t limit = m_s.maxMarks * 2;
         Walk w;
         w.folders.insert(std::string());
         const LeaveOutList left(m_leaveOut);
         std::vector<std::pair<fs::path, std::string>> todo;
         todo.emplace_back(fs::u8path(m_root), std::string());
-        while (!todo.empty()) {
+        while (!todo.empty() && !m_stopFlag) {
             auto [dir, rel] = todo.back();
             todo.pop_back();
             std::error_code ec;
-            for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end && !m_stopFlag; it.increment(ec)) {
                 const std::string name = it->path().filename().u8string();
                 if (name.compare(0, 4, ".jd-") == 0 || left.matches(name)) continue;
                 std::error_code e2;
@@ -236,25 +541,42 @@ private:
     MarkSettings m_s;
     std::string m_root, m_journalPath;
     std::vector<std::string> m_leaveOut;
-    std::ofstream m_journal;
-    std::thread m_thread;
+    std::shared_future<void> m_before, m_done;
+    std::promise<void> m_donePromise;
+
+    // The inbox and the flags the other threads read: under m_m.
     std::mutex m_m;
     std::condition_variable m_work, m_idle;
+    MarkSnapshot m_inSnapshot;
+    int64_t m_inNowMs = 0;
+    std::vector<std::string> m_inLeaveOut;
+    bool m_inSnapshotNew = false, m_inLeaveOutNew = false, m_walkNeeded = false, m_busy = false, m_dead = false, m_exited = false;
+    size_t m_orderCount = 0;
+    Stop m_stop = Stop::No;
+    Clock::time_point m_hardDeadline;
+    std::atomic<bool> m_stopFlag{false};
+
+    // The worker thread's own.
+    Watchdog *m_watchdog = nullptr;   // (under m_m: stop() reaches it from another thread)
+    MarkIndex m_index;
+    MarkSnapshot m_snapshot;
+    int64_t m_nowMs = 0, m_lastWalkMs = 0;
+    uint64_t m_lastPulls = 0;
+    bool m_pullSeen = false, m_haveSnapshot = false;
+    std::ofstream m_journal;
     std::deque<std::string> m_order;
     std::unordered_map<std::string, std::string> m_pending;
-    std::optional<Walk> m_walkOut;
-    std::vector<Failure> m_failed;
-    bool m_walkReq = false, m_wantFiles = false, m_busy = false, m_stopping = false, m_dead = false;
-    size_t m_limit = 0;
-    int m_streak = 0;   // worker thread only
-    std::atomic<uint64_t> m_written{0}, m_unchanged{0}, m_failedCount{0};
+    std::unordered_map<std::string, std::string> m_shown;   // path -> emblem written (or on its way); read by shown() under m_m, once idle
+    std::set<std::string> m_gaveUp;                          // writes that failed: not tried again until the next walk
+    std::set<std::string> m_folders, m_files;                // what the last walk found, and folders seen since
+    int m_streak = 0;
+    std::atomic<uint64_t> m_written{0}, m_unchanged{0}, m_failedCount{0}, m_queued{0}, m_walks{0};
 };
 
 FileMarks::FileMarks(Options options, QObject *parent) : QObject(parent), m_o(std::move(options))
 {
-    m_index.setLeaveOut(m_o.leaveOut);
     if (m_o.backend)
-        m_worker = std::make_unique<MarkWorker>(std::move(m_o.backend), m_o.settings, m_o.folder, m_o.journalPath, m_o.leaveOut);
+        m_worker = std::make_shared<MarkWorker>(std::move(m_o.backend), m_o.settings, m_o.folder, m_o.journalPath, m_o.leaveOut);
     m_timer.setSingleShot(true);
     connect(&m_timer, &QTimer::timeout, this, [this] {
         if (m_o.source) refresh(m_o.source(), m_clock.elapsed());
@@ -280,54 +602,12 @@ std::unique_ptr<FileMarks> FileMarks::forDrive(const std::string &folder, const 
     return std::make_unique<FileMarks>(std::move(o));
 }
 
-std::string FileMarks::emblemFor(Mark m) const
-{
-    switch (m) {
-    case Mark::InSync: return m_o.settings.emblemSynced;
-    case Mark::Waiting: case Mark::Syncing: return m_o.settings.emblemSyncing;
-    case Mark::Attention: case Mark::Problem: return m_o.settings.emblemProblem;
-    default: return std::string();
-    }
-}
-
-void FileMarks::loadJournal()
-{
-    if (m_o.journalPath.empty()) return;
-    std::ifstream in(m_o.journalPath, std::ios::binary);
-    std::string line;
-    while (std::getline(in, line)) {
-        const size_t tab = line.find('\t');
-        if (tab == std::string::npos || tab == 0) continue;
-        const std::string emblem = line.substr(0, tab), path = unescaped(line.substr(tab + 1));
-        if (emblem == "-") m_shown.erase(path);
-        else m_shown[path] = emblem;
-    }
-}
-
-void FileMarks::writeJournal()
-{
-    if (m_o.journalPath.empty()) return;
-    const std::string tmp = m_o.journalPath + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
-        for (const auto &kv : m_shown) out << kv.second << '\t' << escaped(kv.first) << '\n';
-        if (!out) return;
-    }
-    std::error_code ec;
-    fs::rename(fs::u8path(tmp), fs::u8path(m_o.journalPath), ec);
-}
-
 void FileMarks::start()
 {
-    if (!m_worker || m_started) return;
+    if (!m_worker || m_started || m_stopped) return;
     m_started = true;
     m_clock.start();
-    loadJournal();
-    writeJournal();   // (the log of earlier runs becomes one line for each mark)
     m_worker->start();
-    m_worker->requestWalk(m_o.settings.scope == MarkSettings::Scope::EveryFile, m_o.settings.maxMarks * 2);
-    m_walkAsked = true;
-    ++m_walks;
 }
 
 void FileMarks::poke()
@@ -336,87 +616,16 @@ void FileMarks::poke()
     if (!m_timer.isActive()) m_timer.start(m_o.settings.updateGapMs);
 }
 
-void FileMarks::enqueue(const std::string &path, const std::string &emblem)
-{
-    ++m_queued;
-    m_worker->put(path, emblem);
-}
-
 void FileMarks::refresh(const MarkSnapshot &snapshot, int64_t nowMs)
 {
     if (!m_worker || !m_started || m_stopped) return;
-    const MarkSettings &set = m_o.settings;
-    m_index.update(snapshot);
-    for (const MarkWorker::Failure &f : m_worker->takeFailed()) {
-        if (f.emblem.empty()) continue;
-        m_shown.erase(f.path);
-        m_gaveUp.insert(f.path);
-    }
-    if (std::optional<MarkWorker::Walk> w = m_worker->takeWalk()) {
-        m_folders = std::move(w->folders);
-        m_files = std::move(w->files);
-        m_gaveUp.clear();
-        m_walkAsked = false;
-        m_lastWalkMs = nowMs;
-    }
-    // A pull may have brought folders from another computer: look again (not more often than the gap, and only when nothing runs).
-    if (snapshot.pullPasses != m_lastPulls) {
-        m_lastPulls = snapshot.pullPasses;
-        m_pullSeen = true;
-    }
-    if (m_pullSeen && !m_walkAsked && m_index.settled() && nowMs - m_lastWalkMs >= set.rescanGapMs) {
-        m_pullSeen = false;
-        m_walkAsked = true;
-        m_lastWalkMs = nowMs;
-        ++m_walks;
-        m_worker->requestWalk(set.scope == MarkSettings::Scope::EveryFile, set.maxMarks * 2);
-    }
-    // Folders above a path that is listed exist, whatever the last walk saw.
-    m_folders.insert(std::string());
-    for (const auto &kv : m_index.listed()) {
-        const std::string &p = kv.first;
-        for (size_t slash = p.find('/'); slash != std::string::npos; slash = p.find('/', slash + 1)) m_folders.insert(p.substr(0, slash));
-    }
+    m_worker->post(snapshot, nowMs);
+}
 
-    // What each path should show: trouble first, then folders in sync, then files in sync, up to the cap.
-    std::unordered_map<std::string, std::string> want;
-    auto room = [&] { return want.size() < set.maxMarks; };
-    for (const auto &kv : m_index.listed()) {
-        const Mark m = m_index.markOf(kv.first);
-        if (m >= Mark::Waiting && m < Mark::LeftOut && room()) want[kv.first] = emblemFor(m);
-    }
-    for (const std::string &f : m_folders) {
-        const Mark m = m_index.markOf(f);
-        if (m >= Mark::Waiting && m < Mark::LeftOut && room()) want[f] = emblemFor(m);
-    }
-    for (const std::string &f : m_folders) {
-        if (!room()) break;
-        if (m_index.markOf(f) == Mark::InSync) want[f] = emblemFor(Mark::InSync);
-    }
-    if (set.scope == MarkSettings::Scope::EveryFile && m_index.settled()) {
-        for (const std::string &f : m_files) {
-            if (!room()) break;
-            if (!want.count(f) && m_index.markOf(f) == Mark::InSync) want[f] = emblemFor(Mark::InSync);
-        }
-    }
-    for (const auto &kv : want) {
-        auto it = m_shown.find(kv.first);
-        if (it != m_shown.end() && it->second == kv.second) continue;
-        if (m_gaveUp.count(kv.first)) continue;
-        enqueue(kv.first, kv.second);
-        m_shown[kv.first] = kv.second;
-    }
-    // What no longer fits comes off, but only when "not listed" means "in sync".
-    if (m_index.settled()) {
-        for (auto it = m_shown.begin(); it != m_shown.end();) {
-            if (want.count(it->first)) {
-                ++it;
-                continue;
-            }
-            enqueue(it->first, std::string());
-            it = m_shown.erase(it);
-        }
-    }
+void FileMarks::setLeaveOut(const std::vector<std::string> &leaveOut)
+{
+    m_o.leaveOut = leaveOut;
+    if (m_worker && m_started && !m_stopped) m_worker->setLeaveOut(leaveOut);
 }
 
 void FileMarks::stop(bool removeMarks)
@@ -424,24 +633,22 @@ void FileMarks::stop(bool removeMarks)
     if (m_stopped) return;
     m_stopped = true;
     m_timer.stop();
-    if (!m_worker || !m_started) return;
-    if (removeMarks) {
-        m_worker->dropPending();
-        size_t n = 0;
-        for (auto it = m_shown.begin(); it != m_shown.end() && n < m_o.settings.quitRemoveMax; ++n) {
-            m_worker->put(it->first, std::string());
-            it = m_shown.erase(it);
-        }
-        m_worker->finish(true);
-    } else {
-        m_worker->finish(false);
-    }
-    writeJournal();
+    if (m_worker && m_started) m_worker->stop(removeMarks);
+}
+
+bool FileMarks::waitStopped(int maxMs)
+{
+    return !m_worker || !m_started || m_worker->waitStopped(maxMs);
 }
 
 void FileMarks::waitIdle()
 {
     if (m_worker && m_started) m_worker->waitIdle();
+}
+
+std::map<std::string, std::string> FileMarks::shown() const
+{
+    return m_worker && m_started ? m_worker->shown() : std::map<std::string, std::string>();
 }
 
 FileMarks::Counts FileMarks::counts() const
@@ -451,9 +658,9 @@ FileMarks::Counts FileMarks::counts() const
         c.written = m_worker->written();
         c.unchanged = m_worker->unchanged();
         c.failed = m_worker->failed();
+        c.queued = m_worker->queued();
+        c.walks = m_worker->walks();
     }
-    c.queued = m_queued;
-    c.walks = m_walks;
     return c;
 }
 

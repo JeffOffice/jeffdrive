@@ -15,6 +15,9 @@ public:
     // Makes `emblem` the one of ours on `path` (an absolute path); an empty `emblem` takes ours off. Emblems the person put there are kept.
     // Unchanged: it was so already, nothing was written.
     virtual Result apply(const std::string &path, const std::string &emblem) = 0;
+    // From another thread: makes the call that is running now end early (it answers Failed). Does nothing when none runs, and never affects a later call
+    // by itself; the worker's watchdog calls it for a call that takes too long (MarkSettings::callTimeoutMs).
+    virtual void cancel() {}
 };
 
 // The system's backend; null when there is none (not Linux, or GIO's library is not on this computer).

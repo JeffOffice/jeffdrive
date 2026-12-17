@@ -74,8 +74,12 @@ public:
     // Linux: puts the file manager marks (emblemmarks.h) on this drive's folder. Does nothing on other systems, where no mark is written, and when
     // the environment has JD_NO_FILE_MARKS. `leaveOut`: this computer's Leave Out list. Call after start().
     void enableMarks(const QString &stateFolder, const std::vector<std::string> &leaveOut);
-    // Ends the marks now (true: takes them off first; quit() ends them by the settings otherwise).
+    // Ends the marks now (true: takes them off first; quit() ends them by the settings otherwise). Returns at once: a worker thread does the rest.
     void stopMarks(bool remove);
+    // The Leave Out list changed: the marks follow it. Returns at once.
+    void setMarksLeaveOut(const std::vector<std::string> &leaveOut);
+    // For the program's last step: waits for the marks to be off, for at most the time they were given to end in (a few seconds), and then goes on.
+    void waitMarksStopped();
 
     // The runner's words as the app says them. `runnerNowMs` is the runner's clock now, `now` the app's.
     static SyncStatus toStatus(const RunnerStatus &st, qint64 runnerNowMs, const QDateTime &now);

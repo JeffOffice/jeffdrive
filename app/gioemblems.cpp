@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <mutex>
 
 namespace jd {
 
@@ -17,6 +18,8 @@ struct GioApi {
     void *(*queryInfo)(void *file, const char *attributes, int flags, void *cancellable, void **error) = nullptr;
     char **(*getStringv)(void *info, const char *attribute) = nullptr;
     int (*setAttribute)(void *file, const char *attribute, int type, void *value, int flags, void *cancellable, void **error) = nullptr;
+    void *(*newCancellable)() = nullptr;
+    void (*cancel)(void *) = nullptr;
     void (*unref)(void *) = nullptr;
     void (*errorFree)(void *) = nullptr;
 };
@@ -34,6 +37,8 @@ bool load(GioApi &api)
     api.queryInfo = reinterpret_cast<decltype(api.queryInfo)>(sym("g_file_query_info"));
     api.getStringv = reinterpret_cast<decltype(api.getStringv)>(sym("g_file_info_get_attribute_stringv"));
     api.setAttribute = reinterpret_cast<decltype(api.setAttribute)>(sym("g_file_set_attribute"));
+    api.newCancellable = reinterpret_cast<decltype(api.newCancellable)>(sym("g_cancellable_new"));
+    api.cancel = reinterpret_cast<decltype(api.cancel)>(sym("g_cancellable_cancel"));   // (both optional: without them a call cannot be cancelled)
     api.unref = reinterpret_cast<decltype(api.unref)>(sym("g_object_unref"));
     api.errorFree = reinterpret_cast<decltype(api.errorFree)>(sym("g_error_free"));
     return api.newForPath && api.queryInfo && api.getStringv && api.setAttribute && api.unref && api.errorFree;
@@ -47,10 +52,15 @@ public:
     {
         void *file = api_.newForPath(path.c_str());
         if (!file) return Result::Failed;
+        void *cancellable = api_.newCancellable && api_.cancel ? api_.newCancellable() : nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            current_ = cancellable;
+        }
         Result result = Result::Failed;
         void *error = nullptr;
         std::vector<std::string> current;
-        if (void *info = api_.queryInfo(file, kAttribute, 0, nullptr, &error)) {
+        if (void *info = api_.queryInfo(file, kAttribute, 0, cancellable, &error)) {
             char **values = api_.getStringv(info, kAttribute);
             for (; values && *values; ++values) current.push_back(*values);
             api_.unref(info);
@@ -71,24 +81,36 @@ public:
             } else {
                 int ok;
                 if (next.empty()) {
-                    ok = api_.setAttribute(file, kAttribute, kTypeInvalid, nullptr, 0, nullptr, &error);
+                    ok = api_.setAttribute(file, kAttribute, kTypeInvalid, nullptr, 0, cancellable, &error);
                 } else {
                     std::vector<char *> list;
                     for (std::string &n : next) list.push_back(&n[0]);
                     list.push_back(nullptr);
-                    ok = api_.setAttribute(file, kAttribute, kTypeStringv, list.data(), 0, nullptr, &error);
+                    ok = api_.setAttribute(file, kAttribute, kTypeStringv, list.data(), 0, cancellable, &error);
                 }
                 result = ok ? Result::Wrote : Result::Failed;
             }
         }
         if (error) api_.errorFree(error);
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            current_ = nullptr;
+        }
+        if (cancellable) api_.unref(cancellable);
         api_.unref(file);
         return result;
+    }
+    void cancel() override
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        if (current_) api_.cancel(current_);
     }
 
 private:
     GioApi api_;
     std::vector<std::string> ours_;
+    std::mutex m_;
+    void *current_ = nullptr;   // the call running now (its GCancellable), for cancel()
 };
 
 }  // namespace

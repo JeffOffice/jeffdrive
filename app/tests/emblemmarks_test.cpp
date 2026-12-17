@@ -4,6 +4,7 @@
 #include "emblemmarks.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
@@ -13,12 +14,15 @@
 
 #include <unistd.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using jd::EmblemBackend;
@@ -36,6 +40,10 @@ struct FakeDisk {
     std::map<std::string, std::string> emblems;   // absolute path -> our emblem
     uint64_t calls = 0;
     bool failAll = false;
+    int delayMs = 0;               // each call takes this long
+    bool hang = false;             // each call waits until it is cancelled (or a second and a half has passed: a test must end)
+    bool inCall = false, cancelled = false;
+    std::condition_variable cv;
     std::string get(const std::string &p)
     {
         std::lock_guard<std::mutex> lock(m);
@@ -46,6 +54,16 @@ struct FakeDisk {
     {
         std::lock_guard<std::mutex> lock(m);
         return emblems.size();
+    }
+    void set(bool FakeDisk::*flag, bool value)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        this->*flag = value;
+    }
+    bool waiting()
+    {
+        std::lock_guard<std::mutex> lock(m);
+        return inCall;
     }
     uint64_t callCount()
     {
@@ -59,8 +77,21 @@ public:
     explicit FakeBackend(std::shared_ptr<FakeDisk> d) : d_(std::move(d)) {}
     Result apply(const std::string &path, const std::string &emblem) override
     {
-        std::lock_guard<std::mutex> lock(d_->m);
+        std::unique_lock<std::mutex> lock(d_->m);
         ++d_->calls;
+        if (d_->hang) {
+            d_->inCall = true;
+            d_->cancelled = false;
+            d_->cv.wait_for(lock, std::chrono::milliseconds(1500), [&] { return d_->cancelled; });
+            d_->inCall = false;
+            return Result::Failed;
+        }
+        if (d_->delayMs > 0) {
+            const int ms = d_->delayMs;
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            lock.lock();
+        }
         std::error_code ec;
         if (d_->failAll || !fs::exists(fs::u8path(path), ec)) return Result::Failed;
         auto it = d_->emblems.find(path);
@@ -69,6 +100,14 @@ public:
         if (emblem.empty()) d_->emblems.erase(path);
         else d_->emblems[path] = emblem;
         return Result::Wrote;
+    }
+    void cancel() override
+    {
+        std::lock_guard<std::mutex> lock(d_->m);
+        if (d_->inCall) {
+            d_->cancelled = true;
+            d_->cv.notify_all();
+        }
     }
 
 private:
@@ -209,6 +248,7 @@ private Q_SLOTS:
         QCOMPARE(m->counts().queued, uint64_t(4));
         QCOMPARE(m_disk->callCount(), uint64_t(4));
         m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void aFileThatIsSyncingOrInTroubleIsMarkedAndItsFoldersFollowThenItAllReturns()
@@ -239,6 +279,7 @@ private Q_SLOTS:
         QCOMPARE(m->counts().written, uint64_t(4 + 6 + 6));
         QCOMPARE(m_disk->size(), size_t(4));
         m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void beforeTheFirstScanOnlyTheDrivesFolderSaysSyncing()
@@ -250,6 +291,7 @@ private Q_SLOTS:
         QCOMPARE(m_disk->size(), size_t(1));
         QCOMPARE(m->counts().written, uint64_t(1));
         m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void everyFileIsTheOtherChoice()
@@ -265,6 +307,7 @@ private Q_SLOTS:
         QCOMPARE(at("skip.tmp"), std::string());
         QCOMPARE(m->counts().written, uint64_t(8));
         m->stop(true);
+        QVERIFY(m->waitStopped(10000));
         QCOMPARE(m_disk->size(), size_t(0));
     }
 
@@ -286,6 +329,7 @@ private Q_SLOTS:
         QCOMPARE(name(at("many/d29")), name(s.emblemProblem));
         QCOMPARE(name(at("")), name(s.emblemProblem));
         m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void writesGoInBatchesWithARestAndLeaveTheCallerFree()
@@ -297,11 +341,12 @@ private Q_SLOTS:
         auto m = make(s);
         m->start();
         m->waitIdle();
-        m->refresh(settled(), 0);   // returns with the writes queued: they are the worker's
-        QVERIFY(m->counts().queued >= 24);
+        m->refresh(settled(), 0);   // returns at once: the writes are the worker's
+        QTRY_VERIFY(m->counts().queued >= 24);
         m->waitIdle();
         QCOMPARE(m->counts().written, m->counts().queued);
         m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void aBackendThatNeverWorksIsGivenUpOnAndNothingHangs()
@@ -317,6 +362,7 @@ private Q_SLOTS:
         m->refresh(settled(), 1);
         m->waitIdle();   // (returns: the worker has given up)
         m->stop(true);
+        QVERIFY(m->waitStopped(10000));
     }
 
     void atTheNextStartWhatWasLeftIsPutRight()
@@ -349,30 +395,123 @@ private Q_SLOTS:
         QCOMPARE(name(at("e")), name(s.emblemSynced));
         QCOMPARE(name(at("a/g.txt")), name(s.emblemSyncing));
         QCOMPARE(name(at("a")), name(s.emblemSyncing));
-        QVERIFY(m2->counts().failed >= 1);
+        QVERIFY(m2->counts().failed >= 1);   // (the removal)
         QVERIFY(m2->shown().count("c") == 0);
         m2->stop(true);
+        QVERIFY(m2->waitStopped(10000));
         QCOMPARE(m_disk->size(), size_t(1));   // (c's stays: the folder is gone and nothing can reach it)
     }
 
-    void theQuitCapTakesOffSomeAndTheNextStartKeepsTheRest()
+    void quitTakesOffEveryMarkNotJustTheFirstFiveHundred()
     {
+        for (int i = 0; i < 600; ++i) QDir().mkpath(m_folder + "/q/d" + QString::number(i));
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        QCOMPARE(m_disk->size(), size_t(4 + 1 + 600));
+        m->stop(true);
+        QVERIFY(m->waitStopped(10000));
+        QCOMPARE(m_disk->size(), size_t(0));
+    }
+
+    void quitStopsAtItsDeadlineAndTheNextStartTakesOffTheRest()
+    {
+        for (int i = 0; i < 39; ++i) QDir().mkpath(m_folder + "/q/d" + QString::number(i));
         MarkSettings s = quick();
-        s.quitRemoveMax = 3;
+        s.quitDeadlineMs = 250;
         {
             auto m = make(s);
             startAndLook(*m, settled());
-            QCOMPARE(m_disk->size(), size_t(4));
+            QCOMPARE(m_disk->size(), size_t(4 + 1 + 39));
+            m_disk->delayMs = 40;   // (a slow service: 44 removals would take about two seconds)
+            QElapsedTimer t;
+            t.start();
             m->stop(true);
-            QCOMPARE(m_disk->size(), size_t(1));   // (4 marks, 3 taken off)
+            QVERIFY2(t.elapsed() < 200, "stop() waited");
+            QVERIFY(m->waitStopped(4000));
+            QVERIFY2(t.elapsed() < 1500, qPrintable(QString::number(t.elapsed())));
+            QVERIFY(m_disk->size() > 0);    // (cut off at the deadline)
+            QVERIFY(m_disk->size() < 44);   // (but some came off)
         }
-        // The next start finds the rest in the journal. All four are wanted again: three are written, one was there already.
-        auto m2 = make(s);
-        startAndLook(*m2, settled());
-        QCOMPARE(m_disk->size(), size_t(4));
-        QCOMPARE(m2->counts().written, uint64_t(3));
-        QCOMPARE(m2->counts().queued, uint64_t(3));
-        m2->stop(false);
+    }
+
+    void stopNeverWaitsForABackendThatHangsAndTheDeadlineCancelsItsCall()
+    {
+        MarkSettings s = quick();
+        s.quitDeadlineMs = 300;
+        s.callTimeoutMs = 5000;   // (longer than the deadline: it is the deadline that ends the call)
+        auto m = make(s);
+        startAndLook(*m, settled());
+        m_disk->set(&FakeDisk::hang, true);
+        MarkSnapshot snap = settled();
+        snap.syncing = {"a/g.txt"};
+        m->refresh(snap, 1);   // (the writes of this look hang in the backend)
+        QTRY_VERIFY(m_disk->waiting());
+        QElapsedTimer t;
+        t.start();
+        m->stop(true);
+        QVERIFY2(t.elapsed() < 200, "stop() waited for the worker");
+        QVERIFY(m->waitStopped(5000));
+        QVERIFY2(t.elapsed() < 1400, qPrintable(QString::number(t.elapsed())));   // (the call was cancelled, not waited out: the fake gives up after 1.5 s)
+    }
+
+    void aCallThatHangsIsCancelledAfterTheCallTimeoutAndCountsAsAFailure()
+    {
+        MarkSettings s = quick();
+        s.callTimeoutMs = 100;
+        auto m = make(s);
+        startAndLook(*m, settled());
+        m_disk->set(&FakeDisk::hang, true);
+        MarkSnapshot snap = settled();
+        snap.syncing = {"a/g.txt"};
+        QElapsedTimer t;
+        t.start();
+        m->refresh(snap, 1);
+        m->waitIdle();   // (a/g.txt, the folder a, and the drive's folder: three calls, each cancelled)
+        QCOMPARE(m->counts().failed, uint64_t(3));
+        QVERIFY2(t.elapsed() < 1400, qPrintable(QString::number(t.elapsed())));
+        m_disk->set(&FakeDisk::hang, false);
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void leaveOutChangesReachTheMarksWhileTheyRun()
+    {
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        const MarkSettings d;
+        QCOMPARE(name(at("c")), name(d.emblemSynced));
+        m->setLeaveOut({"c"});   // c is left out now: its mark comes off, and it is not marked again
+        m->waitIdle();
+        QCOMPARE(at("c"), std::string());
+        QCOMPARE(m->counts().walks, uint64_t(2));
+        m->refresh(settled(), 1);
+        m->waitIdle();
+        QCOMPARE(at("c"), std::string());
+        m->setLeaveOut({});   // and back: a new walk finds it, and it gets its check again
+        m->waitIdle();
+        QCOMPARE(name(at("c")), name(d.emblemSynced));
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void refreshHandsOverAndReturnsAtOnceWhileTheWorkerIsBusy()
+    {
+        MarkSettings s = quick();
+        s.callTimeoutMs = 400;
+        auto m = make(s);
+        startAndLook(*m, settled());
+        m_disk->set(&FakeDisk::hang, true);
+        MarkSnapshot snap = settled();
+        snap.syncing = {"a/g.txt"};
+        m->refresh(snap, 1);
+        QTRY_VERIFY(m_disk->waiting());
+        QElapsedTimer t;
+        t.start();
+        for (int i = 0; i < 200; ++i) m->refresh(snap, 2 + i);   // (the worker is inside a hanging call: none of these waits for it)
+        QVERIFY2(t.elapsed() < 200, qPrintable(QString::number(t.elapsed())));
+        m_disk->set(&FakeDisk::hang, false);
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void ourEmblemsAreJeffDrivesOwnNames()
@@ -421,6 +560,7 @@ private Q_SLOTS:
         QCOMPARE(g.read(m_folder + "/top.txt"), QStringList());
         QCOMPARE(m.counts().failed, uint64_t(0));
         m.stop(true);
+        QVERIFY(m.waitStopped(10000));
         QCOMPARE(g.read(m_folder), QStringList());
         QCOMPARE(g.read(m_folder + "/a/b"), QStringList());
     }
