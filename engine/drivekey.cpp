@@ -339,7 +339,7 @@ void removeOlder(ObjectStore &s, uint64_t sequence) {
 }
 
 // Rebuilds the current object with the lock(s) of `type` replaced by `newLock`; an empty `newLock` keeps every lock as it is.
-KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &newLock) {
+KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &newLock, uint64_t forceNext = 0) {
     Parsed p;
     if (!d.encrypted || parse(d.object, p) != KeyError::None || !p.encrypted)
         return fail(KeyError::NoSuchLock, "this drive is not encrypted");
@@ -361,10 +361,13 @@ KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &new
         ++count;
     }
     if (count > kMaxLocks) return fail(KeyError::Damaged, "too many locks");
-    KeyResult err;
-    std::vector<Name> names;
-    if (!listNames(s, names, err)) return err;
-    uint64_t next = (names.empty() ? d.sequence : std::max(names.front().sequence, d.sequence)) + 1;
+    uint64_t next = forceNext;
+    if (next == 0) {
+        KeyResult err;
+        std::vector<Name> names;
+        if (!listNames(s, names, err)) return err;
+        next = (names.empty() ? d.sequence : std::max(names.front().sequence, d.sequence)) + 1;
+    }
     Bytes o = header(true, p.driveId, p.number, count, next);
     o.insert(o.end(), body.begin(), body.end());
     Bytes t = tagOf(d.key, o.data(), o.size());
@@ -373,7 +376,7 @@ KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &new
     if (o.size() > kMaxKeyObjectBytes) return fail(KeyError::Damaged, "key object too big");
     KeyResult w = writeNew(s, next, o, d);
     if (!w.ok()) return w;
-    removeOlder(s, next);
+    if (!forceNext) removeOlder(s, next);   // (an upgrade checks first, then removes only what it can verify)
     return {};
 }
 
@@ -469,6 +472,25 @@ KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d) {
     return r;
 }
 
+namespace {
+
+// Removes the key objects below `sequence` that are this drive's and check (under `key`, when encrypted): what a newer
+// object replaced. One that cannot be read, is damaged, is of another drive, or does not check is never touched.
+void removeReplaced(ObjectStore &s, const std::vector<Name> &names, uint64_t sequence, const DriveId &id, const DriveKey *key) {
+    size_t examined = 0;
+    for (const Name &n : names) {
+        if (n.sequence >= sequence) continue;
+        if (++examined > kMaxKeyObjectsExamined) break;
+        auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
+        Parsed q;
+        if (!got.ok() || parse(got.value, q) != KeyError::None || q.sequence != n.sequence || q.driveId != id) continue;
+        if (q.encrypted != (key != nullptr) || (key && !tagChecks(*key, got.value))) continue;
+        s.remove(n.key);
+    }
+}
+
+}  // namespace
+
 KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key) {
     KeyResult err;
     std::vector<Name> names;
@@ -481,46 +503,61 @@ KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key) {
         made.upgraded = made.ok();
         return made;
     }
-    size_t examined = 0;
-    for (const Name &n : names) {
-        if (++examined > kMaxKeyObjectsExamined) break;
-        auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
-        if (!got.ok()) return fail(KeyError::Store, got.status.message);
-        Parsed p;
-        KeyError e = parse(got.value, p);
-        if (e == KeyError::Unsupported) return fail(e, kNewerDriveText);
-        if (e != KeyError::None || p.sequence != n.sequence) continue;  // damaged: the next one down is looked at
-        if (p.encrypted != (key != nullptr)) return {};   // the pin says what to do about that, not this
-        OpenedDrive d;
-        d.encrypted = p.encrypted;
-        d.driveId = p.driveId;
-        d.sequence = n.sequence;
-        d.name = n.key;
-        d.object = std::move(got.value);
-        if (p.encrypted) {
-            d.key = key->copy();
-            if (!tagChecks(d.key, d.object)) continue;  // not made under this key
-        }
-        if (getLE(&d.object[4], 2) == kKeyObjectVersion) {
-            KeyResult r;
-            r.drive = std::move(d);
-            return r;
-        }
-        KeyResult w;
-        if (p.encrypted) {
-            w = rewrite(s, d, 0, Bytes());
-        } else {
-            const uint64_t next = std::max(names.front().sequence, d.sequence) + 1;
-            w = writeNew(s, next, header(false, p.driveId, 0, 0, next), d);
-            if (w.ok()) removeOlder(s, next);
-        }
-        if (!w.ok()) return w;
-        KeyResult r;
-        r.upgraded = true;
+    // Only the newest object counts, and it is only acted on when it is read, whole, under this key. Anything else
+    // (damaged, made under another key, a copy from another drive) is not looked past and never removed.
+    const Name &n = names.front();
+    auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
+    if (!got.ok()) return fail(KeyError::Store, got.status.message);
+    Parsed p;
+    KeyError e = parse(got.value, p);
+    if (e == KeyError::Unsupported) return fail(e, kNewerDriveText);
+    if (e != KeyError::None || p.sequence != n.sequence) return {};
+    if (p.encrypted != (key != nullptr)) return {};   // the pin says what to do about that, not this
+    OpenedDrive d;
+    d.encrypted = p.encrypted;
+    d.driveId = p.driveId;
+    d.sequence = n.sequence;
+    d.name = n.key;
+    d.object = std::move(got.value);
+    if (p.encrypted) {
+        d.key = key->copy();
+        if (!tagChecks(d.key, d.object)) return {};
+    }
+    KeyResult r;
+    if (getLE(&d.object[4], 2) == kKeyObjectVersion) {
+        // Current. A version 1 object that an earlier upgrade could not remove (it stopped between the write and the
+        // remove) goes now; the newest object has been checked, so what is below it is only what it replaced.
+        removeReplaced(s, names, n.sequence, p.driveId, key);
         r.drive = std::move(d);
         return r;
     }
-    return {};
+    // Written only if nothing else has been written since the locks were read: a change of passphrase by another
+    // computer must not be written over. Not so: nothing is changed and the next open tries again.
+    std::vector<Name> again;
+    if (!listNames(s, again, err)) return err;
+    if (again.empty() || again.front().key != n.key) return {};
+    const uint64_t next = n.sequence + 1;
+    KeyResult w;
+    if (p.encrypted) {
+        w = rewrite(s, d, 0, Bytes(), next);
+    } else {
+        w = writeNew(s, next, header(false, p.driveId, 0, 0, next), d);
+    }
+    if (!w.ok()) return w;
+    // And again after: an object at this sequence or above that is not ours is another computer's change landing at the
+    // same moment. Ours (which has the locks as they were) is taken back and nothing else is removed.
+    std::vector<Name> after;
+    if (!listNames(s, after, err)) return err;
+    for (const Name &a : after) {
+        if (a.sequence >= next && a.key != d.name) {
+            s.remove(d.name);
+            return {};
+        }
+    }
+    removeReplaced(s, after, next, p.driveId, key);
+    r.upgraded = true;
+    r.drive = std::move(d);
+    return r;
 }
 
 namespace testing {

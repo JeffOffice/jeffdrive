@@ -1,3 +1,4 @@
+#include <functional>
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -599,4 +600,188 @@ TEST(drivekey_the_upgrade_refuses_a_newer_object_and_leaves_a_stranger_alone) {
     CHECK(r.error == KeyError::Unsupported);
     CHECK_EQ(r.message, std::string(kNewerDrive));
     CHECK_EQ(s.objects.size(), size_t(1));
+}
+
+// ---- The upgrade only ever acts on a newest object it has read, whole, under this key; it never removes what it cannot check.
+
+namespace {
+// A bucket that runs `onList` once, at the first listing after a key object was read: another computer's write landing
+// between the upgrade's read and its write. `afterPut` runs once after the first key object is put.
+class RacyStore : public jdtest::MemStore {
+public:
+    std::function<void()> onList;
+    std::function<void()> afterPut;
+    bool seenGet = false, armed = false;
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        auto r = MemStore::getRange(k, o, l);
+        if (armed) seenGet = true;
+        return r;
+    }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
+        if (armed && seenGet && onList) {
+            auto h = std::move(onList);
+            onList = nullptr;
+            h();
+        }
+        return MemStore::list(p, a, n);
+    }
+    Status put(const std::string &k, const Bytes &d) override {
+        Status st = MemStore::put(k, d);
+        if (armed && afterPut && k.compare(0, 5, "keys/") == 0) {
+            auto h = std::move(afterPut);
+            afterPut = nullptr;
+            h();
+        }
+        return st;
+    }
+};
+
+// The object another computer writes when it changes the passphrase (made on a copy of the bucket, to be put by hand).
+Bytes otherComputersChange(const jdtest::MemStore &s, const char *pw) {
+    jdtest::MemStore scratch;
+    scratch.objects = s.objects;
+    KeyResult other = openWithPassphrase(scratch, "old");
+    changePassphrase(scratch, other.drive, pw, kFast);
+    return scratch.objects.rbegin()->second;
+}
+
+size_t keyObjects(const jdtest::MemStore &s) {
+    size_t n = 0;
+    for (const auto &o : s.objects) n += o.first.compare(0, 5, "keys/") == 0;
+    return n;
+}
+}  // namespace
+
+TEST(drivekey_a_damaged_or_foreign_newest_object_survives_the_upgrade) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    makeItVersionOne(s, &c.drive.key);
+    const auto ownOnly = s.objects;
+    // Another drive's object (signed by another key) above ours.
+    DriveKey other = DriveKey::generate();
+    Bytes foreign = s.objects.begin()->second;
+    foreign.resize(foreign.size() - 32);
+    setSequence(foreign, 2);
+    s.objects[keyObjectName(2, {1, 2, 3, 4, 5, 6, 7, 8})] = testing::signKeyObject(other, foreign);
+    const auto before = s.objects;
+    KeyResult u = upgradeKeyObject(s, &c.drive.key);
+    CHECK(u.ok());
+    CHECK(!u.upgraded);
+    CHECK(s.objects == before);   // nothing written, nothing removed: the own v1 below it is not looked past to
+    // A damaged newest (a byte flipped inside, so its tag fails).
+    s.objects = ownOnly;
+    Bytes bad = s.objects.begin()->second;
+    bad.resize(bad.size() - 32);
+    setSequence(bad, 2);
+    Bytes signed2 = testing::signKeyObject(c.drive.key, bad);
+    signed2[kHeader + 6] ^= 1;
+    s.objects[keyObjectName(2, {9, 9, 9, 9, 9, 9, 9, 9})] = signed2;
+    const auto before2 = s.objects;
+    CHECK(upgradeKeyObject(s, &c.drive.key).ok());
+    CHECK(s.objects == before2);
+    // Not parseable at all.
+    s.objects[keyObjectName(3, {1, 1, 1, 1, 1, 1, 1, 1})] = Bytes(60, 7);
+    const auto before3 = s.objects;
+    CHECK(upgradeKeyObject(s, &c.drive.key).ok());
+    CHECK(s.objects == before3);
+    // The same on a plain drive.
+    jdtest::MemStore p;
+    createUnencryptedDrive(p);
+    makeItVersionOne(p, nullptr);
+    p.objects[keyObjectName(2, {1, 2, 3, 4, 5, 6, 7, 8})] = Bytes(41, 0);
+    const auto pb = p.objects;
+    CHECK(upgradeKeyObject(p, nullptr).ok());
+    CHECK(p.objects == pb);
+}
+
+TEST(drivekey_a_passphrase_change_landing_during_the_upgrade_is_not_lost) {
+    RacyStore s;
+    KeyResult c = createEncryptedDrive(s, "old", kFast);
+    makeItVersionOne(s, &c.drive.key);
+    const Bytes change = otherComputersChange(s, "new");
+    // The change lands (the object the other computer wrote, at the next sequence) after the upgrade read the locks.
+    s.onList = [&] { s.objects[keyObjectName(2, {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa})] = change; };
+    s.armed = true;
+    KeyResult u = upgradeKeyObject(s, &c.drive.key);
+    s.armed = false;
+    CHECK(u.ok());
+    CHECK(!u.upgraded);   // it saw the change and wrote nothing; the next open tries again
+    CHECK(openWithPassphrase(s, "new").ok());
+    CHECK(openWithRecoveryKey(s, c.recoveryText).ok());
+    CHECK_EQ(keyObjects(s), size_t(2));
+    // The next try finds the newest object current, and removes what it replaced.
+    CHECK(upgradeKeyObject(s, &c.drive.key).ok());
+    CHECK_EQ(keyObjects(s), size_t(1));
+    CHECK(openWithPassphrase(s, "new").ok());
+    CHECK(!openWithPassphrase(s, "old").ok());
+}
+
+TEST(drivekey_a_change_at_the_same_sequence_as_the_upgrade_is_not_lost) {
+    RacyStore s;
+    KeyResult c = createEncryptedDrive(s, "old", kFast);
+    makeItVersionOne(s, &c.drive.key);
+    const Bytes change = otherComputersChange(s, "new");
+    // The other computer's object lands right after ours is put: both at sequence 2, and the name decides which is newest.
+    s.afterPut = [&] { s.objects[keyObjectName(2, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})] = change; };
+    s.armed = true;
+    KeyResult u = upgradeKeyObject(s, &c.drive.key);
+    s.armed = false;
+    CHECK(u.ok());
+    CHECK(!u.upgraded);
+    CHECK_EQ(keyObjects(s), size_t(2));   // the own v1 stays, ours is taken back, theirs stays
+    CHECK(openWithPassphrase(s, "new").ok());
+    CHECK(!openWithPassphrase(s, "old").ok());
+    // Two computers upgrading at once with the locks unchanged: however it ends, the drive opens and nothing is lost.
+    RacyStore t;
+    KeyResult d = createEncryptedDrive(t, "pw", kFast);
+    makeItVersionOne(t, &d.drive.key);
+    jdtest::MemStore twin;
+    twin.objects = t.objects;
+    CHECK(upgradeKeyObject(twin, &d.drive.key).upgraded);
+    const auto theirs = *twin.objects.rbegin();
+    t.afterPut = [&] { t.objects[theirs.first] = theirs.second; };
+    t.armed = true;
+    CHECK(upgradeKeyObject(t, &d.drive.key).ok());
+    t.armed = false;
+    CHECK(openWithPassphrase(t, "pw").ok());
+    CHECK(openWithRecoveryKey(t, d.recoveryText).ok());
+    CHECK(upgradeKeyObject(t, &d.drive.key).ok());
+    CHECK_EQ(keyObjects(t), size_t(1));
+}
+
+TEST(drivekey_a_stop_between_the_write_and_the_remove_is_finished_at_the_next_open) {
+    NoRemoveStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    makeItVersionOne(s, &c.drive.key);
+    KeyResult u = upgradeKeyObject(s, &c.drive.key);
+    CHECK(u.ok());
+    CHECK_EQ(keyObjects(s), size_t(2));   // the old one is left behind, as after a crash
+    KeyResult o = openWithPassphrase(s, "pw");
+    CHECK(o.ok());
+    CHECK_EQ(o.drive.sequence, uint64_t(2));
+    // A foreign object below the new one is not what was replaced: it stays.
+    DriveKey other = DriveKey::generate();
+    Bytes foreign = newestObject(s);
+    foreign.resize(foreign.size() - 32);
+    foreign[11] ^= 1;   // another drive's id
+    setSequence(foreign, 1);
+    s.objects[keyObjectName(1, {5, 5, 5, 5, 5, 5, 5, 5})] = testing::signKeyObject(other, foreign);
+    jdtest::MemStore normal;
+    normal.objects = s.objects;
+    KeyResult again = upgradeKeyObject(normal, &c.drive.key);
+    CHECK(again.ok());
+    CHECK(!again.upgraded);
+    CHECK_EQ(keyObjects(normal), size_t(2));   // the own v1 went, the stranger stayed, the v2 stayed
+    CHECK(openWithPassphrase(normal, "pw").ok());
+    // A plain drive: the same.
+    NoRemoveStore p;
+    createUnencryptedDrive(p);
+    makeItVersionOne(p, nullptr);
+    CHECK(upgradeKeyObject(p, nullptr).upgraded);
+    CHECK_EQ(keyObjects(p), size_t(2));
+    jdtest::MemStore pn;
+    pn.objects = p.objects;
+    CHECK(upgradeKeyObject(pn, nullptr).ok());
+    CHECK_EQ(keyObjects(pn), size_t(1));
+    CHECK(openUnencryptedDrive(pn).ok());
 }

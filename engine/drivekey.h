@@ -75,12 +75,16 @@ KeyResult changePassphrase(ObjectStore &s, OpenedDrive &d, const std::string &ne
                            const PassphraseParams &params = {});
 KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d);
 
-// Brings the drive's key object to the version this build writes. For a drive made by an older build it writes the next
-// sequence (the locks copied byte for byte, signed again on an encrypted drive) and removes the older objects, and says
-// `upgraded`; for one that is current it changes nothing. A newest object of a higher version is Unsupported
-// (kNewerDriveText) and nothing is written. `key` is the opened drive key of an encrypted drive, null for a plain one
-// (a plain drive with no key object at all gets one). A key object that cannot be read or does not belong to this key
-// is left alone and is not an error here. `drive` is the current object after the call.
+// Brings the drive's key object to the version this build writes. Only the newest object is looked at. For one of an older
+// version that is read whole (and, on an encrypted drive, checks under `key`) it writes the next sequence (the locks copied
+// byte for byte, signed again on an encrypted drive) and removes the older objects that are this drive's and check, and says
+// `upgraded`; for one that is current it changes nothing (but removes such an older object an earlier stop left behind). A
+// newest object of a higher version is Unsupported (kNewerDriveText) and nothing is written. If another object appears at the
+// new sequence or above while it works, nothing is kept of what it wrote, nothing is removed, and it is not an error (the next
+// open tries again). A newest object that is damaged, unreadable, or not made under `key` is never touched, and nothing below
+// it is looked at. `key` is the opened drive key of an encrypted drive, null for a plain one; a plain drive with no key object
+// gets one whose id and name come from nothing random, so two computers make the same one. `drive` is the current object
+// after the call.
 KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key);
 
 std::string keyObjectName(uint64_t sequence, const std::array<uint8_t, 8> &random);
