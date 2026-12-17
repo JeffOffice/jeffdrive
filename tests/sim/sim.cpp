@@ -769,7 +769,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nHolds = 0, nHeldPublishes = 0, nClicks = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nHolds = 0, nHeldPublishes = 0, nClicks = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreLost = 0, nConvergeLost = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
              nR3b = 0, nR3c = 0, nR3d = 0, nR3e = 0;  // how often each case of the Leave Out rules was really exercised (see leaveOutStep)
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
@@ -1376,7 +1376,9 @@ struct Sim {
     }
     void restoreStepWatched(Dev &d) {
         restoreWatch = &d;
+        const uint64_t lostBefore = nConvergeLost;
         restoreStep(d);
+        if (nConvergeLost != lostBefore) ++nRestoreLost;  // a current file needs a piece lost for good: the folders cannot be expected to agree, so no restore can be verified
         if (restoreWatch) restoreWatchEnd();
     }
 
@@ -2948,6 +2950,7 @@ struct Sim {
             verifyAll();  // nothing is damaged: it must find nothing
         }
         if (restoreWatch) restoreWatchStart();
+        if (!convergence) ++nConvergeLost;
         return convergence;
     }
     // The cheap form of converge, for the planted-batch faults: everybody back and settled, with no
@@ -4313,9 +4316,12 @@ struct Sim {
         }
         check(true);
         res.steps = step;
-        // A run that tried the restore step many times and never got a restore verified on every computer checked nothing.
-        if (nRestore >= 20 && nRestoreVerified == 0)
-            fail("restore", "", std::to_string(nRestore) + " restore steps were tried, " + std::to_string(nRestoreReached) + " reached the call, and none was verified on every computer");
+        // A run that tried the restore step many times and never got a restore verified on every computer checked nothing. A step that
+        // found a current file needing a piece lost for good (a rot with no other copy, which lasts until the file is replaced) is
+        // not counted: a seed whose first loss comes early leaves almost no step able to restore, and "none verified" is then right.
+        const int able = nRestore - nRestoreLost;
+        if (able >= 10 && nRestoreVerified == 0)
+            fail("restore", "", std::to_string(nRestore) + " restore steps were tried (" + std::to_string(nRestoreLost) + " found a piece of a current file lost for good), " + std::to_string(nRestoreReached) + " reached the call, and none was verified on every computer");
     }
 };
 
@@ -4424,7 +4430,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreLost << " blocked by a piece lost for good, " << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     if (o.folderChoice)  // (a run with the option off prints exactly what it always did)
         sum << std::dec << ", settings: " << sim.nPolicy << " policy steps (" << sim.nPolicyKilled << " stopped by a power cut, " << sim.nPolicyRefused << " refused with the option off), "
