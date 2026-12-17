@@ -57,6 +57,7 @@ add_library(driveengine STATIC
   engine/fingerprint.cpp
   engine/filestore.cpp
   engine/folderpolicy.cpp
+  engine/freedindex.cpp
   engine/http.cpp
   engine/folderstore.cpp
   engine/history.cpp
@@ -160,6 +161,7 @@ add_executable(drivetests
   tests/platform_test.cpp
   tests/leaveout_test.cpp
   tests/folderpolicy_test.cpp
+  tests/freedindex_test.cpp
   tests/nameclash_test.cpp
   tests/export_test.cpp
   tests/drivexport_test.cpp
