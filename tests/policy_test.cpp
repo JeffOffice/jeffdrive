@@ -5,6 +5,7 @@
 #include "check.h"
 #include "device.h"
 #include "folderstore.h"
+#include "history.h"
 #include "memstore.h"
 #include "platform.h"
 #include "policy.h"
@@ -300,4 +301,36 @@ TEST(device_retention_set_read_and_undo_across_two_computers) {
             if (kv.first.compare(0, 7, kPolicyPrefix) == 0) { kv.second = Bytes{9, 9}; break; }
         CHECK(!a.dev->retention().ok());
     }
+}
+
+// History's "kept until" is counted by the drive's effective retention, not by a number the program picked.
+TEST(history_takes_the_effective_retention_of_the_drive) {
+    constexpr int64_t kDayMs = 24 * 3600 * 1000;
+    MemStore mem;
+    int64_t now = 1'800'000'000;
+    mem.serviceClock = [&] { return now; };
+    Comp a("history_retention", mem);
+    History h(*a.dev);
+    CHECK_EQ(h.options().retentionMs, 30 * kDayMs);  // (the engine's own default, until it asks)
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, int64_t(0));  // no policy: Forever
+    CHECK(a.dev->setRetention(30).ok());
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, int64_t(0));  // a shorter setting waits its 7 days
+    now += 7 * kDay - 1;
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, int64_t(0));
+    now += 1;
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, 30 * kDayMs);
+    CHECK(a.dev->setRetention(365).ok());  // longer: at once
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, 365 * kDayMs);
+    CHECK(a.dev->setRetention(kForeverDays).ok());
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, int64_t(0));
+    mem.serviceClockFails = true;  // the time is not known: no promise is made
+    h.setOptions([&] { HistoryOptions o; o.retentionMs = 30 * kDayMs; return o; }());
+    h.refreshRetention();
+    CHECK_EQ(h.options().retentionMs, int64_t(0));
 }

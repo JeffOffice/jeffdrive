@@ -24,7 +24,8 @@ namespace jd {
 
 // docs/design.md: history is kept 30 days unless the person chose 7 days, 1 year, or forever. Nothing removes old
 // pieces yet (the cleanup of docs/design.md is not built), so today every version is still there; the retention
-// only marks what a later cleanup is allowed to remove.
+// only says until when a version is promised (keptUntilMs). The drive's own setting is policy.h's effective retention:
+// refreshRetention() takes it.
 constexpr int64_t kDefaultRetentionMs = int64_t(30) * 24 * 3600 * 1000;
 
 enum class Availability {
@@ -61,7 +62,7 @@ struct VersionInfo {
     uint64_t piecesMissing = 0;
     int64_t replacedAtMs = 0;  // when the next version was written (0: none yet)
     int64_t keptUntilMs = 0;   // replacedAtMs + the retention; 0 when it does not end (current, or forever)
-    bool mayNotBeAvailable = false;  // past keptUntilMs: a cleanup may have removed its pieces
+    bool mayNotBeAvailable = false;  // past keptUntilMs (no cleanup exists yet: the app does not show this; availability is the bucket's answer)
 };
 
 struct VersionPage {
@@ -214,6 +215,9 @@ public:
     explicit History(Device &device, HistoryOptions options = {});
     const HistoryOptions &options() const { return options_; }
     void setOptions(const HistoryOptions &o) { options_ = o; }
+    // Sets options.retentionMs to what the drive keeps by now (Device::retention: the effective setting; 0, which is
+    // forever, when it is Forever or cannot be read). One read of the policies and of the service's time.
+    void refreshRetention();
 
     // ---- questions (read-only; no file contents are downloaded)
     // The versions of one path, newest first, `limit` at a time from `offset`. Cost: no request for the list;

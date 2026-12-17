@@ -127,7 +127,7 @@ public:
         QStringList parts{v.whenText};
         if (v.isDelete) parts << say("deleted");
         else if (v.current) parts << say("current");
-        parts << v.availText;
+        parts << v.availText << v.keptText;
         return dashed(parts);
     }
     QVariant data(const QModelIndex &ix, int role) const override
@@ -164,7 +164,7 @@ public:
         if (!m_source || i < 0 || size_t(i) >= m_source->deleted().size()) return nullptr;
         return &m_source->deleted()[size_t(i)];
     }
-    static QString deletedColumn(const DeletedRow &d) { return dashed({d.whenText, d.availText}); }
+    static QString deletedColumn(const DeletedRow &d) { return dashed({d.whenText, d.availText, d.keptText}); }
     QVariant data(const QModelIndex &ix, int role) const override
     {
         const DeletedRow *d = row(ix.row());

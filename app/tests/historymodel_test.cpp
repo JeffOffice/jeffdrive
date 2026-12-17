@@ -2,6 +2,8 @@
 
 #include "driveconfig.h"
 #include "drivestore.h"
+#include "folderstore.h"
+#include "policy.h"
 #include "historymodel.h"
 #include "runnerbridge.h"
 #include "synccontroller.h"
@@ -364,12 +366,42 @@ private Q_SLOTS:
         for (int i = 1; i <= 3; ++i) put(a, b, "old.txt", data(i * 100, unsigned(i)));
         jd::HistoryModel::Options o = opts(10);
         o.engine.retentionMs = 1;
+        o.drivePolicy = false;
         HistoryModel m(a.runner(), o);
         m.openVersions("old.txt");
         loaded(m, 3);
         for (const jd::VersionRow &v : m.versions()) {
             QVERIFY(v.avail == jd::Avail::Available);
             QVERIFY2(v.availText.isEmpty(), qPrintable(v.availText));
+        }
+    }
+
+    void keptUntilIsShownOnlyWhereARetentionThatIsNotForeverApplies()
+    {
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        for (int i = 1; i <= 3; ++i) put(a, b, "kept.txt", data(i * 100, unsigned(i)));
+        // a drive with no policy keeps everything: no version says "kept until", and none says anything about its age
+        {
+            HistoryModel m(a.runner(), opts(10));
+            m.openVersions("kept.txt");
+            loaded(m, 3);
+            for (const jd::VersionRow &v : m.versions()) QVERIFY2(v.keptText.isEmpty() && v.availText.isEmpty(), qPrintable(v.keptText + v.availText));
+        }
+        // a drive set to 30 days from its start (a new drive): each replaced version is promised for 30 days from its replacement
+        jd::FolderStore bucketStore(std::filesystem::u8path(bucket().toStdString()));
+        jd::DeviceId who{};
+        who[0] = 7;
+        QVERIFY(jd::writePolicy(bucketStore, nullptr, who, 30, true).ok());
+        HistoryModel m(a.runner(), opts(10));
+        m.openVersions("kept.txt");
+        loaded(m, 3);
+        QVERIFY(m.versions()[0].keptText.isEmpty());   // (the current one has no end)
+        for (int i = 1; i < 3; ++i) {
+            const QDateTime replaced = m.versions()[size_t(i - 1)].when;   // (the next version's own time is when this one was replaced)
+            const QDateTime until = replaced.addDays(30);
+            const QString day = us().toString(until.date(), until.date().year() == fixedNow().date().year() ? QStringLiteral("MMMM d") : QStringLiteral("MMMM d, yyyy"));
+            QCOMPARE(m.versions()[size_t(i)].keptText, QString("Kept until ") + day);
+            QVERIFY(m.versions()[size_t(i)].avail == jd::Avail::Available && m.versions()[size_t(i)].availText.isEmpty());
         }
     }
 

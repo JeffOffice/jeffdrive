@@ -58,6 +58,15 @@ QString availText(Avail a)
     return {};
 }
 
+// "Kept until December 24": only where a retention that is not Forever promises the item (keptUntilMs is 0 otherwise) and the day has not come.
+QString keptText(int64_t keptUntilMs, const QDateTime &now, const QTimeZone &zone, const QLocale &locale)
+{
+    if (keptUntilMs <= 0) return {};
+    const QDateTime until = QDateTime::fromMSecsSinceEpoch(keptUntilMs, zone);
+    if (until <= now) return {};
+    return QCoreApplication::translate("jd::HistoryModel", "Kept until %1").arg(dateOf(until, now.toTimeZone(zone), locale));
+}
+
 Fate fateOfStatus(const Status &s) { return s.code == Status::Paused ? Fate::NotRunning : Fate::Failed; }
 
 // What a worker hands back for each kind of request.
@@ -98,6 +107,9 @@ struct HistoryModel::Core {
     HistoryOptions hopts;
     std::function<void()> onTask;
     std::function<bool(const std::string &, const std::string &)> killAt;
+    bool drivePolicy = true;
+    std::chrono::steady_clock::time_point retentionAt{};
+    bool haveRetention = false;
     std::unique_ptr<History> hist;   // made and used on the runner's thread only (it keeps the as-of view between a preview and its apply)
     std::mutex m;
     std::condition_variable cv;
@@ -110,6 +122,13 @@ struct HistoryModel::Core {
         if (!hist) {
             hist = std::make_unique<History>(d, hopts);
             if (killAt) hist->killAt = killAt;
+        }
+        // The drive's effective retention, asked for at most once a minute (a request or two to the bucket).
+        const auto now = std::chrono::steady_clock::now();
+        if (drivePolicy && (!haveRetention || now - retentionAt > std::chrono::seconds(60))) {
+            hist->refreshRetention();
+            retentionAt = now;
+            haveRetention = true;
         }
         return *hist;
     }
@@ -181,6 +200,7 @@ void HistoryModel::init()
     m_core = std::make_unique<Core>();
     m_core->runner = m_runner;
     m_core->hopts = m_o.engine;
+    m_core->drivePolicy = m_o.drivePolicy;
     m_core->onTask = m_o.onTask;
     m_core->killAt = m_o.killAt;
     Core *core = m_core.get();
@@ -389,6 +409,7 @@ VersionRow HistoryModel::rowOf(const VersionInfo &v, const QDateTime &now) const
     r.isDelete = v.isDelete;
     r.avail = availOf(v.available);
     r.availText = availText(r.avail);
+    r.keptText = keptText(v.keptUntilMs, now, m_o.zone, m_o.locale);
     return r;
 }
 
@@ -406,6 +427,7 @@ DeletedRow HistoryModel::rowOf(const DeletedFile &d, const QDateTime &now) const
     r.sizeText = sizeText(r.size, m_o.locale);
     r.avail = availOf(d.available);
     r.availText = availText(r.avail);
+    r.keptText = keptText(d.keptUntilMs, now, m_o.zone, m_o.locale);
     return r;
 }
 

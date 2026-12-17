@@ -48,7 +48,8 @@ struct VersionRow {
     bool current = false;
     bool isDelete = false;   // the file was deleted here (there is nothing to restore from this row)
     Avail avail = Avail::Available;
-    QString availText;       // "" when available; else "Not available" or "May not be available"
+    QString availText;       // "" when available; else "Not available" or "May not be available" (the bucket's answer, never the age)
+    QString keptText;        // "Kept until December 24" while a retention that is not Forever still promises the version; else ""
 };
 
 struct DeletedRow {
@@ -62,6 +63,7 @@ struct DeletedRow {
     QString sizeText;
     Avail avail = Avail::Available;
     QString availText;
+    QString keptText;        // as in VersionRow
 };
 
 // One line of the explanation a Restore to a Day preview gives. The screen draws `emphasized` lines in bold; the text has no markup.
@@ -137,6 +139,7 @@ public:
         int progressGapMs = 200;               // at most one progress signal per this
         std::function<qint64()> steadyMs;      // null: a steady clock (the progress gap is measured on it)
         HistoryOptions engine;
+        bool drivePolicy = true;               // the engine's retention is the drive's effective setting (read now and then); false: engine.retentionMs as given (tests)
         std::function<bool(const std::string &, const std::string &)> killAt;   // tests only: History::killAt (a test slows each file here)
         std::function<void()> onTask;          // tests only: called on the runner's thread as each job starts (it may block or throw)
     };

@@ -155,6 +155,13 @@ DriveStamp History::stamp() const {
     return s;
 }
 
+void History::refreshRetention() {
+    constexpr uint64_t kMostDays = 36500;  // a hundred years: more is as good as forever
+    auto r = d_.retention();
+    const uint64_t days = r.ok() ? r.value.effectiveDays : kForeverDays;
+    options_.retentionMs = days == kForeverDays || days > kMostDays ? 0 : int64_t(days) * 24 * 3600 * 1000;
+}
+
 bool History::keptWindow(int64_t replacedAtMs, int64_t nowMs, int64_t &keptUntil, bool &may) const {
     keptUntil = 0;
     may = false;
