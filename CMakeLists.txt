@@ -68,6 +68,7 @@ add_library(driveengine STATIC
   engine/pieceindex.cpp
   engine/pollschedule.cpp
   engine/ratelimit.cpp
+  engine/policy.cpp
   engine/protocol.cpp
   engine/roster.cpp
   engine/s3store.cpp
@@ -131,6 +132,7 @@ add_executable(drivetests
   tests/filestore_test.cpp
   tests/sealed_pack_test.cpp
   tests/journal_test.cpp
+  tests/policy_test.cpp
   tests/protocol_test.cpp
   tests/roster_test.cpp
   tests/drivestate_test.cpp

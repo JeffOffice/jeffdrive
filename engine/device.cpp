@@ -52,6 +52,7 @@ public:
         return inner_.listFolders(p, n);
     }
     Status remove(const std::string &k) override { ++requests; return inner_.remove(k); }
+    Result<int64_t> serviceTime() override { ++requests; return inner_.serviceTime(); }
     bool isNetwork() const override { return inner_.isNetwork(); }
     bool downloadLimited() const override { return inner_.downloadLimited(); }
     uint64_t rescues() const override { return inner_.rescues(); }
@@ -1915,6 +1916,39 @@ void Device::joinRoster() {
         }
     }
     rosterJoinGaveUp_ = true;
+}
+
+Result<RetentionState> Device::retention() {
+    Result<RetentionState> r;
+    if (!opened_ || !drive_) {
+        r.status = open();
+        if (!r.ok()) return r;
+    }
+    auto set = readPolicies(*store_, crypto());
+    if (!set.ok()) { r.status = set.status; return r; }
+    if (set.value.unreadable > 0) {
+        r.status = Status::error(Status::Corrupt, "a policy of the drive cannot be read");
+        return r;
+    }
+    auto now = store_->serviceTime();
+    if (!now.ok()) { r.status = now.status; return r; }
+    r.value = retentionState(set.value.entries, now.value);
+    return r;
+}
+
+Status Device::setRetention(uint64_t days) {
+    if (days == 0) return Status::error(Status::BadArgument, "a retention of zero days");
+    auto now = retention();
+    if (!now.ok()) return now.status;
+    if (now.value.chosenDays == days) return Status::good();
+    return writePolicy(*store_, crypto(), id_, days).status;
+}
+
+Status Device::undoRetention() {
+    auto now = retention();
+    if (!now.ok()) return now.status;
+    if (!now.value.canUndo) return Status::error(Status::BadArgument, "no shorter setting is waiting");
+    return writePolicy(*store_, crypto(), id_, now.value.previousDays).status;
 }
 
 Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
