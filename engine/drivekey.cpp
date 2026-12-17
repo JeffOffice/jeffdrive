@@ -15,7 +15,6 @@ namespace jd {
 namespace {
 
 constexpr uint8_t kMagic[4] = {'J', 'D', 'K', 'O'};
-constexpr uint16_t kVersion = 1;
 constexpr size_t kHeaderBytes = 41;
 constexpr size_t kTagBytes = 32;
 constexpr size_t kNonceBytes = 24;
@@ -57,10 +56,11 @@ struct Parsed {
 };
 
 // Returns None, Damaged, or Unsupported.
-KeyError parse(const Bytes &o, Parsed &p) {
+KeyError parse(const Bytes &o, Parsed &p, uint16_t knownVersion = kKeyObjectVersion) {
     if (o.size() > kMaxKeyObjectBytes || o.size() < kHeaderBytes) return KeyError::Damaged;
     if (std::memcmp(o.data(), kMagic, 4) != 0) return KeyError::Damaged;
-    if (getLE(&o[4], 2) != kVersion) return KeyError::Unsupported;
+    const uint64_t version = getLE(&o[4], 2);
+    if (version < kKeyObjectOldestVersion || version > knownVersion) return KeyError::Unsupported;
     uint8_t mode = o[6];
     if (mode > 1) return KeyError::Unsupported;
     if (getLE(&o[7], 4) != 0) return KeyError::Unsupported;
@@ -148,7 +148,7 @@ Bytes recoveryLock(const DriveKey &dk, const RecoverySecret &secret) {
 
 Bytes header(bool encrypted, const DriveId &id, uint32_t number, size_t locks, uint64_t sequence) {
     Bytes o(kMagic, kMagic + 4);
-    putU16(o, kVersion);
+    putU16(o, kKeyObjectVersion);
     o.push_back(encrypted ? 1 : 0);
     putU32(o, 0);
     o.insert(o.end(), id.begin(), id.end());
@@ -211,6 +211,7 @@ bool listNames(ObjectStore &s, std::vector<Name> &out, KeyResult &err) {
 struct Secretish {
     bool recovery = false;
     bool plainOnly = false;
+    uint16_t knownVersion = kKeyObjectVersion;  // lowered by tests, to act as an older build
     std::string passphrase;
     RecoverySecret recoverySecret;
 };
@@ -226,7 +227,7 @@ struct Stretching {
 KeyError openObject(const Bytes &o, uint64_t nameSequence, const Secretish &how, Stretching &stretch,
                     OpenedDrive &drive) {
     Parsed p;
-    KeyError e = parse(o, p);
+    KeyError e = parse(o, p, how.knownVersion);
     if (e != KeyError::None) return e;
     // The sequence is also inside the object (and under the tag), so a copy under a higher name is damaged.
     if (p.sequence != nameSequence) return KeyError::Damaged;
@@ -337,7 +338,7 @@ void removeOlder(ObjectStore &s, uint64_t sequence) {
         if (n.sequence < sequence) s.remove(n.key);
 }
 
-// Rebuilds the current object with the lock(s) of `type` replaced by `newLock`.
+// Rebuilds the current object with the lock(s) of `type` replaced by `newLock`; an empty `newLock` keeps every lock as it is.
 KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &newLock) {
     Parsed p;
     if (!d.encrypted || parse(d.object, p) != KeyError::None || !p.encrypted)
@@ -346,7 +347,7 @@ KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &new
     size_t count = 0;
     bool placed = false;
     for (const Lock &l : p.locks) {
-        if (l.type == type) {
+        if (l.type == type && !newLock.empty()) {
             if (placed) continue;
             body.insert(body.end(), newLock.begin(), newLock.end());
             placed = true;
@@ -355,7 +356,7 @@ KeyResult rewrite(ObjectStore &s, OpenedDrive &d, uint8_t type, const Bytes &new
         }
         ++count;
     }
-    if (!placed) {
+    if (!placed && !newLock.empty()) {
         body.insert(body.end(), newLock.begin(), newLock.end());
         ++count;
     }
@@ -468,7 +469,75 @@ KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d) {
     return r;
 }
 
+KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key) {
+    KeyResult err;
+    std::vector<Name> names;
+    if (!listNames(s, names, err)) return err;
+    if (names.empty()) {
+        // A plain drive made before key objects were written for plain drives: it gets one now. (An encrypted drive
+        // with no key object is left alone; opening it is the business of the pin and of whoever has the passphrase.)
+        if (key) return {};
+        KeyResult made = createUnencryptedDrive(s);
+        made.upgraded = made.ok();
+        return made;
+    }
+    size_t examined = 0;
+    for (const Name &n : names) {
+        if (++examined > kMaxKeyObjectsExamined) break;
+        auto got = s.getRange(n.key, 0, kMaxKeyObjectBytes + 1);
+        if (!got.ok()) return fail(KeyError::Store, got.status.message);
+        Parsed p;
+        KeyError e = parse(got.value, p);
+        if (e == KeyError::Unsupported) return fail(e, kNewerDriveText);
+        if (e != KeyError::None || p.sequence != n.sequence) continue;  // damaged: the next one down is looked at
+        if (p.encrypted != (key != nullptr)) return {};   // the pin says what to do about that, not this
+        OpenedDrive d;
+        d.encrypted = p.encrypted;
+        d.driveId = p.driveId;
+        d.sequence = n.sequence;
+        d.name = n.key;
+        d.object = std::move(got.value);
+        if (p.encrypted) {
+            d.key = key->copy();
+            if (!tagChecks(d.key, d.object)) continue;  // not made under this key
+        }
+        if (getLE(&d.object[4], 2) == kKeyObjectVersion) {
+            KeyResult r;
+            r.drive = std::move(d);
+            return r;
+        }
+        KeyResult w;
+        if (p.encrypted) {
+            w = rewrite(s, d, 0, Bytes());
+        } else {
+            const uint64_t next = std::max(names.front().sequence, d.sequence) + 1;
+            w = writeNew(s, next, header(false, p.driveId, 0, 0, next), d);
+            if (w.ok()) removeOlder(s, next);
+        }
+        if (!w.ok()) return w;
+        KeyResult r;
+        r.upgraded = true;
+        r.drive = std::move(d);
+        return r;
+    }
+    return {};
+}
+
 namespace testing {
+KeyResult openWithPassphraseAs(ObjectStore &s, const std::string &passphrase, uint16_t knownVersion) {
+    Secretish how;
+    how.passphrase = passphrase;
+    how.knownVersion = knownVersion;
+    return openAny(s, how);
+}
+
+KeyResult openUnencryptedDriveAs(ObjectStore &s, uint16_t knownVersion) {
+    Secretish how;
+    how.plainOnly = true;
+    how.knownVersion = knownVersion;
+    return openAny(s, how);
+}
+
 Bytes signKeyObject(const DriveKey &k, const Bytes &body) {
     Bytes o = body;
     Bytes t = tagOf(k, body.data(), body.size());

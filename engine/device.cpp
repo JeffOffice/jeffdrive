@@ -11,6 +11,7 @@
 #include <fstream>
 #include <unordered_set>
 #include "checkpoint.h"
+#include "drivekey.h"
 #include "history.h"
 #include "nameclash.h"
 #include "platform.h"
@@ -1667,6 +1668,12 @@ Status Device::open() {
     while (fi != f.end() && si != s.end() && *fi == *si) { ++fi; ++si; }
     if (fi == f.end()) return Status::error(Status::BadArgument, "the state folder is inside the synced folder");
     if (Status st = checkPin(); !st.ok()) return st;
+    if (options_.upgradeKeyObject) {
+        const KeyResult k = upgradeKeyObject(*store_, options_.crypto ? options_.crypto->crypto()->key : nullptr);
+        if (k.error == KeyError::Unsupported) return Status::error(Status::DriveMismatch, k.message);
+        if (k.error == KeyError::Store) return Status::error(Status::Unavailable, k.message);
+        if (!k.ok()) return Status::error(Status::Corrupt, "the drive's key object cannot be brought up to date: " + k.message);
+    }
     if (Status st = loadIdentity(); !st.ok()) return st;
     cacheDamaged_ = 0;
     if (!pieceIndexLoaded_) {

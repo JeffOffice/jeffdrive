@@ -258,6 +258,10 @@ public:
         // The workers themselves, when the caller supplies them (tests and the simulation give a
         // deterministic pool). Null: the device starts `transfers` threads when it first needs them.
         std::shared_ptr<TransferPool> pool;
+        // open() brings the drive's key object to the version this build writes (docs/format.md, "The key object"), which
+        // locks out builds that know nothing of cleanup of old versions, and refuses (DriveMismatch) a drive whose key object
+        // is of a newer version. A write to the bucket, so a read-only use of a drive (an export) leaves it off.
+        bool upgradeKeyObject = false;
         // The names this computer leaves out (leaveout.h; setLeaveOut() changes it later). Empty: nothing is left out.
         std::vector<std::string> leaveOut;
     };

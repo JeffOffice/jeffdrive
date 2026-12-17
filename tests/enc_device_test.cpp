@@ -729,3 +729,54 @@ TEST(encdev_a_publish_stopped_before_its_snapshot_recovers_on_an_encrypted_drive
     CHECK(imageOf(a.root) == imageOf(b.root));
     CHECK(imageOf(b.root).count("x.txt") == 1);
 }
+
+// ---- The first open by this build brings the key object to version 2 (docs/format.md, "The key object").
+
+TEST(encdev_open_upgrades_a_version_1_key_object_once_and_refuses_a_newer_one) {
+    fs::path base = freshDir("encdev_keyupgrade");
+    MemStore mem;
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    for (auto &o : mem.objects) {
+        Bytes b(o.second.begin(), o.second.end() - 32);
+        b[4] = 1;
+        o.second = testing::signKeyObject(made.drive.key, b);
+    }
+    Node a(base, "A", mem, cryptoOf(made));
+    a.options.upgradeKeyObject = true;
+    a.restart();
+    CHECK(a.sync());
+
+    KeyResult now = openWithPassphrase(mem, "pw");
+    CHECK(now.ok());
+    CHECK_EQ(now.drive.sequence, uint64_t(2));
+    CHECK(testing::openWithPassphraseAs(mem, "pw", 1).error == KeyError::Unsupported);
+    // Without the option (an export, a read-only use) nothing is written: it is off by default.
+    MemStore other;
+    KeyResult m2 = createEncryptedDrive(other, "pw", kFast);
+    for (auto &o : other.objects) {
+        Bytes b(o.second.begin(), o.second.end() - 32);
+        b[4] = 1;
+        o.second = testing::signKeyObject(m2.drive.key, b);
+    }
+    const auto snapshot = other.objects;
+    Node b(base, "B", other, cryptoOf(m2));
+    CHECK(b.sync());
+    bool onlyJournalsAdded = true;
+    for (const auto &o : snapshot) onlyJournalsAdded = onlyJournalsAdded && other.objects.count(o.first) && other.objects[o.first] == o.second;
+    CHECK(onlyJournalsAdded);
+    // A drive whose key object is newer: the open refuses, and says so.
+    MemStore newer;
+    KeyResult m3 = createEncryptedDrive(newer, "pw", kFast);
+    for (auto &o : newer.objects) {
+        Bytes b3(o.second.begin(), o.second.end() - 32);
+        b3[4] = 9;
+        o.second = testing::signKeyObject(m3.drive.key, b3);
+    }
+    Node c(base, "C", newer, cryptoOf(m3));
+    c.options.upgradeKeyObject = true;
+    c.restart();
+    auto r = c.dev->sync();
+    CHECK(!r.ok());
+    CHECK(r.status.code == Status::DriveMismatch);
+    CHECK_EQ(r.status.message, std::string(kNewerDriveText));
+}

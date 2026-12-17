@@ -257,6 +257,7 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
         setup.device.crypto = OwnedCrypto::make(k.drive.key, k.drive.sequence);
     }
     setup.store = std::move(store);
+    setup.device.upgradeKeyObject = true;   // the first open by this build brings the key object up to date (docs/format.md)
     setup.device.transfers = tuning.transfers;
     setup.device.leaveOut = tuning.leaveOut;
     setup.folder = config.folder;

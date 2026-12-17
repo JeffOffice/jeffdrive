@@ -481,3 +481,122 @@ TEST(drivekey_a_newer_object_above_an_older_one_is_never_skipped) {
     CHECK(r.error == KeyError::Unsupported);
     CHECK_EQ(r.message, std::string(kNewerDrive));
 }
+
+// ---- Version 2 of the key object: what locks out a build that knows nothing of cleanup of old versions.
+
+namespace {
+uint16_t versionOf(const Bytes &o) { return uint16_t(o[4] | (o[5] << 8)); }
+
+// The newest key object in the store, by name.
+const Bytes &newestObject(const jdtest::MemStore &s) { return s.objects.rbegin()->second; }
+
+// What an older build left behind: version 1, signed again when the drive is encrypted.
+void makeItVersionOne(jdtest::MemStore &s, const DriveKey *k) {
+    for (auto &o : s.objects) o.second = withVersion(o.second, k, 1);
+}
+}  // namespace
+
+TEST(drivekey_new_drives_write_version_2) {
+    jdtest::MemStore e, p;
+    createEncryptedDrive(e, "pw", kFast);
+    createUnencryptedDrive(p);
+    CHECK_EQ(versionOf(newestObject(e)), kKeyObjectVersion);
+    CHECK_EQ(versionOf(newestObject(p)), uint16_t(2));
+    CHECK(openWithPassphrase(e, "pw").ok());
+    CHECK(openUnencryptedDrive(p).ok());
+}
+
+TEST(drivekey_a_version_2_object_is_refused_by_a_build_that_knows_only_version_1) {
+    // The old build is simulated by lowering the highest version the reader knows; the new object is a fixture written by
+    // this build's own code. Version 1 objects still open under both.
+    jdtest::MemStore e, p;
+    KeyResult c = createEncryptedDrive(e, "pw", kFast);
+    createUnencryptedDrive(p);
+    KeyResult r = testing::openWithPassphraseAs(e, "pw", 1);
+    CHECK(r.error == KeyError::Unsupported);
+    CHECK_EQ(r.message, std::string(kNewerDrive));
+    r = testing::openUnencryptedDriveAs(p, 1);
+    CHECK(r.error == KeyError::Unsupported);
+    CHECK_EQ(r.message, std::string(kNewerDrive));
+    CHECK(testing::openWithPassphraseAs(e, "pw", 2).ok());
+    CHECK(testing::openUnencryptedDriveAs(p, 2).ok());
+    makeItVersionOne(e, &c.drive.key);
+    makeItVersionOne(p, nullptr);
+    CHECK(testing::openWithPassphraseAs(e, "pw", 1).ok());
+    CHECK(testing::openUnencryptedDriveAs(p, 1).ok());
+    CHECK(openWithPassphrase(e, "pw").ok());
+    CHECK(openUnencryptedDrive(p).ok());
+}
+
+TEST(drivekey_an_encrypted_drive_of_version_1_is_upgraded_once) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    makeItVersionOne(s, &c.drive.key);
+    const std::string oldName = s.objects.begin()->first;
+    KeyResult u = upgradeKeyObject(s, &c.drive.key);
+    CHECK(u.ok());
+    CHECK(u.upgraded);
+    CHECK_EQ(s.objects.size(), size_t(1));          // the older object is gone
+    CHECK(!s.objects.count(oldName));
+    CHECK_EQ(versionOf(newestObject(s)), uint16_t(2));
+    CHECK_EQ(u.drive.sequence, uint64_t(2));
+    // Both locks still open it, and a build that knows only version 1 is now refused.
+    KeyResult o = openWithPassphrase(s, "pw");
+    CHECK(o.ok());
+    CHECK(o.drive.key.key == c.drive.key.key);
+    CHECK(openWithRecoveryKey(s, c.recoveryText).ok());
+    CHECK(testing::openWithPassphraseAs(s, "pw", 1).error == KeyError::Unsupported);
+    // A second call finds it current and writes nothing.
+    KeyResult again = upgradeKeyObject(s, &c.drive.key);
+    CHECK(again.ok());
+    CHECK(!again.upgraded);
+    CHECK_EQ(s.objects.size(), size_t(1));
+}
+
+TEST(drivekey_a_plain_drive_of_version_1_is_upgraded_and_one_with_no_key_object_gets_one) {
+    jdtest::MemStore s;
+    createUnencryptedDrive(s);
+    makeItVersionOne(s, nullptr);
+    KeyResult first = openUnencryptedDrive(s);
+    KeyResult u = upgradeKeyObject(s, nullptr);
+    CHECK(u.ok());
+    CHECK(u.upgraded);
+    CHECK_EQ(s.objects.size(), size_t(1));
+    CHECK_EQ(versionOf(newestObject(s)), uint16_t(2));
+    KeyResult now = openUnencryptedDrive(s);
+    CHECK(now.ok());
+    CHECK(now.drive.driveId == first.drive.driveId);   // the same drive
+    CHECK_EQ(now.drive.sequence, uint64_t(2));
+    CHECK(testing::openUnencryptedDriveAs(s, 1).error == KeyError::Unsupported);
+    CHECK(!upgradeKeyObject(s, nullptr).upgraded);
+    // A drive made before plain drives had key objects.
+    jdtest::MemStore legacy;
+    KeyResult made = upgradeKeyObject(legacy, nullptr);
+    CHECK(made.ok());
+    CHECK(made.upgraded);
+    CHECK_EQ(legacy.objects.size(), size_t(1));
+    CHECK(openUnencryptedDrive(legacy).ok());
+    // An encrypted drive with no key object is left alone.
+    jdtest::MemStore none;
+    CHECK(upgradeKeyObject(none, &first.drive.key).ok());
+    CHECK(none.objects.empty());
+}
+
+TEST(drivekey_the_upgrade_refuses_a_newer_object_and_leaves_a_stranger_alone) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    const std::string name = s.objects.begin()->first;
+    const Bytes before = s.objects[name];
+    // A drive of another key: its object does not check under this one, nothing is written.
+    DriveKey other = DriveKey::generate();
+    KeyResult r = upgradeKeyObject(s, &other);
+    CHECK(r.ok());
+    CHECK(!r.upgraded);
+    CHECK(s.objects[name] == before);
+    // A newer object: Unsupported, and nothing is written.
+    s.objects[name] = withVersion(before, &c.drive.key, 3);
+    r = upgradeKeyObject(s, &c.drive.key);
+    CHECK(r.error == KeyError::Unsupported);
+    CHECK_EQ(r.message, std::string(kNewerDrive));
+    CHECK_EQ(s.objects.size(), size_t(1));
+}

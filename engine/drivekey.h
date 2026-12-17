@@ -10,6 +10,11 @@
 namespace jd {
 
 constexpr size_t kMaxLocks = 64;
+// The format version of a key object (docs/format.md, "The key object"). A build writes this one, reads from the oldest
+// up to it, and refuses a higher one (Unsupported). Version 2 is the version that locks out builds that know nothing of
+// cleanup of old versions: they read only version 1.
+constexpr uint16_t kKeyObjectVersion = 2;
+constexpr uint16_t kKeyObjectOldestVersion = 1;
 // Version 1 writes exactly one passphrase lock; an object with more than this is damaged.
 constexpr size_t kMaxPassphraseLocks = 2;
 // Argon2id runs a reader may spend in one open call, across every object it examines.
@@ -49,6 +54,7 @@ struct KeyResult {
     KeyError error = KeyError::None;
     std::string message;
     OpenedDrive drive;
+    bool upgraded = false;   // upgradeKeyObject wrote a new object
     std::string recoveryText;        // create and newRecoveryKey only
     bool ok() const { return error == KeyError::None; }
 };
@@ -69,9 +75,20 @@ KeyResult changePassphrase(ObjectStore &s, OpenedDrive &d, const std::string &ne
                            const PassphraseParams &params = {});
 KeyResult newRecoveryKey(ObjectStore &s, OpenedDrive &d);
 
+// Brings the drive's key object to the version this build writes. For a drive made by an older build it writes the next
+// sequence (the locks copied byte for byte, signed again on an encrypted drive) and removes the older objects, and says
+// `upgraded`; for one that is current it changes nothing. A newest object of a higher version is Unsupported
+// (kNewerDriveText) and nothing is written. `key` is the opened drive key of an encrypted drive, null for a plain one
+// (a plain drive with no key object at all gets one). A key object that cannot be read or does not belong to this key
+// is left alone and is not an error here. `drive` is the current object after the call.
+KeyResult upgradeKeyObject(ObjectStore &s, const DriveKey *key);
+
 std::string keyObjectName(uint64_t sequence, const std::array<uint8_t, 8> &random);
 
 namespace testing {
+// For tests: open as a build that knows key object versions only up to `knownVersion`.
+KeyResult openWithPassphraseAs(ObjectStore &s, const std::string &passphrase, uint16_t knownVersion);
+KeyResult openUnencryptedDriveAs(ObjectStore &s, uint16_t knownVersion);
 // For tests: appends the tag (subkey 4) to a key object body.
 Bytes signKeyObject(const DriveKey &k, const Bytes &body);
 }

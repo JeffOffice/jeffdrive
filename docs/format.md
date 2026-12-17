@@ -206,7 +206,7 @@ One object per version of the drive's lock list, named `keys/` + a 12-digit zero
 | Bytes | Content |
 |---|---|
 | 4 | magic `JDKO` |
-| 2 | format version, 1 |
+| 2 | format version: 2 (1 is still read) |
 | 1 | encryption: 0 none, 1 encrypted |
 | 4 | reserved, zero (a reader refuses nonzero as made by a newer version) |
 | 16 | drive id |
@@ -215,6 +215,10 @@ One object per version of the drive's lock list, named `keys/` + a 12-digit zero
 | 8 | sequence number: the same number as in the object's name |
 | | the locks, each: 1 byte type, 4 bytes body length, the body |
 | 32 | tag (encrypted only) |
+
+**Versions, and locking out older builds.** Version 2 has exactly the layout of version 1; only the number differs. It exists to lock out builds that know nothing of the cleanup of old versions, which could otherwise reuse a piece that cleanup has deleted: a build refuses a key object whose version is higher than the highest it knows, on plain and encrypted drives alike, and does not fall back to an older object below it (the newest object counts; see "Which object counts"). The answer to the person is "This drive was set up by a newer JeffDrive. Update JeffDrive to open it." A build that reads versions 1 and 2 reads both; a build that writes writes 2. (The local pin cannot do this job: it lives in a computer's own state folder, which an older build never consults for anything the newer build wrote.)
+
+**Upgrading an existing drive.** The first time a build that writes version 2 opens a drive for syncing (the device's `open()` with the option the app sets; a read-only use such as an export writes nothing), it looks at the newest key object. If that is version 1 it writes a new object with the next sequence number (above every number in the bucket, as for a change of passphrase) at version 2, with every lock copied byte for byte and, on an encrypted drive, the tag made again with the drive key, then deletes the older objects. The drive id and the drive key do not change. A plain drive that has no key object at all (made before plain drives had one) gets a new version 2 object with a new random drive id. A newest object of a higher version is refused and nothing is written. An object that cannot be read, or whose tag does not check under this computer's key, is left alone. From then on an older build, which knows only version 1, refuses to open the drive wherever it reads the key object (when a computer is set up on it, when it opens with a passphrase, when it exports). An older build that is already set up on the drive keeps the drive key and reads no key object when it syncs, so this lock alone does not stop it; that is why a cleaner also requires every computer's newest batch to carry the stamp (see "Locking out older builds"). Two computers that upgrade at the same moment each write version 2 objects with the same locks, and both count; a change of passphrase made in the very same moment as the upgrade could lose to it (the old lock would be the newest), which is why the upgrade happens once, at the first open, and never again.
 
 A drive with encryption none has no locks and no tag: the object ends after the sequence number. Lock types:
 
