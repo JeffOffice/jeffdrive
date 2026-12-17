@@ -70,6 +70,7 @@ add_library(driveengine STATIC
   engine/ratelimit.cpp
   engine/policy.cpp
   engine/protocol.cpp
+  engine/servicetime.cpp
   engine/roster.cpp
   engine/s3store.cpp
   engine/straggler.cpp
@@ -134,6 +135,7 @@ add_executable(drivetests
   tests/journal_test.cpp
   tests/policy_test.cpp
   tests/protocol_test.cpp
+  tests/servicetime_test.cpp
   tests/roster_test.cpp
   tests/drivestate_test.cpp
   tests/device_test.cpp
