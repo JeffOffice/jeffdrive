@@ -23,7 +23,7 @@
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete no-stale-put off-is-today settings"
+plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
@@ -97,10 +97,21 @@ for c in $plants; do
     note=$(sed -n "s/^plant $c: \(.*\)\$/\1/p" "$log" 2>/dev/null | head -n 1)
     head=$(grep -m1 '^FAILED' "$log" 2>/dev/null)
     got=$(echo "$head" | sed -n 's/.* check=\([^ ]*\).*/\1/p')
+    # the parts of check 17 all fail in check "settings", each with its own words
+    want=$c; needle=""
+    case "$c" in
+        settings-order) want=settings; needle="policy-lost-safe" ;;
+        settings-policy-lost) want=settings; needle="says it has lost its policy" ;;
+        settings-policy-silent) want=settings; needle="does not say so" ;;
+        settings-rule) want=settings; needle="works by another rule" ;;
+        settings) needle="pin-one-way" ;;
+    esac
     msg=$(grep -A1 -m1 '^FAILED' "$log" 2>/dev/null | sed -n 2p | sed 's/^ *//' | cut -c1-200)
     case "$note" in
         applied)
-            if [ "$got" = "$c" ]; then
+            if [ "$got" = "$want" ] && [ -n "$needle" ] && ! grep -A1 -m1 '^FAILED' "$log" | grep -q "$needle"; then
+                echo "plant $c: NOT CAUGHT (applied; failed in $got, but not with \"$needle\": $msg)$at"; failed=$((failed + 1))
+            elif [ "$got" = "$want" ]; then
                 echo "plant $c: FAILED AS IT MUST ($msg)$at"
             elif [ -n "$got" ]; then
                 echo "plant $c: NOT CAUGHT (applied; failed in $got: $msg)$at"; failed=$((failed + 1))

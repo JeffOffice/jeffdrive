@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     }
     if (!o.plant.empty()) {
         bool known = false;
-        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "no-lost-delete", "no-stale-put", "off-is-today", "settings"}) known = known || o.plant == n;
+        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "no-lost-delete", "no-stale-put", "off-is-today", "settings", "settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule"}) known = known || o.plant == n;
         if (!known) {
             std::fprintf(stderr, "drivesim: unknown plant %s\n", o.plant.c_str());
             return 2;

@@ -3503,6 +3503,37 @@ struct Sim {
                 break;
             }
             if (did.empty()) plantWhy = "no computer has a policy and a pin of 2";
+        } else if (what == "settings-order" || what == "settings-policy-lost" || what == "settings-policy-silent" || what == "settings-rule") {
+            // Check 17's other parts. order: the program's own observer is told of a file applied while the policy is not yet written (the
+            // observer is the one the check relies on, so a broken wiring shows). policy-lost: the policy file goes while the program runs
+            // again, and the mirror is not told. policy-silent: the mirror says the policy was damaged and the file is whole.
+            // rule: the mirror's rules are flipped.
+            for (auto &dp : devs) {
+                if (!dp->onCapable || !dp->policySet || !dp->dev || dp->policyRotted) continue;
+                if (what == "settings-order") {
+                    const bool was = dp->policySet;
+                    dp->policySet = false;
+                    if (dp->dev->observer.applied) dp->dev->observer.applied("plant.txt", Device::Note::Added, "", "", 1, 1700000000000LL);
+                    dp->policySet = was;
+                    did = "a file applied on " + dp->name + " before its policy was written";
+                } else if (what == "settings-policy-lost") {
+                    std::error_code pec;
+                    dp->dev.reset();
+                    if (!fs::remove(dp->state / "policy", pec)) continue;
+                    makeDevice(*dp);
+                    (void)dp->dev->open();
+                    did = "the policy file of " + dp->name + " removed, and its program started again, with no word to the check";
+                } else if (what == "settings-policy-silent") {
+                    dp->policyRotted = true;
+                    did = dp->name + " recorded as having a damaged policy file while the file is whole";
+                } else {
+                    dp->policy.defaultRule = dp->policy.defaultRule == Rule::Keep ? Rule::Off : Rule::Keep;
+                    for (auto &kv : dp->policy.byFolder) kv.second = kv.second == Rule::Keep ? Rule::Off : Rule::Keep;
+                    did = "the rules of " + dp->name + " flipped in the check's copy of its policy";
+                }
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer has a policy and a pin of 2";
         } else if (what == "secrecy" && !encrypted) {
             plantWhy = "a plain drive keeps no names secret";
         } else if (what == "secrecy") {
@@ -4211,6 +4242,7 @@ struct Sim {
         plantAt("off-is-today");
         checkOffIsToday();
         plantAt("settings");
+        for (const char *sub : {"settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule"}) plantAt(sub);
         checkSettings();
         log(~0u, "-- checked");
     }
@@ -4362,7 +4394,7 @@ RunResult run(const Options &options) {
     setDurableCalls(options.durable);
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
-    if (o.plant == "settings") o.folderChoice = true;  // its target is a computer that has chosen folders
+    if (o.plant.compare(0, 8, "settings") == 0) o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
     gDet.active = true;
