@@ -234,6 +234,13 @@ if(APPLE)
   endif()
 endif()
 
+# DEVELOPER ONLY, for tools/sim_comeback_plant.sh: an engine without the rules that stop a deleted file from coming back after a computer
+# lost its records (the planted bug the promise "no-comeback" must catch). Never on in a real build.
+option(JD_PLANT_NO_COMEBACK "TEST ONLY: build the engine without the deleted-file-comes-back rules" OFF)
+if(JD_PLANT_NO_COMEBACK)
+  target_compile_definitions(driveengine PRIVATE JD_PLANT_NO_COMEBACK)
+endif()
+
 # The desktop app (Qt 6). It is built when Qt 6 is found; the engine above
 # needs no Qt, so -DJD_BUILD_APP=OFF (or no Qt installed) builds only that.
 find_package(Qt6 QUIET COMPONENTS Core Gui Widgets PrintSupport Svg Network Test OPTIONAL_COMPONENTS DBus)
