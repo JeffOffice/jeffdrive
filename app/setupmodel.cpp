@@ -1517,6 +1517,20 @@ void SetupModel::startFinish()
                     out.joinOffered = true;
                     return fail(say("Another computer was setting up this drive at the same moment, so nothing was set up here. Try again, and if the drive exists by then, join it."));
                 }
+                // The drive's first setting: keep old versions and deleted files 30 days (policy.h; a drive without one keeps everything).
+                // It is a computer's own row of the policy objects, and this drive has no computer yet, so it gets an id of its own. Its key
+                // is recorded before it is written, so a setup that is taken back after this removes it too. A write that fails fails the
+                // setup like any other step: a drive that quietly kept everything while the person was told 30 days would be a wrong promise.
+                {
+                    const DeviceId policyOwner = randomDeviceId();
+                    ownKeys.push_back(policyKey(policyOwner, 1));
+                    const std::shared_ptr<const OwnedCrypto> sealed = encrypted && hold ? OwnedCrypto::make(hold->key.drive.key, hold->key.drive.sequence) : nullptr;
+                    Result<PolicyEntry> written;
+                    if (!call([store = store, sealed, policyOwner] { return writePolicy(*store, sealed ? sealed->crypto() : nullptr, policyOwner, kNewDriveRetentionDays, true); }, written, nullptr))
+                        return stopped() ? false : fail(noBucket);
+                    if (!written.ok()) return fail(say("JeffDrive could not save how long to keep old versions to the bucket. Nothing was set up."));
+                    if (stopped()) return false;
+                }
             }
             // 4. the folder (the ones made here are remembered, to be taken back); entering the keys again leaves the folder alone
             for (QString p = cleaned(config.folder); !reenter && !QFileInfo::exists(p);) {
@@ -1563,20 +1577,6 @@ void SetupModel::startFinish()
             return true;
         };
         out.ok = work();
-
-        // A new drive's first setting: keep old versions and deleted files 30 days (policy.h; an existing drive has none, which keeps everything).
-        // Written last, once the drive is made, so a setup that is taken back leaves nothing of it; a write that fails costs nothing but the
-        // setting (the drive then keeps everything). It is a computer's own row of the policy objects; this one has no computer yet, so it has an id of its own.
-        if (out.ok && !joining && store) {
-            static const std::atomic<bool> never{false};
-            const std::shared_ptr<const OwnedCrypto> sealed = encrypted && hold ? OwnedCrypto::make(hold->key.drive.key) : nullptr;
-            Result<PolicyEntry> written;
-            callWithLimit<Result<PolicyEntry>>(
-                std::function<Result<PolicyEntry>()>([store = store, sealed] {
-                    return writePolicy(*store, sealed ? sealed->crypto() : nullptr, randomDeviceId(), kNewDriveRetentionDays, true);
-                }),
-                written, never, limitMs, graceMs, nullptr);
-        }
 
         QStringList left;   // what the take-back could not remove
         if (!out.ok) {

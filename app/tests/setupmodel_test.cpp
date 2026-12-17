@@ -2,6 +2,7 @@
 
 #include "teststore.h"
 
+#include "drivecrypto.h"
 #include "drivekey.h"
 #include "folderstore.h"
 #include "policy.h"
@@ -84,6 +85,7 @@ struct StoreHooks {
     std::atomic<int> stalled{0}, lists{0}, stallList{0};   // stallList: stall the Nth list call (1 based)
     std::atomic<bool> stallListAfterPut{false};
     std::atomic<bool> failRemove{false};
+    std::atomic<bool> failPolicyPut{false};                // the write of the drive's first policy fails (an error from the bucket)
     std::mutex lock;
     std::string rival;                                     // put into the bucket just before the first list that follows a put
     std::vector<std::string> removed, putNames;
@@ -124,6 +126,7 @@ public:
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override
     {
         h_->holdPut();
+        if (h_->failPolicyPut.load() && k.compare(0, 7, "policy/") == 0) return jd::Status::error(jd::Status::IoError, "the bucket refused the policy");
         noteWrite(k);
         return inner_->putIfAbsent(k, d);
     }
@@ -986,6 +989,19 @@ private Q_SLOTS:
         QVERIFY(!loaded->driveKey.isEmpty());
         QVERIFY(loaded->encrypted);
         QVERIFY(!loaded->locked());
+        // the drive's first policy opens with the drive's own key (as the runner builds it) and says 30 days from the start
+        jd::DriveKey storedKey;
+        uint64_t storedSequence = 0;
+        QVERIFY(jd::unpackDriveKey(loaded->driveKey, storedKey, storedSequence));
+        const auto withKey = jd::OwnedCrypto::make(storedKey, storedSequence);
+        const auto opened = jd::readPolicies(sealedBucket, withKey->crypto());
+        QVERIFY(opened.ok());
+        QCOMPARE(opened.value.unreadable, size_t(0));
+        QCOMPARE(opened.value.entries.size(), size_t(1));
+        QCOMPARE(opened.value.entries[0].days, jd::kNewDriveRetentionDays);
+        QVERIFY(opened.value.entries[0].initial);
+        const auto openedState = jd::retentionState(opened.value.entries, opened.value.entries[0].atSeconds);
+        QVERIFY(!openedState.pending && openedState.effectiveDays == jd::kNewDriveRetentionDays);
         // the slow work never ran on this thread
         for (QThread *t : r.slowThreads) QVERIFY(t != QThread::currentThread());
         // done is done: nothing goes back, nothing goes on
@@ -1249,6 +1265,32 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(!m->busy() && !m->problem().isEmpty(), kWait);
         QCOMPARE(m->problem(), QString("That recovery key does not open this drive."));
         QCOMPARE(m->step(), Step::Encryption);
+        m->cancel();
+    }
+    // S2: the drive's first policy is a step of the setup. When the bucket refuses it the setup fails with a plain sentence and takes
+    // back everything it did (a drive that quietly kept everything while the person was told 30 days would be a wrong promise).
+    void aFailedFirstPolicyFailsTheSetupAndLeavesNothing()
+    {
+        SetupRig r;
+        r.hooks = std::make_shared<StoreHooks>();
+        r.hooks->failPolicyPut = true;
+        auto m = r.make();
+        STEP(chooseThrough(*m));
+        m->next();
+        m->setEncryptionOn(false);
+        m->next();
+        QCOMPARE(m->step(), Step::Folder);
+        m->setFolder(r.homeDir() + "/JeffDrive");
+        m->setComputerName("Desktop");
+        QVERIFY(m->canContinue());
+        m->next();
+        QTRY_VERIFY_WITH_TIMEOUT(!m->busy() && !m->problem().isEmpty(), kWait);
+        QCOMPARE(m->problem(), QString("JeffDrive could not save how long to keep old versions to the bucket. Nothing was set up."));
+        QVERIFY(r.started.empty());
+        QVERIFY(r.bucketFiles().isEmpty());          // the key object and everything else is taken back
+        QVERIFY(r.secrets->names().isEmpty());
+        QVERIFY(!r.settings->contains("drive/folder"));
+        QVERIFY(!QDir(r.homeDir() + "/JeffDrive").exists());
         m->cancel();
     }
     void aDriveWithNoEncryptionIsMadeAndSyncsPlain()
