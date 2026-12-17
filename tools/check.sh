@@ -41,7 +41,11 @@ fi
 # The exit code of the test program itself, not of the pipe: the shell hands
 # it back through a file descriptor, because a pipe reports its last command.
 {
-    (cd "$dir/b" && timeout -k 10 1800 ./drivetests "$@" 2>&1; echo $? >"$dir/code")
+    # The limit catches a hung test. --slow passed in 1200-1500 s on a quiet machine, too close to
+    # 1800 s on a busy one (three false failures on Dec 17), so it gets an hour.
+    limit=1800
+    case " $* " in *" --slow "*) limit=3600 ;; esac
+    (cd "$dir/b" && timeout -k 10 "$limit" ./drivetests "$@" 2>&1; echo $? >"$dir/code")
 } | tail -c 200000 >"$log"
 code=$(cat "$dir/code" 2>/dev/null)
 [ -n "$code" ] || code=1
