@@ -23,8 +23,8 @@ struct Status {
     // Paused: the caller asked to stop and the work was left undone (not a failure of anything).
     enum Code { Ok, NotFound, InvalidKey, IoError, Corrupt, BadArgument, LocalIo, DriveMismatch, Exists, AccessRefused, Unavailable, Paused };
     // Why, when the service said so in words the program can tell apart (the code above stays what it was, so nothing that
-    // reads it changes): the bucket is not there, or the account's storage is full.
-    enum class Why { None, BucketGone, StorageFull };
+    // reads it changes): the bucket is not there, the account's storage is full, or the drive was set up by a newer JeffDrive.
+    enum class Why { None, BucketGone, StorageFull, DriveTooNew };
     Code code = Ok;
     std::string message;
     Why why = Why::None;

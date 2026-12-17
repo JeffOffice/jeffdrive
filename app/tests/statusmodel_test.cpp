@@ -506,6 +506,8 @@ private Q_SLOTS:
              "Rename it, and JeffDrive will send it. Everything else keeps syncing.", {openFolder}, true},
             {issue(IssueKind::Other), "Something is stopping JeffDrive from syncing.", QString(),
              "JeffDrive will try again by itself, and you can try again now.", {tryAgain}, true},
+            {issue(IssueKind::DriveTooNew), "This drive was set up by a newer JeffDrive. Update JeffDrive to open it.", QString(),
+             "Nothing has been lost or changed. JeffDrive will open this drive after you update it and start it again.", {}, true},
             {issue(IssueKind::TooManyFiles), "JeffDrive cannot watch every folder at once.", QString(),
              "This computer has no more folder watches to give, so JeffDrive looks for changes every 30 seconds instead of at once. Your files are still syncing.", {}, false},
             {issue(IssueKind::FileInUse, "Mail.db"), "A file is in use and keeps changing.", "Mail.db",
@@ -537,7 +539,7 @@ private Q_SLOTS:
                 QVERIFY2(t.endsWith('.'), qPrintable(t));
             }
         }
-        QCOMPARE(cases.size(), 15);   // every IssueKind
+        QCOMPARE(cases.size(), 16);   // every IssueKind
         QCOMPARE(int(IssueKind::ConflictKept) + 1, 15);
     }
     void anEmptyFolderSaysHowManyFilesItHeldAndOffersDeleteAll()
@@ -647,7 +649,7 @@ private Q_SLOTS:
         st.problems = {problem(PK::AccessDenied), problem(PK::BucketUnreachable), problem(PK::DiskFull), problem(PK::NameNotAllowedHere, "Notes: draft?.txt"),
                        problem(PK::FileInUse, "Mail.db"), problem(PK::FolderMissing), problem(PK::DamagedPiece), problem(PK::ConflictKept, "B (x).xlsx"),
                        problem(PK::Other, "Trip photos/IMG_0412.jpg", 3, "3 files could not be read; trying again"), problem(PK::Other, std::string(), 0, "something"),
-                       problem(PK::FileLocked, "Budget 2026.xlsx", 1), problem(PK::FileNoPermission, "Secret.txt", 1), problem(PK::BucketGone), problem(PK::StorageFull)};
+                       problem(PK::FileLocked, "Budget 2026.xlsx", 1), problem(PK::FileNoPermission, "Secret.txt", 1), problem(PK::BucketGone), problem(PK::StorageFull), problem(PK::DriveTooNew, std::string(), 0, "This drive was set up by a newer JeffDrive.")};
         st.problems[7].otherPath = "B.xlsx";
         const auto issues = jd::StatusTracker::issuesFrom(st);
         QList<IssueKind> kinds;
@@ -655,7 +657,7 @@ private Q_SLOTS:
         // (BucketUnreachable is "not connected", never a problem)
         QCOMPARE(kinds, QList<IssueKind>({IssueKind::AccessDenied, IssueKind::DiskFull, IssueKind::NameNotAllowed, IssueKind::FileInUse, IssueKind::FolderMissing,
                                           IssueKind::DamagedPiece, IssueKind::ConflictKept, IssueKind::CouldNotRead, IssueKind::Other,
-                                          IssueKind::FileLocked, IssueKind::FileNoPermission, IssueKind::BucketGone, IssueKind::StorageFull}));
+                                          IssueKind::FileLocked, IssueKind::FileNoPermission, IssueKind::BucketGone, IssueKind::StorageFull, IssueKind::DriveTooNew}));
         QCOMPARE(issues[9].path, QString("Budget 2026.xlsx"));
         QCOMPARE(issues[10].path, QString("Secret.txt"));
         QCOMPARE(issues[2].path, QString("Notes: draft?.txt"));

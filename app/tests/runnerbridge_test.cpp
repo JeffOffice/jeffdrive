@@ -1,5 +1,7 @@
 #include "testmain.h"
 
+#include "drivekey.h"
+#include "folderstore.h"
 #include "statusmodel.h"
 #include "teststore.h"
 
@@ -129,6 +131,53 @@ private Q_SLOTS:
         r.bridge->offer(a);
         QVERIFY(!r.bridge->statusWaiting());
         QCOMPARE(r.controller.status(), before);
+    }
+    void aDriveOfANewerJeffDriveIsARedCardInPlainWords()
+    {
+        Rig r(0, true, true);
+        QTRY_VERIFY_WITH_TIMEOUT(r.state() == S::NeedsYou, kWait);
+        QCOMPARE(r.controller.status().problemCount, 1);
+        const jd::StatusView v = jd::StatusModel::view(r.controller.status(), r.controller.now(), r.folder(), en);
+        QCOMPARE(int(v.problems.size()), 1);
+        const jd::ProblemRow &row = v.problems.front();
+        QCOMPARE(row.kind, jd::IssueKind::DriveTooNew);
+        QVERIFY(row.needsYou);
+        QCOMPARE(row.sentence, QString("This drive was set up by a newer JeffDrive. Update JeffDrive to open it."));
+        QVERIFY(row.actions.empty());   // trying again cannot help: it is not offered
+    }
+    void aNewerDriveOnThePassphraseSettingIsTheSameCard()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString bucketDir = dir.filePath("bucket");
+        QDir().mkpath(bucketDir);
+        {
+            jd::FolderStore store(std::filesystem::u8path(bucketDir.toStdString()));
+            jd::KeyResult made = jd::createEncryptedDrive(store, "pw", jd::PassphraseParams{1, 8192});
+            QVERIFY(made.ok());
+            QVERIFY(!made.drive.name.empty());
+            jd::Bytes o = store.get(made.drive.name).value;
+            o.resize(o.size() - 32);
+            o[4] = 9;
+            QVERIFY(store.put(made.drive.name, jd::testing::signKeyObject(made.drive.key, o)).ok());
+        }
+        jd::DriveConfig cfg;
+        cfg.folder = dir.filePath("folder");
+        QDir().mkpath(cfg.folder);
+        cfg.endpoint = "file://" + bucketDir;
+        cfg.accessKey = "TESTACCESSKEY";
+        cfg.secretKey = "TESTSECRETKEY";
+        cfg.computerName = "Desk";
+        cfg.encrypted = true;
+        cfg.passphrase = "pw";
+        SyncController controller;
+        QVERIFY(!RunnerBridge::open(&controller, cfg, dir.filePath("state")));
+        QCOMPARE(controller.status().state, S::NeedsYou);
+        QCOMPARE(controller.status().problemCount, 1);
+        const jd::StatusView v = jd::StatusModel::view(controller.status(), controller.now(), cfg.folder, en);
+        QCOMPARE(int(v.problems.size()), 1);
+        QCOMPARE(v.problems.front().kind, jd::IssueKind::DriveTooNew);
+        QCOMPARE(v.problems.front().sentence, QString("This drive was set up by a newer JeffDrive. Update JeffDrive to open it."));
     }
     void aMissingFolderNeedsYou()
     {

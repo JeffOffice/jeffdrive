@@ -52,6 +52,7 @@ enum class ProblemKind {
     NameClash,            // the drive's file is not here: this disk holds another spelling of its name (path: wanted; otherPath: held; count: all such files)
     ConflictKept,         // both versions of a file were kept (information): path and otherPath
     KeptCopy,             // a file this computer held that the drive had never seen was moved to "name (kept copy N)" (information): path is the copy, otherPath the name it had, count all such copies
+    DriveTooNew,          // the drive was set up by a newer JeffDrive: nothing is tried again until this program is started again
     Other,                // anything else; `message` is the engine's own
 };
 
@@ -329,6 +330,7 @@ private:
     bool fullScan_ = true;                    // a start or a failure: publish and pull everything once
     int64_t backoffMs_ = 0;
     int64_t retryAt_ = 0;
+    bool driveTooNew_ = false;   // the drive needs a newer program: no retry until this one is started again
     std::atomic<int64_t> lastEmit_{0};  // real time
     std::atomic<bool> firstLook_{false};
     EtaEstimator eta_;

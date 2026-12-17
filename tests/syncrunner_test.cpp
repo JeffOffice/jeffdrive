@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #endif
 #include "check.h"
+#include "drivekey.h"
 #include "history.h"
 #include "memstore.h"
 #include "platform.h"
@@ -388,6 +389,7 @@ struct MakeOptions {
     std::function<void()> badNameStep;
     std::function<bool()> maySyncNow;
     std::vector<std::string> leaveOut;   // the Leave Out list the device starts with
+    bool upgradeKeys = false;            // Device::Options::upgradeKeyObject
     int64_t heldReadMs = 0;              // Device::Options::heldReadMs (the device's clock is the real one, the runner's the manual one)
     std::function<void()> afterWatcherStart;   // the real or scanning watcher (not the hand-fed one): run right after the watcher's first look, before the first sync
 };
@@ -404,6 +406,7 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
     if (mo.packTarget) dopt.packTarget = mo.packTarget;
     dopt.leaveOut = mo.leaveOut;
     dopt.heldReadMs = mo.heldReadMs;
+    dopt.upgradeKeyObject = mo.upgradeKeys;
     auto device = std::make_unique<Device>(*c->mode, c->folder, c->state, dopt);
     c->device = device.get();
     RunnerOptions ro;
@@ -769,6 +772,34 @@ TEST(runner_refused_keys_need_attention) {
     CHECK(a->clock->awaitIdle());
     CHECK(a->st().state == RunState::UpToDate);
     CHECK(a->st().problems.empty());
+    a->runner->stop();
+}
+
+TEST(runner_a_drive_of_a_newer_jeffdrive_needs_the_person_and_is_not_tried_again) {
+    MemStore bucket;
+    createUnencryptedDrive(bucket);
+    bucket.objects.begin()->second[4] = 9;   // a key object of a newer version
+    MakeOptions mo;
+    mo.upgradeKeys = true;
+    auto a = makeComputer("Alpha", bucket, "runner_newer", mo);
+    writeFile(a->folder / "x.txt", body(30, 1000));
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    RunnerStatus s = a->st();
+    CHECK(s.state == RunState::NeedsAttention);
+    CHECK(a->has(ProblemKind::DriveTooNew));
+    CHECK(!a->has(ProblemKind::Other));
+    CHECK_EQ(s.retryAtMs, int64_t(0));   // no retry is planned
+    // Neither time passing nor Try Again asks the bucket again.
+    const int asked = a->counts().total();
+    CHECK(a->clock->advance(24 * 3600 * 1000));
+    a->runner->resume();
+    a->runner->recheck();
+    CHECK(a->clock->awaitIdle());
+    CHECK(a->clock->advance(24 * 3600 * 1000));
+    CHECK_EQ(a->counts().total(), asked);
+    CHECK(a->st().state == RunState::NeedsAttention);
+    CHECK(a->has(ProblemKind::DriveTooNew));
     a->runner->stop();
 }
 

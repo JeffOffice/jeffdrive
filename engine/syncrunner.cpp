@@ -40,7 +40,7 @@ int64_t realMs() {
 
 bool kindIsAttention(ProblemKind k) {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::Other ||
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::DriveTooNew || k == ProblemKind::Other ||
            k == ProblemKind::FileNoPermission || k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
 }
 
@@ -645,14 +645,19 @@ void SyncRunner::failed(const Status &st, int64_t now) {
     }
     if (st.why == Status::Why::BucketGone) p.kind = ProblemKind::BucketGone;
     else if (st.why == Status::Why::StorageFull) p.kind = ProblemKind::StorageFull;
+    else if (st.why == Status::Why::DriveTooNew) {
+        // Another try would find the same thing: wait for a new program (Try Again does not wake it).
+        p.kind = ProblemKind::DriveTooNew;
+        driveTooNew_ = true;
+    }
     p.message = st.message;
     clearConnection();
     backoffMs_ = backoffMs_ == 0 ? opt_.backoffStartMs : std::min(backoffMs_ * 2, opt_.backoffMaxMs);
-    retryAt_ = now + backoffMs_;
+    retryAt_ = driveTooNew_ ? INT64_MAX : now + backoffMs_;
     {
         std::lock_guard<std::mutex> lock(m_);
         st_.problems.push_back(p);
-        st_.retryAtMs = retryAt_;
+        st_.retryAtMs = driveTooNew_ ? 0 : retryAt_;
     }
     fullScan_ = true;
     emit();
@@ -1284,7 +1289,7 @@ void SyncRunner::loop() {
                 fullScan_ = true;
             }
         }
-        if (retryNow) retryAt_ = 0;
+        if (retryNow && !driveTooNew_) retryAt_ = 0;
         if (retryNow && pullRetryAt_ != 0) pullRetryAt_ = now;
         int64_t deadline = INT64_MAX;
         if (paused) {

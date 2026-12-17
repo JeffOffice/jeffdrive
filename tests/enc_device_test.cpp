@@ -778,6 +778,7 @@ TEST(encdev_open_upgrades_a_version_1_key_object_once_and_refuses_a_newer_one) {
     auto r = c.dev->sync();
     CHECK(!r.ok());
     CHECK(r.status.code == Status::DriveMismatch);
+    CHECK(r.status.why == Status::Why::DriveTooNew);
     CHECK_EQ(r.status.message, std::string(kNewerDriveText));
 }
 

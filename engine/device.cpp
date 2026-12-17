@@ -1670,7 +1670,11 @@ Status Device::open() {
     if (Status st = checkPin(); !st.ok()) return st;
     if (options_.upgradeKeyObject) {
         const KeyResult k = upgradeKeyObject(*store_, options_.crypto ? options_.crypto->crypto()->key : nullptr);
-        if (k.error == KeyError::Unsupported) return Status::error(Status::DriveMismatch, k.message);
+        if (k.error == KeyError::Unsupported) {
+            Status st = Status::error(Status::DriveMismatch, k.message);
+            st.why = Status::Why::DriveTooNew;
+            return st;
+        }
         // Anything else is only a key object that stays as it is: the drive syncs without it, and the next open tries again.
         if (!k.ok()) std::fprintf(stderr, "JeffDrive: the drive's key object was not brought up to date (tried again at the next start): %s\n", k.message.c_str());
     }

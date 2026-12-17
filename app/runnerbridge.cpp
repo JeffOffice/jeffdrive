@@ -24,7 +24,7 @@ std::filesystem::path pathOf(const QString &p) { return std::filesystem::u8path(
 bool needsThePerson(ProblemKind k)
 {
     return k == ProblemKind::AccessDenied || k == ProblemKind::DiskFull || k == ProblemKind::DamagedPiece ||
-           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::Other || k == ProblemKind::FileNoPermission ||
+           k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::DriveTooNew || k == ProblemKind::Other || k == ProblemKind::FileNoPermission ||
            k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
 }
 
@@ -227,12 +227,16 @@ void RunnerBridge::apply(const RunnerStatus &st)
 std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, const DriveConfig &config, const QString &stateFolder,
                                                    const StoreTuning &tuning)
 {
-    auto fail = [&](SyncStatus::State state) -> std::unique_ptr<RunnerBridge> {
+    auto fail = [&](SyncStatus::State state, IssueKind why = IssueKind::Other) -> std::unique_ptr<RunnerBridge> {
         SyncStatus s;
         s.setUp = true;
         s.state = state;
         s.problemCount = state == SyncStatus::State::NeedsYou ? 1 : 0;
-        if (state == SyncStatus::State::NeedsYou) s.issues.push_back(Issue());   // (an issue of kind Other: the page says something is stopping it)
+        if (state == SyncStatus::State::NeedsYou) {
+            Issue issue;   // (kind Other unless told: the page says something is stopping it)
+            issue.kind = why;
+            s.issues.push_back(issue);
+        }
         controller->setStatus(s);
         return nullptr;
     };
@@ -253,6 +257,7 @@ std::unique_ptr<RunnerBridge> RunnerBridge::open(SyncController *controller, con
     } else if (!config.passphrase.isEmpty()) {
         // (This asks the bucket on the calling thread; the setup slice moves it off.)
         const KeyResult k = openWithPassphrase(*store, config.passphrase.toStdString());
+        if (k.error == KeyError::Unsupported) return fail(SyncStatus::State::NeedsYou, IssueKind::DriveTooNew);
         if (!k.ok()) return fail(k.error == KeyError::Store ? SyncStatus::State::NotConnected : SyncStatus::State::NeedsYou);
         setup.device.crypto = OwnedCrypto::make(k.drive.key, k.drive.sequence);
     }

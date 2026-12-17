@@ -1,6 +1,7 @@
 #pragma once
 // A bucket in memory that a test can take away or slow down, and a controller driven by a jd::RunnerBridge over it.
 
+#include "drivekey.h"
 #include "memstore.h"
 #include "runnerbridge.h"
 #include "synccontroller.h"
@@ -179,14 +180,20 @@ struct Rig {
     std::unique_ptr<jd::RunnerBridge> bridge;  // (last: it is stopped before the rest goes)
 
     QString folder() const { return dir.filePath("folder"); }
-    explicit Rig(size_t packTarget = 0, bool start = true)
+    // newerDrive: the bucket holds the key object of a newer JeffDrive, and the open brings key objects up to date (as the app's does).
+    explicit Rig(size_t packTarget = 0, bool start = true, bool newerDrive = false)
     {
+        if (newerDrive) {
+            jd::createUnencryptedDrive(bucket);
+            bucket.objects.begin()->second[4] = 9;
+        }
         QDir().mkpath(folder());
         jd::RunnerBridge::Setup setup;
         setup.store = std::make_unique<TestStore>(bucket, flags);
         setup.folder = folder();
         setup.stateFolder = dir.filePath("state");
         setup.computerName = "Desk";
+        setup.device.upgradeKeyObject = newerDrive;
         if (packTarget) setup.device.packTarget = packTarget;
         setup.runner.settleMs = 50;
         setup.runner.backoffStartMs = 50;

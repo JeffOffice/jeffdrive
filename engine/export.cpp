@@ -649,6 +649,7 @@ ExportResult exportFromBucket(ObjectStore &store, const std::string &secret, con
         case KeyError::IsEncrypted: why = "This drive is encrypted. Type its passphrase or recovery key."; break;
         case KeyError::NotEncrypted: why = "this drive is not encrypted; do not give a passphrase"; break;
         case KeyError::NoKeyObject: why = "no JeffDrive drive was found in this bucket"; break;
+        case KeyError::Unsupported: why = kNewerDriveText; break;
         default: why = "the drive's key could not be read: " + k.message; break;
         }
         r.status = Status::error(k.error == KeyError::Store ? Status::Unavailable : Status::AccessRefused, why);

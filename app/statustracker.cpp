@@ -30,6 +30,7 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
         case ProblemKind::FileNoPermission: i.kind = IssueKind::FileNoPermission; i.path = text(p.path); break;
         case ProblemKind::BucketGone: i.kind = IssueKind::BucketGone; break;
         case ProblemKind::StorageFull: i.kind = IssueKind::StorageFull; break;
+        case ProblemKind::DriveTooNew: i.kind = IssueKind::DriveTooNew; break;
         case ProblemKind::ConflictKept:
             i.kind = IssueKind::ConflictKept;
             i.path = text(p.path);
@@ -78,6 +79,7 @@ bool wentWrong(const RunnerStatus &st)
         case ProblemKind::DiskFull:
         case ProblemKind::BucketGone:
         case ProblemKind::StorageFull:
+        case ProblemKind::DriveTooNew:
         case ProblemKind::FolderMissing:
         case ProblemKind::FolderEmpty: return true;
         case ProblemKind::Other:

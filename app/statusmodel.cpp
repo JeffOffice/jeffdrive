@@ -113,6 +113,10 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
                        : QCoreApplication::translate("jd::StatusModel", "Rename them, and JeffDrive will send them. Everything else keeps syncing.");
         r.actions = {button(RowAction::OpenFolder)};
         break;
+    case IssueKind::DriveTooNew:
+        r.sentence = QCoreApplication::translate("jd::StatusModel", "This drive was set up by a newer JeffDrive. Update JeffDrive to open it.");
+        r.advice = QCoreApplication::translate("jd::StatusModel", "Nothing has been lost or changed. JeffDrive will open this drive after you update it and start it again.");
+        break;
     case IssueKind::Other:
         r.sentence = QCoreApplication::translate("jd::StatusModel", "Something is stopping JeffDrive from syncing.");
         r.advice = QCoreApplication::translate("jd::StatusModel", "JeffDrive will try again by itself, and you can try again now.");
