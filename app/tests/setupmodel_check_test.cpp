@@ -1,6 +1,8 @@
 // The setup model with the real "Test This Bucket" and the real S3 store, over a pretend S3 service (no network).
 #include "testmain.h"
 
+#include <chrono>
+
 #include "bucketcheck.h"
 #include "bucketcheck_hooks.h"
 #include "fakehttp.h"
@@ -87,6 +89,8 @@ private Q_SLOTS:
     void aNewDriveWithNoEncryptionThroughTheRealTestAndStore()
     {
         Over o;
+        // a service answers with a Date header (the drive's first policy is stamped with it, and the setup fails when it is missing)
+        o.fake.setDateHeader(FakeS3::httpDate(int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()))));
         auto m = o.make();
         m->setIntent(jd::SetupIntent::NewDrive);
         QTRY_VERIFY_WITH_TIMEOUT(m->canContinue(), 30000);
@@ -105,8 +109,9 @@ private Q_SLOTS:
         QCOMPARE(m->step(), Step::Folder);
         m->setFolder(o.dir.filePath("home/JeffDrive"));
         m->next();
-        QTRY_COMPARE_WITH_TIMEOUT(m->step(), Step::Done, 30000);
-        QCOMPARE(o.fake.objectCount(), size_t(1));
+        QTRY_VERIFY_WITH_TIMEOUT(m->step() == Step::Done || !m->problem().isEmpty(), 30000);
+        QVERIFY2(m->step() == Step::Done, qPrintable(m->problem()));
+        QCOMPARE(o.fake.objectCount(), size_t(2));   // the key object and the first policy
         QVERIFY(o.fake.objectKeys().front().rfind("keys/", 0) == 0);
         QVERIFY(o.fake.uploadCount() == 0);
     }
