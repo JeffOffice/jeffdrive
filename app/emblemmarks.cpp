@@ -310,6 +310,7 @@ private:
                 m_files = std::move(w.files);
                 m_gaveUp.clear();
                 m_lastWalkMs = m_nowMs;
+                m_walked = true;
                 ++m_walks;
                 lock.lock();
                 m_walkNeeded = false;
@@ -317,13 +318,13 @@ private:
                 replan = true;
             }
             if (replan && m_haveSnapshot) plan();
-            writeBatch();
+            const bool wrote = writeBatch();
             lock.lock();
             m_orderCount = m_order.size();
             m_busy = false;
             if (idleLocked() || m_dead) m_idle.notify_all();
             // A rest between batches, cut short when the program is ending.
-            if (m_orderCount > 0 && m_stop == Stop::No && m_s.batchGapMs > 0)
+            if (wrote && m_orderCount > 0 && m_stop == Stop::No && m_s.batchGapMs > 0)
                 m_work.wait_for(lock, std::chrono::milliseconds(m_s.batchGapMs), [this] { return m_stop != Stop::No; });
         }
         Stop how;
@@ -418,6 +419,18 @@ private:
                 put(it->first, std::string());
                 it = m_shown.erase(it);
             }
+            // Once, at the start, when the folders have been walked and the news is whole: nothing is taken on trust from earlier runs (a mark may
+            // have been written that the journal does not hold, or listed that is not there). Our emblem comes off every folder the walk found
+            // (and every file, with every file marked) and every path the journal holds, wherever it is not wanted now; what is wanted was put above.
+            if (!m_reconciled && m_walked) {
+                m_reconciled = true;
+                auto consider = [&](const std::string &p) {
+                    if (!want.count(p) && !m_shown.count(p)) put(p, std::string());
+                };
+                for (const std::string &f : m_folders) consider(f);
+                for (const std::string &f : m_files) consider(f);
+                for (const auto &kv : m_marked) consider(kv.first);
+            }
         }
     }
 
@@ -481,9 +494,26 @@ private:
         return m_streak >= kDeadAfterFailures;
     }
 
-    void writeBatch()
+    // A mark that may be on the disk: in the journal before the call that writes it, and out of it only after a call that took it off (or found the
+    // path gone) says so. A removal that failed, or that a quit cut short, stays in it, and the next start takes it off.
+    void noteMarked(const std::string &rel, const std::string &emblem)
     {
-        if (m_order.empty()) return;
+        auto it = m_marked.find(rel);
+        if (it != m_marked.end() && it->second == emblem) return;
+        m_marked[rel] = emblem;
+        if (m_journal.is_open()) m_journal << emblem << '\t' << escaped(rel) << '\n';
+    }
+    void forgetMarked(const std::string &rel)
+    {
+        if (m_marked.erase(rel) == 0) return;
+        if (m_journal.is_open()) m_journal << "-\t" << escaped(rel) << '\n';
+    }
+
+    // One batch of the writes and removals waiting; true when it wrote anything (the rest between batches is for the system's sake, so a batch
+    // of looks that found everything right needs none).
+    bool writeBatch()
+    {
+        if (m_order.empty()) return false;
         std::vector<std::pair<std::string, std::string>> batch;
         const size_t n = std::max<size_t>(1, size_t(m_s.batchSize));
         while (batch.size() < n && !m_order.empty()) {
@@ -494,44 +524,43 @@ private:
             batch.emplace_back(rel, it->second);
             m_pending.erase(it);
         }
-        // The journal first: a mark that is written is always in it (it may hold one that was not).
-        if (m_journal.is_open()) {
-            for (const auto &j : batch) m_journal << (j.second.empty() ? "-" : j.second) << '\t' << escaped(j.first) << '\n';
-            m_journal.flush();
-        }
-        bool dead = false;
+        for (const auto &j : batch)
+            if (!j.second.empty()) noteMarked(j.first, j.second);
+        if (m_journal.is_open()) m_journal.flush();   // (before the calls: a mark that is written is always in the journal; it may hold one that was not)
+        bool dead = false, wrote = false;
         for (const auto &j : batch) {
             const Outcome r = applyOne(j.first, j.second, m_s.callTimeoutMs);
-            if (r != Outcome::Wrote && r != Outcome::Unchanged && !j.second.empty()) {
+            wrote = wrote || r == Outcome::Wrote;
+            if (j.second.empty()) {
+                if (r != Outcome::Failed) forgetMarked(j.first);
+            } else if (r != Outcome::Wrote && r != Outcome::Unchanged) {
                 m_shown.erase(j.first);
                 m_gaveUp.insert(j.first);
+                if (r != Outcome::Failed) forgetMarked(j.first);   // (never written, or the path is gone)
             }
             if (count(r)) {
                 dead = true;
                 break;
             }
         }
+        if (m_journal.is_open()) m_journal.flush();
         if (dead) {
             m_pending.clear();
             m_order.clear();
             std::lock_guard<std::mutex> lock(m_m);
             m_dead = true;
         }
+        return wrote;
     }
 
-    // The end of a quit that takes marks off: everything still shown, and removals not yet done, until the deadline. Marks that show trouble go
-    // first (they say something untrue the moment the program is gone), then the checks.
+    // The end of a quit that takes marks off: every path that may have a mark, until the deadline. Marks that show trouble go first (they say
+    // something untrue the moment the program is gone), then the checks. What is not reached stays in the journal for the next start.
     void removeAll()
     {
         std::vector<std::string> todo;
-        std::set<std::string> seen;
-        for (const std::string &rel : m_order) {
-            auto it = m_pending.find(rel);
-            if (it != m_pending.end() && it->second.empty() && seen.insert(rel).second) todo.push_back(rel);
-        }
         for (int pass = 0; pass < 2; ++pass)
-            for (const auto &kv : m_shown)
-                if ((kv.second == m_s.emblemSynced) == (pass == 1) && seen.insert(kv.first).second) todo.push_back(kv.first);
+            for (const auto &kv : m_marked)
+                if ((kv.second == m_s.emblemSynced) == (pass == 1)) todo.push_back(kv.first);
         m_order.clear();
         m_pending.clear();
         Clock::time_point deadline;
@@ -543,7 +572,10 @@ private:
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
             if (left <= 0) break;
             const Outcome r = applyOne(rel, std::string(), int(std::min<long long>(left, m_s.callTimeoutMs)));
-            if (r != Outcome::Failed) m_shown.erase(rel);
+            if (r != Outcome::Failed) {
+                m_shown.erase(rel);
+                forgetMarked(rel);
+            }
             if (count(r)) break;
         }
     }
@@ -569,7 +601,7 @@ private:
             if (emblem == "-") marks.erase(path);
             else marks[path] = emblem;
         }
-        m_shown = std::move(marks);
+        m_marked = std::move(marks);
     }
 
     void writeJournal()
@@ -579,7 +611,7 @@ private:
         {
             std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
             out << "#root=" << escaped(m_root) << '\n';
-            for (const auto &kv : m_shown) out << kv.second << '\t' << escaped(kv.first) << '\n';
+            for (const auto &kv : m_marked) out << kv.second << '\t' << escaped(kv.first) << '\n';
             if (!out) return;
         }
         std::error_code ec;
@@ -649,7 +681,9 @@ private:
     std::ofstream m_journal;
     std::deque<std::string> m_order;
     std::unordered_map<std::string, std::string> m_pending;
-    std::unordered_map<std::string, std::string> m_shown;   // path -> emblem written (or on its way); read by shown() under m_m, once idle
+    std::unordered_map<std::string, std::string> m_shown;   // path -> emblem written (or on its way) in this run; read by shown() under m_m, once idle
+    std::unordered_map<std::string, std::string> m_marked;  // the journal's: every path that may have a mark of ours, from this and earlier runs
+    bool m_walked = false, m_reconciled = false;
     std::set<std::string> m_gaveUp;                          // writes that failed: not tried again until the next walk
     std::set<std::string> m_folders, m_files;                // what the last walk found, and folders seen since
     int m_streak = 0;

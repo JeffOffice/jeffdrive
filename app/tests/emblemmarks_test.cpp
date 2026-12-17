@@ -505,14 +505,18 @@ private Q_SLOTS:
 
     void quitStopsAtItsDeadlineAndTheNextStartTakesOffTheRest()
     {
-        for (int i = 0; i < 39; ++i) QDir().mkpath(m_folder + "/q/d" + QString::number(i));
+        QStringList files;
+        for (int i = 0; i < 40; ++i) files << "q/f" + QString::number(i) + ".txt";
+        for (const QString &f : files) touch(m_folder + "/" + f);
         MarkSettings s = quick();
         s.quitDeadlineMs = 250;
+        MarkSnapshot busy = settled();   // (all of them are syncing, so every one has a mark of its own)
+        for (const QString &f : files) busy.syncing.push_back(f.toStdString());
         {
             auto m = make(s);
-            startAndLook(*m, settled());
-            QCOMPARE(m_disk->size(), size_t(4 + 1 + 39));
-            m_disk->delayMs = 40;   // (a slow service: 44 removals would take about two seconds)
+            startAndLook(*m, busy);
+            QCOMPARE(m_disk->size(), size_t(40 + 1 + 4));   // (the files, folder q, and the four folders)
+            m_disk->delayMs = 40;   // (a slow service: 45 removals would take about two seconds)
             QElapsedTimer t;
             t.start();
             m->stop(true);
@@ -520,8 +524,117 @@ private Q_SLOTS:
             QVERIFY(m->waitStopped(4000));
             QVERIFY2(t.elapsed() < 1500, qPrintable(QString::number(t.elapsed())));
             QVERIFY(m_disk->size() > 0);    // (cut off at the deadline)
-            QVERIFY(m_disk->size() < 44);   // (but some came off)
+            QVERIFY(m_disk->size() < 45);   // (but some came off)
         }
+        m_disk->delayMs = 0;
+        // The next start finds what is left in its journal and takes it off: all the files are in sync now, and a file in sync has no mark.
+        auto m2 = make(s);
+        startAndLook(*m2, settled());
+        for (const QString &f : files) QCOMPARE(at(f), std::string());
+        QCOMPARE(m_disk->size(), size_t(5));   // (the five folders, each with its check)
+        m2->stop(true);
+        QVERIFY(m2->waitStopped(5000));
+        QCOMPARE(m_disk->size(), size_t(0));
+    }
+
+    void aRemovalThatTheQuitInterruptedIsDoneAtTheNextStart()
+    {
+        MarkSettings s = quick();
+        s.batchSize = 1;
+        s.quitDeadlineMs = 100;
+        MarkSnapshot busy = settled();
+        busy.syncing = {"a/g.txt", "c/h.txt"};
+        {
+            auto m = make(s);
+            startAndLook(*m, busy);
+            QCOMPARE(m_disk->size(), size_t(2 + 4));
+            m_disk->set(&FakeDisk::hang, true);   // (the removals that follow stop at the first one)
+            m->refresh(settled(), 1);
+            QTRY_VERIFY(m_disk->waiting());
+            m->stop(false);
+            QVERIFY(m->waitStopped(5000));
+        }
+        m_disk->set(&FakeDisk::hang, false);
+        const MarkSettings d;
+        QCOMPARE(name(at("a/g.txt")), name(d.emblemSyncing));   // (still there: the quit ended with the removals undone)
+        auto m2 = make(s);
+        startAndLook(*m2, settled());
+        QCOMPARE(at("a/g.txt"), std::string());
+        QCOMPARE(at("c/h.txt"), std::string());
+        QCOMPARE(name(at("a")), name(d.emblemSynced));
+        QCOMPARE(name(at("")), name(d.emblemSynced));
+        m2->stop(false);
+        QVERIFY(m2->waitStopped(5000));
+    }
+
+    void aRemovalThatFailedStaysInTheJournalAndIsDoneAtTheNextStart()
+    {
+        MarkSettings s = quick();
+        MarkSnapshot busy = settled();
+        busy.syncing = {"a/g.txt"};
+        {
+            auto m = make(s);
+            startAndLook(*m, busy);
+            m_disk->set(&FakeDisk::hang, false);
+            m_disk->failAll = true;   // (the service is down while the file comes back in sync: the removal fails)
+            m->refresh(settled(), 1);
+            m->waitIdle();
+            QVERIFY(m->counts().failed >= 1);
+            m->stop(false);
+            QVERIFY(m->waitStopped(5000));
+        }
+        const MarkSettings d;
+        QCOMPARE(name(at("a/g.txt")), name(d.emblemSyncing));
+        m_disk->failAll = false;
+        auto m2 = make(s);
+        startAndLook(*m2, settled());
+        QCOMPARE(at("a/g.txt"), std::string());
+        m2->stop(false);
+        QVERIFY(m2->waitStopped(5000));
+    }
+
+    void writesThatTheQuitDroppedAreWrittenAtTheNextStart()
+    {
+        MarkSettings s = quick();
+        s.batchSize = 1;
+        s.quitDeadlineMs = 100;
+        {
+            auto m = make(s);
+            m_disk->set(&FakeDisk::hang, true);   // (the first write hangs, the other three wait behind it)
+            m->start();
+            m->waitIdle();
+            m->refresh(settled(), 0);
+            QTRY_VERIFY(m_disk->waiting());
+            m->stop(false);
+            QVERIFY(m->waitStopped(5000));
+        }
+        m_disk->set(&FakeDisk::hang, false);
+        QCOMPARE(m_disk->size(), size_t(0));
+        auto m2 = make(s);
+        startAndLook(*m2, settled());
+        const MarkSettings d;
+        QCOMPARE(m_disk->size(), size_t(4));   // (all four: the dropped ones are not taken for written)
+        QCOMPARE(name(at("c")), name(d.emblemSynced));
+        m2->stop(false);
+        QVERIFY(m2->waitStopped(5000));
+    }
+
+    void startReconcileLooksAtTheFoldersNotOnlyAtTheJournal()
+    {
+        const MarkSettings d;
+        for (const QString &f : {QString(), QString("a"), QString("a/b"), QString("c")}) m_disk->mark((f.isEmpty() ? m_folder : m_folder + "/" + f).toStdString(), d.emblemSynced);
+        // (no journal at all: a deleted state folder, say) and room for two marks only
+        MarkSettings s = quick();
+        s.maxMarks = 2;
+        auto m = make(s);
+        startAndLook(*m, settled());
+        QCOMPARE(m_disk->size(), size_t(2));
+        QCOMPARE(name(at("")), name(d.emblemSynced));
+        QCOMPARE(name(at("a")), name(d.emblemSynced));
+        QCOMPARE(at("a/b"), std::string());
+        QCOMPARE(at("c"), std::string());
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void stopNeverWaitsForABackendThatHangsAndTheDeadlineCancelsItsCall()

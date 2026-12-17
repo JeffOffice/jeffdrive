@@ -11,9 +11,12 @@
 // - A mark is only ever written to, or taken off, a path that is checked first: a plain relative path of names (no "..", no empty name), every one
 //   of them a real folder (or, last, a file or folder) and no link, with a real parent inside the drive's folder. The journal says which drive's
 //   folder it is for, and is not used for another; it is read by the worker, and not at all when over a size cap.
-// - Reconcile at start: what was written in earlier runs is kept in a journal (appended before each batch is written). At start it is
-//   read back, and once the first full scan is done, a mark that no longer fits is taken off or put right. So a mark left by a crash, a
-//   quit that left marks on purpose, or a file changed meanwhile does not stay wrong.
+// - Reconcile at start: the journal holds every path that may have a mark of ours: a path goes in before the call that writes the mark, and
+//   comes out only after a call that took it off (or found the path gone) has answered. So a removal that failed, or that a quit cut short,
+//   is still in it. At start, once the folders are walked and the first full scan is done, the earlier run is not trusted: every path in the
+//   walk (the folders; with every file marked, the files too) and every path of the journal is looked at, our emblem comes off wherever it is
+//   not wanted now, and what is wanted is written or found right. Marks left by a quit that ran out of time, a crash, or a lost journal go
+//   at the next start; until then they show what they showed.
 // - An open folder window does not redraw by itself (measured on Nautilus 48 and Nemo 6.4): a mark shows when the folder is opened or reloaded.
 // - Left out names (the Leave Out list) and the engine's own ".jd-" files are never marked.
 
