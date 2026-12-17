@@ -156,18 +156,40 @@ DriveStamp History::stamp() const {
 }
 
 void History::refreshRetention() {
-    constexpr uint64_t kMostDays = 36500;  // a hundred years: more is as good as forever
     auto r = d_.retention();
     const uint64_t days = r.ok() ? r.value.effectiveDays : kForeverDays;
-    options_.retentionMs = days == kForeverDays || days > kMostDays ? 0 : int64_t(days) * 24 * 3600 * 1000;
+    options_.retentionMs = days == kForeverDays || days > kMaxPolicyDays ? 0 : daysToSeconds(days) * 1000;
+    haveServiceNow_ = r.ok();
+    if (r.ok()) serviceNowOffsetMs_ = r.value.nowSeconds * 1000 - d_.clockMs();
 }
 
-bool History::keptWindow(int64_t replacedAtMs, int64_t nowMs, int64_t &keptUntil, bool &may) const {
+int64_t History::journalModifiedMs(const Batch &b) {
+    const auto key = std::make_pair(b.device, b.sequence);
+    auto it = journalTimes_.find(key);
+    if (it != journalTimes_.end()) return it->second;
+    // One list gives the times of this batch and the 499 after it.
+    auto l = d_.countedStore().listTimed(journalPrefix(b.device), journalKey(b.device, b.sequence > 0 ? b.sequence - 1 : 0), 500);
+    if (!l.ok()) return kNoTime;   // (not kept: asked again next time)
+    if (journalTimes_.size() > 200000) journalTimes_.clear();
+    for (const ListedObject &o : l.value) {
+        DeviceId d;
+        uint64_t n = 0;
+        if (parseJournalKey(o.key, d, n)) journalTimes_[{d, n}] = o.modified == kNoTime ? kNoTime : o.modified * 1000;
+    }
+    it = journalTimes_.find(key);
+    if (it != journalTimes_.end()) return it->second;
+    journalTimes_[key] = kNoTime;
+    return kNoTime;
+}
+
+bool History::keptWindow(const Batch *replacer, int64_t clockMs, int64_t &keptUntil, bool &may) {
     keptUntil = 0;
     may = false;
-    if (replacedAtMs == 0 || options_.retentionMs <= 0) return false;
-    keptUntil = replacedAtMs + options_.retentionMs;
-    may = nowMs > keptUntil;
+    if (!replacer || replacer->timeMs == 0 || options_.retentionMs <= 0) return false;
+    int64_t at = journalModifiedMs(*replacer);
+    if (at == kNoTime) at = replacer->timeMs;   // a store that gives no time: the writer's clock, the best there is
+    keptUntil = at + options_.retentionMs;
+    may = (haveServiceNow_ ? clockMs + serviceNowOffsetMs_ : clockMs) > keptUntil;
     return true;
 }
 
@@ -313,9 +335,10 @@ Result<VersionPage> History::versions(const std::string &path, uint64_t offset, 
             vi.executable = c.executable;
             checkPieces(v, check, vi.available, vi.piecesMissing);
         }
+        const Batch *replacer = nullptr;
         for (size_t j = i + 1; j < refs.size(); ++j)
-            if (refs[j].kind != Change::Folder) { vi.replacedAtMs = refs[j].timeMs; break; }
-        if (!vi.isCurrent && !vi.isDelete) keptWindow(vi.replacedAtMs, clock, vi.keptUntilMs, vi.mayNotBeAvailable);
+            if (refs[j].kind != Change::Folder) { vi.replacedAtMs = refs[j].timeMs; replacer = refs[j].batch.get(); break; }
+        if (!vi.isCurrent && !vi.isDelete) keptWindow(replacer, clock, vi.keptUntilMs, vi.mayNotBeAvailable);
         r.value.items.push_back(std::move(vi));
     }
     r.value.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
@@ -369,7 +392,7 @@ Result<DeletedPage> History::deleted(const std::string &folder, const DeletedCur
         f.lastMtimeMs = c.lastPut.change().mtimeMs;
         f.lastVersion = c.lastPut.version;
         checkPieces(c.lastPut, check, f.available, f.piecesMissing);
-        keptWindow(f.deletedAtMs, clock, f.keptUntilMs, f.mayNotBeAvailable);
+        keptWindow(c.last.batch.get(), clock, f.keptUntilMs, f.mayNotBeAvailable);
         r.value.items.push_back(std::move(f));
     }
     if (!kept.empty()) {

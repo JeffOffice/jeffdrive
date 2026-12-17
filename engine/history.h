@@ -15,6 +15,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,8 +26,9 @@ namespace jd {
 // docs/design.md: history is kept 30 days unless the person chose 7 days, 1 year, or forever. Nothing removes old
 // pieces yet (the cleanup of docs/design.md is not built), so today every version is still there; the retention
 // only says until when a version is promised (keptUntilMs). The drive's own setting is policy.h's effective retention:
-// refreshRetention() takes it.
-constexpr int64_t kDefaultRetentionMs = int64_t(30) * 24 * 3600 * 1000;
+// refreshRetention() takes it; until then a History makes no promise (retentionMs 0). The age of a version is counted from
+// the SERVICE's LastModified of the journal object that replaced it (the one clock every computer shares), and only a store
+// that gives no times falls back to the writer's clock.
 
 enum class Availability {
     Yes,      // every piece has a place that is not known to be bad (and, if asked, the pack is there)
@@ -35,8 +37,9 @@ enum class Availability {
 };
 
 struct HistoryOptions {
-    // 0 is "forever". Versions replaced longer ago than this are marked as perhaps not available.
-    int64_t retentionMs = kDefaultRetentionMs;
+    // 0 is "forever", and also "not known yet": no promise is made. Versions replaced longer ago than this are marked as
+    // perhaps not available.
+    int64_t retentionMs = 0;
     // Ask the store whether each pack a version uses is still there (one request per distinct pack in a query).
     bool packsExist = true;
     // A piece in no known pack: list packs/ and read the new ones (one list request per 1,000 packs, two per new
@@ -60,8 +63,8 @@ struct VersionInfo {
     bool executable = false;
     Availability available = Availability::Yes;
     uint64_t piecesMissing = 0;
-    int64_t replacedAtMs = 0;  // when the next version was written (0: none yet)
-    int64_t keptUntilMs = 0;   // replacedAtMs + the retention; 0 when it does not end (current, or forever)
+    int64_t replacedAtMs = 0;  // when the next version was written, by the writer's clock (0: none yet); informational
+    int64_t keptUntilMs = 0;   // the service's LastModified of the journal object that replaced it + the retention; 0 when it does not end (current, forever, or not known)
     bool mayNotBeAvailable = false;  // past keptUntilMs (no cleanup exists yet: the app does not show this; availability is the bucket's answer)
 };
 
@@ -265,7 +268,11 @@ private:
     Status ensureOpen();
     DriveStamp stamp() const;
     void checkPieces(const VersionRef &v, Check &c, Availability &a, uint64_t &missing);
-    bool keptWindow(int64_t replacedAtMs, int64_t nowMs, int64_t &keptUntil, bool &may) const;
+    // `replacer`: the batch that replaced the item (null: nothing did). keptUntil is counted from that batch's service
+    // LastModified; `may` compares with the service's time as last asked (refreshRetention), else this computer's clock.
+    bool keptWindow(const Batch *replacer, int64_t clockMs, int64_t &keptUntil, bool &may);
+    // The service's LastModified of a batch's journal object in ms (kNoTime when the store gives none). Listed 500 at a time and kept.
+    int64_t journalModifiedMs(const Batch &b);
     void tally(FolderRestore &f, const RestoreOutcome &o) const;
     // Fetches and places `wants` in order; `out` gets one outcome each (Cancelled for those not reached).
     // `removed`: files this restore just took out of the folder (removeNewer); the drive still lists them, but they no longer block a name.
@@ -295,6 +302,9 @@ private:
     Device &d_;
     HistoryOptions options_;
     uint64_t pathScans_ = 0, asOfBuilds_ = 0;
+    std::map<std::pair<DeviceId, uint64_t>, int64_t> journalTimes_;
+    bool haveServiceNow_ = false;
+    int64_t serviceNowOffsetMs_ = 0;   // the service's time minus this computer's clock when refreshRetention last asked
     struct AsOfKept;
     std::shared_ptr<AsOfKept> asOf_;
 };

@@ -67,8 +67,10 @@ public:
         return down(k) ? bad<bool>() : inner_.exists(k);
     }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { ++lists; return inner_.list(p, a, n); }
+    jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override { ++lists; return inner_.listTimed(p, a, n); }
     jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
     jd::Status remove(const std::string &k) override { return inner_.remove(k); }
+    jd::Result<int64_t> serviceTime() override { return inner_.serviceTime(); }
 
 private:
     bool down(const std::string &k) const { return !downKey.empty() && k == downKey; }
@@ -94,6 +96,7 @@ struct Pair {
         base = fs::path(JD_TEST_TMP) / name;
         std::error_code ec;
         fs::remove_all(base, ec);
+        mem.modifiedClock = [this] { return now / 1000; };   // the service's own time of each object: the test clock's, in seconds
         for (int i = 0; i < 2; ++i) {
             c[i].root = base / (i ? "b-folder" : "a-folder");
             c[i].state = base / (i ? "b-state" : "a-state");
@@ -366,7 +369,9 @@ TEST(history_marks_versions_older_than_the_retention) {
     put(p.root(0) / "f.txt", bytesOf(43, 4000));
     p.sync(0);
     p.tick(10 * kDay);   // now: the first was replaced 35 days ago, the second 10
-    History h(p.dev(0));
+    HistoryOptions thirty;
+    thirty.retentionMs = 30 * kDay;
+    History h(p.dev(0), thirty);
     auto v = allVersions(h, "f.txt");
     CHECK_EQ(v.size(), size_t(3));
     if (v.size() != 3) return;
@@ -385,6 +390,44 @@ TEST(history_marks_versions_older_than_the_retention) {
     // A mark is only a mark: the pieces really are still there, and a restore works.
     auto r = h.restoreVersion("f.txt", v[2].id);
     CHECK(r.result == RestoreResult::Restored);
+}
+
+// R3 / S5: "Kept until" counts from the SERVICE's LastModified of the journal object that replaced the version, not from the
+// writer's clock; a History that was not told the drive's retention promises nothing.
+TEST(history_kept_until_counts_from_the_service_time_of_the_replacing_object) {
+    Pair p("hist_kept_service_time");
+    put(p.root(0) / "f.txt", bytesOf(71, 4000));
+    p.sync(0);
+    p.tick(10 * kDay);
+    put(p.root(0) / "f.txt", bytesOf(72, 4000));
+    p.sync(0);
+    p.tick(5 * kDay);
+    HistoryOptions thirty;
+    thirty.retentionMs = 30 * kDay;
+    History h(p.dev(0), thirty);
+    auto v = allVersions(h, "f.txt");
+    CHECK_EQ(v.size(), size_t(2));
+    if (v.size() != 2) return;
+    CHECK(v[1].keptUntilMs == v[1].replacedAtMs + 30 * kDay);   // the clocks agree
+    // the writer's clock was a year ahead of the service: the label follows the service
+    for (const auto &kv : p.mem.objects)
+        if (kv.first.compare(0, 8, kJournalPrefix) == 0) p.mem.setModified(kv.first, (p.now - 3 * kDay) / 1000);   // (every batch was stored "3 days ago")
+    History h2(p.dev(0), thirty);
+    auto w = allVersions(h2, "f.txt");
+    CHECK_EQ(w.size(), size_t(2));
+    if (w.size() != 2) return;
+    CHECK_EQ(w[1].keptUntilMs, p.now - 3 * kDay + 30 * kDay);
+    CHECK(!w[1].mayNotBeAvailable);
+    // a store that lists no times: the writer's clock is the best there is
+    p.mem.listsNoTimes = true;
+    History h3(p.dev(0), thirty);
+    auto x = allVersions(h3, "f.txt");
+    CHECK_EQ(x.size(), size_t(2));
+    if (x.size() == 2) CHECK_EQ(x[1].keptUntilMs, x[1].replacedAtMs + 30 * kDay);
+    // a History nobody told: no promise at all
+    History fresh(p.dev(0));
+    for (const VersionInfo &y : allVersions(fresh, "f.txt")) CHECK(y.keptUntilMs == 0 && !y.mayNotBeAvailable);
+    CHECK_EQ(HistoryOptions().retentionMs, int64_t(0));
 }
 
 // ---- H1: deleted files
