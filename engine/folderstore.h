@@ -27,11 +27,15 @@ public:
                                           size_t limit) override;
     Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override;
     Status remove(const std::string &key) override;
+    // Tests set the clock serviceTime() answers by (seconds since 1970); none: this computer's.
+    void setServiceClock(std::function<int64_t()> clock) { clock_ = std::move(clock); }
+    Result<int64_t> serviceTime() override;
 
 private:
     Status store(const std::string &key, const Bytes &data, bool noReplace);
     std::filesystem::path pathFor(const std::string &key) const;
     std::filesystem::path root_;
+    std::function<int64_t()> clock_;
 };
 
 }  // namespace jd

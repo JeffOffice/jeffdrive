@@ -27,6 +27,13 @@ std::string uniqueName() {
 
 FolderStore::FolderStore(fs::path root) : root_(std::move(root)) {}
 
+Result<int64_t> FolderStore::serviceTime() {
+    if (!clock_) return ObjectStore::serviceTime();
+    Result<int64_t> r;
+    r.value = clock_();
+    return r;
+}
+
 bool FolderStore::keyIsValid(const std::string &key) {
     if (key.empty() || key.size() > kMaxKeyLength) return false;
     size_t start = 0;

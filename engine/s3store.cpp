@@ -1401,6 +1401,17 @@ Result<std::string> S3Store::presignGet(const std::string &key, int64_t expiresS
     return out;
 }
 
+Result<int64_t> S3Store::serviceTime() {
+    Result<int64_t> r;
+    const Diagnosis d = diagnose();
+    if (!d.haveServiceTime) {
+        r.status = Status::error(Status::Unavailable, "the service gave no time");
+        return r;
+    }
+    r.value = (d_->opt.now ? d_->opt.now() : int64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()))) + d.serviceMinusLocal;
+    return r;
+}
+
 Diagnosis S3Store::diagnose() {
     Diagnosis d;
     Impl::Req q;

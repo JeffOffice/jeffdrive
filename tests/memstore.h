@@ -80,6 +80,20 @@ public:
         objects.erase(key);
         return jd::Status::good();
     }
+    // The service's clock, which a test sets (none: this computer's); serviceClockFails: the time is not known.
+    jd::Result<int64_t> serviceTime() override {
+        if (serviceClockFails) {
+            jd::Result<int64_t> r;
+            r.status = jd::Status::error(jd::Status::Unavailable, "no service time");
+            return r;
+        }
+        if (!serviceClock) return jd::ObjectStore::serviceTime();
+        jd::Result<int64_t> r;
+        r.value = serviceClock();
+        return r;
+    }
+    std::function<int64_t()> serviceClock;
+    bool serviceClockFails = false;
     std::map<std::string, jd::Bytes> objects;
 
 private:
@@ -171,6 +185,7 @@ public:
         return inner_.listFolders(p, n);
     }
     jd::Status remove(const std::string &k) override { ++removes; return inner_.remove(k); }
+    jd::Result<int64_t> serviceTime() override { return inner_.serviceTime(); }
 
 private:
     void note(const std::string &k) {

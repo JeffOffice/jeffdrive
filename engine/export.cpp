@@ -75,6 +75,7 @@ public:
         return inner_.listFolders(p, n);
     }
     Status remove(const std::string &) override { return refuse(); }
+    Result<int64_t> serviceTime() override { return inner_.serviceTime(); }
     bool isNetwork() const override { return inner_.isNetwork(); }
     bool downloadLimited() const override { return inner_.downloadLimited(); }
     uint64_t rescues() const override { return inner_.rescues(); }

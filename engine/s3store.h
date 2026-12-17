@@ -163,6 +163,10 @@ public:
     // One list request, not retried, read for what it says about the setup (see Problem).
     Diagnosis diagnose();
 
+    // The service's clock: its Date header on one request (a list of one key, not retried), so one request each time.
+    // Unavailable when the service gave no usable Date.
+    Result<int64_t> serviceTime() override;
+
     // Requests sent so far, retries included (for tests and the budget later).
     uint64_t requestsSent() const;
     // Requests abandoned for crawling and asked again (not counted as retries, though each is in requestsSent()).

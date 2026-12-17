@@ -3,7 +3,9 @@
 // used in tests, and later the S3 one. Errors are returned, never thrown
 // past this interface.
 #pragma once
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -82,6 +84,15 @@ public:
     virtual Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) = 0;
     // Removing a key that is not there is not an error (as in S3).
     virtual Status remove(const std::string &key) = 0;
+    // The time by the SERVICE's own clock, in seconds since 1970 (S3: the Date header of its reply). Anything that must
+    // agree across computers (the retention policy's time) uses this, never a computer's own clock. A store with no
+    // service of its own (a folder, memory) answers with this computer's clock, or the one a test gave it. An error
+    // means the time is not known now.
+    virtual Result<int64_t> serviceTime() {
+        Result<int64_t> r;
+        r.value = int64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        return r;
+    }
     // True for a store that reaches a service over a network (S3): the pull may then add download
     // connections by what it measures. Folder and memory stores are not.
     virtual bool isNetwork() const { return false; }

@@ -903,3 +903,30 @@ TEST(s3_two_computers_sync_end_to_end_on_a_service_that_refuses_the_condition) {
     CHECK_EQ(b2.conditionalRequests, 2);  // one refused request per computer, then none
     std::filesystem::remove_all(base, ec);
 }
+
+TEST(s3_service_time_is_the_date_header_of_the_reply) {
+    auto make = [](FakeHttp &http) {
+        S3Settings st;
+        st.endpoint = "https://s3.example.com";
+        st.region = "us-east-1";
+        st.bucket = "bkt";
+        st.accessKeyId = SecretText("AKIATESTONLYNOTREAL");
+        st.secretKey = SecretText("test-secret-do-not-leak-0123456789");
+        S3Options o;
+        o.sleep = [](int) {};
+        o.now = [] { return int64_t(1369353600); };  // Fri, 24 May 2013 00:00:00 GMT
+        auto r = S3Store::open(std::move(st), http.ref(), std::move(o));
+        CHECK(r.ok());
+        return std::move(r.value);
+    };
+    FakeHttp ahead;
+    ahead.fallback = [](const jd::HttpRequest &) {
+        return reply(200, "<ListBucketResult/>", {{"date", "Fri, 24 May 2013 02:00:00 GMT"}});
+    };
+    auto s = make(ahead);
+    auto t = s->serviceTime();
+    CHECK(t.ok() && t.value == 1369353600 + 7200);  // the service, two hours ahead of this computer
+    FakeHttp none;
+    none.fallback = [](const jd::HttpRequest &) { return reply(200, "<ListBucketResult/>"); };
+    CHECK(!make(none)->serviceTime().ok());  // no Date, no time
+}

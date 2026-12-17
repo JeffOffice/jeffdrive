@@ -1,3 +1,4 @@
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include "check.h"
@@ -211,4 +212,27 @@ TEST(store_put_if_absent_folder) {
 TEST(store_put_if_absent_memory) {
     jdtest::MemStore s;
     putIfAbsentRules(s);
+}
+
+// serviceTime(): a store with no service of its own answers by this computer's clock unless a test gave it one.
+TEST(store_service_time_is_the_given_clock_or_this_computers) {
+    const fs::path dir = fs::temp_directory_path() / "jd_store_service_time_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    FolderStore f(dir);
+    const int64_t before = int64_t(std::time(nullptr));
+    auto own = f.serviceTime();
+    CHECK(own.ok() && own.value >= before && own.value <= before + 5);
+    f.setServiceClock([] { return int64_t(123456); });
+    auto set = f.serviceTime();
+    CHECK(set.ok() && set.value == 123456);
+    jdtest::MemStore mem;
+    auto mown = mem.serviceTime();
+    CHECK(mown.ok() && mown.value >= before && mown.value <= before + 5);
+    mem.serviceClock = [] { return int64_t(777); };
+    CHECK(mem.serviceTime().value == 777);
+    mem.serviceClockFails = true;
+    CHECK(!mem.serviceTime().ok());
+    fs::remove_all(dir, ec);
 }
