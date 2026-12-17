@@ -1263,6 +1263,33 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
     return out;
 }
 
+// M4: is every piece of `recipe` in a pack that is in the bucket now (asked, once per pack) and that a batch names? A pack this computer
+// wrote that no batch announces yet is its own copy of the bytes, not the drive's: it does not count. 1 yes, 0 no, -1 the bucket could not say.
+int Device::piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, int> &there) {
+    std::set<Fingerprint> seen;
+    bool unknown = false;
+    for (const RecipePiece &p : recipe.pieces) {
+        if (!seen.insert(p.fp).second) continue;
+        bool good = false, couldNot = false;
+        for (const PieceLocation &loc : index_.locations(p.fp)) {
+            if (index_.isBad(p.fp, loc.packKey)) continue;
+            Fingerprint name;
+            if (packNameOfKey(loc.packKey, name) && std::find(unannounced_.begin(), unannounced_.end(), name) != unannounced_.end()) continue;
+            auto it = there.find(loc.packKey);
+            if (it == there.end()) {
+                Result<bool> e = countedStore().exists(loc.packKey);
+                it = there.emplace(loc.packKey, e.ok() ? (e.value ? 1 : 0) : -1).first;
+            }
+            if (it->second == 1) { good = true; break; }
+            if (it->second < 0) couldNot = true;
+        }
+        if (good) continue;
+        if (!couldNot) return 0;
+        unknown = true;
+    }
+    return unknown ? -1 : 1;
+}
+
 // The pieces of `recipe` that this computer's index places only in packs that are not in the bucket are marked bad, so that the next walk
 // stores them again (a kept copy must never be journaled with a recipe whose pieces are nowhere). False if the bucket could not say for
 // some pack: nothing is known, and nothing was marked for it.
@@ -3311,6 +3338,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         std::map<VersionId, Availability> held;  // the versions of one path whose pieces the bucket has (asked once per path)
         std::string heldFor;
         bool heldAsked = false;  // the page for heldFor could be had
+        std::map<std::string, int> packThere;  // packs asked about in this walk: 1 is in the bucket, 0 is not, -1 could not be told
         std::vector<std::string> keepNow;
         std::set<std::string> keepForCutView;
         // Is the drive's record cut by a damaged journal that is not this computer's own old one? (A retired identity's lost part
@@ -3381,7 +3409,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                         continue;
                     }
                     auto at = held.find(v.version);
-                    if (at != held.end() && at->second == Availability::Yes) { older = &v; break; }
+                    if (at != held.end() && at->second == Availability::Yes) {
+                        if (!kComebackRules) { older = &v; break; }
+                        // "Yes" rests on this computer's index and on one question to the bucket per pack; here every pack is asked
+                        // about again, and a pack this computer wrote and no batch names yet (this walk's own) is no safe copy.
+                        const int safe = piecesInAnnouncedPacks(v.change().recipe, packThere);
+                        if (safe > 0) { older = &v; break; }
+                        if (safe < 0) unsure = true;
+                        continue;
+                    }
                     if (kComebackRules && (at == held.end() || at->second == Availability::Unknown)) unsure = true;
                 }
             if (older) {

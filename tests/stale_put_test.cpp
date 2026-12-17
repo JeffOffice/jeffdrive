@@ -1403,3 +1403,33 @@ TEST(comeback_c1_keep_as_copies_publishes_a_kept_copy_and_the_name_stays_deleted
     CHECK(filesOf(a.root) == filesOf(l.g.p.b.root));
     CHECK_EQ(deletesIn(l.g.p.w.mem), size_t(1));  // the drive's own delete, and no other
 }
+// M4: "the bytes are safe in the bucket" must rest on a pack that exists and that a batch names, never on a pack this computer wrote itself
+// and nothing refers to yet. A held file is read and stored at every walk; the first walk's pack stays in the bucket, unannounced, and the
+// second walk would find the bytes "available" in it and follow the drive: the only copy would go.
+TEST(comeback_m4_a_pack_this_computer_wrote_is_not_a_safe_copy_of_a_deleted_file) {
+    World w("comeback_m4_own_pack");
+    Node b(w.base, "B", w.mem);
+    Node a(w.base, "A", w.mem);
+    writeFile(b.root / "other.txt", randomBytes(6, 500));  // (a folder left empty would be held, not deleted)
+    writeFile(b.root / "big.bin", randomBytes(5, 20 * 1024));
+    b.sync();
+    a.sync();
+    fs::remove(b.root / "big.bin");
+    b.sync();
+    // Every pack of the version is gone from the bucket, A lost its snapshot and its pack index: A knows nothing of where pieces were.
+    erasePacksOf(w.mem, "big.bin", 20 * 1024);
+    fs::remove(a.state / "snapshot");
+    std::error_code ec;
+    fs::remove_all(a.state / "cache" / "packs", ec);
+    a.restart();
+    const size_t puts = putsIn(w.mem);
+    for (int walk = 0; walk < 3; ++walk) {
+        auto r = a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(putsIn(w.mem), puts);
+        CHECK_EQ(r.value.awaitingChoice, uint64_t(1));  // not followed at any walk: the person is asked
+        CHECK(a.dev->pull().ok());
+        CHECK(readFile(a.root / "big.bin") == randomBytes(5, 20 * 1024));
+        if (walk == 1) a.restart();  // (the index and the list of unannounced packs are read again)
+    }
+}

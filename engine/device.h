@@ -899,6 +899,7 @@ private:
     std::set<std::string> awaitReported_;  // what Observer::awaitingChoice was last told
     std::set<std::string> keepChosen_;     // the person chose "keep as copies": the next walk makes the copies
     bool forgetMissingPacks(const Recipe &recipe);
+    int piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, int> &there);
     void finishChoiceReport(std::set<std::string> awaiting, std::map<std::string, AwaitInfo> info, const std::set<std::string> &stillPending);
     static std::string notBackedUpReason();
     // History: a person's own restore of `path` is about to be put in place: settled, and written down durably first. False if
