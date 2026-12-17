@@ -1,4 +1,5 @@
 #include "device.h"
+#include "freedindex.h"
 #include "roster.h"
 #include <algorithm>
 #include <atomic>
@@ -508,7 +509,9 @@ Status Device::checkPin() {
         // A state folder from before pins exists only for a plain drive.
         if (options_.crypto && fs::exists(state_ / "device", ec))
             return Status::error(Status::DriveMismatch, "this computer was set up for a plain drive; not opening an encrypted one");
-        return writeAtomic(file, text(sequence, 1));
+        if (Status st = writeAtomic(file, text(sequence, 1)); !st.ok()) return st;
+        pinVersion_ = 1;
+        return Status::good();
     }
     // "JDPIN 1", the kind, and for an encrypted drive the highest key object sequence seen ("sequence N",
     // absent in a pin from before sequences: 0).
@@ -539,6 +542,7 @@ Status Device::checkPin() {
     if (lines[1] != kind)
         return Status::error(Status::DriveMismatch,
                              "this computer was set up for a different drive or kind of drive (encrypted or not); not opening it");
+    pinVersion_ = version;
     if (!options_.crypto) return lines.size() == 2 ? Status::good()
         : Status::error(Status::DriveMismatch, "this computer's record of the drive is damaged; not opening it");
     if (sequence < pinned)
@@ -559,9 +563,68 @@ Status Device::raisePinTo(int version) {
     const int have = nl == std::string::npos ? 0 : pinVersionOf(all.substr(0, nl));
     if (have < 1 || have > kNewestPin || version > kNewestPin)
         return Status::error(Status::DriveMismatch, "this computer's record of the drive is damaged; not changing it");
-    if (version <= have) return Status::good();
+    if (version <= have) { pinVersion_ = have; return Status::good(); }
     const std::string t = "JDPIN " + std::to_string(version) + all.substr(nl);
-    return writeAtomic(file, Bytes(t.begin(), t.end()));
+    if (Status st = writeAtomic(file, Bytes(t.begin(), t.end())); !st.ok()) return st;
+    pinVersion_ = version;
+    return Status::good();
+}
+
+// A batch just read from a journal. Version 4 batches carry Free records; one of this computer's own id, or of an id it gave up (retired),
+// proves the feature was used here, whatever else was lost (design 4.2, signal c). Static `fold` cannot set a member, so the read sites call this.
+void Device::noteFreed(const Batch &b) {
+    if (ooSeen_ || b.freed.empty()) return;
+    if (b.device == id_ || retiredIds().count(toHex(b.device)) != 0) ooSeen_ = true;
+}
+
+bool Device::oo() const {
+    if (ooLatched_ || ooSeen_ || pinVersion_ >= 2) return ooLatched_ = true;
+    if (fileFacts(state_ / "policy").kind != FileFacts::Missing) return ooLatched_ = true;  // there, even if it cannot be read
+    if (fileFacts(freedIndexPath(folder_, id_)).kind != FileFacts::Missing) return ooLatched_ = true;
+    for (const std::string &r : retiredIds()) {
+        DeviceId d;
+        if (deviceFromHex(r, d) && fileFacts(freedIndexPath(folder_, d)).kind != FileFacts::Missing) return ooLatched_ = true;
+    }
+    return false;
+}
+
+void Device::loadPolicy() {
+    policy_ = FolderPolicy();
+    policyLost_ = false;
+    if (!oo()) return;
+    Bytes raw;
+    FolderPolicy p;
+    if (readWhole(state_ / "policy", raw) && FolderPolicy::decode(raw, p)) policy_ = std::move(p);
+    else policyLost_ = true;
+}
+
+// F1: once the feature is known to have been used, the pin says so, whichever file that fact was read from.
+Status Device::settleOo() {
+    if (oo() && pinVersion_ < 2) {
+        if (Status st = raisePinTo(2); !st.ok()) return st;
+        if (hooks.afterPinRaise) hooks.afterPinRaise();
+    }
+    loadPolicy();
+    return Status::good();
+}
+
+Status Device::setPolicy(const FolderPolicy &p) {
+    if (!options_.folderChoice) return Status::error(Status::BadArgument, "choosing folders is not turned on");
+    if (!p.valid()) return Status::error(Status::BadArgument, "the folder policy is not valid");
+    if (!opened_)
+        if (Status st = open(); !st.ok()) return st;
+    // The first-use order (design 4.2): the policy, then the pin, and only then anything that acts on the policy.
+    const Bytes raw = p.encode();
+    if (Status st = writeAtomic(state_ / "policy", raw); !st.ok()) return st;
+    ooLatched_ = true;
+    policy_ = p;
+    policyLost_ = false;
+    if (hooks.afterPolicyWrite) hooks.afterPolicyWrite();
+    if (pinVersion_ < 2) {
+        if (Status st = raisePinTo(2); !st.ok()) return st;
+        if (hooks.afterPinRaise) hooks.afterPinRaise();
+    }
+    return Status::good();
 }
 
 Status Device::loadIdentity() {
@@ -1290,6 +1353,7 @@ void Device::loadCache() {
             for (size_t i = 0; i < batches.size(); ++i) {
                 Batch &b = batches[i];
                 if (b.sequence < expected) continue;
+                noteFreed(b);
                 if (d == id_) {
                     ownCachedSeq_ = b.sequence;
                     ownCachedBytes_ = raws[i];
@@ -1495,6 +1559,7 @@ void Device::tryCheckpoint() {
             if (d != id_) ++batchesReadOfOthers_;
             noteUnsaved(b);
             noteAnnounced(b);
+            noteFreed(b);
             if (d == id_) {
                 forgetAnnounced(b);
                 if (b.sequence > snap_.lastSequence) {
@@ -1659,6 +1724,10 @@ void Device::fold(Snapshot &s, const Batch &b, bool replay) {
             s.addFolder(c.path, replay);  // a replay made it from the journal, not from a folder that was seen
         }
     }
+    // Free records (version 4) apply after the changes, in the order written: this computer no longer holds the bytes of the path, so no
+    // entry may stay for it (a stale entry is how a freed file would be journaled as deleted). By path, never by version: a snapshot that
+    // is behind the Free must still erase. Nothing but the entry is touched.
+    for (const FreeRecord &r : b.freed) s.files.erase(r.path);
     s.lastSequence = std::max(s.lastSequence, b.sequence);
     s.lamport = std::max(s.lamport, b.lamport);
 }
@@ -1685,6 +1754,8 @@ Status Device::open() {
         if (!k.ok()) std::fprintf(stderr, "JeffDrive: the drive's key object was not brought up to date (tried again at the next start): %s\n", k.message.c_str());
     }
     if (Status st = loadIdentity(); !st.ok()) return st;
+    // F1 (design 4.2; after the identity, because one signal is the reserved folder's index of this computer's id): the pin follows oo().
+    if (Status st = settleOo(); !st.ok()) return st;
     cacheDamaged_ = 0;
     if (!pieceIndexLoaded_) {
         loadBadList();
@@ -1734,11 +1805,9 @@ Status Device::open() {
     checkpointBatchesLoaded_ = checkpointsRejected_ = 0;
     if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
-    // Free records (version 4) apply after the changes, in the order written: this computer no longer holds the bytes of the path, so no
-    // entry may stay for it (a stale entry is how a freed file would be journaled as deleted). By path, never by version: a snapshot that
-    // is behind the Free must still erase. Nothing but the entry is touched.
-    for (const FreeRecord &r : b.freed) s.files.erase(r.path);
     if (Status st = refresh(true, true); !st.ok()) return st;
+    if (ooSeen_)  // a Free record was read from the journals: the pin and the policy are looked at again
+        if (Status st = settleOo(); !st.ok()) return st;
     if (auto own = damaged_.find(id_); own == damaged_.end()) {
         writer_.reset(new JournalWriter(*store_, id_, name_, std::max(snap_.lastSequence, readSeq_[id_]) + 1,
                                         std::max(snap_.lamport, drive_->maxLamport()), crypto()));
@@ -2006,6 +2075,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
                     if (d != id_) ++batchesReadOfOthers_;
                     noteUnsaved(b);
                     noteAnnounced(b);
+                    noteFreed(b);
                     if (d == id_) {
                         forgetAnnounced(b);
                         if (b.sequence > snap_.lastSequence) {  // written after the snapshot was saved

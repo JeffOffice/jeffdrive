@@ -13,6 +13,8 @@
 #include "device.h"
 #include "drivekey.h"
 #include "drivestate.h"
+#include "freedindex.h"
+#include "folderpolicy.h"
 #include "memstore.h"
 #include "platform.h"
 
@@ -509,6 +511,7 @@ TEST(encdev_a_pin_that_cannot_be_read_or_parsed_is_a_refusal_not_a_new_pin) {
 namespace jd {
 struct DevicePinAccess {
     static Status raise(Device &d, int version) { return d.raisePinTo(version); }
+    static int pin(Device &d) { return d.pinVersion_; }
 };
 }  // namespace jd
 
@@ -897,4 +900,369 @@ TEST(encdev_a_plain_drive_is_brought_up_to_date_by_the_open_when_the_option_is_o
     auto r = d.dev->sync();
     CHECK(!r.ok());
     CHECK(r.status.why == Status::Why::DriveTooNew);
+}
+
+// ---- online-only files: the switch oo() (design 4.2), the pin that follows it, and the folder policy
+
+namespace {
+const char kPin1[] = "JDPIN 1\nplain\n";
+const char kPin2[] = "JDPIN 2\nplain\n";
+fs::path policyPath(const fs::path &state) { return state / "policy"; }
+void putState(const fs::path &state, const std::string &name, const std::string &t) {
+    fs::create_directories(state);
+    std::ofstream f(state / name, std::ios::binary | std::ios::trunc);
+    f.write(t.data(), std::streamsize(t.size()));
+}
+// The next own batch of `id` in the bucket, holding Free records and no changes.
+void writeFreeBatchFor(ObjectStore &store, const DeviceId &id, const std::string &name, const std::vector<std::string> &paths, const DriveCrypto *c = nullptr) {
+    JournalReader reader(store, c);
+    auto got = reader.readAfter(id, 0);
+    CHECK(got.ok());
+    uint64_t next = 1, lamport = 0;
+    if (!got.value.empty()) { next = got.value.back().sequence + 1; lamport = got.value.back().lamport; }
+    JournalWriter w(store, id, name, next, lamport, c);
+    std::vector<FreeRecord> freed;
+    for (const std::string &p : paths) freed.push_back({p});
+    CHECK(w.append({}, 1700000100000, {}, freed).ok());
+}
+struct Cut {};  // thrown by a hook as a power cut
+Node plainNode(const fs::path &base, const std::string &name, ObjectStore &mem, bool folderChoice = false) {
+    Node n(base, name, mem, nullptr);
+    n.options.folderChoice = folderChoice;
+    n.restart();
+    return n;
+}
+}  // namespace
+
+TEST(oo_is_false_when_nothing_of_the_feature_exists_and_then_nothing_is_written) {
+    fs::path base = freshDir("oo_off");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    CHECK(!a.dev->oo());
+    writeFile(a.root / "x.txt", text("x", 3000));
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    CHECK(!a.dev->policyLost());
+    CHECK_EQ(pinText(a.state), std::string(kPin1));
+    CHECK(!fs::exists(policyPath(a.state)));
+    CHECK(!fs::exists(a.root / ".jd-freed"));
+    CHECK_EQ(DevicePinAccess::pin(*a.dev), 1);
+    CHECK(a.dev->folderRule("any/where.txt") == FolderRule::Keep);
+    // folderChoice is off: setPolicy is refused and leaves nothing behind.
+    FolderPolicy p = FolderPolicy::chooseFolders({"x"});
+    auto st = a.dev->setPolicy(p);
+    CHECK(!st.ok());
+    CHECK(st.code == Status::BadArgument);
+    CHECK(!fs::exists(policyPath(a.state)));
+    CHECK_EQ(pinText(a.state), std::string(kPin1));
+    CHECK(!a.dev->oo());
+    // Every own batch of a computer that never used the feature is the plain version and holds no Free record.
+    JournalReader reader(mem);
+    for (const Batch &b : reader.readAfter(a.dev->id(), 0).value) CHECK(b.version == kJournalVersion && b.freed.empty());
+    // An encrypted drive too: oo() false, pin 1 (golden bytes elsewhere).
+    MemStore memE;
+    KeyResult made = createEncryptedDrive(memE, "pw", kFast);
+    Node e(base, "E", memE, cryptoOf(made));
+    CHECK(e.sync());
+    CHECK(!e.dev->oo());
+    CHECK_EQ(pinText(e.state), goldenPin(1, &made, 1));
+}
+
+TEST(oo_is_true_from_a_pin_of_2_and_a_pin_stays_where_it_is_without_the_option) {
+    fs::path base = freshDir("oo_pin");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    putState(a.state, "pin", kPin2);
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(DevicePinAccess::pin(*a.dev), 2);
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    // Pin 2 and no policy: policy lost (nothing is known of the folders), and the files on the disk still sync.
+    CHECK(a.dev->policyLost());
+    writeFile(a.root / "y.txt", text("y", 2000));
+    CHECK(a.sync());
+    Node b(base, "B", mem, nullptr);
+    CHECK(b.sync());
+    CHECK(readFile(b.root / "y.txt") == text("y", 2000));
+    // Started again with the option off (it is off): still on, still pin 2, nothing lowered, nothing written.
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    CHECK(!fs::exists(policyPath(a.state)));
+}
+
+TEST(oo_is_true_from_a_policy_file_even_a_damaged_one_and_the_pin_follows) {
+    fs::path base = freshDir("oo_policy");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    putState(a.state, "policy", "garbage\n");
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK(a.dev->policyLost());                       // damaged: policy lost
+    CHECK_EQ(pinText(a.state), std::string(kPin2));  // F1: raised although nothing else said so
+    // A policy that checks out: oo() is true and the policy is known.
+    Node b(base, "B", mem, nullptr);
+    CHECK(b.sync());
+    CHECK(!b.dev->oo());
+    b.dev.reset();
+    const Bytes good = FolderPolicy::chooseFolders({"keep"}).encode();
+    putState(b.state, "policy", std::string(good.begin(), good.end()));
+    b.restart();
+    CHECK(b.sync());
+    CHECK(b.dev->oo());
+    CHECK(!b.dev->policyLost());
+    CHECK(b.dev->folderRule("keep/a.txt") == FolderRule::Keep && b.dev->folderRule("other/a.txt") == FolderRule::Off);
+    CHECK_EQ(pinText(b.state), std::string(kPin2));
+}
+
+TEST(oo_is_true_from_an_own_free_batch_read_from_the_bucket_from_the_cache_and_from_a_checkpoint) {
+    fs::path base = freshDir("oo_freebatch");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    writeFile(a.root / "x.txt", text("x", 3000));
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    const DeviceId id = a.dev->id();
+    // Another computer's Free batch is nothing to this one.
+    Node other(base, "O", mem, nullptr);
+    writeFile(other.root / "o.txt", text("o", 3000));
+    CHECK(other.sync());
+    writeFreeBatchFor(mem, other.dev->id(), "O", {"o.txt"});
+    a.restart();
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin1));
+    // This computer's own: read by the journal's refresh at open.
+    writeFreeBatchFor(mem, id, "A", {"x.txt"});
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    // The pin alone rewound (the state folder came from an older backup): the cache holds the batch, and raises it again.
+    a.dev.reset();
+    putState(a.state, "pin", kPin1);
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    // A checkpoint that holds the batch, read by a computer that has nothing else of its own to go on: the identity file only.
+    Node b(base, "B", mem, nullptr);
+    b.options.checkpointEveryBatches = 1;
+    b.options.checkpointEveryMs = 0;
+    b.restart();
+    CHECK(b.sync());
+    a.dev.reset();
+    for (const char *name : {"pin", "snapshot", "cache", "doubt", "unannounced", "pieces"}) {
+        std::error_code ec;
+        fs::remove_all(a.state / name, ec);
+    }
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->openReport().checkpointUsed);
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+}
+
+TEST(oo_is_true_from_a_retired_ids_free_batch_and_from_nothing_else_about_it) {
+    fs::path base = freshDir("oo_retired");
+    MemStore mem;
+    Node old(base, "Old", mem, nullptr);
+    writeFile(old.root / "o.txt", text("o", 3000));
+    CHECK(old.sync());
+    const DeviceId oldId = old.dev->id();
+    Node a(base, "A", mem, nullptr);
+    CHECK(a.sync());
+    // The old id's Free batch is in the bucket, but A has not given that id up: nothing.
+    writeFreeBatchFor(mem, oldId, "Old", {"o.txt"});
+    a.restart();
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    // Once A has given it up (its list of retired ids), the same batch switches the feature on.
+    a.dev.reset();
+    putState(a.state, "retired", toHex(oldId) + "\n");
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+}
+
+TEST(oo_is_true_from_the_reserved_folders_index_of_an_own_or_a_retired_id) {
+    fs::path base = freshDir("oo_index");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    // An index of some other id is nothing to this computer.
+    DeviceId stranger{};
+    stranger[0] = 0x77;
+    CHECK(appendFreedIndex(a.root, stranger, {}).ok());
+    a.restart();
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin1));
+    // This computer's own: oo() is true and the pin follows. (The file is in the data folder, and the scan never looks at `.jd-` names.)
+    CHECK(appendFreedIndex(a.root, a.dev->id(), {}).ok());
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    // A retired id's index.
+    Node b(base, "B", mem, nullptr);
+    CHECK(b.sync());
+    b.dev.reset();
+    putState(b.state, "retired", toHex(stranger) + "\n");
+    b.restart();
+    CHECK(b.sync());
+    CHECK(!b.dev->oo());  // the stranger's index is in A's folder, not in B's
+    CHECK(appendFreedIndex(b.root, stranger, {}).ok());
+    b.restart();
+    CHECK(b.sync());
+    CHECK(b.dev->oo());
+    CHECK_EQ(pinText(b.state), std::string(kPin2));
+    // No signal is "the file is there": a name that is not an index file for an id is not one.
+    Node c(base, "C", mem, nullptr);
+    CHECK(c.sync());
+    fs::create_directories(c.root / ".jd-freed");
+    std::ofstream(c.root / ".jd-freed" / "something-else") << "x";
+    c.restart();
+    CHECK(c.sync());
+    CHECK(!c.dev->oo());
+}
+
+TEST(oo_setPolicy_writes_the_policy_then_raises_the_pin_and_a_stop_between_is_benign) {
+    fs::path base = freshDir("oo_setpolicy");
+    MemStore mem;
+    Node a = plainNode(base, "A", mem, true);
+    const FolderPolicy choose = FolderPolicy::chooseFolders({"Work"});
+    std::vector<std::string> order, pinThen;
+    a.dev->hooks.afterPolicyWrite = [&] {
+        order.push_back("policy");
+        CHECK(fs::exists(policyPath(a.state)));
+        pinThen.push_back(pinText(a.state));
+    };
+    a.dev->hooks.afterPinRaise = [&] {
+        order.push_back("pin");
+        pinThen.push_back(pinText(a.state));
+    };
+    CHECK(a.dev->setPolicy(choose).ok());
+    CHECK(order == (std::vector<std::string>{"policy", "pin"}));
+    CHECK(pinThen == (std::vector<std::string>{kPin1, kPin2}));  // the pin is still 1 when the policy is already there, and 2 once it is raised
+    CHECK(a.dev->oo() && !a.dev->policyLost());
+    CHECK(a.dev->folderPolicy() == choose);
+    // A second call rewrites the policy; the pin is raised no more (it is 2).
+    order.clear();
+    CHECK(a.dev->setPolicy(FolderPolicy::keepEverything()).ok());
+    CHECK(order == (std::vector<std::string>{"policy"}));
+    // After a restart the policy is known again.
+    CHECK(a.dev->setPolicy(choose).ok());
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->folderPolicy() == choose);
+    CHECK(!a.dev->policyLost());
+    // A stop between the policy and the pin: policy 1 with pin 1, which the next open() repairs without being asked.
+    Node b = plainNode(base, "B", mem, true);
+    b.dev->hooks.afterPolicyWrite = [] { throw Cut(); };
+    bool cut = false;
+    try {
+        (void)b.dev->setPolicy(choose);
+    } catch (const Cut &) {
+        cut = true;
+    }
+    CHECK(cut);
+    CHECK(fs::exists(policyPath(b.state)));
+    CHECK_EQ(pinText(b.state), std::string(kPin1));
+    b.restart();
+    CHECK(b.sync());
+    CHECK(b.dev->oo() && !b.dev->policyLost());
+    CHECK_EQ(pinText(b.state), std::string(kPin2));
+    // A stop right after the pin: all done.
+    Node c = plainNode(base, "C", mem, true);
+    c.dev->hooks.afterPinRaise = [] { throw Cut(); };
+    cut = false;
+    try {
+        (void)c.dev->setPolicy(choose);
+    } catch (const Cut &) {
+        cut = true;
+    }
+    CHECK(cut);
+    CHECK_EQ(pinText(c.state), std::string(kPin2));
+    c.restart();
+    CHECK(c.sync());
+    CHECK(c.dev->folderPolicy() == choose);
+}
+
+TEST(oo_setPolicy_refuses_an_invalid_policy_and_writes_nothing) {
+    fs::path base = freshDir("oo_setpolicy_bad");
+    MemStore mem;
+    Node a = plainNode(base, "A", mem, true);
+    FolderPolicy bad;
+    bad.byFolder["/absolute"] = FolderRule::Off;
+    CHECK(!a.dev->setPolicy(bad).ok());
+    CHECK(!fs::exists(policyPath(a.state)));
+    CHECK(!a.dev->oo());
+}
+
+TEST(oo_a_lost_or_damaged_policy_is_policy_lost_until_setPolicy_writes_it_again) {
+    fs::path base = freshDir("oo_policylost");
+    MemStore mem;
+    Node a = plainNode(base, "A", mem, true);
+    const FolderPolicy choose = FolderPolicy::chooseFolders({"Work"});
+    CHECK(a.dev->setPolicy(choose).ok());
+    CHECK(a.sync());
+    // Every one-byte change of the policy file makes it lost (the check is the file's own SHA-256).
+    const Bytes good = readFile(policyPath(a.state));
+    for (size_t i : {size_t(0), good.size() / 2, good.size() - 1}) {
+        Bytes x = good;
+        x[i] ^= 0x01;
+        a.dev.reset();
+        putState(a.state, "policy", std::string(x.begin(), x.end()));
+        a.restart();
+        CHECK(a.sync());
+        CHECK(a.dev->oo());
+        CHECK(a.dev->policyLost());
+        CHECK(a.dev->folderRule("Other/a.txt") == FolderRule::Keep);  // lost: no rule is claimed (callers check policyLost first)
+        CHECK_EQ(pinText(a.state), std::string(kPin2));
+    }
+    // Missing: lost as well, still on (the pin says so).
+    a.dev.reset();
+    fs::remove(policyPath(a.state));
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo() && a.dev->policyLost());
+    // The answer to the question writes the policy.
+    CHECK(a.dev->setPolicy(FolderPolicy::keepEverything()).ok());
+    CHECK(!a.dev->policyLost());
+    CHECK(a.dev->folderPolicy() == FolderPolicy::keepEverything());
+    a.restart();
+    CHECK(a.sync());
+    CHECK(!a.dev->policyLost());
+}
+
+TEST(oo_the_pin_never_goes_down_at_open_with_the_option_off_or_after_every_signal_is_gone) {
+    fs::path base = freshDir("oo_pinoneway");
+    MemStore mem;
+    Node a = plainNode(base, "A", mem, true);
+    CHECK(a.dev->setPolicy(FolderPolicy::keepEverything()).ok());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    a.options.folderChoice = false;  // the option is turned off: the computer stays in the feature
+    a.restart();
+    CHECK(a.sync());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    CHECK(a.dev->oo());
+    fs::remove(policyPath(a.state));  // and the policy is lost: the pin still says 2
+    a.restart();
+    CHECK(a.sync());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    // The encrypted drive's key-rise write keeps a pin of 2.
+    MemStore memE;
+    KeyResult made = createEncryptedDrive(memE, "pw", kFast);
+    Node e(base, "E", memE, cryptoOf(made));
+    e.options.folderChoice = true;
+    e.restart();
+    CHECK(e.dev->setPolicy(FolderPolicy::keepEverything()).ok());
+    CHECK_EQ(pinText(e.state), goldenPin(2, &made, 1));
+    e.restart();
+    CHECK(e.sync());
+    CHECK_EQ(pinText(e.state), goldenPin(2, &made, 1));
 }

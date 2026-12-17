@@ -17,6 +17,7 @@
 #include <vector>
 #include "drivecrypto.h"
 #include "filestore.h"
+#include "folderpolicy.h"
 #include "drivestate.h"
 #include "journal.h"
 #include "leaveout.h"
@@ -265,6 +266,9 @@ public:
         bool upgradeKeyObject = false;
         // The names this computer leaves out (leaveout.h; setLeaveOut() changes it later). Empty: nothing is left out.
         std::vector<std::string> leaveOut;
+        // Whether this computer may START keeping folders off its disk (online-only files): it gates setPolicy() and nothing else. A
+        // computer on which the feature was started once stays in it whatever this says (oo()). False: today's program, byte for byte.
+        bool folderChoice = false;
     };
     // Only for tests: ways to stop or disturb publish() at exact moments.
     struct TestHooks {
@@ -323,6 +327,10 @@ public:
         std::function<uint64_t()> arrivedBytes;
         // pull(): called when the number of download connections in use changes (the new number).
         std::function<void(size_t)> connectionsChanged;
+        // setPolicy() and open(): the policy file is written, and the pin is not raised yet. A test may throw here, as a power cut.
+        std::function<void()> afterPolicyWrite;
+        // The pin file has just been raised to 2 (by setPolicy() or by open(): the re-raise). A test may throw here, as a power cut.
+        std::function<void()> afterPinRaise;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
@@ -477,6 +485,24 @@ public:
     // that runs the passes, between passes.
     uint64_t knownFileCount() { return drive_ ? currentState().files.size() : 0; }
 
+    // ---- online-only files: the switch and the folder policy (docs/format.md, "The folder policy")
+    // True once the feature has been started on this computer, and for good: the pin says 2, or state/policy is there (even damaged), or a
+    // batch of this computer's own id (or of a retired one) that holds a Free record was read, or the reserved folder's index of its id is
+    // in the data folder. No single lost file switches it off. While it is false nothing of the feature runs (the bytes of every file
+    // are today's). Cheap, and the same from any thread that may read the device.
+    bool oo() const;
+    // oo() and state/policy is missing or fails its check: the computer does not know which folders it keeps. Nothing may be removed,
+    // queued, or downloaded as "not kept" until setPolicy() writes it again; files that are on the disk keep syncing. Known after open().
+    bool policyLost() const { return policyLost_; }
+    // The policy this computer works by (keep everything when oo() is false or the policy is lost). Known after open().
+    const FolderPolicy &folderPolicy() const { return policy_; }
+    // The rule of a path under that policy (always Keep when oo() is false or the policy is lost: check policyLost() first).
+    FolderRule folderRule(const std::string &path, bool isFolder = false) const { return policyLost_ ? FolderRule::Keep : policy_.ruleFor(path, isFolder); }
+    // Writes the policy, then raises the pin to 2, in that order, and only then returns (a stop between the two leaves a policy with pin 1:
+    // oo() is true by the policy, and the next open() raises the pin). Refused unless Options::folderChoice. Opens the device first if it
+    // is not open. Call it from the thread that runs the passes, and call it before the first pull of a new computer (the setup question).
+    Status setPolicy(const FolderPolicy &policy);
+
     // The empty-folder guard. Call these only from the thread that runs the passes, between passes.
     // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded file is back
     // (it looks like the recorded one), a Delete All would delete nothing, or the person's Delete All is carried out. While it is
@@ -567,7 +593,12 @@ private:
     const DriveCrypto *crypto() const { return options_.crypto ? options_.crypto->crypto() : nullptr; }
     // The downgrade guard: see open().
     Status checkPin();
-    Status raisePinTo(int version);  // not called yet: a later slice raises the pin (never lowers it)
+    Status raisePinTo(int version);  // raises the pin (never lowers it); keeps pinVersion_ right
+    // F1: if oo() and the pin says 1, raise it to 2; then (re)read state/policy.
+    Status settleOo();
+    void loadPolicy();
+    // A batch just read from a journal: if it is a version 4 batch of this computer's id or of a retired one, the feature was used here.
+    void noteFreed(const Batch &b);
     Status loadIdentity();
     Status saveIdentity(const DeviceId &id);
     std::set<std::string> retiredIds() const;
@@ -712,6 +743,11 @@ private:
     Options options_;
     DeviceId id_{};
     std::string name_;
+    int pinVersion_ = 0;                  // the first line of the pin file as checkPin() or raisePinTo() left it (0: not read)
+    bool ooSeen_ = false;                 // a batch with Free records of this computer's own id or a retired one was read
+    mutable bool ooLatched_ = false;      // oo() was true once
+    FolderPolicy policy_;
+    bool policyLost_ = false;
     PieceIndex index_;
     Snapshot snap_;
     bool pieceIndexLoaded_ = false;
