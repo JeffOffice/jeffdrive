@@ -3380,7 +3380,9 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 snap_.files[c.path] = std::move(e);
                 dirty_ = true;
                 ++sum.adopted;
-                doubtSettled(c.path);
+                // (Not settled here: the record is in memory until the snapshot is saved, and nothing is journaled. A stop after a flush of
+                // the doubt file that names this path, and before that save, would leave a file with no record that no doubt covers, and the
+                // next walk would put it as a new file. The walk's end drops the path from the doubt, after the save.)
             };
             const auto shown = drive.files.find(c.path);
             // Is the path's newest event, in the order the state uses, a Delete of a file? Then no visible file stands at the name, and
