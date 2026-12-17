@@ -162,6 +162,7 @@ add_executable(drivetests
   tests/leaveout_test.cpp
   tests/folderpolicy_test.cpp
   tests/freedindex_test.cpp
+  tests/free_fold_test.cpp
   tests/nameclash_test.cpp
   tests/export_test.cpp
   tests/drivexport_test.cpp

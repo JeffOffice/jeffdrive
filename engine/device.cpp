@@ -1734,6 +1734,10 @@ Status Device::open() {
     checkpointBatchesLoaded_ = checkpointsRejected_ = 0;
     if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
+    // Free records (version 4) apply after the changes, in the order written: this computer no longer holds the bytes of the path, so no
+    // entry may stay for it (a stale entry is how a freed file would be journaled as deleted). By path, never by version: a snapshot that
+    // is behind the Free must still erase. Nothing but the entry is touched.
+    for (const FreeRecord &r : b.freed) s.files.erase(r.path);
     if (Status st = refresh(true, true); !st.ok()) return st;
     if (auto own = damaged_.find(id_); own == damaged_.end()) {
         writer_.reset(new JournalWriter(*store_, id_, name_, std::max(snap_.lastSequence, readSeq_[id_]) + 1,

@@ -500,7 +500,8 @@ public:
 
 private:
     friend class ExportRun;  // export.h: reads the drive's files out to a folder (only reads the bucket)
-    friend struct DevicePinAccess;  // tests: raisePinTo
+    friend struct DevicePinAccess;  // tests: raisePinTo, the pin and oo() as the device holds them
+    friend struct DeviceFoldAccess;  // tests: fold(), the snapshot's entries
     friend struct DeviceStaleAccess;  // tests: the snapshot's entries and their unverified flag
     friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
