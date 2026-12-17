@@ -3833,6 +3833,48 @@ struct Sim {
         renamedSinceSettle.clear();
         restoredSinceSettle.clear();
     }
+    // The engine says the deleted bytes of files here are gone from the bucket and asks the person (Observer::awaitingChoice). The sim's person
+    // answers at random, for all the files or for each one alone: "Delete Here" (the file goes to a folder outside the computer's folder, as
+    // the system's Trash does, and is a person's removal) or "Keep as Copies" (then a publish makes the copies).
+    void answerNotice(Dev &d, Result<PublishSummary> &p) {
+        std::vector<std::string> waiting = d.dev->awaitingChoicePaths();
+        if (waiting.empty()) return;
+        d.dev->trashFunction = [this, dp = &d](const fs::path &file) {
+            std::error_code ec;
+            const fs::path bin = dp->root.parent_path() / (dp->root.filename().string() + "-trash");
+            fs::create_directories(bin, ec);
+            fs::rename(file, bin / (std::to_string(++trashed) + "-" + file.filename().string()), ec);
+            return !ec;
+        };
+        std::vector<std::string> del, keep;
+        const uint64_t mode = rnd(3);  // 0: all deleted, 1: all kept, 2: each its own way
+        for (const std::string &w : waiting) ((mode == 0 || (mode == 2 && rnd(2))) ? del : keep).push_back(w);
+        if (!del.empty()) {
+            std::vector<std::pair<std::string, std::string>> was;
+            for (const std::string &w : del) {
+                auto it = d.ledger.find(w);
+                was.push_back({w, it == d.ledger.end() ? std::string() : it->second.key});
+            }
+            auto r = d.dev->deleteHere(del);
+            for (const std::string &w : r.done) {
+                d.ledger.erase(w);
+                ++nNoticeFiles;
+            }
+            logUserDeleted(d, was, "trash");
+            for (const auto &f : r.failed) fail("settle", f.first, d.name + ": Delete Here left a file in place: " + f.second, 1u << d.idx);
+            ++nNoticeDelete;
+            logDev(d, "answers the notice: Delete Here for " + std::to_string(r.done.size()) + " file(s)");
+        }
+        if (!keep.empty()) {
+            const size_t n = d.dev->keepAsCopies(keep);
+            nNoticeFiles += n;
+            ++nNoticeKeep;
+            logDev(d, "answers the notice: Keep as Copies for " + std::to_string(n) + " file(s)");
+            p = d.dev->publish();
+            if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
+        }
+    }
+    uint64_t trashed = 0;
     uint64_t syncClean(Dev &d) {
         Scope prof("syncClean");
         if (!d.dev) makeDevice(*&d);
@@ -3853,6 +3895,7 @@ struct Sim {
             }
         }
         d.emptiedWhileOff = false;
+        answerNotice(d, p);
         if (p.value.held) {
             ++nHeldPublishes;
             commitLedgerSaved(d);
