@@ -2675,10 +2675,9 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         fs::remove(d.state / "snapshot", ec);
-        // The doubt marker goes with the snapshot: a marker left from an earlier, unfinished doubt still lists paths as "put or pulled
-        // since", which says nothing about a snapshot lost later (a partial loss that the real state folder does not have).
+        // The doubt marker stays (only the snapshot is lost): a marker from an earlier, unfinished doubt window lists paths as "put or
+        // pulled since", and the engine must not trust that list for a snapshot lost a second time (it drops it).
         const bool placingToo = chance(25);
-        fs::remove(d.state / "doubt", ec);
         if (placingToo) fs::remove(d.state / "placing", ec);
         d.stateLost = true;
         ++nStateLoss;
