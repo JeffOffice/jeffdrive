@@ -17,6 +17,8 @@ constexpr int kMaxDerivationsPerOpen = 2;
 // An open call looks at this many key objects at most, the highest sequences first.
 constexpr size_t kMaxKeyObjectsExamined = 16;
 constexpr size_t kMaxKeyObjectBytes = 64 * 1024;
+// The message of an Unsupported answer: an object made by a newer version of this program.
+constexpr char kNewerDriveText[] = "This drive was set up by a newer JeffDrive. Update JeffDrive to open it.";
 enum LockType : uint8_t { LockPassphrase = 1, LockRecovery = 2 };
 
 enum class KeyError {

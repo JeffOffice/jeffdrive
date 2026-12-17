@@ -296,6 +296,7 @@ KeyResult openAny(ObjectStore &s, const Secretish &how) {
         }
         if (e == KeyError::WrongSecret)
             return fail(e, "the newest key object in the bucket does not open with this passphrase or recovery key");
+        if (e == KeyError::Unsupported) return fail(e, kNewerDriveText);
         if (e != KeyError::None) return fail(e, n.key);
         d.sequence = n.sequence;
         d.name = n.key;

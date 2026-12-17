@@ -430,3 +430,54 @@ TEST(drivekey_a_none_object_with_a_key_number_is_damaged) {
     CHECK(r.error == KeyError::NoKeyObject);
     CHECK_EQ(r.drive.skipped.size(), size_t(1));
 }
+
+// ---- A key object made by a newer JeffDrive is refused, with a message the person can act on.
+
+namespace {
+const char *const kNewerDrive = kNewerDriveText;
+
+// The object with its format version set to `version`, signed again when the drive is encrypted.
+Bytes withVersion(const Bytes &obj, const DriveKey *k, uint16_t version) {
+    Bytes o = obj;
+    o[4] = uint8_t(version);
+    o[5] = uint8_t(version >> 8);
+    if (!k) return o;
+    o.resize(o.size() - 32);
+    return testing::signKeyObject(*k, o);
+}
+}  // namespace
+
+TEST(drivekey_a_newer_version_is_refused_on_an_encrypted_drive_with_a_clear_message) {
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    const std::string name = s.objects.begin()->first;
+    s.objects[name] = withVersion(s.objects[name], &c.drive.key, 99);
+    for (const KeyResult &r : {openWithPassphrase(s, "pw"), openWithRecoveryKey(s, c.recoveryText), openUnencryptedDrive(s)}) {
+        CHECK(r.error == KeyError::Unsupported);
+        CHECK_EQ(r.message, std::string(kNewerDrive));
+    }
+}
+
+TEST(drivekey_a_newer_version_is_refused_on_a_plain_drive_with_a_clear_message) {
+    jdtest::MemStore s;
+    createUnencryptedDrive(s);
+    const std::string name = s.objects.begin()->first;
+    s.objects[name] = withVersion(s.objects[name], nullptr, 99);
+    KeyResult r = openUnencryptedDrive(s);
+    CHECK(r.error == KeyError::Unsupported);
+    CHECK_EQ(r.message, std::string(kNewerDrive));
+}
+
+TEST(drivekey_a_newer_object_above_an_older_one_is_never_skipped) {
+    // The refusal must not fall back to the older object below it: that is what an old build would do if it skipped it.
+    jdtest::MemStore s;
+    KeyResult c = createEncryptedDrive(s, "pw", kFast);
+    const std::string name = s.objects.begin()->first;
+    Bytes newer = withVersion(s.objects[name], &c.drive.key, 99);
+    setSequence(newer, 2);
+    newer.resize(newer.size() - 32);
+    s.objects[keyObjectName(2, {1, 2, 3, 4, 5, 6, 7, 8})] = testing::signKeyObject(c.drive.key, newer);
+    KeyResult r = openWithPassphrase(s, "pw");
+    CHECK(r.error == KeyError::Unsupported);
+    CHECK_EQ(r.message, std::string(kNewerDrive));
+}

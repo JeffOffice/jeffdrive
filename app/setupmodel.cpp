@@ -874,6 +874,10 @@ void SetupModel::startTest()
                 error = say("JeffDrive could not look inside the bucket. Check the connection and try again.");
                 return BucketHolds::Unknown;
             }
+            if (k.error == KeyError::Unsupported) {
+                error = say("This drive was set up by a newer JeffDrive. Update JeffDrive to open it.");
+                return BucketHolds::Unknown;
+            }
             if (k.error != KeyError::NoKeyObject) {
                 error = say("This bucket holds a JeffDrive drive that this version of JeffDrive cannot read.");
                 return BucketHolds::Unknown;
@@ -1128,6 +1132,9 @@ void SetupModel::startUnlock()
                 return;
             case KeyError::BadRecoveryText:
                 setProblem(say("That recovery key has a mistake in it. Check each character against the one you saved."));
+                return;
+            case KeyError::Unsupported:
+                setProblem(say("This drive was set up by a newer JeffDrive. Update JeffDrive to open it."));
                 return;
             default:
                 setProblem(say("This drive's key could not be read. It may be damaged, or made by a newer JeffDrive."));
