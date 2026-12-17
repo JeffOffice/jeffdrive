@@ -22,9 +22,10 @@ struct Step { const char *id; const char *marker; };
 const Step kSteps[] = {{"connect", nullptr}, {"store", "store"}, {"fetch", "fetch"}, {"part", "part"}, {"list", "list/"},
                        {"delete", "delete"}, {"suffix_range", "suffix"}, {"record_write", "record"}, {"parts_upload", "big"},
                        {"link", "link"}, {"read_after_write", "raw"}, {"list_after_write", "late/"}, {"conditional_put", "cond"},
-                       {"clock", nullptr}, {"missing_key", "missing"}, {"cleanup", nullptr}};
+                       {"clock", nullptr}, {"missing_key", "missing"}, {"last_modified", "lm/"}, {"copy_object", "copy-"},
+                       {"versioning", nullptr}, {"lifecycle", nullptr}, {"cleanup", nullptr}};
 constexpr int kStepCount = int(sizeof kSteps / sizeof kSteps[0]);
-constexpr int kLastMarked = 14;   // "missing_key": the last check whose requests carry a name of their own
+constexpr int kLastMarked = 16;   // "copy_object": the last check whose requests carry a name of their own
 
 // What the requests seen so far say about the run, shared between the client that watches them and the caller.
 struct Watch {

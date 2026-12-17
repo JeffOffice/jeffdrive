@@ -15,7 +15,7 @@ const char *kBtKeyId = "AKIABUCKETTESTKEYID";
 const char *kBtSecret = "bucket-test-secret-must-never-show-0123456789";
 
 const char *kAllIds[] = {"connect", "store", "fetch", "part", "list", "delete", "suffix_range", "record_write", "parts_upload", "link", "read_after_write",
-                         "list_after_write", "conditional_put", "clock", "missing_key", "cleanup"};
+                         "list_after_write", "conditional_put", "clock", "missing_key", "last_modified", "copy_object", "versioning", "lifecycle", "cleanup"};
 
 BucketTestOptions optionsFor(FakeS3 &fake, const std::string &keyPrefix = "") {
     BucketTestOptions o;
@@ -99,7 +99,7 @@ TEST(bucketTestEverythingWorks) {
         CHECK(r.checks[i].ms >= 0);
     }
     for (const char *id : {"connect", "store", "fetch", "part", "list", "delete", "suffix_range", "record_write"}) CHECK(get(r, id).required);
-    for (const char *id : {"parts_upload", "link", "read_after_write", "list_after_write", "conditional_put", "clock", "missing_key", "cleanup"})
+    for (const char *id : {"parts_upload", "link", "read_after_write", "list_after_write", "conditional_put", "clock", "missing_key", "last_modified", "copy_object", "versioning", "lifecycle", "cleanup"})
         CHECK(!get(r, id).required);
     CHECK(r.canShareLinks && r.canUploadInParts && r.honorsConditionalPut);
     CHECK_EQ(r.missingKeyAnswer, std::string("404"));
@@ -674,4 +674,169 @@ TEST(bucketTestNeverPutsASecretInTheReport) {
     BucketReport r = testBucket(optionsFor(fake));
     CHECK(!r.usable);
     noLeaks(r);
+}
+
+// ---- the checks cleanup needs (R10): LastModified, list-after-write in ten rounds, CopyObject; and the two warnings
+
+namespace {
+BucketReport runWith(FakeS3 &fake, bool withDate = true) {
+    if (withDate) fake.dateHeader = "Fri, 24 May 2013 00:00:03 GMT";   // the fake's clock (1369353600) plus 3 seconds
+    return testBucket(optionsFor(fake));
+}
+}  // namespace
+
+TEST(bucketTestCleanupIsAvailableWhenAllThreeProofsPass) {
+    FakeS3 fake;
+    BucketReport r = runWith(fake);
+    CHECK(r.usable && r.cleanupAvailable && !r.keepsDeletedFiles && !r.deletesByAge);
+    for (const char *id : {"last_modified", "copy_object", "versioning", "lifecycle", "list_after_write"}) {
+        CHECK(get(r, id).state == CheckState::Passed);
+        CHECK(!get(r, id).required);
+    }
+    CHECK_EQ(get(r, "list_after_write").sentence, std::string("Lists a new file right after it is stored, 10 times in a row."));
+    CHECK_EQ(get(r, "versioning").sentence, std::string("This bucket does not keep old copies of deleted files (versioning is off)."));
+    CHECK_EQ(r.summary, std::string("This bucket works with JeffDrive."));
+    CHECK(fake.problems.empty());
+    leftovers(fake);   // the copy and the lm/ files are removed too
+    noLeaks(r);
+    // ten rounds of a list after a write, each one request
+    int lateLists = 0;
+    for (const std::string &m : fake.methodsSeen) lateLists += (m.compare(0, 4, "GET ") == 0 && m.find("late%2F") != std::string::npos) ? 1 : 0;
+    CHECK_EQ(lateLists, 10);
+}
+
+TEST(bucketTestNoLastModifiedMeansNoCleanup) {
+    {   // a service that leaves the time out of its lists
+        FakeS3 fake;
+        fake.listLastModified = false;
+        BucketReport r = runWith(fake);
+        CHECK(r.usable && !r.cleanupAvailable);
+        CHECK(get(r, "last_modified").state == CheckState::Failed);
+        CHECK(get(r, "last_modified").sentence.find("cleanup will not run") != std::string::npos);
+        CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
+        leftovers(fake);
+    }
+    {   // a time more than an hour from the service's own Date, either way
+        for (int64_t skew : {int64_t(3601), int64_t(-3601)}) {
+            FakeS3 fake;
+            // the stamps are the fake's clock; the Date is moved instead
+            fake.dateHeader = FakeS3::httpDate(fake.nowSeconds + skew);
+            BucketReport r = testBucket(optionsFor(fake));
+            CHECK(get(r, "last_modified").state == CheckState::Failed);
+            CHECK(!r.cleanupAvailable);
+            leftovers(fake);
+        }
+        FakeS3 fine;   // exactly an hour is within it
+        fine.dateHeader = FakeS3::httpDate(fine.nowSeconds + 3600);
+        BucketReport ok = testBucket(optionsFor(fine));
+        CHECK(get(ok, "last_modified").state == CheckState::Passed);
+    }
+    {   // no Date at all: the times cannot be compared, so cleanup stays off (skipped, not failed)
+        FakeS3 fake;
+        BucketReport r = runWith(fake, false);
+        CHECK(r.usable && !r.cleanupAvailable);
+        CHECK(get(r, "last_modified").state == CheckState::Skipped);
+    }
+}
+
+TEST(bucketTestAListThatMissesAFileInAnyOfTenRoundsMeansNoCleanup) {
+    for (int bad : {1, 5, 10}) {
+        FakeS3 fake;
+        auto lists = std::make_shared<int>(0);
+        fake.intercept = [lists, bad](const HttpRequest &q) -> std::optional<HttpResult> {
+            if (q.method == "GET" && has(q, "list-type=2") && has(q, "late%2F") && ++*lists == bad)
+                return okReply(200, "<?xml version=\"1.0\"?><ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated></ListBucketResult>");
+            return std::nullopt;
+        };
+        BucketReport r = runWith(fake);
+        CHECK(r.usable && !r.cleanupAvailable);
+        CHECK(get(r, "list_after_write").state == CheckState::Failed);
+        CHECK(get(r, "list_after_write").sentence.find("round " + std::to_string(bad) + " of 10") != std::string::npos);
+        CHECK(get(r, "list_after_write").sentence.find("cleanup will not run") != std::string::npos);
+        CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
+        leftovers(fake);
+    }
+}
+
+TEST(bucketTestCopyThatFailsMeansNoCleanup) {
+    {
+        FakeS3 fake;
+        fake.copySupported = false;
+        BucketReport r = runWith(fake);
+        CHECK(r.usable && !r.cleanupAvailable);
+        CHECK(get(r, "copy_object").state == CheckState::Failed);
+        CHECK_EQ(get(r, "copy_object").sentence,
+                 std::string("This service cannot copy a file inside the bucket, so JeffDrive's cleanup will not run on this bucket. Everything else will work."));
+        CHECK_EQ(countState(r, CheckState::Failed), size_t(1));
+        leftovers(fake);
+    }
+    {   // a copy that says 200 but made nothing
+        FakeS3 fake;
+        fake.intercept = [](const HttpRequest &q) -> std::optional<HttpResult> {
+            for (const auto &h : q.headers)
+                if (h.first == "x-amz-copy-source") return okReply(200, "<CopyObjectResult><ETag>x</ETag></CopyObjectResult>");
+            return std::nullopt;
+        };
+        BucketReport r = runWith(fake);
+        CHECK(get(r, "copy_object").state == CheckState::Failed);
+        CHECK(!r.cleanupAvailable);
+        leftovers(fake);
+    }
+}
+
+TEST(bucketTestVersioningIsWarnedAboutAndNeverChanged) {
+    FakeS3 fake;
+    fake.versioningReply = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+    BucketReport r = runWith(fake);
+    CHECK(r.usable && r.cleanupAvailable && r.keepsDeletedFiles);   // cleanup still runs (O5)
+    CHECK(get(r, "versioning").state == CheckState::Note);
+    CHECK_EQ(get(r, "versioning").sentence,
+             std::string("This bucket keeps every deleted file (versioning is on). JeffDrive's cleanup will not free space here."));
+    CHECK_EQ(r.summary, std::string("This bucket works with JeffDrive. One thing works differently here; the line marked [note] says what."));
+    // only asked: no request that could change a bucket setting
+    for (const std::string &m : fake.methodsSeen)
+        if (m.find("versioning") != std::string::npos || m.find("lifecycle") != std::string::npos) CHECK(m.compare(0, 4, "GET ") == 0);
+    leftovers(fake);
+    noLeaks(r);
+    FakeS3 paused;
+    paused.versioningReply = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+    BucketReport p = runWith(paused);
+    CHECK(get(p, "versioning").state == CheckState::Note && p.keepsDeletedFiles && p.cleanupAvailable);
+    CHECK(get(p, "versioning").sentence.find("paused") != std::string::npos);
+}
+
+TEST(bucketTestVersioningAndLifecycleThatCannotBeAskedAreCouldNotCheck) {
+    FakeS3 fake;
+    fake.versioningStatus = 501;
+    fake.lifecycleStatus = 403;
+    fake.lifecycleCode = "AccessDenied";
+    BucketReport r = runWith(fake);
+    CHECK(r.usable && r.cleanupAvailable && !r.keepsDeletedFiles && !r.deletesByAge);
+    CHECK(get(r, "versioning").state == CheckState::Skipped);
+    CHECK(get(r, "lifecycle").state == CheckState::Skipped);
+    CHECK(get(r, "versioning").sentence.compare(0, 9, "Could not") == 0);
+    CHECK(get(r, "lifecycle").sentence.compare(0, 9, "Could not") == 0);
+    CHECK_EQ(r.summary, std::string("This bucket works with JeffDrive."));   // a question that could not be asked is not a warning
+    leftovers(fake);
+}
+
+TEST(bucketTestLifecycleRulePresent) {
+    FakeS3 fake;
+    fake.lifecycleReply = "<LifecycleConfiguration><Rule><Expiration><Days>30</Days></Expiration><ID>old</ID><Status>Enabled</Status></Rule></LifecycleConfiguration>";
+    BucketReport r = runWith(fake);
+    CHECK(r.usable && r.cleanupAvailable && r.deletesByAge);
+    CHECK(get(r, "lifecycle").state == CheckState::Note);
+    CHECK_EQ(get(r, "lifecycle").sentence, std::string("This bucket deletes files by age by itself. JeffDrive cannot protect them from that rule."));
+    leftovers(fake);
+    FakeS3 abortOnly;
+    abortOnly.lifecycleReply = "<LifecycleConfiguration><Rule><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>2</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>";
+    BucketReport a = runWith(abortOnly);
+    CHECK(get(a, "lifecycle").state == CheckState::Passed && !a.deletesByAge);
+}
+
+TEST(bucketTestCleanupUnavailableWhenTheConnectionFails) {
+    FakeS3 fake;
+    fake.intercept = [](const HttpRequest &) -> std::optional<HttpResult> { return reply(403, errorXml("AccessDenied")); };
+    BucketReport r = runWith(fake);
+    CHECK(!r.usable && !r.cleanupAvailable);
 }

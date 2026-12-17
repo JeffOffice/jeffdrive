@@ -17,11 +17,14 @@ struct Spec { const char *id; bool required; };
 const Spec kSpecs[] = {{"connect", true},           {"store", true},         {"fetch", true},         {"part", true},
                        {"list", true},              {"delete", true},        {"suffix_range", true},  {"record_write", true}, {"parts_upload", false},
                        {"link", false},             {"read_after_write", false}, {"list_after_write", false},
-                       {"conditional_put", false},  {"clock", false},        {"missing_key", false},  {"cleanup", false}};
+                       {"conditional_put", false},  {"clock", false},        {"missing_key", false},  {"last_modified", false},
+                       {"copy_object", false},      {"versioning", false},   {"lifecycle", false},    {"cleanup", false}};
 
 constexpr uint64_t kBigSize = uint64_t(10) << 20;  // two parts of 5 MiB
 constexpr int kPartsBoxMs = 25000;
 constexpr int64_t kClockOkSeconds = 300;
+constexpr int64_t kLastModifiedOkSeconds = 3600;  // a file's LastModified must be this close to the service's own Date
+constexpr int kListRounds = 10;                   // list-after-write is tried this many times in a row
 
 struct Outcome {
     CheckState state = CheckState::Passed;
@@ -385,6 +388,10 @@ BucketReport testBucket(BucketTestOptions options) {
         rep.canShareLinks = state("link") == CheckState::Passed;
         rep.canUploadInParts = state("parts_upload") == CheckState::Passed;
         rep.honorsConditionalPut = state("conditional_put") == CheckState::Passed;
+        // Cleanup needs all three proven: the service's own last-changed times, a list that shows what was just written,
+        // and a copy inside the bucket. Anything short of a pass (a failure, a skip, too slow) leaves it off.
+        rep.cleanupAvailable = rep.usable && state("last_modified") == CheckState::Passed && state("list_after_write") == CheckState::Passed &&
+                               state("copy_object") == CheckState::Passed;
     };
 
     // ---- connect
@@ -484,10 +491,18 @@ BucketReport testBucket(BucketTestOptions options) {
         return run.fromStatus(got.status, "This service may show old data right after a file changes, so a change on one computer can reach another computer later than it should. Everything else will work.", false);
     });
     run.check("list_after_write", false, [&] {
-        if (!run.put("late/x", patternRange(8, 10)).ok()) return skipped(noStore);
-        auto got = st.list(P + "late/", "", 5);
-        if (got.ok() && got.value == std::vector<std::string>{P + "late/x"}) return passed("Lists a new file right after it is stored.");
-        return run.fromStatus(got.status, "This service does not always list a new file right away, so a new file can reach another computer later than it should. Everything else will work.", false);
+        // Ten times: store a file, list at once, and every file stored so far must be in the list.
+        std::vector<std::string> want;
+        for (int round = 0; round < kListRounds; ++round) {
+            const std::string name = "late/x" + std::to_string(round);
+            if (!run.put(name, patternRange(uint64_t(8 + round), 10)).ok()) return skipped(noStore);
+            want.push_back(P + name);
+            auto got = st.list(P + "late/", "", 50);
+            if (got.ok() && got.value == want) continue;
+            return run.fromStatus(got.status, "This service does not always list a new file right away (it missed one in round " + std::to_string(round + 1) +
+                                  " of " + std::to_string(kListRounds) + "), so a new file can reach another computer later than it should, and JeffDrive's cleanup will not run on this bucket. Everything else will work.", false);
+        }
+        return passed("Lists a new file right after it is stored, " + std::to_string(kListRounds) + " times in a row.");
     });
     run.check("conditional_put", false, [&] {
         run.written.push_back(P + "cond");
@@ -518,6 +533,55 @@ BucketReport testBucket(BucketTestOptions options) {
             return passed("This service says \"not allowed\" instead of \"not found\" for a file that is not there. JeffDrive copes with this, and nothing stops working.");
         }
         return run.fromStatus(got.status, "This service gave an odd answer for a file that is not there. Everything else will work, but some sync problems could be harder to tell apart.", false);
+    });
+
+    run.check("last_modified", false, [&] {
+        const std::string fail = "This service does not give each file a last-changed time within an hour of its own clock, so JeffDrive cannot tell how old files are, and its cleanup will not run on this bucket. Everything else will work.";
+        for (const char *n : {"lm/a", "lm/b"})
+            if (!run.put(n, patternRange(20, 10)).ok()) return skipped(noStore);
+        auto got = st.listTimed(P + "lm/", "", 10);
+        if (!got.ok()) return run.fromStatus(got.status, fail, false);
+        if (got.value.size() != 2) return failed(fail);
+        for (const ListedObject &o : got.value)
+            if (o.modified == kNoTime) return failed("This service does not say when a file was last changed, so JeffDrive cannot tell how old files are, and its cleanup will not run on this bucket. Everything else will work.");
+        auto now = st.serviceTime();
+        if (!now.ok()) return skipped("The service did not give its own time, so the last-changed times could not be compared with it. JeffDrive's cleanup will not run on this bucket.");
+        for (const ListedObject &o : got.value)
+            if (std::llabs(o.modified - now.value) > kLastModifiedOkSeconds) return failed(fail);
+        return passed("Gives each file a last-changed time that agrees with the service's clock.");
+    });
+    run.check("copy_object", false, [&] {
+        const std::string fail = "This service cannot copy a file inside the bucket, so JeffDrive's cleanup will not run on this bucket. Everything else will work.";
+        const Bytes data = patternRange(21, 700);
+        if (!run.put("copy-src", data).ok()) return skipped(noStore);
+        run.written.push_back(P + "copy-dst");
+        Status c = st.copy(P + "copy-src", P + "copy-dst");
+        if (!c.ok()) return run.fromStatus(c, fail, false);
+        auto dst = st.get(P + "copy-dst");
+        auto src = st.get(P + "copy-src");
+        if (dst.ok() && src.ok() && dst.value == data && src.value == data) return passed("Copies a file inside the bucket.");
+        return run.fromStatus(dst.ok() ? src.status : dst.status, fail, false);
+    });
+    run.check("versioning", false, [&] {
+        // Only asked, never changed. Object lock needs versioning on, so this one question covers both.
+        auto v = st.getVersioning();
+        if (isTimeout(v.status)) return slow(false);
+        if (!v.ok()) return skipped("Could not check whether this bucket keeps old copies of deleted files. If it does, JeffDrive's cleanup will not free space here.");
+        if (v.value == Versioning::Off) return passed("This bucket does not keep old copies of deleted files (versioning is off).");
+        rep.keepsDeletedFiles = true;
+        if (v.value == Versioning::Enabled) return note("This bucket keeps every deleted file (versioning is on). JeffDrive's cleanup will not free space here.");
+        return note("Versioning is paused on this bucket, but it still keeps the files it saved while it was on. JeffDrive's cleanup will not free the space those take.");
+    });
+    run.check("lifecycle", false, [&] {
+        auto l = st.getLifecycle();
+        if (isTimeout(l.status)) return slow(false);
+        if (!l.ok()) return skipped("Could not check whether this bucket has a rule that deletes files by age. If it does, JeffDrive cannot protect them from that rule.");
+        if (l.value.expires) {
+            rep.deletesByAge = true;
+            return note("This bucket deletes files by age by itself. JeffDrive cannot protect them from that rule.");
+        }
+        if (l.value.hasRules) return passed("This bucket has lifecycle rules, but none of them deletes files by age.");
+        return passed("This bucket has no rule that deletes files by age.");
     });
 
     // Whatever happened above, what was written is removed.

@@ -287,11 +287,18 @@ The rule is "syncing never uses more than half the processor cores unless asked"
 | store, fetch, part of an object, list by name, delete, the end of an object (suffix range; every pack's trailer is read this way) | yes | the bucket cannot be used |
 | uploads in parts (a 10 MiB object, two parts) | no | "large shared files will not upload" |
 | time-limited link (made, then fetched with no signing headers) | no | "Share Link will not be available" |
-| read-after-write, list-after-write | no | changes may reach another computer late |
+| read-after-write | no | changes may reach another computer late |
+| list-after-write, ten rounds (store a file, list at once, every file stored so far must be listed) | no | changes may reach another computer late, and cleanup is unavailable for this bucket |
 | conditional put (honored, ignored, or refused) | no | reported as which of the three; an ignored or refused answer is a `[note]`, not a failure, and the summary stays "This bucket works with JeffDrive." |
 | saving a computer's record of changes (the same stored-only-if-absent write sync uses, then read back) | yes | the bucket cannot be used, and "This bucket works with JeffDrive" is never printed |
 | clock difference (from the Date header) | no | said in minutes, ahead or behind; signing fails past about 15 |
 | a missing key answers 404 or 403 | no | reported, not a failure (403 is what an unlisted key gets from Amazon) |
+| LastModified (every listed file has one, UTC, within an hour of the service's Date) | no | cleanup is unavailable for this bucket; with no Date to compare against, the check is "skipped" and cleanup is just as unavailable |
+| CopyObject (a file copied inside the bucket, the source left in place) | no | cleanup is unavailable for this bucket |
+| versioning (GetBucketVersioning; asked, never changed) | no | on, or paused with versions kept: a `[note]` ("This bucket keeps every deleted file (versioning is on). JeffDrive's cleanup will not free space here."); cleanup still runs. The call missing or refused: "Could not check", skipped. Object lock needs versioning, so this one question covers both |
+| lifecycle rule (GetBucketLifecycleConfiguration; asked, never changed) | no | an enabled rule that expires files by age: a `[note]` ("This bucket deletes files by age by itself. JeffDrive cannot protect them from that rule."). No configuration (`NoSuchLifecycleConfiguration`) is "none". Any other answer: "Could not check", skipped. A rule that only aborts unfinished uploads is not a warning |
+
+`BucketReport::cleanupAvailable` is true only when the bucket is usable and LastModified, list-after-write, and CopyObject all passed (a skip or "too slow" leaves it false); `keepsDeletedFiles` and `deletesByAge` say what the two warnings saw. Nothing reads these yet. `ObjectStore::listTimed` is the listing with each key's LastModified (whole seconds, UTC, the fraction cut off; `kNoTime` when the service left it out or wrote it in a form that is not `...Z`); `list` is unchanged. The drive's retention policy is ordered by that LastModified, and `ServiceClockGuard` (`engine/servicetime.h`) is the check the cleanup will make of the service's clock before it moves anything.
 
 A check that times out is "too slow", never "failed". Each call waits at most 8 seconds to connect and 12 for a stalled transfer, tries twice, and the whole test stops starting new checks after 60 seconds.
 

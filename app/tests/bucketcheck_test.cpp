@@ -102,8 +102,8 @@ private Q_SLOTS:
         QCOMPARE(o.groups[1].text, QString("Files can be written, read back, and deleted"));
         QCOMPARE(o.groups[2].text, QString("Large uploads can be done in parts and resumed"));
         for (const auto &r : o.groups) QCOMPARE(r.kind, Kind::Ok);
-        QCOMPARE(o.all.size(), 16);
-        for (const auto &r : o.all) QVERIFY2(r.kind == Kind::Ok || r.id == "clock", qPrintable(r.id));   // (the pretend service sends no date, so the clocks are not compared)
+        QCOMPARE(o.all.size(), 20);
+        for (const auto &r : o.all) QVERIFY2(r.kind == Kind::Ok || r.id == "clock" || r.id == "last_modified", qPrintable(r.id));   // (the pretend service sends no date, so the clocks are not compared)
         QVERIFY(o.conditionalWritesHonored);
         QVERIFY(!o.leftBehind);
         leavesNothing(fake);
@@ -117,7 +117,7 @@ private Q_SLOTS:
         QVERIFY(seen.size() >= 3);
         for (size_t i = 1; i < seen.size(); ++i) QVERIFY(seen[i].first > seen[i - 1].first);
         QCOMPARE(seen.back().first, seen.back().second);
-        for (const auto &s : seen) QCOMPARE(s.second, 16);
+        for (const auto &s : seen) QCOMPARE(s.second, 20);
     }
     void aServiceThatDoesNotDoWriteOnlyIfNewIsAWarningNotAFailure()
     {
@@ -432,8 +432,8 @@ private Q_SLOTS:
         const BucketOutcome o = runIt(fake, [&steps](int done, int) { steps.push_back(done); });
         QVERIFY(o.usable);
         QCOMPARE(runs.size(), size_t(1));   // one name for the whole run
-        // every check that has a marker was told apart (1 to 12, 14, and 15: the clean-up), the clock (13) has none
-        const std::vector<int> want = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16};
+        // every check that has a marker was told apart (1 to 12, 14, 15, 16, and 19: the clean-up), the clock (13), versioning (17), and lifecycle (18) have none, 20 is the end
+        const std::vector<int> want = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19, 20};
         QCOMPARE(steps, want);
         // and the sweep finds a run by that same name: a file the run left is removed
         FakeS3 left;

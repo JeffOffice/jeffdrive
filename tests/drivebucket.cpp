@@ -532,6 +532,8 @@ void testBucketAndParts(const Config &c, S3Store &s) {
     CHECK(took < 60);
     const CheckResult *clean = rep.find("cleanup");
     CHECK(clean && clean->state == CheckState::Passed);
+    std::printf("  cleanup available %s, keeps deleted files %s, deletes files by age %s\n", rep.cleanupAvailable ? "yes" : "NO",
+                rep.keepsDeletedFiles ? "YES" : "no", rep.deletesByAge ? "YES" : "no");
     std::printf("  this service: parts %s, time-limited links %s, conditional put %s, a missing key answers %s\n",
                 rep.canUploadInParts ? "yes" : "NO", rep.canShareLinks ? "yes" : "NO", conditionalName(rep.conditionalPut),
                 rep.missingKeyAnswer.empty() ? "?" : rep.missingKeyAnswer.c_str());
@@ -841,6 +843,8 @@ int runTest(int argc, char **argv) {
     const std::string area = env("JD_S3_PREFIX");  // a hosted run keeps its tests under one prefix
     BucketReport rep = testBucket(testOptions(c, area.empty() ? "" : area + "/"));
     for (const auto &l : reportLines(rep)) std::printf("%s\n", l.c_str());
+    std::printf("cleanup available %s, keeps deleted files %s, deletes files by age %s\n", rep.cleanupAvailable ? "yes" : "NO",
+                rep.keepsDeletedFiles ? "YES" : "no", rep.deletesByAge ? "YES" : "no");
     std::printf("total %.1f s\n", double(rep.totalMs) / 1000.0);
     return rep.usable ? 0 : 1;
 }
