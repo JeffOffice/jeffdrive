@@ -73,6 +73,7 @@ add_library(driveengine STATIC
   engine/policy.cpp
   engine/protocol.cpp
   engine/cleanplan.cpp
+  engine/cleanread.cpp
   engine/servicetime.cpp
   engine/roster.cpp
   engine/s3store.cpp
@@ -139,6 +140,7 @@ add_executable(drivetests
   tests/policy_test.cpp
   tests/protocol_test.cpp
   tests/cleanplan_test.cpp
+  tests/cleanread_test.cpp
   tests/servicetime_test.cpp
   tests/roster_test.cpp
   tests/drivestate_test.cpp
