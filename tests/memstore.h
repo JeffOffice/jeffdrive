@@ -3,6 +3,8 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -18,12 +20,14 @@ public:
     jd::Status put(const std::string &key, const jd::Bytes &data) override {
         std::lock_guard<std::mutex> lock(m_);
         objects[key] = data;
+        stamp(key);
         return jd::Status::good();
     }
     jd::Status putIfAbsent(const std::string &key, const jd::Bytes &data) override {
         std::lock_guard<std::mutex> lock(m_);
         if (objects.count(key)) return jd::Status::error(jd::Status::Exists, "object exists");
         objects[key] = data;
+        stamp(key);
         return jd::Status::good();
     }
     jd::Result<jd::Bytes> get(const std::string &key) override { return getRange(key, 0, UINT64_MAX); }
@@ -67,6 +71,27 @@ public:
         }
         return r;
     }
+    // The LastModified of each key: what a test set (setModified), else the moment of the put by `modifiedClock`
+    // (none: serviceClock, then this computer's). An object a test put straight into `objects` has none: kNoTime.
+    jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &prefix, const std::string &startAfter,
+                                                        size_t limit) override {
+        std::lock_guard<std::mutex> lock(m_);
+        jd::Result<std::vector<jd::ListedObject>> r;
+        for (auto &kv : objects) {
+            if (r.value.size() >= limit) break;
+            if (kv.first.compare(0, prefix.size(), prefix) != 0) continue;
+            if (!startAfter.empty() && kv.first <= startAfter) continue;
+            auto t = modified.find(kv.first);
+            r.value.push_back({kv.first, t == modified.end() ? jd::kNoTime : t->second});
+        }
+        return r;
+    }
+    void setModified(const std::string &key, int64_t seconds) {
+        std::lock_guard<std::mutex> lock(m_);
+        modified[key] = seconds;
+    }
+    std::function<int64_t()> modifiedClock;
+    std::map<std::string, int64_t> modified;
     jd::Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override {
         std::lock_guard<std::mutex> lock(m_);
         jd::Result<std::vector<std::string>> r;
@@ -78,6 +103,7 @@ public:
     jd::Status remove(const std::string &key) override {
         std::lock_guard<std::mutex> lock(m_);
         objects.erase(key);
+        modified.erase(key);
         return jd::Status::good();
     }
     // The service's clock, which a test sets (none: this computer's); serviceClockFails: the time is not known.
@@ -97,6 +123,10 @@ public:
     std::map<std::string, jd::Bytes> objects;
 
 private:
+    void stamp(const std::string &key) {
+        modified[key] = modifiedClock ? modifiedClock() : serviceClock ? serviceClock()
+                        : int64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    }
     std::mutex m_;
 };
 
@@ -178,6 +208,11 @@ public:
         ++lists;
         return inner_.list(p, a, n);
     }
+    jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override {
+        ++lists;
+        return inner_.listTimed(p, a, n);
+    }
+    jd::Status copy(const std::string &from, const std::string &to) override { ++puts; return inner_.copy(from, to); }
     std::atomic<int> folderLists{0};  // of the lists: those made with a delimiter
     jd::Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
         ++lists;

@@ -4,6 +4,9 @@
 #include <chrono>
 #include <fstream>
 #include <random>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include "platform.h"
 
 namespace jd {
@@ -21,6 +24,25 @@ std::string uniqueName() {
                                   uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
     static std::atomic<uint64_t> counter{0};
     return std::to_string(start) + "-" + std::to_string(counter++);
+}
+
+// The file's modification time in whole seconds since 1970, kNoTime when it cannot be read.
+int64_t modifiedSeconds(const fs::path &p) {
+#ifdef _WIN32
+    std::error_code ec;
+    const auto ft = fs::last_write_time(p, ec);
+    if (ec) return kNoTime;
+    const auto sys = std::chrono::system_clock::now() + (ft - fs::file_time_type::clock::now());
+    return int64_t(std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count());
+#else
+    struct stat st;
+    if (::stat(p.c_str(), &st) != 0) return kNoTime;
+#ifdef __APPLE__
+    return int64_t(st.st_mtimespec.tv_sec);
+#else
+    return int64_t(st.st_mtim.tv_sec);
+#endif
+#endif
 }
 
 }  // namespace
@@ -189,6 +211,15 @@ Result<bool> FolderStore::exists(const std::string &key) {
 Result<std::vector<std::string>> FolderStore::list(const std::string &prefix, const std::string &startAfter,
                                                    size_t limit) {
     Result<std::vector<std::string>> r;
+    auto t = listTimed(prefix, startAfter, limit);
+    r.status = t.status;
+    for (ListedObject &o : t.value) r.value.push_back(std::move(o.key));
+    return r;
+}
+
+Result<std::vector<ListedObject>> FolderStore::listTimed(const std::string &prefix, const std::string &startAfter,
+                                                         size_t limit) {
+    Result<std::vector<ListedObject>> r;
     std::error_code ec;
     if (limit == 0 || !fs::is_directory(root_, ec)) return r;
     fs::recursive_directory_iterator it(root_, ec), end;
@@ -203,9 +234,9 @@ Result<std::vector<std::string>> FolderStore::list(const std::string &prefix, co
         std::string key = fs::relative(it->path(), root_).generic_string();
         if (key.compare(0, prefix.size(), prefix) != 0) continue;
         if (!startAfter.empty() && key <= startAfter) continue;
-        r.value.push_back(std::move(key));
+        r.value.push_back({std::move(key), modifiedSeconds(it->path())});
     }
-    std::sort(r.value.begin(), r.value.end());
+    std::sort(r.value.begin(), r.value.end(), [](const ListedObject &a, const ListedObject &b) { return a.key < b.key; });
     if (r.value.size() > limit) r.value.resize(limit);
     return r;
 }

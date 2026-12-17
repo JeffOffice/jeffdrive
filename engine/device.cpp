@@ -47,6 +47,11 @@ public:
         ++requests;
         return inner_.list(p, a, n);
     }
+    Result<std::vector<ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override {
+        ++requests;
+        return inner_.listTimed(p, a, n);
+    }
+    Status copy(const std::string &from, const std::string &to) override { ++requests; return inner_.copy(from, to); }
     Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override {
         ++requests;
         return inner_.listFolders(p, n);

@@ -49,6 +49,15 @@ struct Tail {
     uint64_t objectSize = 0;
 };
 
+// One entry of a listing that also says when the object was last written, by the SERVICE's clock: S3's
+// LastModified, a folder file's modification time, a memory store's own stamp. Seconds since 1970 (UTC), the
+// fraction cut off. kNoTime when the store did not say (a missing or unreadable stamp is never made up).
+constexpr int64_t kNoTime = -1;
+struct ListedObject {
+    std::string key;
+    int64_t modified = kNoTime;
+};
+
 class ObjectStore {
 public:
     virtual ~ObjectStore() = default;
@@ -75,6 +84,24 @@ public:
     virtual Result<std::vector<std::string>> list(const std::string &prefix,
                                                   const std::string &startAfter,
                                                   size_t limit) = 0;
+    // The same listing, each key with its LastModified. A store that does not know the times (a wrapper
+    // that has not been taught to pass them on) answers through list() with kNoTime, so every existing
+    // caller of list() is unchanged; whoever needs the times must treat kNoTime as "unknown", never as zero.
+    virtual Result<std::vector<ListedObject>> listTimed(const std::string &prefix, const std::string &startAfter, size_t limit) {
+        Result<std::vector<ListedObject>> r;
+        auto l = list(prefix, startAfter, limit);
+        r.status = l.status;
+        for (std::string &k : l.value) r.value.push_back({std::move(k), kNoTime});
+        return r;
+    }
+    // Copies the object under `from` to `to` (replacing what is there) inside this store: on S3 one request the
+    // service answers itself (CopyObject), so no bytes pass through this computer. NotFound when `from` is not
+    // there. The default reads and writes, for a store that has no copy of its own.
+    virtual Status copy(const std::string &from, const std::string &to) {
+        auto got = get(from);
+        if (!got.ok()) return got.status;
+        return put(to, got.value);
+    }
     // The folders directly under `prefix` (empty, or ending in "/"): every
     // distinct text up to and including the next "/" in the keys that begin
     // with `prefix`, each returned whole ("journal/ab12/"), in key order, at

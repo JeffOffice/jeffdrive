@@ -1,3 +1,4 @@
+#include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -235,4 +236,98 @@ TEST(store_service_time_is_the_given_clock_or_this_computers) {
     mem.serviceClockFails = true;
     CHECK(!mem.serviceTime().ok());
     fs::remove_all(dir, ec);
+}
+
+// listTimed(): each key with its LastModified. A folder store says the file's own modification time (whole seconds).
+TEST(store_list_timed_folder_gives_the_files_modification_time) {
+    FolderStore s(freshDir("listtimed"));
+    const int64_t before = int64_t(std::time(nullptr));
+    CHECK(s.put("a/one", bytes("1")).ok());
+    CHECK(s.put("a/two", bytes("22")).ok());
+    CHECK(s.put("b/three", bytes("3")).ok());
+    const int64_t after = int64_t(std::time(nullptr));
+    auto l = s.listTimed("a/", "", 10);
+    CHECK(l.ok() && l.value.size() == 2);
+    if (l.value.size() == 2) {
+        CHECK_EQ(l.value[0].key, std::string("a/one"));
+        CHECK_EQ(l.value[1].key, std::string("a/two"));
+        for (const ListedObject &o : l.value) CHECK(o.modified >= before - 2 && o.modified <= after + 2);
+    }
+    // the same keys as list(), with the same start-after and limit rules
+    auto plain = s.list("", "a/one", 2);
+    auto timed = s.listTimed("", "a/one", 2);
+    CHECK(plain.ok() && timed.ok() && plain.value.size() == timed.value.size() && timed.value.size() == 2);
+    for (size_t i = 0; i < plain.value.size() && i < timed.value.size(); ++i) CHECK_EQ(plain.value[i], timed.value[i].key);
+    // an older file says its older time
+    const fs::path p = freshDir("listtimed") / "old";
+    { std::ofstream o(p, std::ios::binary); o << "x"; }
+    std::error_code ec;
+    fs::last_write_time(p, fs::last_write_time(p, ec) - std::chrono::hours(48), ec);
+    CHECK(!ec);
+    auto old = s.listTimed("old", "", 5);
+    CHECK(old.ok() && old.value.size() == 1 && old.value[0].modified < before - 47 * 3600 && old.value[0].modified > before - 49 * 3600);
+}
+
+// The memory store's times are the ones a test sets, else the moment of the write by the clock it was given.
+TEST(store_list_timed_memory_gives_set_or_stamped_times) {
+    jdtest::MemStore m;
+    int64_t clock = 1000;
+    m.modifiedClock = [&] { return clock; };
+    CHECK(m.put("k/a", bytes("a")).ok());
+    clock = 2000;
+    CHECK(m.putIfAbsent("k/b", bytes("b")).ok());
+    m.objects["k/raw"] = bytes("r");   // put straight in: no stamp, so no time is made up
+    m.setModified("k/a", 1500);
+    auto l = m.listTimed("k/", "", 10);
+    CHECK(l.ok() && l.value.size() == 3);
+    if (l.value.size() == 3) {
+        CHECK_EQ(l.value[0].modified, int64_t(1500));
+        CHECK_EQ(l.value[1].modified, int64_t(2000));
+        CHECK_EQ(l.value[2].modified, kNoTime);
+    }
+    CHECK(m.remove("k/a").ok());
+    CHECK(m.modified.count("k/a") == 0);
+}
+
+// A store with no times of its own answers listTimed through list(), every time unknown (never zero).
+TEST(store_list_timed_default_says_unknown) {
+    struct Plain : ObjectStore {
+        Status put(const std::string &, const Bytes &) override { return {}; }
+        Status putIfAbsent(const std::string &, const Bytes &) override { return {}; }
+        Result<Bytes> get(const std::string &) override { return {}; }
+        Result<Bytes> getRange(const std::string &, uint64_t, uint64_t) override { return {}; }
+        Result<Tail> getTail(const std::string &, uint64_t) override { return {}; }
+        Result<bool> exists(const std::string &) override { return {}; }
+        Result<std::vector<std::string>> list(const std::string &, const std::string &, size_t) override {
+            Result<std::vector<std::string>> r;
+            r.value = {"x", "y"};
+            return r;
+        }
+        Result<std::vector<std::string>> listFolders(const std::string &, size_t) override { return {}; }
+        Status remove(const std::string &) override { return {}; }
+    } plain;
+    auto l = plain.listTimed("", "", 10);
+    CHECK(l.ok() && l.value.size() == 2 && l.value[0].key == "x" && l.value[0].modified == kNoTime && l.value[1].modified == kNoTime);
+}
+
+// copy(): the object under the new key, the old one still there; a missing source is NotFound and nothing is made.
+static void copyRules(ObjectStore &s) {
+    CHECK(s.put("src/one", bytes("hello")).ok());
+    CHECK(s.copy("src/one", "dst/one").ok());
+    auto g = s.get("dst/one");
+    CHECK(g.ok() && str(g.value) == "hello");
+    CHECK(s.get("src/one").ok());
+    CHECK(s.put("dst/one", bytes("old")).ok());
+    CHECK(s.copy("src/one", "dst/one").ok());   // replaces what is there
+    CHECK_EQ(str(s.get("dst/one").value), std::string("hello"));
+    CHECK(s.copy("src/none", "dst/none").code == Status::NotFound);
+    CHECK(!s.exists("dst/none").value);
+}
+TEST(store_copy_folder) {
+    FolderStore s(freshDir("copy"));
+    copyRules(s);
+}
+TEST(store_copy_memory) {
+    jdtest::MemStore s;
+    copyRules(s);
 }
