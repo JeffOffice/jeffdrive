@@ -135,7 +135,12 @@ DrivesTab::DrivesTab(const DriveConfig &drive, QWidget *parent) : QWidget(parent
     connect(m_open, &QPushButton::clicked, this, &DrivesTab::openFolderRequested);
     connect(m_disconnect, &QPushButton::clicked, this, &DrivesTab::askToDisconnect);
     connect(m_retention, &QComboBox::currentIndexChanged, this, &DrivesTab::retentionPicked);
-    connect(m_retentionUndo, &QPushButton::clicked, this, &DrivesTab::retentionUndoRequested);
+    connect(m_retentionUndo, &QPushButton::clicked, this, [this] {
+        if (m_retentionBusy) return;
+        m_retentionBusy = true;
+        showRetentionRow();
+        Q_EMIT retentionUndoRequested(m_view.newestDevice, m_view.newestNumber);
+    });
     setDrive(drive);
     recolor();
 }
@@ -235,6 +240,7 @@ QString DrivesTab::dayText(const QDateTime &when)
 void DrivesTab::setRetention(const RetentionView &view)
 {
     m_view = view;
+    m_retentionBusy = false;
     m_retentionProblem->hide();
     showRetentionRow();
 }
@@ -243,7 +249,7 @@ void DrivesTab::setRetention(const RetentionView &view)
 void DrivesTab::showRetentionRow()
 {
     m_applyingRetention = true;
-    m_retention->setEnabled(m_view.known);
+    m_retention->setEnabled(m_view.known && !m_retentionBusy);
     if (!m_view.known) {
         m_retention->setCurrentIndex(-1);
     } else {
@@ -255,14 +261,20 @@ void DrivesTab::showRetentionRow()
         m_retention->setCurrentIndex(at);
     }
     m_applyingRetention = false;
-    const bool waiting = m_view.known && m_view.pending && m_view.takesEffect.isValid();
-    m_retentionNote->setText(waiting ? say("Takes effect on %1. Until then everything is still kept.").arg(dayText(m_view.takesEffect)) : QString());
-    m_retentionNote->setVisible(waiting);
+    const bool unreadable = m_view.known && m_view.unreadable > 0;   // (everything is kept meanwhile; a change is still possible)
+    const bool waiting = m_view.known && !unreadable && m_view.pending && m_view.takesEffect.isValid();
+    QString note;
+    if (unreadable) note = say("One computer's setting could not be read. Old versions are kept until it can.");
+    else if (waiting) note = say("Takes effect on %1. Until then everything is still kept.").arg(dayText(m_view.takesEffect));
+    m_retentionNote->setText(note);
+    m_retentionNote->setVisible(!note.isEmpty());
     m_retentionUndo->setVisible(waiting && m_view.canUndo);
+    m_retentionUndo->setEnabled(!m_retentionBusy);
 }
 
 void DrivesTab::showRetentionProblem(const QString &problem)
 {
+    m_retentionBusy = false;
     showRetentionRow();   // (a choice that was not saved is put back)
     m_retentionProblem->setText(problem);
     m_retentionProblem->setVisible(!problem.isEmpty());
@@ -274,17 +286,28 @@ void DrivesTab::retentionPicked()
     const quint64 days = m_retention->currentData().toULongLong();
     if (days == m_view.chosenDays) return;
     if (days > m_view.chosenDays) {   // longer: at once
-        m_retentionProblem->hide();
-        Q_EMIT retentionChosen(days);
+        sendChoice(days);
         return;
     }
     askToShorten(days);
 }
 
+// The choice goes out with what the row showed, and the row waits for the answer.
+void DrivesTab::sendChoice(quint64 days)
+{
+    if (m_retentionBusy) return;
+    m_retentionProblem->hide();
+    m_retentionBusy = true;
+    const quint64 seen = m_view.chosenDays;
+    showRetentionRow();
+    Q_EMIT retentionChosen(days, seen);
+}
+
 void DrivesTab::askToShorten(quint64 days)
 {
     if (m_retentionQuestion) return;
-    const QDateTime now = m_clock ? m_clock() : QDateTime::currentDateTime();
+    // The day is counted from the drive's own time (the one the row's "Takes effect" later uses), not from this computer's clock.
+    const QDateTime now = m_view.now.isValid() ? m_view.now : QDateTime::currentDateTime();
     auto *box = new QMessageBox(QMessageBox::Question, say("Keep Old Versions for a Shorter Time"),
                                 say("Keep old versions and deleted files for %1? Older ones may be removed from your drive. Takes effect on %2. Until then everything is still kept, and you can undo this.")
                                     .arg(retentionText(days), dayText(now.addDays(7))),
@@ -300,10 +323,7 @@ void DrivesTab::askToShorten(quint64 days)
     go->setObjectName(QStringLiteral("retentionChange"));
     box->setDefaultButton(cancel);
     box->setEscapeButton(cancel);
-    connect(go, &QPushButton::clicked, this, [this, days] {
-        m_retentionProblem->hide();
-        Q_EMIT retentionChosen(days);
-    });
+    connect(go, &QPushButton::clicked, this, [this, days] { sendChoice(days); });
     // Whatever closes it, the row shows what is in force until the answer of the drive comes.
     connect(box, &QObject::destroyed, this, [this] { QMetaObject::invokeMethod(this, [this] { if (!m_retentionQuestion) showRetentionRow(); }, Qt::QueuedConnection); });
     box->open();

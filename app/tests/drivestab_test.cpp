@@ -294,6 +294,9 @@ private Q_SLOTS:
         v.takesEffect = when;
         v.canUndo = pending;
         v.previousDays = jd::kForeverDays;
+        v.newestDevice = QByteArray(16, '\x07');
+        v.newestNumber = 3;
+        v.now = QDateTime(QDate(2026, 12, 17), QTime(9, 0));   // the drive's own time, not this computer's
         return v;
     }
     void theRetentionRowOffersFourChoicesAndCannotBeChangedUntilTheDriveAnswers()
@@ -317,16 +320,19 @@ private Q_SLOTS:
     void aLongerChoiceIsMadeAtOnceAndAShorterOneAsksFirst()
     {
         jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
-        tab.setClock([] { return QDateTime(QDate(2026, 12, 17), QTime(9, 0)); });
         tab.show();
         QSignalSpy chosen(&tab, &jd::DrivesTab::retentionChosen);
         auto *combo = tab.findChild<QComboBox *>("retentionCombo");
         tab.setRetention(keeping(30));
         combo->setCurrentIndex(combo->findText("1 year"));
         QCOMPARE(chosen.count(), 1);
-        QCOMPARE(chosen.takeFirst().at(0).toULongLong(), quint64(365));
+        QList<QVariant> sent = chosen.takeFirst();
+        QCOMPARE(sent.at(0).toULongLong(), quint64(365));
+        QCOMPARE(sent.at(1).toULongLong(), quint64(30));   // what the row showed when it was chosen
         QVERIFY(!tab.findChild<QMessageBox *>("retentionQuestion"));
+        QVERIFY(!combo->isEnabled());   // (until the drive answers)
         tab.setRetention(keeping(365));
+        QVERIFY(combo->isEnabled());
         // shorter: the question, with the days and the day it takes effect; Cancel changes nothing
         combo->setCurrentIndex(combo->findText("7 days"));
         QMessageBox *box = nullptr;
@@ -348,7 +354,58 @@ private Q_SLOTS:
         QVERIFY(box->text().contains("30 days"));
         box->findChild<QPushButton *>("retentionChange")->click();
         QCOMPARE(chosen.count(), 1);
-        QCOMPARE(chosen.takeFirst().at(0).toULongLong(), quint64(30));
+        sent = chosen.takeFirst();
+        QCOMPARE(sent.at(0).toULongLong(), quint64(30));
+        QCOMPARE(sent.at(1).toULongLong(), quint64(365));
+    }
+    // S7: the day in the question is the drive's (the same source as the row's later "Takes effect"), not this computer's clock.
+    void theQuestionCountsItsDayFromTheDrivesTime()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        tab.show();
+        jd::RetentionView v = keeping(365);
+        v.now = QDateTime(QDate(2031, 3, 1), QTime(23, 30));   // (nowhere near this computer's date)
+        tab.setRetention(v);
+        tab.findChild<QComboBox *>("retentionCombo")->setCurrentIndex(tab.findChild<QComboBox *>("retentionCombo")->findText("7 days"));
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = tab.findChild<QMessageBox *>("retentionQuestion")) != nullptr, kWait);
+        QVERIFY(box->text().contains("Takes effect on March 8, 2031"));
+        box->findChild<QPushButton *>("retentionCancel")->click();
+    }
+    // S4: while a change or an Undo is under way, the combo and Undo wait: a second click cannot send a second request.
+    void theComboAndUndoWaitWhileARequestRuns()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        tab.show();
+        QSignalSpy undo(&tab, &jd::DrivesTab::retentionUndoRequested);
+        tab.setRetention(keeping(7, true, QDateTime(QDate(2026, 12, 24), QTime(9, 0))));
+        auto *combo = tab.findChild<QComboBox *>("retentionCombo");
+        auto *button = tab.findChild<QPushButton *>("retentionUndo");
+        QVERIFY(button->isEnabled() && combo->isEnabled());
+        button->click();
+        QVERIFY(!button->isEnabled() && !combo->isEnabled());
+        button->click();
+        button->click();
+        QCOMPARE(undo.count(), 1);
+        QCOMPARE(undo.first().at(0).toByteArray(), QByteArray(16, '\x07'));   // it names the newest setting the row saw
+        QCOMPARE(undo.first().at(1).toULongLong(), quint64(3));
+        tab.showRetentionProblem("The setting was changed on another computer.");   // (the answer: they are back)
+        QVERIFY(button->isEnabled() && combo->isEnabled());
+    }
+    // S1: a setting that cannot be read is said, and a change stays possible.
+    void aSettingThatCannotBeReadIsSaidAndAChangeStaysPossible()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        tab.show();
+        jd::RetentionView v = keeping(30);
+        v.unreadable = 1;
+        v.effectiveDays = jd::kForeverDays;
+        tab.setRetention(v);
+        auto *note = tab.findChild<QLabel *>("retentionNote");
+        QVERIFY(note->isVisibleTo(&tab));
+        QCOMPARE(note->text(), QString("One computer's setting could not be read. Old versions are kept until it can."));
+        QVERIFY(tab.findChild<QComboBox *>("retentionCombo")->isEnabled());
+        QVERIFY(!tab.findChild<QPushButton *>("retentionUndo")->isVisibleTo(&tab));
     }
     void aShorterChoiceThatWaitsShowsItsDayAndUndo()
     {

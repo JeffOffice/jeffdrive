@@ -6,6 +6,7 @@
 #include "policy.h"
 #include "syncrunner.h"
 
+#include <QByteArray>
 #include <QDateTime>
 #include <QObject>
 #include <QString>
@@ -25,7 +26,11 @@ struct RetentionView {
     bool pending = false;             // a shorter choice is waiting its 7 days
     QDateTime takesEffect;            // when it takes effect (the computer's time zone); valid only while pending
     bool canUndo = false;
-    quint64 previousDays = 0;
+    quint64 previousDays = 0;         // what Undo writes
+    QByteArray newestDevice;          // the newest setting this view was made from: an Undo names it, and is refused when it is no longer the newest
+    quint64 newestNumber = 0;
+    QDateTime now;                    // the drive's own time when this was read (a shorter choice's "takes effect" day is counted from it)
+    quint64 unreadable = 0;           // settings of computers that could not be read: the drive keeps everything until they can
 };
 
 class RetentionModel : public QObject {
@@ -37,10 +42,12 @@ public:
 
     // Asks the drive what it keeps by; answers with changed().
     void refresh();
-    // Writes a new choice (days; kForeverDays for Forever); answers with changed(), or failed().
-    void choose(quint64 days);
-    // Writes the setting before the newest one again; answers like choose().
-    void undo();
+    // Writes a new choice (days; kForeverDays for Forever) made while the drive showed `seenDays`; answers with changed(), or
+    // failed() (and changed() too when the drive's setting was another one: the view is refreshed). One change or Undo at a
+    // time: one asked while another is still under way is dropped (the window disables its buttons meanwhile).
+    void choose(quint64 days, quint64 seenDays);
+    // Writes the value before the pending shorter choice again, if the newest setting is still the one the view named; answers like choose().
+    void undo(const QByteArray &newestDevice, quint64 newestNumber);
 
 Q_SIGNALS:
     void changed(const jd::RetentionView &view);
@@ -48,13 +55,14 @@ Q_SIGNALS:
 
 private:
     enum class Op { Read, Set, Undo };
-    void start(Op op, quint64 days);
+    void start(Op op, quint64 days, quint64 seenDays, const QByteArray &device, quint64 number);
     SyncRunner *m_runner;
     std::shared_ptr<bool> m_alive;
     std::mutex m_mutex;
     std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> m_threads;
     // One request at a time, in the order asked: a later choice never lands before an earlier one.
     std::mutex m_serial;
+    bool m_writing = false;   // a change or Undo is under way (the window's thread only)
 };
 
 } // namespace jd

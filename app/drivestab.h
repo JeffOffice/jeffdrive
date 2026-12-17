@@ -46,14 +46,12 @@ public:
     static QString retentionText(quint64 days);   // "7 days", "30 days", "1 year", "Forever"
     // A shorter choice asks first (Cancel, then Change). `days` is one of the four choices.
     void askToShorten(quint64 days);
-    // For tests: the clock the "takes effect" day of a question is counted from (null: the system's).
-    void setClock(std::function<QDateTime()> now) { m_clock = std::move(now); }
 
 Q_SIGNALS:
     void openFolderRequested();
     void disconnectConfirmed();
-    void retentionChosen(quint64 days);   // a longer choice at once, a shorter one after its question
-    void retentionUndoRequested();
+    void retentionChosen(quint64 days, quint64 seenDays);   // a longer choice at once, a shorter one after its question; `seenDays`: what the row showed when it was made
+    void retentionUndoRequested(const QByteArray &newestDevice, quint64 newestNumber);   // names the newest setting the row saw
     void retentionRefreshRequested();     // the tab is shown: the answer is wanted
 
 protected:
@@ -63,6 +61,7 @@ protected:
 private:
     void recolor();
     void retentionPicked();
+    void sendChoice(quint64 days);
     void showRetentionRow();
     static QString dayText(const QDateTime &when);
     ElidedLabel *m_folder = nullptr;
@@ -74,8 +73,8 @@ private:
     QLabel *m_retentionNote = nullptr, *m_retentionProblem = nullptr, *m_retentionLabel = nullptr;
     QPushButton *m_retentionUndo = nullptr;
     RetentionView m_view;
-    std::function<QDateTime()> m_clock;
     bool m_applyingRetention = false;
+    bool m_retentionBusy = false;   // a change or Undo is under way: the combo and Undo wait for its answer
     QString m_name;
     bool m_recoloring = false;
 };

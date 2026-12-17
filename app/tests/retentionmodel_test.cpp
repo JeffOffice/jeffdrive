@@ -49,7 +49,7 @@ private Q_SLOTS:
         QVERIFY(v.known);
         QCOMPARE(v.chosenDays, jd::kForeverDays);
         QVERIFY(!v.pending && !v.canUndo);
-        m.choose(30);
+        m.choose(30, jd::kForeverDays);
         v = next(changed);
         QVERIFY(v.known);
         QCOMPARE(v.chosenDays, quint64(30));
@@ -57,11 +57,11 @@ private Q_SLOTS:
         QVERIFY(v.pending && v.canUndo);
         const qint64 days = QDateTime::currentDateTime().daysTo(v.takesEffect);
         QVERIFY2(days == 6 || days == 7, qPrintable(QString::number(days)));
-        m.undo();
+        m.undo(v.newestDevice, v.newestNumber);
         v = next(changed);
         QCOMPARE(v.chosenDays, jd::kForeverDays);
-        QVERIFY(!v.pending);
-        m.choose(365);   // (from Forever, shorter again)
+        QVERIFY(!v.pending && !v.canUndo);
+        m.choose(365, jd::kForeverDays);   // (from Forever, shorter again)
         v = next(changed);
         QVERIFY(v.pending && v.chosenDays == 365);
     }
@@ -70,14 +70,14 @@ private Q_SLOTS:
         Comp a(m_dir.filePath("r2"), "Desk", bucket());
         RetentionModel m(a.runner());
         QSignalSpy changed(&m, &RetentionModel::changed);
-        m.choose(7);
+        m.choose(7, jd::kForeverDays);
         RetentionView v = next(changed);
         QVERIFY(v.pending);
-        m.choose(30);   // (longer than the 7 days chosen, shorter than what is in force: the effective setting stays Forever until the 7 days pass)
+        m.choose(30, 7);   // (longer than the 7 days chosen, shorter than what is in force: the effective setting stays Forever until the 7 days pass)
         v = next(changed);
         QCOMPARE(v.chosenDays, quint64(30));
         QVERIFY(v.pending);
-        m.choose(jd::kForeverDays);
+        m.choose(jd::kForeverDays, 30);
         v = next(changed);
         QCOMPARE(v.chosenDays, jd::kForeverDays);
         QVERIFY(!v.pending);
@@ -93,7 +93,7 @@ private Q_SLOTS:
         QSignalSpy bad(&m, &RetentionModel::failed);
         QSignalSpy changed(&m, &RetentionModel::changed);
         a.runner()->stop();
-        m.choose(7);
+        m.choose(7, jd::kForeverDays);
         QVERIFY(bad.wait(jdtest::kWait));
         QCOMPARE(changed.count(), 0);
     }
@@ -142,13 +142,64 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(!note->isVisibleTo(&page), jdtest::kWait);
         QCOMPARE(combo->currentText(), QString("Forever"));
     }
+    // S3: a choice is made against what the person SAW. When the drive's setting is another one by then, nothing is written and the
+    // view is refreshed with the reason; a shorter choice cannot slip past its question that way.
+    void aChoiceMadeOnAStaleViewIsRefusedAndTheViewRefreshed()
+    {
+        Comp a(m_dir.filePath("r6"), "Desk", bucket());
+        RetentionModel m(a.runner());
+        QSignalSpy changed(&m, &RetentionModel::changed);
+        QSignalSpy failed(&m, &RetentionModel::failed);
+        m.choose(365, jd::kForeverDays);   // another computer's choice (the window of this one still shows Forever)
+        RetentionView v = next(changed);
+        QCOMPARE(v.chosenDays, quint64(365));
+        m.choose(30, jd::kForeverDays);    // chosen while the window showed Forever
+        QVERIFY(failed.wait(jdtest::kWait));
+        QCOMPARE(failed.takeFirst().at(0).toString(), QString("The setting was changed on another computer."));
+        v = next(changed);
+        QCOMPARE(v.chosenDays, quint64(365));   // nothing was written (a 30 would have been a shorter choice: the question was skipped)
+    }
+    // M3: an Undo names the newest setting its window saw. When another setting is the newest, it is refused; asked twice it is done
+    // once, and the second asking is not an error.
+    void anUndoOfAStaleViewIsRefusedAndASecondUndoIsNotAnError()
+    {
+        Comp a(m_dir.filePath("r7"), "Desk", bucket());
+        RetentionModel m(a.runner());
+        QSignalSpy changed(&m, &RetentionModel::changed);
+        QSignalSpy failed(&m, &RetentionModel::failed);
+        m.choose(30, jd::kForeverDays);
+        RetentionView first = next(changed);
+        QVERIFY(first.canUndo);
+        m.choose(7, 30);   // a later change (the window of the Undo still has `first`)
+        RetentionView second = next(changed);
+        QVERIFY(second.canUndo);
+        m.undo(first.newestDevice, first.newestNumber);
+        QVERIFY(failed.wait(jdtest::kWait));
+        QCOMPARE(failed.takeFirst().at(0).toString(), QString("The setting was changed on another computer."));
+        RetentionView v = next(changed);
+        QCOMPARE(v.chosenDays, quint64(7));   // nothing was undone
+        // a double click on the Undo of the current view: once
+        m.undo(v.newestDevice, v.newestNumber);
+        m.undo(v.newestDevice, v.newestNumber);
+        v = next(changed);
+        QCOMPARE(v.chosenDays, jd::kForeverDays);
+        QVERIFY(!v.canUndo);
+        QTest::qWait(100);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(changed.count(), 0);   // (the second one was dropped)
+        // and one that finds nothing waiting is a refresh, not "could not be undone"
+        m.undo(v.newestDevice, v.newestNumber);
+        v = next(changed);
+        QCOMPARE(v.chosenDays, jd::kForeverDays);
+        QCOMPARE(failed.count(), 0);
+    }
     void destroyingTheModelWithARequestUnderWayIsSafe()
     {
         Comp a(m_dir.filePath("r4"), "Desk", bucket());
         {
             RetentionModel m(a.runner());
-            m.choose(7);
-            m.undo();
+            m.choose(7, jd::kForeverDays);
+            m.undo(QByteArray(), 0);
         }
         QCoreApplication::processEvents();
     }
