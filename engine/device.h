@@ -597,6 +597,9 @@ private:
     // F1: if oo() and the pin says 1, raise it to 2; then (re)read state/policy.
     Status settleOo();
     void loadPolicy();
+    // The signals of oo() that are files: 1 one is there (even unreadable), 0 none, -1 the system would not say about one and none is
+    // there. -1 is never taken for "there" (it would raise the pin for good) nor for "not there": open() refuses.
+    int ooProbe() const;
     // A batch just read from a journal: if it is a version 4 batch of this computer's id or of a retired one, the feature was used here.
     void noteFreed(const Batch &b);
     Status loadIdentity();
@@ -743,9 +746,11 @@ private:
     Options options_;
     DeviceId id_{};
     std::string name_;
-    int pinVersion_ = 0;                  // the first line of the pin file as checkPin() or raisePinTo() left it (0: not read)
-    bool ooSeen_ = false;                 // a batch with Free records of this computer's own id or a retired one was read
-    mutable bool ooLatched_ = false;      // oo() was true once
+    std::atomic<int> pinVersion_{0};      // the first line of the pin file as checkPin() or raisePinTo() left it (0: not read)
+    std::atomic<bool> ooSeen_{false};     // a batch with Free records of this computer's own id or a retired one was read
+    std::atomic<bool> ooSettle_{false};   // ooSeen_ was set and settleOo() has not run since
+    mutable std::atomic<bool> ooLatched_{false};  // oo() was true once
+    mutable std::atomic<bool> ooAbsent_{false};   // the last look at the files of oo() found none (cleared by open(), a new identity, a retired id)
     FolderPolicy policy_;
     bool policyLost_ = false;
     PieceIndex index_;

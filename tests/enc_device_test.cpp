@@ -9,6 +9,9 @@
 #include <random>
 #include <regex>
 #include <set>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "check.h"
 #include "device.h"
 #include "drivekey.h"
@@ -1265,4 +1268,129 @@ TEST(oo_the_pin_never_goes_down_at_open_with_the_option_off_or_after_every_signa
     e.restart();
     CHECK(e.sync());
     CHECK_EQ(pinText(e.state), goldenPin(2, &made, 1));
+}
+
+namespace {
+// Makes the system answer "unknown" for the paths the test names, and stops doing so at the end.
+struct OoFault {
+    explicit OoFault(std::function<bool(const fs::path &)> f) { setFactsFault(std::move(f)); }
+    ~OoFault() { setFactsFault(nullptr); }
+};
+}  // namespace
+
+TEST(oo_a_file_the_system_will_not_describe_never_latches_never_raises_the_pin_and_open_refuses) {
+    fs::path base = freshDir("oo_unknown");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    CHECK(a.sync());
+    const DeviceId own = a.dev->id();
+    DeviceId gone{};
+    gone[0] = 0x55;
+    const fs::path policy = policyPath(a.state), ownIndex = freedIndexPath(a.root, own), goneIndex = freedIndexPath(a.root, gone),
+                   retired = a.state / "retired";
+    putState(a.state, "retired", toHex(gone) + "\n");
+    for (const fs::path &bad : {policy, ownIndex, goneIndex, retired}) {
+        a.restart();
+        {
+            OoFault fault([&](const fs::path &q) { return q == bad; });  // EIO or EACCES on lstat of just this one
+            const Status st = a.dev->open();
+            CHECK(!st.ok());
+            CHECK_EQ(st.code, Status::DriveMismatch);
+            CHECK(st.message.find("cannot be read") != std::string::npos);
+            CHECK(!a.dev->oo());
+            CHECK_EQ(pinText(a.state), std::string(kPin1));
+            CHECK(!fs::exists(policy));
+        }
+        // The fault is gone: nothing was latched, so the computer opens as one that never used the feature.
+        a.restart();
+        CHECK(a.sync());
+        CHECK(!a.dev->oo());
+        CHECK_EQ(pinText(a.state), std::string(kPin1));
+        CHECK(!a.dev->policyLost());
+    }
+    // A signal that is plainly there still wins over one that cannot be told: the feature is on, and the pin follows.
+    appendFreedIndex(a.root, own, {});
+    a.restart();
+    {
+        OoFault fault([&](const fs::path &q) { return q == policy; });
+        CHECK(a.dev->open().ok());
+        CHECK(a.dev->oo());
+        CHECK_EQ(pinText(a.state), std::string(kPin2));
+    }
+}
+
+TEST(oo_a_real_unreadable_reserved_folder_refuses_open_and_leaves_the_pin) {
+#ifdef _WIN32
+    return;  // no modes like these
+#else
+    if (::geteuid() == 0) return;  // root reads anything
+    fs::path base = freshDir("oo_eacces");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    CHECK(a.sync());
+    fs::create_directories(a.root / ".jd-freed");
+    fs::permissions(a.root / ".jd-freed", fs::perms::none);
+    a.restart();
+    const Status st = a.dev->open();
+    fs::permissions(a.root / ".jd-freed", fs::perms::owner_all);
+    CHECK(!st.ok());
+    CHECK(!a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin1));
+#endif
+}
+
+TEST(oo_while_false_does_not_look_at_the_files_again_on_every_call) {
+    fs::path base = freshDir("oo_cached");
+    MemStore mem;
+    Node a(base, "A", mem, nullptr);
+    CHECK(a.sync());
+    const fs::path policy = policyPath(a.state);
+    int looks = 0;
+    {
+        OoFault fault([&](const fs::path &q) {
+            if (q == policy) ++looks;
+            return false;
+        });
+        for (int i = 0; i < 100; ++i) CHECK(!a.dev->oo());
+        CHECK(looks <= 1);
+        // A restart looks again (an index may have been made by hand), and so does a later start of the feature.
+        a.restart();
+        CHECK(a.sync());
+        CHECK(looks >= 1);
+    }
+    CHECK(appendFreedIndex(a.root, a.dev->id(), {}).ok());
+    a.restart();
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+}
+
+TEST(oo_a_retired_ids_free_batch_first_read_by_a_later_refresh_settles_the_pin_and_policy_once) {
+    fs::path base = freshDir("oo_late");
+    MemStore mem;
+    Node old(base, "Old", mem, nullptr);
+    writeFile(old.root / "o.txt", text("o", 3000));
+    CHECK(old.sync());
+    const DeviceId oldId = old.dev->id();
+    Node a(base, "A", mem, nullptr);
+    CHECK(a.sync());
+    a.dev.reset();
+    putState(a.state, "retired", toHex(oldId) + "\n");  // A gave that id up (a lost batch of its own journal)
+    a.restart();
+    CHECK(a.sync());
+    CHECK(!a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin1));
+    int raised = 0;
+    a.dev->hooks.afterPinRaise = [&] { ++raised; };
+    // The retired id's Free batch appears after A has opened: a later refresh reads it, not open().
+    writeFreeBatchFor(mem, oldId, "Old", {"o.txt"});
+    CHECK(a.sync());
+    CHECK(a.dev->oo());
+    CHECK_EQ(pinText(a.state), std::string(kPin2));
+    CHECK_EQ(raised, 1);
+    CHECK(a.dev->policyLost());  // the feature is on and there is no policy: the policy was looked for, not left unread
+    // Again, and again: nothing more is settled.
+    CHECK(a.sync());
+    CHECK(a.sync());
+    CHECK_EQ(raised, 1);
 }

@@ -574,19 +574,37 @@ Status Device::raisePinTo(int version) {
 // proves the feature was used here, whatever else was lost (design 4.2, signal c). Static `fold` cannot set a member, so the read sites call this.
 void Device::noteFreed(const Batch &b) {
     if (ooSeen_ || b.freed.empty()) return;
-    if (b.device == id_ || retiredIds().count(toHex(b.device)) != 0) ooSeen_ = true;
+    if (b.device == id_ || retiredIds().count(toHex(b.device)) != 0) {
+        ooSeen_ = true;
+        ooSettle_ = true;  // the pin and the policy are settled once, when the pass that read it ends (refresh)
+    }
 }
 
-bool Device::oo() const {
-    if (ooLatched_ || ooSeen_ || pinVersion_ >= 2) return ooLatched_ = true;
-    if (fileFacts(state_ / "policy").kind != FileFacts::Missing) return ooLatched_ = true;  // there, even if it cannot be read
-    if (fileFacts(freedIndexPath(folder_, id_)).kind != FileFacts::Missing) return ooLatched_ = true;
-    for (const std::string &r : retiredIds()) {
-        DeviceId d;
-        if (deviceFromHex(r, d) && fileFacts(freedIndexPath(folder_, d)).kind != FileFacts::Missing) return ooLatched_ = true;
+int Device::ooProbe() const {
+    if (ooLatched_ || ooSeen_ || pinVersion_ >= 2) { ooLatched_ = true; return 1; }
+    if (ooAbsent_) return 0;
+    bool unknown = false;
+    const auto look = [&](const fs::path &p) {  // true: there
+        const FileFacts::Kind k = fileFacts(p).kind;
+        if (k == FileFacts::Unknown) unknown = true;
+        return k != FileFacts::Missing && k != FileFacts::Unknown;
+    };
+    bool there = look(state_ / "policy") || look(freedIndexPath(folder_, id_));  // there, even if it cannot be read
+    if (!there) {
+        const bool retiredKnown = fileFacts(state_ / "retired").kind != FileFacts::Unknown;
+        if (!retiredKnown) unknown = true;
+        for (const std::string &r : retiredIds()) {
+            DeviceId d;
+            if (deviceFromHex(r, d) && look(freedIndexPath(folder_, d))) { there = true; break; }
+        }
     }
-    return false;
+    if (there) { ooLatched_ = true; return 1; }
+    if (unknown) return -1;
+    ooAbsent_ = true;
+    return 0;
 }
+
+bool Device::oo() const { return ooProbe() == 1; }
 
 void Device::loadPolicy() {
     policy_ = FolderPolicy();
@@ -600,6 +618,9 @@ void Device::loadPolicy() {
 
 // F1: once the feature is known to have been used, the pin says so, whichever file that fact was read from.
 Status Device::settleOo() {
+    ooSettle_ = false;
+    if (ooProbe() < 0)  // like a pin that cannot be read: not a reason to say "not used" (nothing is raised) nor "used" (it is for good)
+        return Status::error(Status::DriveMismatch, "this computer's record of the folders it keeps cannot be read; not opening the drive");
     if (oo() && pinVersion_ < 2) {
         if (Status st = raisePinTo(2); !st.ok()) return st;
         if (hooks.afterPinRaise) hooks.afterPinRaise();
@@ -653,6 +674,7 @@ Status Device::loadIdentity() {
 
 Status Device::saveIdentity(const DeviceId &id) {
     id_ = id;
+    ooAbsent_ = false;
     std::string text = "JDDEVICE 1\n" + toHex(id_) + "\n" + name_ + "\n";
     return writeAtomic(state_ / "device", Bytes(text.begin(), text.end()));
 }
@@ -698,6 +720,7 @@ Status Device::retireIdentity(const std::string &damagedKey) {
     std::string list;
     for (const std::string &r : retired) list += r + "\n";
     if (Status st = writeAtomic(state_ / "retired", Bytes(list.begin(), list.end())); !st.ok()) return st;
+    ooAbsent_ = false;
     for (auto it = snap_.files.begin(); it != snap_.files.end();) {
         Entry &e = it->second;
         if (e.version.device != old || e.version.sequence < from) { ++it; continue; }
@@ -1742,6 +1765,7 @@ Status Device::open() {
     auto fi = f.begin(), si = s.begin();
     while (fi != f.end() && si != s.end() && *fi == *si) { ++fi; ++si; }
     if (fi == f.end()) return Status::error(Status::BadArgument, "the state folder is inside the synced folder");
+    ooAbsent_ = false;
     if (Status st = checkPin(); !st.ok()) return st;
     if (options_.upgradeKeyObject) {
         const KeyResult k = upgradeKeyObject(*store_, options_.crypto ? options_.crypto->crypto()->key : nullptr);
@@ -1806,7 +1830,7 @@ Status Device::open() {
     if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
     if (Status st = refresh(true, true); !st.ok()) return st;
-    if (ooSeen_)  // a Free record was read from the journals: the pin and the policy are looked at again
+    if (ooSettle_)  // a Free record was read from the journals: the pin and the policy are looked at again
         if (Status st = settleOo(); !st.ok()) return st;
     if (auto own = damaged_.find(id_); own == damaged_.end()) {
         writer_.reset(new JournalWriter(*store_, id_, name_, std::max(snap_.lastSequence, readSeq_[id_]) + 1,
@@ -1909,6 +1933,7 @@ Status Device::refresh(bool findNew, bool ownToo, bool roster) {
     Status st = refreshInner(findNew, ownToo, roster);
     settleProbation(roster && st.ok());
     saveCache();  // what was read before a failure is as good as the rest
+    if (st.ok() && ooSettle_) st = settleOo();  // a Free record of this computer's own was read now, not at open: the same step as there
     return st;
 }
 
