@@ -220,6 +220,8 @@ public:
         // A written batch carries at most this many replaced versions in all its changes (a unit of a put and its keeps is
         // never split, so a batch with one unit is written whatever it names). 100,000 at most.
         size_t maxReplacesPerBatch = kMaxReplacesPerBatch;
+        // The most names the doubt file holds (0: 5000). Past it all paths stay in doubt, and a restore that could not be written down fails.
+        size_t doubtMax = 0;
         size_t packTarget = kPackTarget;  // small in tests, to make many packs
         size_t saveEvery = 200;           // pull() saves its snapshot after this many applied files
         // While the folder is held (an empty folder where files are recorded) the drive is read again, for the count the notice shows,
@@ -898,6 +900,7 @@ private:
     std::map<std::string, AwaitInfo> awaitInfo_;
     std::set<std::string> awaitReported_;  // what Observer::awaitingChoice was last told
     std::set<std::string> keepChosen_;     // the person chose "keep as copies": the next walk makes the copies
+    size_t doubtLimit() const { return options_.doubtMax ? options_.doubtMax : size_t(5000); }
     bool forgetMissingPacks(const Recipe &recipe);
     int piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, int> &there);
     void finishChoiceReport(std::set<std::string> awaiting, std::map<std::string, AwaitInfo> info, const std::set<std::string> &stillPending);

@@ -67,6 +67,7 @@ struct Node {
     fs::path root, state;
     ObjectStore *store;
     std::unique_ptr<Device> dev;
+    size_t doubtMax = 0;  // Options::doubtMax for the next restart()
     Node(const fs::path &base, const std::string &name, ObjectStore &s) : root(base / name / "folder"), state(base / name / "state"), store(&s) {
         fs::create_directories(root);
         restart();
@@ -75,6 +76,7 @@ struct Node {
         Device::Options o;
         o.displayName = root.parent_path().filename().string();
         o.reserveBytes = 1 << 20;
+        o.doubtMax = doubtMax;
         dev.reset(new Device(*store, root, state, o));
     }
     void sync() { CHECK(dev->sync().ok()); }
@@ -1475,4 +1477,45 @@ TEST(comeback_s2_a_kept_copy_the_drive_already_shows_is_followed_not_copied_agai
     a.sync();
     b.sync();
     CHECK(filesOf(a.root) == filesOf(b.root) && filesOf(b.root) == filesOf(c.root));
+}
+
+// S4: a restore of more files than the doubt file can hold: the files that cannot be written down as settled are not restored (the restore
+// says so), so none is left in doubt to be followed away or asked about later. The ones that were restored are published.
+TEST(comeback_s4_a_restore_past_the_doubt_limit_fails_for_the_rest_and_leaves_nothing_in_doubt) {
+    World w("comeback_s4");
+    Node a(w.base, "A", w.mem);
+    writeFile(a.root / "keeper.txt", randomBytes(9, 300));  // (a folder left empty refuses a restore)
+    for (int i = 1; i <= 3; ++i) writeFile(a.root / ("g" + std::to_string(i) + ".txt"), randomBytes(i, 500 + i));
+    a.sync();
+    VersionId v[4];
+    for (int i = 1; i <= 3; ++i) v[i] = versionWithSize(w.mem, "g" + std::to_string(i) + ".txt", 500 + i);
+    for (int i = 1; i <= 3; ++i) fs::remove(a.root / ("g" + std::to_string(i) + ".txt"));
+    a.sync();
+    fs::remove(a.state / "snapshot");
+    a.doubtMax = 2;
+    a.restart();
+    CHECK(a.dev->open().ok());
+    int restored = 0, failed = 0;
+    {
+        History h(*a.dev);
+        for (int i = 1; i <= 3; ++i) {
+            auto out = h.restoreVersion("g" + std::to_string(i) + ".txt", v[i]);
+            if (out.result == RestoreResult::Restored) ++restored;
+            else if (out.result == RestoreResult::Failed) ++failed;
+        }
+    }
+    CHECK_EQ(restored, 2);
+    CHECK_EQ(failed, 1);
+    CHECK(!fs::exists(a.root / "g3.txt"));
+    int onDisk = 0;
+    for (int i = 1; i <= 3; ++i) onDisk += fs::exists(a.root / ("g" + std::to_string(i) + ".txt"));
+    CHECK_EQ(onDisk, 2);
+    std::vector<std::vector<std::string>> told;
+    a.dev->observer.awaitingChoice = [&](const std::vector<std::string> &paths) { told.push_back(paths); };
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.awaitingChoice, uint64_t(0));
+    CHECK(told.empty());
+    CHECK(a.dev->awaitingChoicePaths().empty());
+    CHECK_EQ(keptCopiesIn(a.root), size_t(0));
 }

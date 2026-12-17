@@ -971,7 +971,7 @@ Status Device::writeSnapshotBytes(const Bytes &o) const {
 
 // ---- what a pull placed, written down before it renamed (see applyPlacing)
 
-constexpr size_t kDoubtMax = 5000;  // names in the doubt file; more than this and all of them stay in doubt
+constexpr size_t kDoubtMax = 5000;  // names in the doubt file (Options::doubtMax: 0 is this); more than this and all of them stay in doubt
 const char kPlaceMagic[8] = {'J', 'D', 'P', 'L', 'A', 'C', 0x01, '\n'};
 
 Status Device::writePlacing() {
@@ -1056,7 +1056,7 @@ Status Device::applyPlacing() {
         doubtOn_ = true;
         for (const std::string &u : uncovered) {
             doubtDone_.erase(u);
-            if (u.find('\n') != std::string::npos || doubtSet_.size() >= kDoubtMax) { doubtAll_ = true; break; }
+            if (u.find('\n') != std::string::npos || doubtSet_.size() >= doubtLimit()) { doubtAll_ = true; break; }
             doubtSet_.insert(u);
         }
         if (doubtAll_) { doubtSet_.clear(); doubtDone_.clear(); }
@@ -1191,7 +1191,7 @@ bool Device::personActed(const std::string &path) {
 // This program has itself put, pulled, or been told by a person to bring back `path`: it is no longer in doubt. (Written with
 // the next flush; a name the file cannot hold, or past its limit, stays in doubt after a stop, never the other way.)
 void Device::doubtSettled(const std::string &path) {
-    if (!doubtOn_ || path.find('\n') != std::string::npos || doubtDone_.size() >= kDoubtMax) return;
+    if (!doubtOn_ || path.find('\n') != std::string::npos || doubtDone_.size() >= doubtLimit()) return;
     doubtDone_.insert(path);
 }
 
@@ -3853,7 +3853,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     finishChoiceReport(std::move(awaitNow), std::move(awaitInfoNow), doubtSkipped);
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
-    // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).
+    // stays in doubt until a walk reads it (and a list that breaks, or past the limit of names, keeps all of it).
     if (doubtOn_) {
         std::set<std::string> still;
         bool all = false;
@@ -3869,7 +3869,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         }
         for (const std::string &p : still)
             if (p.find('\n') != std::string::npos) all = true;
-        if (still.size() > kDoubtMax) all = true;
+        if (still.size() > doubtLimit()) all = true;
         doubtDone_.clear();
         doubtAll_ = all;
         doubtSet_ = all ? std::set<std::string>() : std::move(still);
