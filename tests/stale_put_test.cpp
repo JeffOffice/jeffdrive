@@ -1330,7 +1330,8 @@ TEST(comeback_c1_delete_here_moves_the_file_to_the_trash_and_journals_nothing) {
     const size_t puts = putsIn(l.g.p.w.mem);
     CHECK(a.dev->publish().ok());
     auto res = a.dev->deleteHere({"f1.txt", "not-waiting.txt"});
-    CHECK(res.done == std::vector<std::string>{"f1.txt"} && res.failed.empty());
+    CHECK(res.done == std::vector<std::string>{"f1.txt"});
+    CHECK(res.failed.size() == 1 && res.failed[0].first == "not-waiting.txt" && !res.failed[0].second.empty());  // (said, not skipped)
     CHECK(!fs::exists(a.root / "f1.txt"));
     CHECK_EQ(filesOf(l.g.p.w.base / "trash").size(), size_t(1));  // moved, not deleted
     CHECK(told.size() == 2 && told[1].empty());
@@ -1518,4 +1519,144 @@ TEST(comeback_s4_a_restore_past_the_doubt_limit_fails_for_the_rest_and_leaves_no
     CHECK(told.empty());
     CHECK(a.dev->awaitingChoicePaths().empty());
     CHECK_EQ(keptCopiesIn(a.root), size_t(0));
+}
+
+// F1 (seed 56): a computer lost its records; another one set the executable flag of a file meanwhile; the bytes are the same, and no safe
+// copy of an older version is left in the bucket. The stale flag of this computer must not be put over the drive's: the drive's flag is
+// adopted, nothing is put, and the file here follows it.
+TEST(comeback_f1_a_lost_record_with_the_same_bytes_and_another_flag_follows_the_drives_flag) {
+    if (!hasExecutableFlag()) return;
+    World w("comeback_f1_flag");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f1.txt", randomBytes(1, 900));
+    writeFile(a.root / "f2.txt", randomBytes(2, 1100));
+    a.sync();
+    b.sync();
+    erasePacksOf(w.mem, "f1.txt", 900);  // the pieces of every version are gone from the bucket: nothing older is a safe copy
+    setExecutable(a.root / "f1.txt", true);
+    a.sync();
+    fs::remove(b.state / "snapshot");
+    b.restart();
+    const size_t puts = putsIn(w.mem), batches = allBatches(w.mem).size();
+    CHECK(b.dev->publish().ok());
+    CHECK_EQ(putsIn(w.mem), puts);                       // the stale flag is not put
+    CHECK_EQ(allBatches(w.mem).size(), batches);
+    CHECK(b.dev->publish().ok());
+    CHECK_EQ(putsIn(w.mem), puts);
+    CHECK(readFile(b.root / "f1.txt") == randomBytes(1, 900));
+    a.sync();
+    CHECK(fileFacts(a.root / "f1.txt").executable);      // A's flag stands
+    CHECK(fileFacts(b.root / "f1.txt").executable);      // and B follows it
+}
+
+// F5: the person saves the file after it was read and compared, and before it is moved: the new bytes are theirs and are never moved.
+TEST(comeback_f5_delete_here_never_trashes_bytes_that_changed_after_the_check) {
+    for (int variant = 0; variant < 2; ++variant) {
+        GoneForGood l("comeback_f5_late_" + std::to_string(variant));
+        auto &a = l.g.p.a;
+        a.dev->trashFunction = trashInto(l.g.p.w.base / "trash");
+        CHECK(a.dev->publish().ok());
+        // variant 0: other bytes, another size; variant 1: other bytes of the same size, the same modification time
+        const Bytes theirs = variant == 0 ? randomBytes(77, 777) : randomBytes(78, 1010);
+        const int64_t mtime = fileFacts(a.root / "f1.txt").mtimeMs;
+        a.dev->hooks.afterDeleteHereCheck = [&](const std::string &path) {
+            writeFile(a.root / path, theirs);
+            if (variant == 1) setModifiedTime(a.root / path, mtime);
+        };
+        auto res = a.dev->deleteHere({"f1.txt"});
+        CHECK(res.done.empty());
+        CHECK(res.failed.size() == 1 && res.failed[0].first == "f1.txt" && !res.failed[0].second.empty());
+        CHECK(readFile(a.root / "f1.txt") == theirs);
+        CHECK(!fs::exists(l.g.p.w.base / "trash"));
+        a.dev->hooks.afterDeleteHereCheck = nullptr;
+        CHECK(a.dev->publish().ok());  // the next walk decides: the person's bytes are put
+        CHECK(readFile(a.root / "f1.txt") == theirs);
+    }
+}
+
+// F5: a second answer for a file that is not waiting any more is reported, not ignored.
+TEST(comeback_f5_a_repeated_answer_is_reported) {
+    GoneForGood l("comeback_f5_again");
+    auto &a = l.g.p.a;
+    a.dev->trashFunction = trashInto(l.g.p.w.base / "trash");
+    CHECK(a.dev->publish().ok());
+    auto first = a.dev->deleteHere({"f1.txt"});
+    CHECK(first.done == std::vector<std::string>{"f1.txt"} && first.failed.empty());
+    auto again = a.dev->deleteHere({"f1.txt"});
+    CHECK(again.done.empty());
+    CHECK(again.failed.size() == 1 && again.failed[0].first == "f1.txt" && !again.failed[0].second.empty());
+    CHECK_EQ(filesOf(l.g.p.w.base / "trash").size(), size_t(1));
+}
+
+// F7: a kept copy the drive shows whose own pieces are gone from the bucket is no copy: this computer does not follow it (its file would be
+// removed and no usable copy would remain); it is asked, as for any deleted file whose bytes are gone.
+TEST(comeback_f7_a_kept_copy_whose_pieces_are_lost_is_not_a_safe_copy) {
+    World w("comeback_f7");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem), c(w.base, "C", w.mem);
+    writeFile(a.root / "f1.txt", randomBytes(1, 900));
+    writeFile(a.root / "f2.txt", randomBytes(2, 1100));
+    a.sync();
+    b.sync();
+    c.sync();
+    writeFile(b.root / "f1.txt", randomBytes(10, 1010));
+    b.sync();
+    a.sync();
+    c.sync();
+    fs::remove(b.root / "f1.txt");
+    b.sync();
+    erasePacksOf(w.mem, "f1.txt", 1010);
+    for (Node *n : {&a, &c}) {
+        fs::remove(n->state / "snapshot");
+        n->restart();
+    }
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(a.dev->keepAsCopies({"f1.txt"}), size_t(1));
+    CHECK(a.dev->publish().ok());
+    CHECK(readFile(a.root / "f1 (kept copy 1).txt") == randomBytes(10, 1010));
+    erasePacksOf(w.mem, "f1 (kept copy 1).txt", 1010);  // the copy's pieces are lost too
+    const size_t puts = putsIn(w.mem);
+    auto r = c.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(w.mem), puts);
+    CHECK_EQ(r.value.awaitingChoice, uint64_t(1));
+    CHECK(c.dev->awaitingChoicePaths() == std::vector<std::string>{"f1.txt"});
+    CHECK(c.dev->pull().ok());
+    CHECK(readFile(c.root / "f1.txt") == randomBytes(10, 1010));  // the only copy stays
+}
+
+// F3: the doubt file's list of paths this program settled belongs to the snapshot that stood while it was written. When the snapshot is lost
+// a second time in the same open window, that list is dropped: a path another computer deleted meanwhile does not come back.
+TEST(comeback_f3_a_second_snapshot_loss_in_one_doubt_window_drops_the_settled_list) {
+    World w("comeback_f3");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(b.root / "other.txt", randomBytes(6, 500));
+    writeFile(b.root / "held.txt", randomBytes(7, 1234));
+    writeFile(b.root / "p.txt", randomBytes(8, 640));
+    b.sync();
+    a.sync();
+    fs::remove(b.root / "held.txt");
+    b.sync();
+    erasePacksOf(w.mem, "held.txt", 1234);  // the window stays open: this file waits for the person's choice
+    fs::remove(a.state / "snapshot");
+    a.restart();
+    CHECK(a.dev->publish().ok());
+    CHECK(a.dev->awaitingChoicePaths() == std::vector<std::string>{"held.txt"});
+    CHECK(fs::exists(a.state / "doubt"));
+    writeFile(b.root / "p.txt", randomBytes(9, 777));  // another computer changes p.txt; this one pulls it (settled in the open window)
+    b.sync();
+    CHECK(a.dev->pull().ok());
+    CHECK(readFile(a.root / "p.txt") == randomBytes(9, 777));
+    fs::remove(b.root / "p.txt");  // and deletes it
+    b.sync();
+    a.dev.reset();
+    fs::remove(a.state / "snapshot");  // a second loss; the doubt file stays
+    a.restart();
+    const size_t puts = putsIn(w.mem);
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(putsIn(w.mem), puts);  // p.txt is not put back
+    CHECK(a.dev->pull().ok());
+    CHECK(!fs::exists(a.root / "p.txt"));
+    b.sync();
+    CHECK(!fs::exists(b.root / "p.txt"));
+    CHECK(readFile(a.root / "held.txt") == randomBytes(7, 1234));
 }

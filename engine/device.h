@@ -288,6 +288,7 @@ public:
     struct TestHooks {
         std::function<void(const std::string &path)> afterStore;  // file stored, not yet re-checked
         std::function<bool(size_t batchesWritten)> stopAfterBatch;  // true: stop here, as if killed
+        std::function<void(const std::string &path)> afterDeleteHereCheck;  // deleteHere(): after the file was read and found as it was, before the last look and the move to the Trash (a test changes the file here)
         std::function<bool()> stopBeforeSnapshot;                   // true: stop here, as if killed (publish and pull)
         std::function<bool()> stopBeforeDeleteAllRemoval;           // true: stop after the snapshot is saved, before the Delete All record is removed
         std::function<void()> snapshotSaved;                        // the snapshot was written (counts the saves)
@@ -521,7 +522,7 @@ public:
     };
     Observer observer;
     // The person's choice for files that wait (see Observer::awaitingChoice). Call both only from the thread that runs the passes,
-    // between passes. Paths that are not waiting are ignored.
+    // between passes. A path that is not waiting (answered already, or not found by a walk) is reported in `failed`, never skipped silently.
     struct ChoiceResult {
         std::vector<std::string> done;                            // the paths that were answered
         std::vector<std::pair<std::string, std::string>> failed;  // path and a sentence for the person: the file stays as it is
@@ -671,7 +672,7 @@ private:
     std::set<std::string> retiredIds() const;
     Status retireIdentity(const std::string &damagedKey);
     void loadSnapshot();
-    Status saveSnapshot() const;
+    Status saveSnapshot();
     static void fold(Snapshot &s, const Batch &b, bool replay = false);
     int64_t clockMs() const;
     static void stamp(Entry &e, const FileFacts &f, int64_t atMs);
@@ -878,6 +879,7 @@ private:
     // a pull): decided from the drive, not from dates. `doubtDone_`: paths this program has itself put or pulled since.
     bool doubtOn_ = false, doubtAll_ = false;
     std::set<std::string> doubtSet_, doubtDone_;  // doubtSet_: files, and folders ending in '/' (when not all)
+    bool doubtSnapSeen_ = false;                  // the doubt file said a snapshot was on disk when it was written (see loadDoubt)
     std::string doubtOnDisk_;                     // the text of the doubt file as written ("" none)
     void loadDoubt();
     Status flushDoubt();

@@ -179,9 +179,11 @@ std::string keptCopyBase(const std::string &path) {
     return dir + stem.substr(0, at) + ext;
 }
 
-// True if the drive shows a file with these bytes under a kept-copy name of `path` ("name (kept copy N).ext"): another computer already made
-// the copy, so this computer need not make one.
-bool keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe);
+// 1 if the drive shows a file with these bytes under a kept-copy name of `path` ("name (kept copy N).ext") whose pieces are safe in the
+// bucket (`safe` says, for that name and version: 1 safe, 0 not, -1 could not be told): another computer already made the copy, so this
+// computer need not make one. -1 if none is safe and some could not be told, else 0.
+int keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe,
+                   const std::function<int(const std::string &, const VersionId &)> &safe);
 
 bool sameRecipe(const Recipe &a, const Recipe &b) {
     if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
@@ -190,17 +192,23 @@ bool sameRecipe(const Recipe &a, const Recipe &b) {
     return true;
 }
 
-bool keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe) {
+int keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe,
+                   const std::function<int(const std::string &, const VersionId &)> &safe) {
     const std::string base = keptCopyBase(path);
-    if (base.empty()) return false;
+    if (base.empty()) return 0;
     const size_t slash = base.rfind('/');
     const std::string dir = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
     const std::string leaf = slash == std::string::npos ? base : base.substr(slash + 1);
     const size_t dot = leaf.rfind('.');
     const std::string prefix = dir + (dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot)) + " (kept copy ";
+    bool unknown = false;
     for (auto it = drive.files.lower_bound(prefix); it != drive.files.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
-        if (isKeptCopyName(it->first) && keptCopyBase(it->first) == base && sameRecipe(it->second.recipe(), recipe)) return true;
-    return false;
+        if (isKeptCopyName(it->first) && keptCopyBase(it->first) == base && sameRecipe(it->second.recipe(), recipe)) {
+            const int got = safe(it->first, it->second.version);
+            if (got > 0) return 1;
+            if (got < 0) unknown = true;
+        }
+    return unknown ? -1 : 0;
 }
 
 // Every folder above `path`, nearest last: "a/b/c" gives "a", "a/b".
@@ -898,9 +906,12 @@ bool Device::decodeSnapshot(const Bytes &raw, Snapshot &out) {
     return true;
 }
 
-Status Device::saveSnapshot() const {
+Status Device::saveSnapshot() {
     const Bytes o = encodeSnapshot(snap_, hooks.oldSnapshotFormat);
-    return writeSnapshotBytes(o);
+    if (Status st = writeSnapshotBytes(o); !st.ok()) return st;
+    // An open doubt window learns that a snapshot stands now (the "?snap" line), written right after the snapshot.
+    if (doubtOn_) (void)flushDoubt();
+    return Status::good();
 }
 
 Bytes Device::encodeSnapshot(const Snapshot &snap, bool old) {
@@ -1091,6 +1102,7 @@ void Device::loadDoubt() {
     doubtSet_.clear();
     doubtDone_.clear();
     doubtOnDisk_.clear();
+    doubtSnapSeen_ = false;
     unsureSinceMs_ = 0;
     unsureWalks_ = 0;
     const fs::path file = state_ / "doubt";
@@ -1108,7 +1120,7 @@ void Device::loadDoubt() {
     const size_t headLen = sizeof(kDoubtHead) - 1;
     if (text.compare(0, headLen, kDoubtHead) != 0) return;
     size_t at = headLen;
-    bool all = false, set = false, ended = false;
+    bool all = false, set = false, ended = false, seenSnap = false;
     std::set<std::string> in, done;
     int64_t sureSince = 0;
     uint64_t sureWalks = 0;
@@ -1120,6 +1132,7 @@ void Device::loadDoubt() {
         if (line == "end") ended = true;
         else if (line == "all") all = true;
         else if (line == "set") set = true;
+        else if (line == "?snap") seenSnap = true;
         else if (!line.empty() && line[0] == '+') in.insert(line.substr(1));
         else if (!line.empty() && line[0] == '-') done.insert(line.substr(1));
         else if (line.compare(0, 6, "?sure ") == 0) {  // since when (ms), and over how many walks, files were held for want of an answer
@@ -1134,6 +1147,7 @@ void Device::loadDoubt() {
     doubtAll_ = all;
     if (set) doubtSet_ = std::move(in);
     doubtDone_ = std::move(done);
+    doubtSnapSeen_ = seenSnap;
     unsureSinceMs_ = sureSince;
     unsureWalks_ = sureWalks;
 }
@@ -1147,6 +1161,9 @@ Status Device::flushDoubt() {
         if (!doubtAll_)
             for (const std::string &p : doubtSet_) text += "+" + p + "\n";
         for (const std::string &p : doubtDone_) text += "-" + p + "\n";
+        // The done-list belongs to the snapshot that stood while it was written: when a snapshot stands, the file says so, and a later
+        // start that finds none knows that the snapshot was lost again after this window opened (see open()).
+        if (fileFacts(state_ / "snapshot").kind == FileFacts::File) text += "?snap\n";
         if (unsureWalks_ != 0) text += "?sure " + std::to_string((long long)unsureSinceMs_) + " " + std::to_string((unsigned long long)unsureWalks_) + "\n";
         text += "end\n";
     }
@@ -1234,7 +1251,10 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
     bool changed = false;
     for (const std::string &path : paths) {
         auto at = awaiting_.find(path);
-        if (at == awaiting_.end()) continue;
+        if (at == awaiting_.end()) {  // answered already, or never found: the person is told, not left to guess
+            out.failed.push_back({path, "Nothing is waiting for an answer about this file any more, so nothing was done."});
+            continue;
+        }
         const fs::path disk = folder_ / fs::u8path(path);
         const AwaitInfo info = awaitInfo_[path];
         const FileFacts now = fileFacts(disk);
@@ -1257,6 +1277,25 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
             awaitInfo_.erase(path);
             changed = true;
             continue;
+        }
+        if (hooks.afterDeleteHereCheck) hooks.afterDeleteHereCheck(path);
+        // The look just before the move: the person may have saved the file while it was being read (a big file takes seconds). Size, time,
+        // identity and the bytes' fingerprint must all be what was just found; the new bytes are the person's, never moved.
+        {
+            const FileFacts last = fileFacts(disk);
+            bool unchanged = last.kind == FileFacts::File && last.size == now.size && last.mtimeMs == now.mtimeMs &&
+                             last.inode == now.inode && last.changeNs == now.changeNs;
+            if (unchanged) {
+                Result<Recipe> again = cutRecipe(disk, crypto());
+                unchanged = again.ok() && sameRecipe(again.value, info.recipe);
+            }
+            if (!unchanged) {
+                out.failed.push_back({path, "The file changed since this was found, so it was left as it is."});
+                awaiting_.erase(at);
+                awaitInfo_.erase(path);
+                changed = true;
+                continue;
+            }
         }
         if (!trashFunction) {
             out.failed.push_back({path, "This computer cannot move files to the Trash, so the file was left as it is."});
@@ -2005,14 +2044,22 @@ Status Device::open() {
     }
     loadSnapshot();
     loadDoubt();
+    if (snapshotLost_ && doubtSnapSeen_) {
+        // A snapshot stood while this doubt window was open, and now none does: the paths this program put or pulled in the window were
+        // settled against records that are gone, and a person or the drive may have changed them since. They are in doubt again.
+        doubtDone_.clear();
+    }
     if (snapshotLost_) {
         // No usable snapshot (never made, lost, or damaged; dropped for a cache that disagreed): no record says what the
         // files on the disk are. Written before anything is decided from them.
-        // (The paths this program put, pulled, or was told to restore since the doubt began stay done: a stop that left the snapshot
-        // missing must not undo the settle of a restore, or the snapshot's absence would make the next start doubt it again.)
+        // (The paths this program put, pulled, or was told to restore since the doubt began stay done when no snapshot ever stood in the
+        // window: a stop that left the snapshot missing must not undo the settle of a restore, or the snapshot's absence would make the
+        // next start doubt it again. When one did stand, the list was cleared just above.)
         doubtOn_ = doubtAll_ = true;
         doubtSet_.clear();
         if (Status st = flushDoubt(); !st.ok()) return st;
+    } else if (doubtOn_) {
+        if (Status st = flushDoubt(); !st.ok()) return st;  // (says that a snapshot stands: a stop between a save and the flush is repaired here)
     }
     placing_.clear();
     placingOpen_ = false;
@@ -3445,12 +3492,31 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             }
             // Another computer already kept these bytes under a kept-copy name of this path (a visible file of the drive): follow the drive, as
             // for bytes that are safe in the bucket. No second copy is made and nobody is asked.
-            if (kComebackRules && deletedHead && equalFound && keptCopyStands(drive, c.path, c.recipe)) {
-                const VersionRef *deleted = nullptr;
-                for (const VersionRef &v : refs)
-                    if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) deleted = &v;
-                setRecord(deleted->version, deleted->change().recipe, deleted->change().executable, false);
-                continue;
+            if (kComebackRules && deletedHead && equalFound) {
+                // The kept copy counts only if its own pieces are in the bucket (the same test as for an older version above): a kept copy
+                // whose pieces are lost is no copy, and following it would leave nowhere a copy of the bytes.
+                const int stands = keptCopyStands(drive, c.path, c.recipe, [&](const std::string &keptPath, const VersionId &kv) {
+                    HistoryOptions ho;
+                    ho.packsExist = ho.searchPacks = true;
+                    History asking(*this, ho);
+                    auto page = asking.versions(keptPath, 0, size_t(1) << 20);
+                    if (!page.ok()) return -1;
+                    for (const VersionInfo &vi : page.value.items) {
+                        if (!(vi.id == kv)) continue;
+                        if (vi.available == Availability::Unknown) return -1;
+                        if (vi.available != Availability::Yes) return 0;
+                        return piecesInAnnouncedPacks(c.recipe, packThere);
+                    }
+                    return -1;
+                });
+                if (stands > 0) {
+                    const VersionRef *deleted = nullptr;
+                    for (const VersionRef &v : refs)
+                        if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) deleted = &v;
+                    setRecord(deleted->version, deleted->change().recipe, deleted->change().executable, false);
+                    continue;
+                }
+                if (stands < 0) unsure = true;
             }
             if (unsure) {  // the drive could not say whether those bytes are safe in it: nothing is put or removed; the next walk asks again
                 doubtSkipped.insert(c.path);
@@ -3481,6 +3547,23 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 forCut = keep && (c.base == shown->second.version || sameBytes);
             } else if (anyDamaged && (!refs.empty() || snap_.files.count(c.path))) {
                 keep = forCut = true;
+            }
+            // The same bytes as the drive's file at the name, with another flag, and nothing says a person changed the flag (the record is in
+            // doubt): this computer's flag is as likely a stale one as a chmod, and putting it would revert another computer's change. The
+            // drive's flag is adopted, here as well; nothing is put.
+            if (kComebackRules && shown != drive.files.end() && sameBytes && !keep && hasExecutableFlag() && shown->second.executable != c.executable) {
+                const fs::path disk = folder_ / fs::u8path(c.path);
+                if (setExecutable(disk, shown->second.executable)) {
+                    const FileFacts after = fileFacts(disk);
+                    if (after.kind == FileFacts::File && after.size == pf->second.first.size && after.mtimeMs == pf->second.first.mtimeMs) {
+                        pf->second.first = after;
+                        setRecord(shown->second.version, shown->second.recipe(), shown->second.executable, shown->second.conflictCopy);
+                        continue;
+                    }
+                }
+                doubtSkipped.insert(c.path);  // the flag could not be set, or the file changed meanwhile: not put on a stale flag; the next walk decides
+                ++sum.skipped;
+                continue;
             }
             if (chosenKeep) {  // (the file is a person's now: the same bytes the drive deleted, kept beside the deleted name)
                 keep = true;
