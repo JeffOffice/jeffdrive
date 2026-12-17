@@ -2,7 +2,9 @@
 // small honest S3 in memory. Neither opens a socket.
 #pragma once
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <map>
@@ -129,6 +131,16 @@ public:
     bool presign = true;                      // false: a link's query is ignored and the request is refused
     bool suffixRange = true;                  // false: a "bytes=-N" range is refused
     int64_t nowSeconds = 1369353600;          // the fake's clock, for a link's expiry
+    // LastModified: a key's own stamp (seconds) if a test set one in `modified`, else the fake's clock at the write.
+    std::map<std::string, int64_t> modified;
+    bool listLastModified = true;             // false: a list reply carries no LastModified (a service that leaves it out)
+    bool copySupported = true;                // false: CopyObject answers 501 NotImplemented
+    std::string versioningReply;              // body of GetBucketVersioning ("": an empty configuration)
+    int versioningStatus = 200;               // anything else: that status with an error body naming versioningCode
+    std::string versioningCode = "NotImplemented";
+    std::string lifecycleReply;               // body of GetBucketLifecycleConfiguration; "": 404 NoSuchLifecycleConfiguration
+    int lifecycleStatus = 200;
+    std::string lifecycleCode = "NotImplemented";
     std::string dateHeader;                   // when set, every answer carries it as its Date
     std::function<std::optional<jd::HttpResult>(const jd::HttpRequest &)> intercept;  // answers instead of the fake
     std::vector<int> partsReceived;           // the part number of every part upload, in order
@@ -187,6 +199,32 @@ public:
         return r;
     }
 
+    // "2013-05-24T00:00:00.000Z", as a list reply writes a time.
+    static std::string isoTime(int64_t t) {
+        std::time_t tt = std::time_t(t);
+        std::tm tm{};
+#ifdef _WIN32
+        gmtime_s(&tm, &tt);
+#else
+        gmtime_r(&tt, &tm);
+#endif
+        char buf[40];
+        std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.000Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        return buf;
+    }
+    // "Fri, 24 May 2013 00:00:00 GMT", as a Date header writes a time.
+    static std::string httpDate(int64_t t) {
+        std::time_t tt = std::time_t(t);
+        std::tm tm{};
+#ifdef _WIN32
+        gmtime_s(&tm, &tt);
+#else
+        gmtime_r(&tt, &tm);
+#endif
+        char buf[48];
+        std::strftime(buf, sizeof buf, "%a, %d %b %Y %H:%M:%S GMT", &tm);
+        return buf;
+    }
     static std::string etagOf(const jd::Bytes &b) { return "\"" + jd::sha256Hex(b).substr(0, 32) + "\""; }
 
 private:
@@ -253,7 +291,28 @@ private:
             return multipartCall(req, key, q, qv, has);
         }
 
+        if (key.empty() && req.method == "GET" && has("versioning")) {
+            if (versioningStatus != 200) return okReply(versioningStatus, errorXml(versioningCode));
+            return okReply(200, versioningReply.empty() ? "<?xml version=\"1.0\"?><VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>" : versioningReply);
+        }
+        if (key.empty() && req.method == "GET" && has("lifecycle")) {
+            if (lifecycleStatus != 200) return okReply(lifecycleStatus, errorXml(lifecycleCode));
+            if (lifecycleReply.empty()) return okReply(404, errorXml("NoSuchLifecycleConfiguration"));
+            return okReply(200, lifecycleReply);
+        }
         if (key.empty() && req.method == "GET") return list(q, qv);
+        if (req.method == "PUT" && !header("x-amz-copy-source").empty()) {
+            if (!copySupported) return reply(501, errorXml("NotImplemented"));
+            std::string src = pctDecode(header("x-amz-copy-source"));
+            const std::string pre = "/" + bucket + "/";
+            if (src.compare(0, pre.size(), pre) != 0) return okReply(404, errorXml("NoSuchBucket"));
+            auto from = objects.find(src.substr(pre.size()));
+            if (from == objects.end()) return okReply(404, errorXml("NoSuchKey"));
+            objects[key] = from->second;
+            modified.erase(key);
+            return okReply(200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><LastModified>" + isoTime(nowSeconds) +
+                                    "</LastModified><ETag>" + etagOf(from->second) + "</ETag></CopyObjectResult>");
+        }
         if (req.method == "PUT") {
             if (!header("if-none-match").empty()) ++conditionalRequests;
             if (!header("if-none-match").empty() && refusesIfNoneMatch)
@@ -261,11 +320,12 @@ private:
             if (!header("if-none-match").empty() && honorsIfNoneMatch && objects.count(key))
                 return reply(412, errorXml("PreconditionFailed"));
             objects[key] = req.payload();
+            modified.erase(key);
             jd::HttpResult done = okReply(200, "");
             for (auto &h : done.response.headers) if (h.first == "etag") h.second = etagOf(req.payload());
             return done;
         }
-        if (req.method == "DELETE") { objects.erase(key); return okReply(204, ""); }
+        if (req.method == "DELETE") { objects.erase(key); modified.erase(key); return okReply(204, ""); }
         auto it = objects.find(key);
         if (it == objects.end()) return req.method == "HEAD" ? reply(404) : okReply(404, errorXml("NoSuchKey"));
         const jd::Bytes &o = it->second;
@@ -385,6 +445,7 @@ private:
             }
             if (prev == 0) return okReply(400, errorXml("MalformedXML"));
             objects[key] = std::move(whole);
+            modified.erase(key);
             uploads.erase(it);
             return xmlOk(head + "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>" + bucket +
                          "</Bucket><Key>" + xmlEscape(key) + "</Key><ETag>&quot;x-2&quot;</ETag></CompleteMultipartUploadResult>");
@@ -420,7 +481,9 @@ private:
                 continue;
             }
             if (n == max) { more = true; break; }
-            x += "<Contents><Key>" + (url ? urlEncodeKey(kv.first) : xmlEscape(kv.first)) + "</Key><Size>" +
+            auto stamp = modified.find(kv.first);
+            x += "<Contents><Key>" + (url ? urlEncodeKey(kv.first) : xmlEscape(kv.first)) + "</Key>" +
+                 (listLastModified ? "<LastModified>" + isoTime(stamp == modified.end() ? nowSeconds : stamp->second) + "</LastModified>" : std::string()) + "<Size>" +
                  std::to_string(kv.second.size()) + "</Size><StorageClass>STANDARD</StorageClass></Contents>";
             lastKey = kv.first;
             ++n;

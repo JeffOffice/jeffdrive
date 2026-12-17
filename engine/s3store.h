@@ -105,6 +105,13 @@ struct Diagnosis {
     int64_t serviceMinusLocal = 0;  // seconds the service's clock is ahead of this computer's (from its Date header)
 };
 
+// What the bucket itself says about keeping old objects (read-only questions; nothing here changes a setting).
+enum class Versioning { Off, Enabled, Suspended };
+struct LifecycleInfo {
+    bool hasRules = false;   // the bucket has a lifecycle configuration with at least one rule
+    bool expires = false;    // an enabled rule deletes objects by age (expiration or non-current expiration)
+};
+
 // True when a failure was a timeout (the status text says so).
 bool isTimeout(const Status &s);
 
@@ -124,6 +131,11 @@ public:
     Result<bool> exists(const std::string &key) override;
     Result<std::vector<std::string>> list(const std::string &prefix, const std::string &startAfter,
                                           size_t limit) override;
+    // The same list with each key's LastModified from the reply (whole seconds, UTC; kNoTime for a key whose time the
+    // service left out or wrote in a form this store does not accept).
+    Result<std::vector<ListedObject>> listTimed(const std::string &prefix, const std::string &startAfter, size_t limit) override;
+    // CopyObject: the service copies `from` to `to` inside the bucket (x-amz-copy-source); no bytes pass through here.
+    Status copy(const std::string &from, const std::string &to) override;
     // One request (per 1,000 folders) with the delimiter "/": the folders
     // under `prefix`, however many keys they hold.
     Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override;
@@ -160,6 +172,13 @@ public:
     // from then for `expiresSeconds`; 0 means this store's own clock now.
     Result<std::string> presignGet(const std::string &key, int64_t expiresSeconds, int64_t signAtSeconds = 0);
 
+    // GetBucketVersioning. Off: never turned on. An error (NotFound, AccessRefused, or the service not having the call)
+    // means it could not be checked. Suspended keeps the versions made while it was on, so it is told apart.
+    Result<Versioning> getVersioning();
+    // GetBucketLifecycleConfiguration; "no lifecycle configuration" (404 NoSuchLifecycleConfiguration) is an answer, not
+    // an error. Any other failure means it could not be checked.
+    Result<LifecycleInfo> getLifecycle();
+
     // One list request, not retried, read for what it says about the setup (see Problem).
     Diagnosis diagnose();
 
@@ -173,8 +192,8 @@ public:
     uint64_t rescues() const override;
 
 private:
-    Result<std::vector<std::string>> listWith(const std::string &prefix, const std::string &startAfter, size_t limit,
-                                              bool folders);
+    Result<std::vector<ListedObject>> listWith(const std::string &prefix, const std::string &startAfter, size_t limit,
+                                               bool folders);
     struct Impl;
     explicit S3Store(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> d_;

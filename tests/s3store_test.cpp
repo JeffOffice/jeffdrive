@@ -930,3 +930,152 @@ TEST(s3_service_time_is_the_date_header_of_the_reply) {
     none.fallback = [](const jd::HttpRequest &) { return reply(200, "<ListBucketResult/>"); };
     CHECK(!make(none)->serviceTime().ok());  // no Date, no time
 }
+
+// ---- LastModified in listings, CopyObject, and the bucket's own questions (slice B of the cleanup)
+
+namespace {
+std::string listWithTimes(const std::vector<std::pair<std::string, std::string>> &keyAndTime, bool timeFirst = false) {
+    std::string x = "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bkt</Name>";
+    for (const auto &kt : keyAndTime) {
+        const std::string t = kt.second.empty() ? "" : "<LastModified>" + kt.second + "</LastModified>";
+        const std::string k = "<Key>" + kt.first + "</Key>";
+        x += "<Contents>" + (timeFirst ? t + k : k + t) + "<Size>1</Size></Contents>";
+    }
+    return x + "<IsTruncated>false</IsTruncated></ListBucketResult>";
+}
+Result<std::vector<ListedObject>> timedList(const std::string &xml) {
+    Slept sl;
+    FakeHttp http;
+    http.fallback = [xml](const HttpRequest &) { return okReply(200, xml, {{"content-type", "application/xml"}}); };
+    auto s = open(settings(), http.ref(), fastOptions(sl));
+    return s->listTimed("", "", 100);
+}
+}  // namespace
+
+TEST(s3_list_timed_reads_last_modified_exactly_in_utc_seconds) {
+    // 2013-05-24T00:00:00Z is 1369353600; the fraction of a second is cut off, never rounded up.
+    auto l = timedList(listWithTimes({{"a", "2013-05-24T00:00:00.000Z"}, {"b", "2013-05-24T00:00:00Z"}, {"c", "2013-05-24T00:00:00.999Z"},
+                                      {"d", "2026-12-17T23:59:59.123456Z"}, {"e", "2024-02-29T12:00:00.000Z"}}));
+    CHECK(l.ok() && l.value.size() == 5);
+    if (l.value.size() == 5) {
+        CHECK_EQ(l.value[0].modified, int64_t(1369353600));
+        CHECK_EQ(l.value[1].modified, int64_t(1369353600));
+        CHECK_EQ(l.value[2].modified, int64_t(1369353600));
+        CHECK_EQ(l.value[3].modified, int64_t(1797551999));   // 2026-12-17T23:59:59Z
+        CHECK_EQ(l.value[4].modified, int64_t(1709208000));   // 2024-02-29T12:00:00Z
+        CHECK_EQ(l.value[0].key, std::string("a"));
+    }
+}
+
+TEST(s3_list_timed_never_makes_up_a_time) {
+    // a missing time, a zone that is not Z, an impossible date, and a time with junk: each key gets kNoTime, the list still works
+    auto l = timedList(listWithTimes({{"a", ""}, {"b", "2013-05-24T00:00:00.000+02:00"}, {"c", "2013-13-24T00:00:00.000Z"}, {"d", "2013-02-30T00:00:00.000Z"},
+                                      {"e", "2013-05-24 00:00:00Z"}, {"f", "2013-05-24T00:00:00.xyzZ"}, {"g", "1969-12-31T23:59:59Z"}, {"h", "2013-05-24T00:00:00.000Z"}}));
+    CHECK(l.ok() && l.value.size() == 8);
+    if (l.value.size() == 8) {
+        for (int i = 0; i < 7; ++i) CHECK_EQ(l.value[size_t(i)].modified, kNoTime);
+        CHECK_EQ(l.value[7].modified, int64_t(1369353600));   // the one good time is still read, and is its own key's
+    }
+    // a LastModified that comes before its Key cannot be told from the previous key's: every time of the page is unknown
+    auto odd = timedList(listWithTimes({{"a", "2013-05-24T00:00:00Z"}, {"b", "2013-05-25T00:00:00Z"}}, true));
+    CHECK(odd.ok() && odd.value.size() == 2 && odd.value[0].modified == kNoTime && odd.value[1].modified == kNoTime);
+    // plain list() still works the same on such a reply
+    Slept sl;
+    FakeHttp http;
+    const std::string xml = listWithTimes({{"a", "2013-05-24T00:00:00Z"}});
+    http.fallback = [xml](const HttpRequest &) { return okReply(200, xml, {{"content-type", "application/xml"}}); };
+    CHECK((open(settings(), http.ref(), fastOptions(sl))->list("", "", 10).value == std::vector<std::string>{"a"}));
+}
+
+TEST(s3_list_timed_pages_and_prefix_area_keep_each_keys_own_time) {
+    FakeS3 fake;
+    Slept sl;
+    S3Settings st = settings();
+    st.keyPrefix = "area/";
+    auto s = open(std::move(st), refTo(fake), fastOptions(sl));
+    fake.serverPageSize = 2;
+    for (int i = 0; i < 5; ++i) CHECK(s->put("k" + std::to_string(i), toBytes("x")).ok());
+    for (int i = 0; i < 5; ++i) fake.modified["area/k" + std::to_string(i)] = 1369353600 + 100 * i;
+    auto l = s->listTimed("", "", 100);
+    CHECK(l.ok() && l.value.size() == 5);
+    for (size_t i = 0; i < l.value.size(); ++i) {
+        CHECK_EQ(l.value[i].key, "k" + std::to_string(i));
+        CHECK_EQ(l.value[i].modified, int64_t(1369353600 + 100 * int64_t(i)));
+    }
+    fake.listLastModified = false;    // a service that leaves the time out
+    auto none = s->listTimed("", "", 100);
+    CHECK(none.ok() && none.value.size() == 5 && none.value[0].modified == kNoTime && none.value[4].modified == kNoTime);
+}
+
+TEST(s3_copy_makes_the_service_copy_and_leaves_the_source) {
+    FakeS3 fake;
+    Slept sl;
+    S3Settings st = settings();
+    st.keyPrefix = "area/";
+    auto s = open(std::move(st), refTo(fake), fastOptions(sl));
+    const std::string odd = "packs/a b+c&d/ü";
+    CHECK(s->put(odd, toBytes("payload")).ok());
+    CHECK(s->copy(odd, "trash/x").ok());
+    CHECK(fake.objects.count("area/trash/x") == 1 && str(fake.objects["area/trash/x"]) == "payload");
+    CHECK(fake.objects.count("area/" + odd) == 1);
+    CHECK(fake.problems.empty());
+    // the copy is one request and no body went to the service: the source is named in the header, bytes are not sent
+    CHECK(fake.methodsSeen.back().compare(0, 4, "PUT ") == 0);
+    // a missing source
+    CHECK(s->copy("nothing", "trash/y").code == Status::NotFound);
+    CHECK(fake.objects.count("area/trash/y") == 0);
+    // a service without the call
+    fake.copySupported = false;
+    CHECK(!s->copy(odd, "trash/z").ok());
+    // keys are checked before anything is sent
+    const int before = fake.requests;
+    CHECK(s->copy("a//b", "ok").code == Status::InvalidKey && s->copy("ok", "a/../b").code == Status::InvalidKey);
+    CHECK_EQ(fake.requests, before);
+}
+
+TEST(s3_copy_that_fails_after_a_200_is_a_failure) {
+    Slept sl;
+    FakeHttp http;
+    http.fallback = [](const HttpRequest &) { return okReply(200, errorXml("InternalError")); };   // S3 can say 200 and then an Error
+    auto s = open(settings(), http.ref(), fastOptions(sl));
+    CHECK(!s->copy("a", "b").ok());
+    FakeHttp empty;
+    empty.fallback = [](const HttpRequest &) { return okReply(200, ""); };   // 200 with no CopyObjectResult is not a copy
+    CHECK(!open(settings(), empty.ref(), fastOptions(sl))->copy("a", "b").ok());
+}
+
+TEST(s3_versioning_and_lifecycle_are_only_asked) {
+    FakeS3 fake;
+    Slept sl;
+    auto s = open(settings(), refTo(fake), fastOptions(sl));
+    auto v = s->getVersioning();
+    CHECK(v.ok() && v.value == Versioning::Off);   // an empty configuration: never turned on
+    fake.versioningReply = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+    CHECK(s->getVersioning().value == Versioning::Enabled);
+    fake.versioningReply = "<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>";
+    CHECK(s->getVersioning().value == Versioning::Suspended);
+    fake.versioningReply = "<VersioningConfiguration><Status>Odd</Status></VersioningConfiguration>";
+    CHECK(!s->getVersioning().ok());
+    fake.versioningStatus = 501;
+    CHECK(!s->getVersioning().ok());
+    fake.versioningStatus = 403;
+    CHECK(s->getVersioning().status.code == Status::AccessRefused);
+
+    auto none = s->getLifecycle();
+    CHECK(none.ok() && !none.value.hasRules && !none.value.expires);   // NoSuchLifecycleConfiguration is "none"
+    fake.lifecycleReply = "<LifecycleConfiguration><Rule><ID>x</ID><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>";
+    auto abortOnly = s->getLifecycle();
+    CHECK(abortOnly.ok() && abortOnly.value.hasRules && !abortOnly.value.expires);
+    fake.lifecycleReply = "<LifecycleConfiguration><Rule><Expiration><Days>30</Days></Expiration><ID>x</ID><Status>Enabled</Status></Rule></LifecycleConfiguration>";
+    auto byAge = s->getLifecycle();
+    CHECK(byAge.ok() && byAge.value.hasRules && byAge.value.expires);
+    fake.lifecycleReply = "<LifecycleConfiguration><Rule><Expiration><Days>30</Days></Expiration><ID>x</ID><Status>Disabled</Status></Rule></LifecycleConfiguration>";
+    CHECK(!s->getLifecycle().value.expires);
+    fake.lifecycleReply = "<LifecycleConfiguration><Rule><NoncurrentVersionExpiration><NoncurrentDays>5</NoncurrentDays></NoncurrentVersionExpiration><Status>Enabled</Status></Rule></LifecycleConfiguration>";
+    CHECK(s->getLifecycle().value.expires);
+    fake.lifecycleStatus = 501;
+    CHECK(!s->getLifecycle().ok());
+    // asking changed nothing: only GETs were sent for these questions
+    for (const std::string &m : fake.methodsSeen) CHECK(m.compare(0, 4, "GET ") == 0);
+    CHECK(fake.objects.empty());
+}

@@ -372,6 +372,37 @@ bool parseHttpDate(const std::string &s, int64_t &out) {
     return true;
 }
 
+// "2026-12-17T10:11:12.000Z" (S3's LastModified: UTC, with or without a fraction of a second) as whole seconds since
+// 1970, the fraction cut off. Anything else, a zone other than Z included, is not accepted.
+bool parseIsoTime(const std::string &s, int64_t &out) {
+    if (s.size() < 20 || s.size() > 40 || s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' || s.back() != 'Z') return false;
+    auto num = [&](size_t at, size_t n, int &v) {
+        v = 0;
+        for (size_t i = at; i < at + n; ++i) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            v = v * 10 + (s[i] - '0');
+        }
+        return true;
+    };
+    int y, m, d, hh, mm, ss;
+    if (!num(0, 4, y) || !num(5, 2, m) || !num(8, 2, d) || !num(11, 2, hh) || !num(14, 2, mm) || !num(17, 2, ss)) return false;
+    if (s.size() > 20) {
+        if (s[19] != '.' || s.size() < 22) return false;
+        for (size_t i = 20; i + 1 < s.size(); ++i) if (s[i] < '0' || s[i] > '9') return false;
+    } else if (s[19] != 'Z') {
+        return false;
+    }
+    static const int days[] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (y < 1970 || m < 1 || m > 12 || d < 1 || d > days[m - 1] || hh > 23 || mm > 59 || ss > 59) return false;
+    if (m == 2 && d == 29 && !((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return false;
+    int64_t yy = y - (m <= 2 ? 1 : 0);
+    int64_t era = yy / 400, yoe = yy - era * 400;
+    int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    out = (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss;
+    return true;
+}
+
 // A region name from a reply: lower-case letters, digits, and "-", short; "" for anything else.
 std::string cleanRegion(const std::string &r) {
     if (r.empty() || r.size() > 32) return std::string();
@@ -958,17 +989,61 @@ Status S3Store::remove(const std::string &key) {
     return d_->failure(r.r);
 }
 
+namespace {
+Result<std::vector<std::string>> keysOf(Result<std::vector<ListedObject>> &&t) {
+    Result<std::vector<std::string>> r;
+    r.status = t.status;
+    r.value.reserve(t.value.size());
+    for (ListedObject &o : t.value) r.value.push_back(std::move(o.key));
+    return r;
+}
+}  // namespace
+
 Result<std::vector<std::string>> S3Store::list(const std::string &prefix, const std::string &startAfter, size_t limit) {
+    return keysOf(listWith(prefix, startAfter, limit, false));
+}
+
+Result<std::vector<ListedObject>> S3Store::listTimed(const std::string &prefix, const std::string &startAfter, size_t limit) {
     return listWith(prefix, startAfter, limit, false);
 }
 
-Result<std::vector<std::string>> S3Store::listFolders(const std::string &prefix, size_t limit) {
-    return listWith(prefix, "", limit, true);
+Status S3Store::copy(const std::string &from, const std::string &to) {
+    Status k = d_->keyCheck(from);
+    if (!k.ok()) return k;
+    k = d_->keyCheck(to);
+    if (!k.ok()) return k;
+    Impl::Req q;
+    q.method = "PUT";
+    q.key = to;
+    q.maxBody = kSmallBody;
+    // The source as the service reads it: "/bucket/key", the key's bytes percent-encoded.
+    q.extra.emplace_back("x-amz-copy-source", "/" + d_->s.bucket + "/" + uriEncode(d_->fullKey(from), true));
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) return r.status;
+    const HttpResponse &h = r.r;
+    if (h.status != 200) return d_->failure(h);
+    if (looksLikeWebPage(h)) return d_->failure(h);
+    // A copy can fail after the service has said 200: the body is then an Error, and a good one holds the new object's tag.
+    bool result = false, error = false;
+    std::string code;
+    std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+        if (path.compare(0, 17, "CopyObjectResult/") == 0) result = true;
+        else if (path == "Error/Code") { error = true; for (char c : text) if (std::isalnum(static_cast<unsigned char>(c)) && code.size() < 40) code += c; }
+        else if (path.compare(0, 6, "Error/") == 0) error = true;
+        return true;
+    });
+    if (error) return code == "NoSuchKey" ? fail(Status::NotFound, "no such object") : fail(Status::IoError, "the service did not copy the object (" + code + ")");
+    if (!why.empty() || !result) return fail(Status::IoError, "the reply to a copy is not a valid answer");
+    return Status::good();
 }
 
-Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, const std::string &startAfter, size_t limit,
-                                                   bool folders) {
-    Result<std::vector<std::string>> out;
+Result<std::vector<std::string>> S3Store::listFolders(const std::string &prefix, size_t limit) {
+    return keysOf(listWith(prefix, "", limit, true));
+}
+
+Result<std::vector<ListedObject>> S3Store::listWith(const std::string &prefix, const std::string &startAfter, size_t limit,
+                                                    bool folders) {
+    Result<std::vector<ListedObject>> out;
     if (limit == 0) return out;
     if (hasControl(prefix) || hasControl(startAfter) || prefix.size() + d_->s.keyPrefix.size() > kMaxKeyBytes) {
         out.status = fail(Status::InvalidKey, "invalid key");
@@ -1001,6 +1076,9 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
         if (looksLikeWebPage(h)) { out.status = d_->failure(h); out.value.clear(); return out; }
         if (h.truncated) { out.status = fail(Status::IoError, "the list reply is larger than the allowed size"); out.value.clear(); return out; }
         std::vector<std::string> keys;
+        std::vector<int64_t> times;     // the LastModified of each key (kNoTime: none, or not understood)
+        std::vector<char> timeSeen;     // this key's LastModified element came
+        bool timesOrder = true;         // each LastModified came after its own Key
         std::string nextToken, encoding;
         bool truncated = false, sawTruncated = false, bad = false;
         const size_t pageMax = std::min(perPage, limit - out.value.size());
@@ -1008,6 +1086,15 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
             if (path == (folders ? "ListBucketResult/CommonPrefixes/Prefix" : "ListBucketResult/Contents/Key")) {
                 if (keys.size() >= pageMax) { bad = true; return false; }  // more than max-keys
                 keys.push_back(std::move(text));
+                times.push_back(kNoTime);
+                timeSeen.push_back(0);
+            } else if (!folders && path == "ListBucketResult/Contents/LastModified") {
+                // Key comes first in every answer seen; a LastModified before any Key, or a second one for the same key,
+                // makes every time of this page unknown rather than possibly another object's.
+                if (keys.empty() || timeSeen.back()) { timesOrder = false; return true; }
+                timeSeen.back() = 1;
+                int64_t t;
+                if (parseIsoTime(text, t)) times.back() = t;
             } else if (path == "ListBucketResult/IsTruncated") {
                 if (text != "true" && text != "false") { bad = true; return false; }
                 truncated = text == "true";
@@ -1025,7 +1112,9 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
             return out;
         }
         if (encoding != "" && encoding != "url") { out.value.clear(); out.status = fail(Status::IoError, "the list reply uses an encoding that is not understood"); return out; }
-        for (std::string &raw : keys) {
+        if (!timesOrder) std::fill(times.begin(), times.end(), kNoTime);
+        for (size_t at = 0; at < keys.size(); ++at) {
+            std::string &raw = keys[at];
             std::string key;
             if (encoding == "url") { if (!urlDecode(raw, key)) key.clear(); } else key = std::move(raw);
             if (key.empty() || key.size() > kMaxKeyBytes || key.find('\0') != std::string::npos ||
@@ -1038,7 +1127,7 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
                 return out;
             }
             last = key;
-            out.value.push_back(key.substr(area.size()));
+            out.value.push_back({key.substr(area.size()), folders ? kNoTime : times[at]});
         }
         if (!truncated || out.value.size() >= limit) break;
         if (nextToken.empty() || nextToken.size() > kMaxToken || hasControl(nextToken) || !seenTokens.insert(nextToken).second) {
@@ -1054,8 +1143,9 @@ Result<std::vector<std::string>> S3Store::listWith(const std::string &prefix, co
         token = nextToken;
     }
     // Cloudflare R2 lists a key after the keys that begin with it ("k1" after "k14"): the caller gets byte order.
-    if (!std::is_sorted(out.value.begin(), out.value.end())) std::sort(out.value.begin(), out.value.end());
-    if (std::adjacent_find(out.value.begin(), out.value.end()) != out.value.end()) {
+    auto byKey = [](const ListedObject &a, const ListedObject &b) { return a.key < b.key; };
+    if (!std::is_sorted(out.value.begin(), out.value.end(), byKey)) std::sort(out.value.begin(), out.value.end(), byKey);
+    if (std::adjacent_find(out.value.begin(), out.value.end(), [](const ListedObject &a, const ListedObject &b) { return a.key == b.key; }) != out.value.end()) {
         out.value.clear();
         out.status = fail(Status::IoError, "the list reply holds a key twice");
     }
@@ -1398,6 +1488,61 @@ Result<std::string> S3Store::presignGet(const std::string &key, int64_t expiresS
     const std::string query = presignGetQuery(pr);
     if (query.empty()) { out.status = fail(Status::BadArgument, "the link could not be made"); return out; }
     out.value = std::string(d_->ep.https ? "https://" : "http://") + pr.host + uriEncode(pr.path, true) + "?" + query;
+    return out;
+}
+
+Result<Versioning> S3Store::getVersioning() {
+    Result<Versioning> out;
+    Impl::Req q;
+    q.method = "GET";
+    q.query.emplace_back("versioning", "");
+    q.maxBody = kSmallBody;
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) { out.status = r.status; return out; }
+    const HttpResponse &h = r.r;
+    if (h.status != 200 || looksLikeWebPage(h)) { out.status = d_->failure(h); return out; }
+    if (h.body.empty()) return out;   // never turned on
+    bool root = false, bad = false;
+    std::string state;
+    std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+        if (path.compare(0, 23, "VersioningConfiguration") == 0) root = true;
+        if (path == "VersioningConfiguration/Status") state = std::move(text);
+        else if (path.compare(0, 6, "Error/") == 0) bad = true;
+        return true;
+    });
+    // A configuration with no Status is a bucket that never turned versioning on (S3 answers so).
+    if (!why.empty() || bad || !root) { out.status = fail(Status::IoError, "the reply to a versioning question is not a valid answer"); return out; }
+    if (state == "Enabled") out.value = Versioning::Enabled;
+    else if (state == "Suspended") out.value = Versioning::Suspended;
+    else if (state.empty()) out.value = Versioning::Off;
+    else out.status = fail(Status::IoError, "the service named a versioning state this store does not know");
+    return out;
+}
+
+Result<LifecycleInfo> S3Store::getLifecycle() {
+    Result<LifecycleInfo> out;
+    Impl::Req q;
+    q.method = "GET";
+    q.query.emplace_back("lifecycle", "");
+    q.maxBody = kSmallBody * 16;
+    Impl::Sent r = d_->send(q);
+    if (!r.status.ok()) { out.status = r.status; return out; }
+    const HttpResponse &h = r.r;
+    if (h.status == 404 && Impl::errorCode(h) == "NoSuchLifecycleConfiguration") return out;
+    if (h.status != 200 || looksLikeWebPage(h) || h.truncated) { out.status = d_->failure(h); return out; }
+    bool root = false, bad = false, enabled = false, expiring = false;
+    std::string why = parseXml(h.body, XmlLimits(), [&](const std::string &path, std::string &&text) {
+        if (path.compare(0, 22, "LifecycleConfiguration") == 0) root = true;
+        if (path == "LifecycleConfiguration/Rule/Status") { out.value.hasRules = true; enabled = enabled || text == "Enabled"; }
+        else if (path == "LifecycleConfiguration/Rule/Expiration/Days" || path == "LifecycleConfiguration/Rule/Expiration/Date" ||
+                 path == "LifecycleConfiguration/Rule/NoncurrentVersionExpiration/NoncurrentDays")
+            expiring = true;
+        else if (path.compare(0, 6, "Error/") == 0) bad = true;
+        return true;
+    });
+    if (!why.empty() || bad || !root) { out.status = fail(Status::IoError, "the reply to a lifecycle question is not a valid answer"); out.value = LifecycleInfo(); return out; }
+    // (The rules' boundaries are not seen: an expiring rule counts when some rule is enabled.)
+    out.value.expires = expiring && enabled;
     return out;
 }
 
