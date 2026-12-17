@@ -165,32 +165,40 @@ bool decodeSpareLine(const std::string &line, SpareLine &out) {
 namespace {
 struct Parsed {
     FreedIndexRead read;
-    size_t goodEnd = 0;  // the offset just after the head or the last good line
+    size_t cutAt = 0;         // the offset just after the last complete line (or the head): what follows it is an unfinished fragment
     bool headOk = false;
+    bool tornHead = false;    // empty, or a strict prefix of the head: the very first write was cut off
+    bool lastBad = false;     // the last complete line is not a record
 };
 Parsed parse(const std::string &text) {
     Parsed p;
     p.read.exists = true;
     const size_t headLen = sizeof(kHead) - 1;
-    if (text.compare(0, headLen, kHead) != 0) return p;
+    if (text.compare(0, headLen, kHead) != 0) {
+        if (text.size() < headLen && std::string(kHead).compare(0, text.size(), text) == 0) {
+            p.tornHead = true;
+            p.read.readable = p.read.tornTail = true;  // read as an index with no lines; the next append rewrites its head
+        }
+        return p;
+    }
     p.headOk = p.read.readable = true;
-    p.goodEnd = headLen;
-    size_t at = headLen, pendingBad = 0;
+    p.cutAt = headLen;
+    size_t at = headLen;
     while (at < text.size()) {
         const size_t nl = text.find('\n', at);
         if (nl == std::string::npos) break;  // an unfinished last line
         SpareLine l;
         if (decodeSpareLine(text.substr(at, nl - at), l)) {
-            p.read.damaged += pendingBad;
-            pendingBad = 0;
             p.read.lines.push_back(std::move(l));
-            p.goodEnd = nl + 1;
+            p.lastBad = false;
         } else {
-            ++pendingBad;  // damaged if a good line follows, torn if it is the last
+            ++p.read.damaged;  // a whole line that is not a record is damage, even the last one: only a fragment is a torn write
+            p.lastBad = true;
         }
+        p.cutAt = nl + 1;
         at = nl + 1;
     }
-    p.read.tornTail = p.goodEnd < text.size();
+    p.read.tornTail = p.cutAt < text.size();
     return p;
 }
 bool slurp(const fs::path &file, std::string &text) {
@@ -235,10 +243,18 @@ Status appendFreedIndex(const fs::path &dataFolder, const DeviceId &id, const st
         if (facts.kind != FileFacts::File || facts.size > kFreedIndexMaxBytes || !slurp(file, text))
             return Status::error(Status::IoError, "cannot read " + file.string());
         const Parsed p = parse(text);
-        if (!p.headOk) return Status::error(Status::Corrupt, "the freed-files index is not an index: " + file.string());
-        if (p.goodEnd < text.size()) {  // cut off a torn tail, durably, before anything follows it
-            fs::resize_file(file, p.goodEnd, ec);
-            if (ec || !syncFile(file)) return Status::error(Status::IoError, "cannot cut the torn end of " + file.string());
+        if (p.tornHead) {  // the first write was cut off: nothing was ever recorded, so the head is written again
+            fs::resize_file(file, 0, ec);
+            if (ec || !syncFile(file)) return Status::error(Status::IoError, "cannot cut the torn head of " + file.string());
+            made = true;
+        } else {
+            if (!p.headOk) return Status::error(Status::Corrupt, "the freed-files index is not an index: " + file.string());
+            // A whole last line with a wrong checksum may be the newest record, damaged: it is never cut, and nothing is put after it.
+            if (p.lastBad) return Status::error(Status::Corrupt, "the last record of the freed-files index is damaged; not adding to it: " + file.string());
+            if (p.cutAt < text.size()) {  // cut off a torn tail, durably, before anything follows it
+                fs::resize_file(file, p.cutAt, ec);
+                if (ec || !syncFile(file)) return Status::error(Status::IoError, "cannot cut the torn end of " + file.string());
+            }
         }
     }
     {

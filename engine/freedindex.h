@@ -14,8 +14,9 @@
 // A <version> is `<32 hex>.<sequence>.<index>`; <recipeKey> is 64 lowercase hex digits; <spare> is a name under `.jd-freed` (no "/", no
 // control character, at most 255 bytes). A path is a drive path (journal.h validPath).
 //
-// A torn LAST line (no newline, or a bad checksum) is ignored, and the next append cuts it off first. A bad line before a good one is
-// skipped and counted, never taken for a record. The file is never deleted (not when it holds nothing, not by a compaction), because
+// A torn LAST line (cut short: no newline) is ignored, and the next append cuts it off first; so is a first write cut inside the head (an
+// empty file, or a part of `JDSPARE 1`), which is written again. A complete line with a wrong checksum is never torn: it is skipped and
+// counted, never taken for a record, and if it is the last one the file is damaged: appends refuse (the newest record may be that line). The file is never deleted (not when it holds nothing, not by a compaction), because
 // the start-up reconcile reads old lines to tell a freed file from a deleted one. The rules of a compaction (dead lines kept 30 days)
 // are in docs/format.md; this module only reads and appends: it compacts nothing.
 #pragma once
@@ -60,14 +61,14 @@ struct FreedIndexRead {
     bool exists = false;       // the file is there (even if it cannot be read)
     bool readable = false;     // it was read, its first line is the head, and it is not over the size limit
     std::vector<SpareLine> lines;
-    size_t damaged = 0;        // complete lines before the last good one that are not records
-    bool tornTail = false;     // something after the last good line was ignored
+    size_t damaged = 0;        // complete lines that are not records
+    bool tornTail = false;     // an unfinished last line (or head) was ignored
 };
 constexpr uint64_t kFreedIndexMaxBytes = 64u << 20;  // an index this big is not read (real ones are kilobytes; compaction keeps them small)
 FreedIndexRead readFreedIndex(const std::filesystem::path &file);
 
 // Appends records and makes them durable before it returns: the file is made (with `.jd-freed`) by the first append; a torn tail is cut
-// first; an index whose first line is not the head is refused, never replaced.
+// first (a damaged last line refuses); an index whose first line is not the head is refused, never replaced.
 Status appendFreedIndex(const std::filesystem::path &dataFolder, const DeviceId &id, const std::vector<SpareLine> &lines);
 
 }  // namespace jd

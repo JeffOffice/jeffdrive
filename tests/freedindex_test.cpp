@@ -165,15 +165,47 @@ TEST(freedindex_a_torn_last_line_is_ignored_and_the_next_append_cuts_it_off) {
         CHECK(r.lines[0] == lineH() && r.lines[1] == lineC());
         CHECK(!r.tornTail && r.damaged == 0);
     }
-    // A last line that is whole but has a wrong checksum is the same: torn.
-    std::string flipped = whole;
+}
+
+TEST(freedindex_a_whole_last_line_with_a_bad_checksum_is_damaged_never_cut_and_appends_refuse) {
+    const fs::path data = freshDir("freedindex_lastbad");
+    const DeviceId id = someId();
+    const fs::path file = freedIndexPath(data, id);
+    CHECK(appendFreedIndex(data, id, {lineH(), lineF()}).ok());
+    std::string flipped = slurp(file);
     flipped[flipped.size() - 3] = flipped[flipped.size() - 3] == '0' ? '1' : '0';
     spit(file, flipped);
     FreedIndexRead r = readFreedIndex(file);
-    CHECK(r.tornTail && r.lines.size() == 1 && r.damaged == 0);
-    CHECK(appendFreedIndex(data, id, {lineD()}).ok());
-    r = readFreedIndex(file);
-    CHECK(r.lines.size() == 2 && !r.tornTail && r.damaged == 0 && r.lines[1] == lineD());
+    CHECK(r.readable && !r.tornTail && r.lines.size() == 1 && r.damaged == 1);
+    // The newest record is the one the start-up reconcile needs: nothing cuts it, and nothing is added behind it.
+    CHECK_EQ(appendFreedIndex(data, id, {lineD()}).code, Status::Corrupt);
+    CHECK_EQ(slurp(file), flipped);
+    // An unfinished fragment after it is still only a fragment: appends keep refusing, and nothing of the whole line goes.
+    spit(file, flipped + "F\tpart");
+    CHECK(!appendFreedIndex(data, id, {lineD()}).ok());
+    CHECK_EQ(slurp(file), flipped + "F\tpart");
+}
+
+TEST(freedindex_a_zero_length_or_part_head_file_is_a_torn_first_write_and_is_rewritten) {
+    const fs::path data = freshDir("freedindex_tornhead");
+    const DeviceId id = someId();
+    const fs::path file = freedIndexPath(data, id);
+    fs::create_directories(file.parent_path());
+    const std::string head = "JDSPARE 1\n";
+    for (size_t len = 0; len < head.size(); ++len) {
+        spit(file, head.substr(0, len));
+        FreedIndexRead r = readFreedIndex(file);
+        CHECK(r.exists && r.readable && r.lines.empty() && r.tornTail);
+        CHECK(appendFreedIndex(data, id, {lineC()}).ok());
+        CHECK_EQ(slurp(file), head + encodeSpareLine(lineC()));
+        r = readFreedIndex(file);
+        CHECK(r.readable && !r.tornTail && r.lines.size() == 1);
+    }
+    // Only a prefix of the head is torn: another first line is not an index.
+    spit(file, "JDSPARX");
+    CHECK(!readFreedIndex(file).readable);
+    CHECK_EQ(appendFreedIndex(data, id, {lineC()}).code, Status::Corrupt);
+    CHECK_EQ(slurp(file), std::string("JDSPARX"));
 }
 
 TEST(freedindex_a_bad_line_before_a_good_one_is_skipped_and_counted) {
@@ -206,7 +238,7 @@ TEST(freedindex_a_file_that_is_not_an_index_is_never_replaced) {
     CHECK(r.exists && !r.readable && r.lines.empty());
     CHECK(!appendFreedIndex(data, id, {lineC()}).ok());
     CHECK_EQ(slurp(file), std::string("JDSPARE 2\nsomething else\n"));
-    spit(file, "");  // an empty file has no head either
+    spit(file, "JDSPARE 1 and more\n");
     CHECK(!appendFreedIndex(data, id, {lineC()}).ok());
     CHECK(fs::exists(file));
     // One that is over the size limit is not read (a sparse file: no disk is used).
