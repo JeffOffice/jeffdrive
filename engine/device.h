@@ -264,6 +264,11 @@ public:
         // locks out builds that know nothing of cleanup of old versions, and refuses (DriveMismatch, Why::DriveTooNew) a drive whose key
         // object is of a newer version; any other failure of that is logged and the open goes on (it is tried again at the next open). A write to the bucket, so a read-only use of a drive (an export) leaves it off.
         bool upgradeKeyObject = false;
+        // open() writes this computer's stamp object ("stamp/<id>", protocol.h) when its own newest batch is not version 5, so that a computer
+        // with nothing to write still counts as stamped for the cleanup of old versions (docs/format.md, "Locking out older builds"). One small
+        // write per open, none once the newest own batch is version 5. A failure never fails the open (tried again at the next one). Every
+        // current build does this; a test that counts the bucket's objects may turn it off.
+        bool writeStamp = true;
         // The names this computer leaves out (leaveout.h; setLeaveOut() changes it later). Empty: nothing is left out.
         std::vector<std::string> leaveOut;
         // Whether this computer may START keeping folders off its disk (online-only files): it gates setPolicy() and nothing else. A
@@ -680,6 +685,7 @@ private:
     // `findNew`: list the journal folders first and take in the computers not known yet (they are read from
     // sequence 1). `ownToo`: read this computer's own journal as well (at open; afterward its batches are
     // added as they are written).
+    void writeStampAtOpen();
     Status refresh(bool findNew, bool ownToo, bool roster = true);
     Status refreshInner(bool findNew, bool ownToo, bool roster);
     void settleProbation(bool asked);

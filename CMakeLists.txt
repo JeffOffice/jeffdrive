@@ -139,6 +139,7 @@ add_executable(drivetests
   tests/journal_test.cpp
   tests/policy_test.cpp
   tests/protocol_test.cpp
+  tests/stamp_device_test.cpp
   tests/cleanplan_test.cpp
   tests/cleanread_test.cpp
   tests/servicetime_test.cpp

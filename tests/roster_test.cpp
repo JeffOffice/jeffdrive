@@ -564,8 +564,8 @@ TEST(a_poll_costs_one_request_per_other_computer_and_one_for_the_roster_and_a_fi
     before = a.store->counts();
     CHECK(a.dev->sync().ok());
     const auto laterSync = a.store->counts() - before;
-    // The first publish makes one put more than a later one, and nothing else is different in the writes.
-    CHECK_EQ(firstSync.put, laterSync.put + 1);
+    // The first publish makes two puts more than a later one (the roster entry, and the stamp object the open leaves, protocol.h), and nothing else is different in the writes.
+    CHECK_EQ(firstSync.put, laterSync.put + 2);
     CHECK_EQ(rosterKeys(mem).size(), size_t(2));
     // A quiet poll: B's next batch, and the roster's next number.
     before = a.store->counts();

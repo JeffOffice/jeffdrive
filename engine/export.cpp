@@ -691,6 +691,7 @@ ExportResult exportFromBucket(ObjectStore &store, const std::string &secret, con
         Device::Options dopts;
         dopts.displayName = "Export";
         dopts.crypto = crypto;
+        dopts.writeStamp = false;  // a read-only use of the drive leaves no stamp
         Device device(ro, scratch / "folder", scratch / "state", dopts);
         r = ExportRun(device, destination, o, control, cancel, scratch).run();
     } else {

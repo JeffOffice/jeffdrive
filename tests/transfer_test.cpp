@@ -1034,7 +1034,7 @@ TEST(a_full_pull_of_many_small_files_asks_for_each_pack_once_and_reads_no_pack_i
     for (const auto &kv : mem.objects)
         if (kv.first.compare(0, 6, "packs/") == 0) CHECK_EQ(cs.asked[kv.first], 1);
     CHECK_EQ(packRequests(cs), int(packs));
-    CHECK_EQ(r.value.storeRequests, uint64_t(packs) + 6);  // and the journal: its folders, the batch, and misses, and the roster: its entry and the next number
+    CHECK_EQ(r.value.storeRequests, uint64_t(packs) + 7);  // and the journal: its folders, the batch, and misses, and the roster: its entry and the next number, and the stamp object the open leaves
     CHECK(cs.bytesGot < packBytes(mem) + 100000);          // each pack once, nothing twice
 }
 

@@ -15,6 +15,7 @@
 #include "drivekey.h"
 #include "history.h"
 #include "nameclash.h"
+#include "protocol.h"
 #include "platform.h"
 
 namespace jd {
@@ -1922,11 +1923,29 @@ Status Device::open() {
     if (Status st = applyPlacing(); !st.ok()) return st;
     if (unannouncedDirty_) saveUnannounced();
     savePackIndex();
+    writeStampAtOpen();
     schedule_ = PollSchedule(clockMs());
     if (held_ && snap_.files.empty()) endHold();  // a hold from before a stop: nothing is recorded now, so nothing is held
     (void)ownRemovedPaths();                      // a restore that was stopped before it ended answers nothing: its record goes
     opened_ = true;
     return Status::good();
+}
+
+// R5a: a computer is stamped by its newest batch being version 5, and an idle one has no batch to write (an empty batch is refused). So an
+// open on which the newest own batch is not version 5 leaves a stamp object saying the journal ended where it does now; a write that
+// fails (a key that may not write there, no network) is not an error, the next open tries again.
+void Device::writeStampAtOpen() {
+    if (!options_.writeStamp) return;
+    uint64_t end = std::max(snap_.lastSequence, readSeq_[id_]);
+    uint32_t version = 0;
+    uint64_t newest = 0;
+    for (const auto &b : drive_->batches())
+        if (b->device == id_ && b->sequence >= newest) { newest = b->sequence; version = b->version; }
+    end = std::max(end, newest);
+    if (newest != 0 && newest == end && isStamped(version)) return;
+    Status st = writeStamp(*store_, crypto(), id_, end);
+    if (!st.ok() && st.code != Status::AccessRefused)
+        std::fprintf(stderr, "JeffDrive: the stamp object was not written (tried again at the next start): %s\n", st.message.c_str());
 }
 
 Status Device::refresh(bool findNew, bool ownToo, bool roster) {
