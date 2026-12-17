@@ -43,10 +43,11 @@ QString sizeText(qint64 bytes, const QLocale &locale)
     return plain(locale.formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat));
 }
 
-Avail availOf(Availability a, bool may)
+// What the bucket says and nothing else: a version is never called unavailable for its age (nothing is removed by age).
+Avail availOf(Availability a)
 {
     if (a == Availability::No) return Avail::NotAvailable;
-    if (a == Availability::Unknown || may) return Avail::MayNotBeAvailable;
+    if (a == Availability::Unknown) return Avail::MayNotBeAvailable;
     return Avail::Available;
 }
 
@@ -386,7 +387,7 @@ VersionRow HistoryModel::rowOf(const VersionInfo &v, const QDateTime &now) const
     r.computer = QString::fromStdString(v.computer);
     r.current = v.isCurrent;
     r.isDelete = v.isDelete;
-    r.avail = availOf(v.available, v.mayNotBeAvailable);
+    r.avail = availOf(v.available);
     r.availText = availText(r.avail);
     return r;
 }
@@ -403,7 +404,7 @@ DeletedRow HistoryModel::rowOf(const DeletedFile &d, const QDateTime &now) const
     r.computer = QString::fromStdString(d.computer);
     r.size = qint64(d.lastSize);
     r.sizeText = sizeText(r.size, m_o.locale);
-    r.avail = availOf(d.available, d.mayNotBeAvailable);
+    r.avail = availOf(d.available);
     r.availText = availText(r.avail);
     return r;
 }

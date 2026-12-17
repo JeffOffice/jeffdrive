@@ -357,6 +357,22 @@ private Q_SLOTS:
         QVERIFY(m.problem().sentence.isEmpty());
     }
 
+    void anOldVersionIsNeverCalledMaybeUnavailableForItsAgeAlone()
+    {
+        // Nothing removes old pieces yet, so the bucket's answer is all there is: a version past any retention (here 1 ms) is shown as it is.
+        Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
+        for (int i = 1; i <= 3; ++i) put(a, b, "old.txt", data(i * 100, unsigned(i)));
+        jd::HistoryModel::Options o = opts(10);
+        o.engine.retentionMs = 1;
+        HistoryModel m(a.runner(), o);
+        m.openVersions("old.txt");
+        loaded(m, 3);
+        for (const jd::VersionRow &v : m.versions()) {
+            QVERIFY(v.avail == jd::Avail::Available);
+            QVERIFY2(v.availText.isEmpty(), qPrintable(v.availText));
+        }
+    }
+
     void restoringAVersionInPlaceReachesTheOtherComputer()
     {
         Comp a(root(), "Desk", bucket()), b(root(), "Laptop", bucket());
