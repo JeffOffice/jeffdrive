@@ -1,0 +1,158 @@
+#include "testmain.h"
+
+#include "appsettings.h"
+#include "drivestab.h"
+#include "historyrig.h"
+#include "retentionmodel.h"
+#include "secretstore.h"
+#include "settingspage.h"
+
+#include <QComboBox>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+
+using namespace histrig;
+using jd::RetentionModel;
+using jd::RetentionView;
+
+// "Keep old versions and deleted files for", asked and saved through a real runner on a drive in a folder.
+class RetentionModelTests : public QObject {
+    Q_OBJECT
+    QTemporaryDir m_dir;
+    int m_n = 0;
+    QString bucket()
+    {
+        const QString b = m_dir.filePath(QString("bucket%1").arg(++m_n));
+        QDir().mkpath(b);
+        return b;
+    }
+    // The next answer of the model (from the window's thread, queued).
+    static RetentionView next(QSignalSpy &spy)
+    {
+        if (spy.isEmpty() && !spy.wait(jdtest::kWait)) return {};
+        return qvariant_cast<RetentionView>(spy.takeFirst().at(0));
+    }
+
+private Q_SLOTS:
+    void aDriveWithNoPolicyKeepsEverythingAndALaterShorterChoiceWaitsSevenDays()
+    {
+        Comp a(m_dir.filePath("r1"), "Desk", bucket());
+        RetentionModel m(a.runner());
+        QSignalSpy changed(&m, &RetentionModel::changed);
+        m.refresh();
+        RetentionView v = next(changed);
+        QVERIFY(v.known);
+        QCOMPARE(v.chosenDays, jd::kForeverDays);
+        QVERIFY(!v.pending && !v.canUndo);
+        m.choose(30);
+        v = next(changed);
+        QVERIFY(v.known);
+        QCOMPARE(v.chosenDays, quint64(30));
+        QCOMPARE(v.effectiveDays, jd::kForeverDays);   // (still kept: the 7 days)
+        QVERIFY(v.pending && v.canUndo);
+        const qint64 days = QDateTime::currentDateTime().daysTo(v.takesEffect);
+        QVERIFY2(days == 6 || days == 7, qPrintable(QString::number(days)));
+        m.undo();
+        v = next(changed);
+        QCOMPARE(v.chosenDays, jd::kForeverDays);
+        QVERIFY(!v.pending);
+        m.choose(365);   // (from Forever, shorter again)
+        v = next(changed);
+        QVERIFY(v.pending && v.chosenDays == 365);
+    }
+    void aRaisedChoiceTakesEffectAtOnce()
+    {
+        Comp a(m_dir.filePath("r2"), "Desk", bucket());
+        RetentionModel m(a.runner());
+        QSignalSpy changed(&m, &RetentionModel::changed);
+        m.choose(7);
+        RetentionView v = next(changed);
+        QVERIFY(v.pending);
+        m.choose(30);   // (longer than the 7 days chosen, shorter than what is in force: the effective setting stays Forever until the 7 days pass)
+        v = next(changed);
+        QCOMPARE(v.chosenDays, quint64(30));
+        QVERIFY(v.pending);
+        m.choose(jd::kForeverDays);
+        v = next(changed);
+        QCOMPARE(v.chosenDays, jd::kForeverDays);
+        QVERIFY(!v.pending);
+    }
+    void noRunnerOrAStoppedOneSaysSo()
+    {
+        RetentionModel none(nullptr);
+        QSignalSpy failed(&none, &RetentionModel::failed);
+        none.refresh();
+        QCOMPARE(failed.count(), 1);
+        Comp a(m_dir.filePath("r3"), "Desk", bucket());
+        RetentionModel m(a.runner());
+        QSignalSpy bad(&m, &RetentionModel::failed);
+        QSignalSpy changed(&m, &RetentionModel::changed);
+        a.runner()->stop();
+        m.choose(7);
+        QVERIFY(bad.wait(jdtest::kWait));
+        QCOMPARE(changed.count(), 0);
+    }
+    // The Settings page between the Drives tab and the model: what the drive says is shown, a shorter choice is asked about and saved, Undo writes the old one.
+    void theSettingsPageShowsSavesAndUndoesTheChoiceThroughTheModel()
+    {
+        Comp a(m_dir.filePath("r5"), "Desk", bucket());
+        RetentionModel m(a.runner());
+        QSettings store(m_dir.filePath("page.ini"), QSettings::IniFormat);
+        jd::AppSettings settings(&store, std::make_shared<jd::MemorySecretStore>());
+        jd::SettingsPage page(&settings, nullptr);
+        jd::DriveConfig drive;
+        drive.folder = a.folder;
+        drive.endpoint = "https://s3.garage.example:3900";
+        drive.bucket = "b";
+        drive.computerName = "Desk";
+        page.setDriveSource([drive] { return std::optional<jd::DriveConfig>(drive); });
+        page.setRetentionModel(&m);
+        page.resize(760, 560);
+        page.show();
+        page.showTab("drives");
+        auto *combo = page.findChild<QComboBox *>("retentionCombo");
+        QVERIFY(combo);
+        QTRY_VERIFY_WITH_TIMEOUT(combo->isEnabled(), jdtest::kWait);
+        QCOMPARE(combo->currentText(), QString("Forever"));   // (a drive with no policy)
+        combo->setCurrentIndex(combo->findText("30 days"));
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = page.findChild<QMessageBox *>("retentionQuestion")) != nullptr, jdtest::kWait);
+        box->findChild<QPushButton *>("retentionChange")->click();
+        auto *note = page.findChild<QLabel *>("retentionNote");
+        QTRY_VERIFY_WITH_TIMEOUT(note->isVisibleTo(&page), jdtest::kWait);
+        QVERIFY(note->text().startsWith("Takes effect on "));
+        QCOMPARE(combo->currentText(), QString("30 days"));
+        auto *undo = page.findChild<QPushButton *>("retentionUndo");
+        QVERIFY(undo->isVisibleTo(&page));
+        undo->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!note->isVisibleTo(&page), jdtest::kWait);
+        QCOMPARE(combo->currentText(), QString("Forever"));
+        // a longer choice is saved with no question (from Forever, none is longer: pick a shorter, wait for it, then raise it)
+        combo->setCurrentIndex(combo->findText("1 year"));
+        QTRY_VERIFY_WITH_TIMEOUT((box = page.findChild<QMessageBox *>("retentionQuestion")) != nullptr, jdtest::kWait);
+        box->findChild<QPushButton *>("retentionChange")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(note->isVisibleTo(&page), jdtest::kWait);
+        combo->setCurrentIndex(combo->findText("Forever"));
+        QVERIFY(!page.findChild<QMessageBox *>("retentionQuestion"));
+        QTRY_VERIFY_WITH_TIMEOUT(!note->isVisibleTo(&page), jdtest::kWait);
+        QCOMPARE(combo->currentText(), QString("Forever"));
+    }
+    void destroyingTheModelWithARequestUnderWayIsSafe()
+    {
+        Comp a(m_dir.filePath("r4"), "Desk", bucket());
+        {
+            RetentionModel m(a.runner());
+            m.choose(7);
+            m.undo();
+        }
+        QCoreApplication::processEvents();
+    }
+};
+
+JD_TEST(RetentionModelTests);
+#include "retentionmodel_test.moc"

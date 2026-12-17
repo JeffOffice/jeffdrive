@@ -23,6 +23,7 @@ add_library(jdapp STATIC
   look.cpp
   markindex.cpp
   pagekit.cpp
+  retentionmodel.cpp
   runnerbridge.cpp
   sharemodel.cpp
   sharepage.cpp
@@ -117,6 +118,7 @@ add_executable(jeffdriveapptests
   tests/statuspage_test.cpp
   tests/statusreal_test.cpp
   tests/historymodel_test.cpp
+  tests/retentionmodel_test.cpp
   tests/historyscreens_test.cpp
   tests/exportpage_test.cpp
   tests/sharemodel_test.cpp

@@ -31,6 +31,7 @@ class RestoreDayPage;
 class SettingsPage;
 class SharePage;
 class ShareFlow;
+class RetentionModel;
 class ShareModel;
 class VersionHistoryPage;
 
@@ -46,6 +47,8 @@ public:
     void showPage(const QString &key);
     // What the three history pages ask (null: no drive is running here; they say so). Pages already open follow it.
     void setHistoryModel(HistoryModel *model);
+    // What the Settings page's "keep old versions for" row asks and saves through (null: the row cannot be changed).
+    void setRetentionModel(RetentionModel *model);
     // What the Export page asks (null: no drive is running here; it says so).
     void setExportModel(ExportModel *model);
     // What the Share Links page asks (null: no drive is running here; it says so). Not owned.
@@ -93,6 +96,7 @@ private:
     bool m_quitting = false;
     jp::FileScreen *m_screen;
     QPointer<HistoryModel> m_history;
+    QPointer<RetentionModel> m_retention;
     QPointer<ExportModel> m_export;
     QPointer<ExportPage> m_exportPage;
     ShareFlow *m_flow = nullptr;   // (where the Share Links page is in making a link: it outlives the page, which is made new each time it is shown)

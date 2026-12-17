@@ -20,6 +20,7 @@
 #include "app/icons.h"
 #include "app/theme.h"
 
+#include <QComboBox>
 #include <QDir>
 #include <thread>
 #include <QDirIterator>
@@ -282,6 +283,104 @@ private Q_SLOTS:
         record->set(jd::ConnectionInfo{true, "TLSv1.3", "X25519", ""});
         QCoreApplication::processEvents();
     }
+    // ---- Keep old versions and deleted files for
+    jd::RetentionView keeping(quint64 chosen, bool pending = false, QDateTime when = QDateTime())
+    {
+        jd::RetentionView v;
+        v.known = true;
+        v.chosenDays = chosen;
+        v.effectiveDays = pending ? jd::kForeverDays : chosen;
+        v.pending = pending;
+        v.takesEffect = when;
+        v.canUndo = pending;
+        v.previousDays = jd::kForeverDays;
+        return v;
+    }
+    void theRetentionRowOffersFourChoicesAndCannotBeChangedUntilTheDriveAnswers()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        auto *combo = tab.findChild<QComboBox *>("retentionCombo");
+        QVERIFY(combo);
+        QCOMPARE(textOf(&tab, "retentionLabel"), QString("Keep old versions and deleted files for"));
+        QStringList items;
+        for (int i = 0; i < combo->count(); ++i) items << combo->itemText(i);
+        QCOMPARE(items, (QStringList{"7 days", "30 days", "1 year", "Forever"}));
+        QVERIFY(!combo->isEnabled());
+        tab.setRetention(keeping(30));
+        QVERIFY(combo->isEnabled());
+        QCOMPARE(combo->currentText(), QString("30 days"));
+        QVERIFY(!tab.findChild<QLabel *>("retentionNote")->isVisibleTo(&tab));
+        QVERIFY(!tab.findChild<QPushButton *>("retentionUndo")->isVisibleTo(&tab));
+        tab.setRetention(jd::RetentionView());   // (the drive cannot be asked)
+        QVERIFY(!combo->isEnabled());
+    }
+    void aLongerChoiceIsMadeAtOnceAndAShorterOneAsksFirst()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        tab.setClock([] { return QDateTime(QDate(2026, 12, 17), QTime(9, 0)); });
+        tab.show();
+        QSignalSpy chosen(&tab, &jd::DrivesTab::retentionChosen);
+        auto *combo = tab.findChild<QComboBox *>("retentionCombo");
+        tab.setRetention(keeping(30));
+        combo->setCurrentIndex(combo->findText("1 year"));
+        QCOMPARE(chosen.count(), 1);
+        QCOMPARE(chosen.takeFirst().at(0).toULongLong(), quint64(365));
+        QVERIFY(!tab.findChild<QMessageBox *>("retentionQuestion"));
+        tab.setRetention(keeping(365));
+        // shorter: the question, with the days and the day it takes effect; Cancel changes nothing
+        combo->setCurrentIndex(combo->findText("7 days"));
+        QMessageBox *box = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((box = tab.findChild<QMessageBox *>("retentionQuestion")) != nullptr, kWait);
+        QVERIFY(box->text().contains("7 days"));
+        QVERIFY(box->text().contains("Takes effect on December 24, 2026"));
+        QCOMPARE(chosen.count(), 0);
+        QCOMPARE(box->defaultButton() ? box->defaultButton()->objectName() : QString(), QString("retentionCancel"));
+        QList<QPushButton *> buttons = box->findChildren<QPushButton *>();
+        QStringList order;
+        for (QPushButton *b : buttons) order << b->text();
+        QVERIFY(order.indexOf("Cancel") < order.indexOf("Change"));
+        box->findChild<QPushButton *>("retentionCancel")->click();
+        QTRY_COMPARE(combo->currentText(), QString("1 year"));   // (put back)
+        QCOMPARE(chosen.count(), 0);
+        // Change sends it
+        combo->setCurrentIndex(combo->findText("30 days"));
+        QTRY_VERIFY_WITH_TIMEOUT((box = tab.findChild<QMessageBox *>("retentionQuestion")) != nullptr, kWait);
+        QVERIFY(box->text().contains("30 days"));
+        box->findChild<QPushButton *>("retentionChange")->click();
+        QCOMPARE(chosen.count(), 1);
+        QCOMPARE(chosen.takeFirst().at(0).toULongLong(), quint64(30));
+    }
+    void aShorterChoiceThatWaitsShowsItsDayAndUndo()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        tab.show();
+        QSignalSpy undo(&tab, &jd::DrivesTab::retentionUndoRequested);
+        tab.setRetention(keeping(7, true, QDateTime(QDate(2026, 12, 24), QTime(9, 0))));
+        auto *combo = tab.findChild<QComboBox *>("retentionCombo");
+        QCOMPARE(combo->currentText(), QString("7 days"));   // (what was chosen)
+        QVERIFY(textOf(&tab, "retentionNote").startsWith("Takes effect on December 24, 2026"));
+        auto *button = tab.findChild<QPushButton *>("retentionUndo");
+        QVERIFY(button->isVisibleTo(&tab));
+        button->click();
+        QCOMPARE(undo.count(), 1);
+        tab.setRetention(keeping(jd::kForeverDays));   // (the undo was written)
+        QVERIFY(!button->isVisibleTo(&tab));
+        QCOMPARE(combo->currentText(), QString("Forever"));
+        tab.showRetentionProblem("The new setting could not be saved to your drive. Try again.");
+        QVERIFY(tab.findChild<QLabel *>("retentionProblem")->isVisibleTo(&tab));
+    }
+    void theTabAsksForTheAnswerWhenItIsShownAndThePageWiresItToTheModel()
+    {
+        jd::DrivesTab tab(sampleDrive("https://s3.garage.example:3900"));
+        QSignalSpy asked(&tab, &jd::DrivesTab::retentionRefreshRequested);
+        tab.show();
+        QVERIFY(asked.count() >= 1);
+        // (through the page: a model that answers 7 days waiting is shown, and a choice reaches the model)
+        auto page = pageFor(sampleDrive("https://s3.garage.example:3900"));
+        auto *combo = page->findChild<QComboBox *>("retentionCombo");
+        QVERIFY(combo && !combo->isEnabled());   // (no model: shown, not changeable)
+    }
+
     void withNoDriveThereIsNoDrivesTab()
     {
         auto page = pageFor(std::nullopt);

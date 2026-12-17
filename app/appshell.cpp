@@ -264,6 +264,8 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
         m_bridge->enableMarks(m_stateFolder, tuning.leaveOut);   // (Linux only: other systems write no marks)
         m_history = std::make_unique<HistoryModel>(&m_bridge->runner());
         m_window.setHistoryModel(m_history.get());
+        m_retention = std::make_unique<RetentionModel>(&m_bridge->runner());
+        m_window.setRetentionModel(m_retention.get());
         m_export = std::make_unique<ExportModel>(&m_bridge->runner());
         m_export->setHistory(m_history.get());
         m_export->setBridge(m_bridge.get());
@@ -306,6 +308,8 @@ void AppShell::shutDown()
     m_share.reset();   // (it stops a send at its next part; dropping it may wait up to the model's quitWaitMs, 2 seconds, on this thread)
     m_window.setExportModel(nullptr);
     m_export.reset();   // (it stops an export at the end of its round, and lets go of the runner)
+    m_window.setRetentionModel(nullptr);
+    m_retention.reset();   // (a request under way is waited for)
     m_window.setHistoryModel(nullptr);
     m_history.reset();   // (it stops a restore at its next file, and lets go of the runner)
     if (m_bridge) {
@@ -336,6 +340,8 @@ void AppShell::stopDrive()
     m_share.reset();   // (dropping it may wait up to the model's quitWaitMs, 2 seconds, on this thread)
     m_window.setExportModel(nullptr);
     m_export.reset();
+    m_window.setRetentionModel(nullptr);
+    m_retention.reset();
     m_window.setHistoryModel(nullptr);
     m_history.reset();
     if (m_bridge) {

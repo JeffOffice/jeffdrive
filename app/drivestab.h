@@ -5,12 +5,15 @@
 
 #include "connection.h"
 #include "driveconfig.h"
+#include "retentionmodel.h"
 
+#include <functional>
 #include <optional>
 
 #include <QPointer>
 #include <QWidget>
 
+class QComboBox;
 class QLabel;
 class QMessageBox;
 class QPushButton;
@@ -37,9 +40,21 @@ public:
     void setDisconnecting(bool on);
     void showDisconnectProblem(const QString &problem);
 
+    // The retention row: what the drive keeps by now. Until this is called (or when the view is not known) the choice is shown but cannot be made.
+    void setRetention(const RetentionView &view);
+    void showRetentionProblem(const QString &problem);
+    static QString retentionText(quint64 days);   // "7 days", "30 days", "1 year", "Forever"
+    // A shorter choice asks first (Cancel, then Change). `days` is one of the four choices.
+    void askToShorten(quint64 days);
+    // For tests: the clock the "takes effect" day of a question is counted from (null: the system's).
+    void setClock(std::function<QDateTime()> now) { m_clock = std::move(now); }
+
 Q_SIGNALS:
     void openFolderRequested();
     void disconnectConfirmed();
+    void retentionChosen(quint64 days);   // a longer choice at once, a shorter one after its question
+    void retentionUndoRequested();
+    void retentionRefreshRequested();     // the tab is shown: the answer is wanted
 
 protected:
     void changeEvent(QEvent *e) override;
@@ -47,11 +62,20 @@ protected:
 
 private:
     void recolor();
+    void retentionPicked();
+    void showRetentionRow();
+    static QString dayText(const QDateTime &when);
     ElidedLabel *m_folder = nullptr;
     QLabel *m_service = nullptr, *m_bucket = nullptr, *m_prefix = nullptr, *m_prefixLabel = nullptr, *m_computer = nullptr, *m_encryption = nullptr, *m_connection = nullptr;
     QLabel *m_problem = nullptr, *m_heading = nullptr, *m_waiting = nullptr;
     QPushButton *m_open = nullptr, *m_disconnect = nullptr;
-    QPointer<QMessageBox> m_question;
+    QPointer<QMessageBox> m_question, m_retentionQuestion;
+    QComboBox *m_retention = nullptr;
+    QLabel *m_retentionNote = nullptr, *m_retentionProblem = nullptr, *m_retentionLabel = nullptr;
+    QPushButton *m_retentionUndo = nullptr;
+    RetentionView m_view;
+    std::function<QDateTime()> m_clock;
+    bool m_applyingRetention = false;
     QString m_name;
     bool m_recoloring = false;
 };

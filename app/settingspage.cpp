@@ -5,6 +5,7 @@
 #include "driveconfig.h"
 #include "drivestab.h"
 #include "pagekit.h"
+#include "retentionmodel.h"
 
 #include "app/icons.h"
 
@@ -140,6 +141,38 @@ void SettingsPage::showDisconnectProblem(const QString &problem)
     if (m_drives) m_drives->showDisconnectProblem(problem);
 }
 
+void SettingsPage::setRetentionModel(RetentionModel *model)
+{
+    if (m_retention == model) return;
+    if (m_retention && m_drives) {   // (the old model and the tab let go of each other)
+        m_retention->disconnect(m_drives);
+        m_drives->disconnect(m_retention);
+    }
+    m_retention = model;
+    wireRetention();
+}
+
+// The Drives tab and the retention model talk through here; the tab never sees the model.
+void SettingsPage::wireRetention()
+{
+    if (!m_drives) return;
+    m_drives->disconnect(this);   // (the tab's signals to the page, each made again below)
+    connect(m_drives, &DrivesTab::openFolderRequested, this, &SettingsPage::openFolderRequested);
+    connect(m_drives, &DrivesTab::disconnectConfirmed, this, &SettingsPage::disconnectRequested);
+    if (!m_retention) {
+        m_drives->setRetention(RetentionView());
+        return;
+    }
+    RetentionModel *model = m_retention;
+    DrivesTab *tab = m_drives;
+    connect(tab, &DrivesTab::retentionRefreshRequested, model, &RetentionModel::refresh);
+    connect(tab, &DrivesTab::retentionChosen, model, &RetentionModel::choose);
+    connect(tab, &DrivesTab::retentionUndoRequested, model, &RetentionModel::undo);
+    connect(model, &RetentionModel::changed, tab, &DrivesTab::setRetention);
+    connect(model, &RetentionModel::failed, tab, &DrivesTab::showRetentionProblem);
+    if (tab->isVisible()) model->refresh();
+}
+
 void SettingsPage::updateDrives()
 {
     const std::optional<DriveConfig> drive = m_driveSource ? m_driveSource() : std::nullopt;
@@ -155,8 +188,7 @@ void SettingsPage::updateDrives()
     auto *tab = new DrivesTab(*drive);
     m_drives = tab;
     tab->setConnection(m_connectionSource ? m_connectionSource() : std::nullopt);
-    connect(tab, &DrivesTab::openFolderRequested, this, &SettingsPage::openFolderRequested);
-    connect(tab, &DrivesTab::disconnectConfirmed, this, &SettingsPage::disconnectRequested);
+    wireRetention();
     addTab(QStringLiteral("drives"), say("Drives"), scrolling(tab));
     recolor();
 }

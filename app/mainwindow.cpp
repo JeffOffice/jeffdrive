@@ -7,6 +7,7 @@
 #include "exportpage.h"
 #include "historyscreens.h"
 #include "look.h"
+#include "retentionmodel.h"
 #include "settingspage.h"
 #include "sharemodel.h"
 #include "sharepage.h"
@@ -136,6 +137,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             if (m_connectionRecord) page->setConnectionRecord(m_connectionRecord);
             else page->setConnectionSource(m_connectionSource);
             page->setDriveSource(m_driveSource);
+            page->setRetentionModel(m_retention);
             return page;
         }
         if (key == QLatin1String("about")) return new AboutPage;
@@ -156,6 +158,12 @@ void MainWindow::setHistoryModel(HistoryModel *model)
     if (m_versionPage) m_versionPage->setModel(model);
     if (m_deletedPage) m_deletedPage->setModel(model);
     if (m_dayPage) m_dayPage->setModel(model);
+}
+
+void MainWindow::setRetentionModel(RetentionModel *model)
+{
+    m_retention = model;
+    if (m_settingsPage) m_settingsPage->setRetentionModel(model);
 }
 
 void MainWindow::setExportModel(ExportModel *model)

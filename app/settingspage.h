@@ -29,6 +29,7 @@ namespace jd {
 class AppSettings;
 class Autostart;
 class DrivesTab;
+class RetentionModel;
 
 class SettingsPage : public QWidget {
     Q_OBJECT
@@ -53,6 +54,8 @@ public:
     void setDriveSource(std::function<std::optional<DriveConfig>()> source);
     // The disconnect did not happen: the Drives tab says why and its button works again.
     void showDisconnectProblem(const QString &problem);
+    // Where the Drives tab's "keep old versions for" row gets and saves its answer (not owned; null: the row is shown but cannot be changed).
+    void setRetentionModel(RetentionModel *model);
 
 Q_SIGNALS:
     void openFolderRequested();
@@ -85,6 +88,7 @@ private:
     void syncAutostart();
     void recolor();
     void updateDrives();
+    void wireRetention();
     void removeTab(const QString &key);
 
     AppSettings *m_settings;
@@ -100,6 +104,7 @@ private:
     std::function<std::optional<ConnectionInfo>()> m_connectionSource;
     std::shared_ptr<ConnectionRecord> m_record;
     QPointer<DrivesTab> m_drives;
+    QPointer<RetentionModel> m_retention;
     QLineEdit *m_host = nullptr, *m_port = nullptr, *m_user = nullptr, *m_password = nullptr;
     QListWidget *m_leaveList = nullptr;
     QLineEdit *m_leaveField = nullptr;
