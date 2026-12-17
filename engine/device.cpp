@@ -2836,6 +2836,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     std::vector<std::string> blocked;
     std::vector<std::string> unlistable;  // the part of `blocked` that is a subfolder the system would not list
     std::set<std::string> doubtSkipped;  // what this walk could not decide (held back, left out, unreadable, changed while read)
+    std::set<std::string> unsureNow;     // of those: files whose old version the drive could not be asked about (held, nothing published)
     std::vector<Change> puts;
     std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
     bool pausedScan = false;
@@ -3154,6 +3155,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         std::vector<Change> rest, toKeep;
         std::map<VersionId, Availability> held;  // the versions of one path whose pieces the bucket has (asked once per path)
         std::string heldFor;
+        bool heldAsked = false;  // the page for heldFor could be had
         std::vector<std::string> keepNow;
         std::set<std::string> keepForCutView;
         // Is the drive's record cut by a damaged journal that is not this computer's own old one? (A retired identity's lost part
@@ -3200,22 +3202,37 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             }
             // An older version of this path with these bytes and flag whose pieces the bucket still has.
             const VersionRef *older = nullptr;
+            bool unsure = false;  // some equal version could not be asked about: nothing is known, nothing is published
             for (const VersionRef &v : refs)
                 if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) {
                     if (heldFor != c.path) {
                         heldFor = c.path;
                         held.clear();
+                        heldAsked = true;
                         HistoryOptions ho;
                         ho.packsExist = ho.searchPacks = true;
                         History asking(*this, ho);
                         auto page = asking.versions(c.path, 0, size_t(1) << 20);
+                        heldAsked = page.ok();
                         if (page.ok()) for (const VersionInfo &vi : page.value.items) held[vi.id] = vi.available;
+                    }
+                    if (!heldAsked) {  // a page that could not be had says nothing about the versions: not "none are there"
+                        if (kComebackRules) unsure = true;
+                        continue;
                     }
                     auto at = held.find(v.version);
                     if (at != held.end() && at->second == Availability::Yes) { older = &v; break; }
+                    if (kComebackRules && (at == held.end() || at->second == Availability::Unknown)) unsure = true;
                 }
             if (older) {
                 setRecord(older->version, older->change().recipe, older->change().executable, false);
+                continue;
+            }
+            if (unsure) {  // the drive could not say whether those bytes are safe in it: nothing is put or removed; the next walk asks again
+                doubtSkipped.insert(c.path);
+                unsureNow.insert(c.path);
+                ++sum.skipped;
+                ++sum.heldUnsure;
                 continue;
             }
 

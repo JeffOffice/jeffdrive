@@ -1143,3 +1143,76 @@ TEST(comeback_m1_a_deleted_file_is_followed_whatever_its_executable_flag_is_here
     CHECK(g.p.a.dev->pull().ok());
     CHECK(!fs::exists(g.p.a.root / "f1.txt"));
 }
+
+namespace {
+
+// A store that forwards to another and can be told to fail every `exists` (the bucket does not answer the question).
+class FlakyExists : public ObjectStore {
+public:
+    explicit FlakyExists(ObjectStore &in) : in_(in) {}
+    bool failExists = false;
+    Status put(const std::string &k, const Bytes &d) override { return in_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return in_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override { return in_.get(k); }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return in_.getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { return in_.getTail(k, l); }
+    Result<bool> exists(const std::string &k) override {
+        if (!failExists) return in_.exists(k);
+        Result<bool> r;
+        r.status = Status::error(Status::Unavailable, "the bucket did not answer (test)");
+        return r;
+    }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return in_.list(p, a, n); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return in_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return in_.remove(k); }
+
+private:
+    ObjectStore &in_;
+};
+
+// Like Gone (without the flag), with a store of A's that can fail `exists`.
+struct GoneFlaky {
+    World w;
+    FlakyExists fa;
+    Node a, b;
+    explicit GoneFlaky(const std::string &name) : w(name), fa(w.mem), a(w.base, "A", fa), b(w.base, "B", w.mem) {
+        writeFile(a.root / "f1.txt", randomBytes(1, 900));
+        writeFile(a.root / "f2.txt", randomBytes(2, 1100));
+        a.sync();
+        b.sync();
+        writeFile(b.root / "f1.txt", randomBytes(10, 1010));  // B's own version, which A pulls
+        b.sync();
+        a.sync();
+        fs::remove(b.root / "f1.txt");
+        b.sync();
+        fs::remove(a.state / "snapshot");
+        a.restart();
+    }
+};
+
+}  // namespace
+
+// M2 and M3: the bucket cannot say whether the deleted version's pieces are there (a failed request is not "no"): nothing is put and
+// nothing is removed; when it answers, the drive is followed.
+TEST(comeback_m2_an_unanswered_question_holds_the_file_and_the_next_walk_follows_the_drive) {
+    GoneFlaky g("comeback_m2_unknown");
+    const size_t puts = putsIn(g.w.mem);
+    g.fa.failExists = true;
+    for (int walk = 0; walk < 2; ++walk) {
+        auto r = g.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(putsIn(g.w.mem), puts);
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+        CHECK_EQ(r.value.keptCopies, uint64_t(0));
+        CHECK(readFile(g.a.root / "f1.txt") == randomBytes(10, 1010));  // as it was: not put, not removed
+    }
+    g.fa.failExists = false;
+    auto r = g.a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(g.w.mem), puts);
+    CHECK(g.a.dev->pull().ok());
+    CHECK(!fs::exists(g.a.root / "f1.txt"));
+    g.b.sync();
+    CHECK(filesOf(g.a.root) == filesOf(g.b.root));
+    CHECK_EQ(deletesIn(g.w.mem), size_t(1));
+}

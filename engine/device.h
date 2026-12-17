@@ -42,6 +42,9 @@ struct PublishSummary {
     uint64_t filesRechecked = 0;  // read again only to compare with the record (nothing uploaded)
     uint64_t putsJournaled = 0;
     uint64_t keptCopies = 0;  // files the drive had never seen, on a computer in doubt, moved to "name (kept copy N)"
+    // Files held back (nothing published, nothing removed) because the drive could not be asked whether the old version they match is
+    // still there (a request failed): they stay as they are, and the next walk asks again.
+    uint64_t heldUnsure = 0;
     uint64_t deletesJournaled = 0;
     uint64_t foldersJournaled = 0;  // folder records written or removed
     uint64_t batchesWritten = 0;
