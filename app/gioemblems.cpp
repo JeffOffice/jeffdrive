@@ -24,6 +24,7 @@ struct GioApi {
     void (*errorFree)(void *) = nullptr;
 };
 
+constexpr int kNoFollow = 1;      // G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS: a link is the thing itself, never what it points to
 constexpr int kTypeInvalid = 0;   // G_FILE_ATTRIBUTE_TYPE_INVALID: with no value, unsets the attribute
 constexpr int kTypeStringv = 9;   // G_FILE_ATTRIBUTE_TYPE_STRINGV
 const char *const kAttribute = "metadata::emblems";
@@ -60,7 +61,7 @@ public:
         Result result = Result::Failed;
         void *error = nullptr;
         std::vector<std::string> current;
-        if (void *info = api_.queryInfo(file, kAttribute, 0, cancellable, &error)) {
+        if (void *info = api_.queryInfo(file, kAttribute, kNoFollow, cancellable, &error)) {
             char **values = api_.getStringv(info, kAttribute);
             for (; values && *values; ++values) current.push_back(*values);
             api_.unref(info);
@@ -81,12 +82,12 @@ public:
             } else {
                 int ok;
                 if (next.empty()) {
-                    ok = api_.setAttribute(file, kAttribute, kTypeInvalid, nullptr, 0, cancellable, &error);
+                    ok = api_.setAttribute(file, kAttribute, kTypeInvalid, nullptr, kNoFollow, cancellable, &error);
                 } else {
                     std::vector<char *> list;
                     for (std::string &n : next) list.push_back(&n[0]);
                     list.push_back(nullptr);
-                    ok = api_.setAttribute(file, kAttribute, kTypeStringv, list.data(), 0, cancellable, &error);
+                    ok = api_.setAttribute(file, kAttribute, kTypeStringv, list.data(), kNoFollow, cancellable, &error);
                 }
                 result = ok ? Result::Wrote : Result::Failed;
             }

@@ -39,6 +39,7 @@ struct FakeDisk {
     std::mutex m;
     std::map<std::string, std::string> emblems;   // absolute path -> our emblem
     uint64_t calls = 0;
+    std::vector<std::string> log;   // every path asked about
     bool failAll = false;
     int delayMs = 0;               // each call takes this long
     bool hang = false;             // each call waits until it is cancelled (or a second and a half has passed: a test must end)
@@ -60,6 +61,16 @@ struct FakeDisk {
         std::lock_guard<std::mutex> lock(m);
         this->*flag = value;
     }
+    std::vector<std::string> paths()
+    {
+        std::lock_guard<std::mutex> lock(m);
+        return log;
+    }
+    void mark(const std::string &p, const std::string &emblem)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        emblems[p] = emblem;
+    }
     bool waiting()
     {
         std::lock_guard<std::mutex> lock(m);
@@ -79,6 +90,7 @@ public:
     {
         std::unique_lock<std::mutex> lock(d_->m);
         ++d_->calls;
+        d_->log.push_back(path);
         if (d_->hang) {
             d_->inCall = true;
             d_->cancelled = false;
@@ -207,6 +219,27 @@ class EmblemMarksTests : public QObject {
         m.waitIdle();   // (the walk)
         m.refresh(s, 0);
         m.waitIdle();
+    }
+
+    // A journal as a person's disk or another program may have left it: `lines` are "emblem<TAB>path" (the tab is written for you).
+    void writeJournalFile(const QString &root, const QStringList &lines, const QByteArray &extra = QByteArray())
+    {
+        QFile f(m_state + "/file-marks.journal");
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(("#root=" + root + "\n").toUtf8());
+        for (const QString &l : lines) f.write((l + "\n").toUtf8());
+        f.write(extra);
+    }
+    // True when any path the backend was asked about is, once links and ".." are followed, outside the drive's folder.
+    bool askedAboutAnythingOutside()
+    {
+        const QString inside = QFileInfo(m_folder).canonicalFilePath();
+        for (const std::string &p : m_disk->paths()) {
+            QString c = QFileInfo(name(p)).canonicalFilePath();
+            if (c.isEmpty()) c = QFileInfo(QFileInfo(name(p)).absolutePath()).canonicalFilePath();
+            if (c != inside && !c.startsWith(inside + "/")) return true;
+        }
+        return false;
     }
 
 private Q_SLOTS:
@@ -395,7 +428,7 @@ private Q_SLOTS:
         QCOMPARE(name(at("e")), name(s.emblemSynced));
         QCOMPARE(name(at("a/g.txt")), name(s.emblemSyncing));
         QCOMPARE(name(at("a")), name(s.emblemSyncing));
-        QVERIFY(m2->counts().failed >= 1);   // (the removal)
+        QVERIFY(m2->counts().gone >= 1);   // (the removal: the folder is not there)
         QVERIFY(m2->shown().count("c") == 0);
         m2->stop(true);
         QVERIFY(m2->waitStopped(10000));
@@ -510,6 +543,78 @@ private Q_SLOTS:
         for (int i = 0; i < 200; ++i) m->refresh(snap, 2 + i);   // (the worker is inside a hanging call: none of these waits for it)
         QVERIFY2(t.elapsed() < 200, qPrintable(QString::number(t.elapsed())));
         m_disk->set(&FakeDisk::hang, false);
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void journalPathsThatGoUpOrOutAreNeverApplied()
+    {
+        const QString outside = m_tmp.path() + "/outside";
+        touch(outside + "/x");
+        touch(outside + "/y");
+        const MarkSettings d;
+        for (const QString &f : {outside + "/x", outside + "/y"}) m_disk->mark(f.toStdString(), d.emblemSynced);
+        m_disk->mark((m_folder + "/top.txt").toStdString(), d.emblemSynced);
+        const QString e = name(d.emblemSynced);
+        writeJournalFile(m_folder, {e + "\t../outside/x", e + "\t" + outside + "/y", e + "\ta/../../outside/x", e + "\ta//b", e + "\t./a", e + "\ta/./b",
+                                   e + "\ta/b/", e + "\t", e + "\ttop.txt"});
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        QVERIFY(!askedAboutAnythingOutside());
+        QCOMPARE(m_disk->get((outside + "/x").toStdString()), d.emblemSynced);
+        QCOMPARE(m_disk->get((outside + "/y").toStdString()), d.emblemSynced);
+        QCOMPARE(at("top.txt"), std::string());   // (the one good line is still honored: this file is not wanted a mark)
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void aJournalOfAnotherDriveIsNotAppliedHere()
+    {
+        const MarkSettings d;
+        m_disk->mark((m_folder + "/top.txt").toStdString(), d.emblemSynced);
+        writeJournalFile(m_tmp.path() + "/another-drive", {name(d.emblemSynced) + "\ttop.txt"});
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        QCOMPARE(name(at("top.txt")), name(d.emblemSynced));   // (not taken off: it was not ours to judge)
+        for (const std::string &p : m_disk->paths()) QVERIFY2(p != (m_folder + "/top.txt").toStdString(), p.c_str());
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+        QFile f(m_state + "/file-marks.journal");   // (and the journal is this drive's now)
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(f.readLine()).trimmed(), "#root=" + m_folder);
+    }
+
+    void aLinkOnTheWayOrAtTheEndIsNeverMarked()
+    {
+        const QString outside = m_tmp.path() + "/outside";
+        touch(outside + "/x");
+        QVERIFY(jdtest::makeLink(outside, m_folder + "/link"));
+        const MarkSettings d;
+        m_disk->mark((outside + "/x").toStdString(), d.emblemProblem);
+        writeJournalFile(m_folder, {name(d.emblemSynced) + "\tlink/x", name(d.emblemSynced) + "\tlink"});   // (so that what is wanted differs from it)
+        auto m = make(quick());
+        MarkSnapshot snap = settled();
+        snap.problem = {"link/x"};   // (the runner lists a problem path under the link)
+        startAndLook(*m, snap);
+        QVERIFY(!askedAboutAnythingOutside());
+        for (const std::string &p : m_disk->paths()) QVERIFY2(p != (m_folder + "/link").toStdString(), p.c_str());
+        QCOMPARE(m_disk->get((outside + "/x").toStdString()), d.emblemProblem);
+        QVERIFY(m->counts().refused >= 2);
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void aJournalOverTheSizeCapIsNotRead()
+    {
+        const MarkSettings d;
+        m_disk->mark((m_folder + "/top.txt").toStdString(), d.emblemSynced);
+        QByteArray many;
+        const QByteArray line = (name(d.emblemSynced) + "\ttop.txt\n").toUtf8();
+        for (int i = 0; i < 200000; ++i) many += line;   // (more than 4 MB)
+        writeJournalFile(m_folder, {}, many);
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        QCOMPARE(name(at("top.txt")), name(d.emblemSynced));
         m->stop(false);
         QVERIFY(m->waitStopped(5000));
     }

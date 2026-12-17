@@ -24,6 +24,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr uintmax_t kJournalMaxBytes = 4u << 20;   // a journal over this is not read (20,000 marks take about 2 MB), nor is a line over kJournalLineMax
+constexpr size_t kJournalLineMax = 4096;
 constexpr int kDeadAfterFailures = 50;   // this many failed writes in a row, none between: the backend is not working (no session bus, say)
 
 std::string escaped(const std::string &s)
@@ -51,6 +53,31 @@ std::string unescaped(const std::string &s)
         }
     }
     return o;
+}
+
+// A path relative to the drive's folder, as the journal and the runner write it: "/" between names, "" is the folder itself. Nothing else is let
+// through: no leading "/", no empty, "." or ".." name, no NUL.
+bool validRelative(const std::string &rel)
+{
+    if (rel.empty()) return true;
+    if (rel[0] == '/' || rel.find('\0') != std::string::npos) return false;
+    size_t from = 0;
+    for (;;) {
+        const size_t slash = rel.find('/', from);
+        const std::string part = rel.substr(from, slash == std::string::npos ? std::string::npos : slash - from);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (slash == std::string::npos) return true;
+        from = slash + 1;
+    }
+}
+
+bool underRoot(const fs::path &real, const fs::path &root)
+{
+    auto r = root.begin();
+    auto p = real.begin();
+    for (; r != root.end(); ++r, ++p)
+        if (p == real.end() || *p != *r) return false;
+    return true;
 }
 
 // Cancels the backend's call that has run too long: one thread, armed before a call and disarmed after it.
@@ -214,6 +241,8 @@ public:
     uint64_t failed() const { return m_failedCount; }
     uint64_t queued() const { return m_queued; }
     uint64_t walks() const { return m_walks; }
+    uint64_t refused() const { return m_refused; }
+    uint64_t gone() const { return m_gone; }
 
 private:
     enum class Stop { No, Keep, Remove };
@@ -244,6 +273,8 @@ private:
 
     void work()
     {
+        std::error_code ec;
+        m_rootReal = fs::canonical(fs::u8path(m_root), ec);   // (empty when the folder is not there: no mark is written then)
         loadJournal();
         writeJournal();   // (the log of earlier runs becomes one line for each mark)
         if (!m_journalPath.empty()) m_journal.open(m_journalPath, std::ios::app | std::ios::binary);
@@ -390,23 +421,57 @@ private:
         }
     }
 
-    // One call to the backend, cancelled if it takes longer than `timeoutMs`.
-    EmblemBackend::Result applyOne(const std::string &rel, const std::string &emblem, int timeoutMs)
+    enum class Outcome { Wrote, Unchanged, Failed, Refused, Gone };
+
+    // The absolute path to give the backend for `rel` (in `abs`; nothing is returned then), or why not: Refused (the path is not one under the drive's folder that is a plain folder
+    // or file: a name that goes up or out, a link on the way or at the end) or Gone (it is not there). A mark is only ever written to a place
+    // that was looked at here, name by name, and found to be no link, and whose real parent folder is inside the drive's folder.
+    std::optional<Outcome> resolve(const std::string &rel, std::string &abs) const
     {
-        const std::string abs = rel.empty() ? m_root : m_root + "/" + rel;
+        if (!validRelative(rel) || m_rootReal.empty()) return Outcome::Refused;
+        abs = m_root;
+        if (rel.empty()) return std::nullopt;
+        size_t from = 0;
+        for (;;) {
+            const size_t slash = rel.find('/', from);
+            const bool last = slash == std::string::npos;
+            abs += "/" + rel.substr(from, last ? std::string::npos : slash - from);
+            std::error_code ec;
+            const fs::file_status st = fs::symlink_status(fs::u8path(abs), ec);
+            if (ec || st.type() == fs::file_type::not_found) return ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory ? Outcome::Refused : Outcome::Gone;
+            if (fs::is_symlink(st) || (!last && !fs::is_directory(st))) return Outcome::Refused;
+            if (last) break;
+            from = slash + 1;
+        }
+        std::error_code ec;
+        const fs::path parent = fs::canonical(fs::u8path(abs).parent_path(), ec);
+        if (ec || !underRoot(parent, m_rootReal)) return Outcome::Refused;
+        return std::nullopt;
+    }
+
+    // One call to the backend (cancelled if it takes longer than `timeoutMs`), for a path that was checked first.
+    Outcome applyOne(const std::string &rel, const std::string &emblem, int timeoutMs)
+    {
+        std::string abs;
+        if (const std::optional<Outcome> refused = resolve(rel, abs)) return *refused;
         if (m_watchdog) m_watchdog->arm(std::max(1, timeoutMs));
         const EmblemBackend::Result r = m_backend->apply(abs, emblem);
         if (m_watchdog) m_watchdog->disarm();
-        return r;
+        return r == EmblemBackend::Result::Wrote ? Outcome::Wrote : r == EmblemBackend::Result::Unchanged ? Outcome::Unchanged : Outcome::Failed;
     }
 
-    // Counts what the backend said; true when the backend should be given up on.
-    bool count(EmblemBackend::Result r)
+    // Counts what came of a call; true when the backend should be given up on.
+    bool count(Outcome r)
     {
-        if (r == EmblemBackend::Result::Wrote) ++m_written;
-        else if (r == EmblemBackend::Result::Unchanged) ++m_unchanged;
-        else ++m_failedCount;
-        m_streak = r == EmblemBackend::Result::Failed ? m_streak + 1 : 0;
+        switch (r) {
+        case Outcome::Wrote: ++m_written; break;
+        case Outcome::Unchanged: ++m_unchanged; break;
+        case Outcome::Failed: ++m_failedCount; break;
+        case Outcome::Refused: ++m_refused; break;
+        case Outcome::Gone: ++m_gone; break;
+        }
+        if (r == Outcome::Failed) ++m_streak;
+        else if (r == Outcome::Wrote || r == Outcome::Unchanged) m_streak = 0;
         return m_streak >= kDeadAfterFailures;
     }
 
@@ -430,8 +495,8 @@ private:
         }
         bool dead = false;
         for (const auto &j : batch) {
-            const EmblemBackend::Result r = applyOne(j.first, j.second, m_s.callTimeoutMs);
-            if (r == EmblemBackend::Result::Failed && !j.second.empty()) {
+            const Outcome r = applyOne(j.first, j.second, m_s.callTimeoutMs);
+            if (r != Outcome::Wrote && r != Outcome::Unchanged && !j.second.empty()) {
                 m_shown.erase(j.first);
                 m_gaveUp.insert(j.first);
             }
@@ -471,24 +536,34 @@ private:
         for (const std::string &rel : todo) {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
             if (left <= 0) break;
-            const EmblemBackend::Result r = applyOne(rel, std::string(), int(std::min<long long>(left, m_s.callTimeoutMs)));
-            if (r != EmblemBackend::Result::Failed) m_shown.erase(rel);
+            const Outcome r = applyOne(rel, std::string(), int(std::min<long long>(left, m_s.callTimeoutMs)));
+            if (r != Outcome::Failed) m_shown.erase(rel);
             if (count(r)) break;
         }
     }
 
+    // The journal's first line says whose it is: "#root=<the drive's folder>". A journal of another folder (or none, or a damaged one, or one over the
+    // size cap) is not used and not applied to this drive; a line whose path is not a plain relative path is skipped.
     void loadJournal()
     {
         if (m_journalPath.empty()) return;
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(fs::u8path(m_journalPath), ec);
+        if (ec || size > kJournalMaxBytes) return;
         std::ifstream in(m_journalPath, std::ios::binary);
         std::string line;
+        if (!std::getline(in, line) || line != "#root=" + escaped(m_root)) return;
+        std::unordered_map<std::string, std::string> marks;
         while (std::getline(in, line)) {
+            if (line.size() > kJournalLineMax) continue;
             const size_t tab = line.find('\t');
             if (tab == std::string::npos || tab == 0) continue;
             const std::string emblem = line.substr(0, tab), path = unescaped(line.substr(tab + 1));
-            if (emblem == "-") m_shown.erase(path);
-            else m_shown[path] = emblem;
+            if (!validRelative(path)) continue;
+            if (emblem == "-") marks.erase(path);
+            else marks[path] = emblem;
         }
+        m_shown = std::move(marks);
     }
 
     void writeJournal()
@@ -497,6 +572,7 @@ private:
         const std::string tmp = m_journalPath + ".tmp";
         {
             std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+            out << "#root=" << escaped(m_root) << '\n';
             for (const auto &kv : m_shown) out << kv.second << '\t' << escaped(kv.first) << '\n';
             if (!out) return;
         }
@@ -557,6 +633,7 @@ private:
     std::atomic<bool> m_stopFlag{false};
 
     // The worker thread's own.
+    fs::path m_rootReal;
     Watchdog *m_watchdog = nullptr;   // (under m_m: stop() reaches it from another thread)
     MarkIndex m_index;
     MarkSnapshot m_snapshot;
@@ -570,7 +647,7 @@ private:
     std::set<std::string> m_gaveUp;                          // writes that failed: not tried again until the next walk
     std::set<std::string> m_folders, m_files;                // what the last walk found, and folders seen since
     int m_streak = 0;
-    std::atomic<uint64_t> m_written{0}, m_unchanged{0}, m_failedCount{0}, m_queued{0}, m_walks{0};
+    std::atomic<uint64_t> m_written{0}, m_unchanged{0}, m_failedCount{0}, m_queued{0}, m_walks{0}, m_refused{0}, m_gone{0};
 };
 
 FileMarks::FileMarks(Options options, QObject *parent) : QObject(parent), m_o(std::move(options))
@@ -660,6 +737,8 @@ FileMarks::Counts FileMarks::counts() const
         c.failed = m_worker->failed();
         c.queued = m_worker->queued();
         c.walks = m_worker->walks();
+        c.refused = m_worker->refused();
+        c.gone = m_worker->gone();
     }
     return c;
 }
