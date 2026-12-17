@@ -234,11 +234,69 @@ TEST(retention_effective_equals_the_longest_in_force_during_the_window) {
     }
 }
 
-TEST(retention_newest_is_by_recorded_time_across_computers) {
+TEST(retention_newest_is_by_service_last_modified_across_computers) {
+    // no LastModified known (a store that lists no times): the recorded time orders them, as before
     std::vector<PolicyEntry> p = {pol(kA, 1, 7, 100), pol(kB, 1, 365, 200), pol(kA, 2, 30, 150)};
     const PolicyEntry *n = newestPolicy(p);
     CHECK(n && n->device == kB && n->days == 365);
     CHECK(newestPolicy({}) == nullptr);
+    // a writer whose clock is far ahead put a huge recorded time in its object: the service's own LastModified decides
+    p[0].atSeconds = 4'000'000'000;   // A's first, recorded in the far future
+    p[0].modified = 100;
+    p[1].modified = 200;
+    p[2].modified = 150;
+    n = newestPolicy(p);
+    CHECK(n && n->device == kB && n->days == 365);
+    // and a writer whose clock is behind cannot make its newer setting look older
+    std::vector<PolicyEntry> q = {pol(kA, 1, 30, 9000), pol(kB, 1, 7, 10)};
+    q[0].modified = 1000;
+    q[1].modified = 2000;   // written later, by the service's clock, with a recorded time long ago
+    n = newestPolicy(q);
+    CHECK(n && n->device == kB && n->days == 7);
+}
+
+TEST(retention_in_force_and_effective_follow_last_modified_not_the_recorded_time) {
+    // 30 days chosen first (recorded far in the future by a fast clock), then 7 days. By LastModified the 7 days came last, at day 10.
+    std::vector<PolicyEntry> p = {pol(kA, 1, 30, 50 * kDay, true), pol(kB, 1, 7, 1 * kDay)};
+    p[0].modified = 0;
+    p[1].modified = 10 * kDay;
+    CHECK_EQ(retentionInForce(p, 5 * kDay), uint64_t(30));
+    CHECK_EQ(retentionInForce(p, 10 * kDay), uint64_t(7));
+    CHECK_EQ(effectiveRetention(p, 11 * kDay), uint64_t(30));    // the shorter one waits its 7 days from its LastModified
+    CHECK_EQ(effectiveRetention(p, 17 * kDay + 1), uint64_t(7));
+    auto st = retentionState(p, 11 * kDay);
+    CHECK(st.pending && st.chosenDays == 7 && st.effectiveDays == 30 && st.takesEffectAt == 17 * kDay);
+}
+
+// Through a store: the policies read back carry the service's LastModified, and a computer whose service-time answers are skewed
+// (its recorded time is a year off) is still ordered by when the service stored the object.
+TEST(policy_read_orders_by_last_modified_with_skewed_writer_clocks) {
+    MemStore store;
+    int64_t real = 1'800'000'000;
+    store.modifiedClock = [&] { return real; };
+    int64_t skewed = real + 365 * kDay;
+    store.serviceClock = [&] { return skewed; };   // what the policy records: a year ahead
+    auto first = writePolicy(store, nullptr, kA, 30);
+    CHECK(first.ok() && first.value.atSeconds == skewed);
+    real += 3 * kDay;
+    skewed = real - 365 * kDay;                    // the other computer's recorded time: a year behind
+    auto second = writePolicy(store, nullptr, kB, 7);
+    CHECK(second.ok() && second.value.atSeconds == skewed);
+    auto set = readPolicies(store, nullptr);
+    CHECK(set.ok() && set.value.unreadable == 0 && set.value.entries.size() == 2);
+    for (const PolicyEntry &e : set.value.entries) CHECK(e.modified == (e.device == kA ? 1'800'000'000 : 1'800'000'000 + 3 * kDay));
+    const PolicyEntry *n = newestPolicy(set.value.entries);
+    CHECK(n && n->device == kB && n->days == 7);    // by the recorded times A's would be newest
+    // a folder store gives file times, so the same read works and every entry has a time
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path(JD_TEST_TMP) / "policy_lm_folder";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    FolderStore f(dir);
+    CHECK(writePolicy(f, nullptr, kA, 30).ok());
+    auto fset = readPolicies(f, nullptr);
+    CHECK(fset.ok() && fset.value.entries.size() == 1 && fset.value.entries[0].modified != kNoTime);
 }
 
 namespace {

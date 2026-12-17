@@ -21,7 +21,7 @@ uint64_t getU64(const uint8_t *p) {
 
 // a is newer than b.
 bool newer(const PolicyEntry &a, const PolicyEntry &b) {
-    if (a.atSeconds != b.atSeconds) return a.atSeconds > b.atSeconds;
+    if (a.when() != b.when()) return a.when() > b.when();
     if (a.device != b.device) return a.device > b.device;
     return a.number > b.number;
 }
@@ -88,18 +88,19 @@ Result<PolicyEntry> decodePolicy(const Bytes &bytes, const DeviceId &d, uint64_t
 Result<PolicySet> readPolicies(ObjectStore &store, const DriveCrypto *crypto) {
     Result<PolicySet> r;
     std::string cursor;
-    std::vector<std::string> keys;
+    std::vector<ListedObject> keys;
     for (;;) {
-        auto l = store.list(kPolicyPrefix, cursor, 500);
+        auto l = store.listTimed(kPolicyPrefix, cursor, 500);
         if (!l.ok()) { r.status = l.status; return r; }
         if (l.value.empty()) break;
-        for (const std::string &k : l.value) {
+        for (const ListedObject &o : l.value) {
             if (keys.size() >= kMaxPolicyObjects) { ++r.value.unreadable; continue; }
-            keys.push_back(k);
+            keys.push_back(o);
         }
-        cursor = l.value.back();
+        cursor = l.value.back().key;
     }
-    for (const std::string &k : keys) {
+    for (const ListedObject &o : keys) {
+        const std::string &k = o.key;
         DeviceId d;
         uint64_t n = 0;
         if (!parsePolicyKey(k, d, n)) { ++r.value.unreadable; continue; }
@@ -107,6 +108,7 @@ Result<PolicySet> readPolicies(ObjectStore &store, const DriveCrypto *crypto) {
         if (!got.ok() || got.value.size() > kMaxPolicyObjectBytes) { ++r.value.unreadable; continue; }
         auto e = decodePolicy(got.value, d, n, crypto);
         if (!e.ok()) { ++r.value.unreadable; continue; }
+        e.value.modified = o.modified;
         r.value.entries.push_back(e.value);
     }
     return r;
@@ -157,7 +159,7 @@ uint64_t retentionInForce(const std::vector<PolicyEntry> &entries, int64_t atSec
     const PolicyEntry *best = nullptr, *first = nullptr;
     for (const PolicyEntry &e : entries) {
         if (!first || newer(*first, e)) first = &e;
-        if (e.atSeconds <= atSeconds && (!best || newer(e, *best))) best = &e;
+        if (e.when() <= atSeconds && (!best || newer(e, *best))) best = &e;
     }
     if (best) return best->days;
     return first && first->initial ? first->days : kForeverDays;
@@ -167,7 +169,7 @@ uint64_t effectiveRetention(const std::vector<PolicyEntry> &entries, int64_t now
     const int64_t start = nowSeconds - kRetentionWaitSeconds;
     uint64_t longest = retentionInForce(entries, start);
     for (const PolicyEntry &e : entries)
-        if (e.atSeconds > start && e.atSeconds <= nowSeconds) longest = std::max(longest, e.days);
+        if (e.when() > start && e.when() <= nowSeconds) longest = std::max(longest, e.days);
     return longest;
 }
 
@@ -180,7 +182,7 @@ RetentionState retentionState(const std::vector<PolicyEntry> &entries, int64_t n
         // The effective value changes only when a policy leaves the 7-day window: look at those moments.
         std::vector<int64_t> moments;
         for (const PolicyEntry &e : entries)
-            if (e.atSeconds + kRetentionWaitSeconds > nowSeconds) moments.push_back(e.atSeconds + kRetentionWaitSeconds);
+            if (e.when() + kRetentionWaitSeconds > nowSeconds) moments.push_back(e.when() + kRetentionWaitSeconds);
         std::sort(moments.begin(), moments.end());
         for (int64_t m : moments)
             if (effectiveRetention(entries, m) <= s.chosenDays) { s.takesEffectAt = m; break; }
@@ -188,7 +190,7 @@ RetentionState retentionState(const std::vector<PolicyEntry> &entries, int64_t n
     // The previous setting: the policy just before the one in force now.
     const PolicyEntry *cur = nullptr, *prev = nullptr;
     for (const PolicyEntry &e : entries)
-        if (e.atSeconds <= nowSeconds && (!cur || newer(e, *cur))) cur = &e;
+        if (e.when() <= nowSeconds && (!cur || newer(e, *cur))) cur = &e;
     if (cur)
         for (const PolicyEntry &e : entries)
             if (&e != cur && newer(*cur, e) && (!prev || newer(e, *prev))) prev = &e;

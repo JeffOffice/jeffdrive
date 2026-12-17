@@ -4,8 +4,8 @@
 // replaced or deleted. Each records the setting (days, or Forever) and the time the SERVICE gave when it was written
 // (its Date header), never this computer's clock. Sealed on an encrypted drive, like the roster.
 //
-// The drive's setting is the newest policy by that recorded time (newestPolicy: the one place that decides what
-// "newest" means). What counts is the EFFECTIVE retention: the longest setting in force at any moment of the last
+// The drive's setting is the newest policy by the service's LastModified of its object (newestPolicy: the one place
+// that decides what "newest" means; the recorded time is only a fallback). What counts is the EFFECTIVE retention: the longest setting in force at any moment of the last
 // 7 days. A longer setting therefore takes effect at once, a shorter one 7 days after it was chosen, and choosing the
 // old value again within those 7 days means nothing ever went shorter. A drive with no policy keeps everything
 // (Forever). Nothing here removes anything from a bucket.
@@ -38,6 +38,12 @@ struct PolicyEntry {
     uint64_t days = kForeverDays;
     int64_t atSeconds = 0;     // the service's time when it was written
     bool initial = false;      // the first setting of a new drive: it holds for all time before it, too
+    // The service's LastModified of the policy object (kNoTime when the store did not give one). This is the time
+    // everything below is ordered and measured by (when()): the service wrote it, so no computer's clock, and no
+    // time a writer put in the object, can reorder policies or shorten the wait. atSeconds is only the fallback
+    // for a store that lists no times.
+    int64_t modified = kNoTime;
+    int64_t when() const { return modified != kNoTime ? modified : atSeconds; }
 };
 
 // "policy/<computer>/" and "policy/<computer>/<8 digits>" (number >= 1).
@@ -62,11 +68,11 @@ Result<PolicySet> readPolicies(ObjectStore &store, const DriveCrypto *crypto);
 // serviceTime(); an error there, or in the write, is returned and nothing is written.
 Result<PolicyEntry> writePolicy(ObjectStore &store, const DriveCrypto *crypto, const DeviceId &d, uint64_t days, bool initial = false);
 
-// The drive's current policy: the newest by the time each recorded (then by computer, then number). Null when there
-// is none. Slice B of the cleanup replaces the recorded time with the service's LastModified HERE and nowhere else.
+// The drive's current policy: the newest by the service's LastModified of its object (then by computer, then
+// number). Null when there is none. This is the one place that decides what "newest" means.
 const PolicyEntry *newestPolicy(const std::vector<PolicyEntry> &entries);
 
-// The setting in force at `atSeconds`: the newest policy recorded at or before it; for a time before every policy,
+// The setting in force at `atSeconds`: the newest policy written (by LastModified) at or before it; for a time before every policy,
 // the first policy's own setting when it is an initial one, else Forever.
 uint64_t retentionInForce(const std::vector<PolicyEntry> &entries, int64_t atSeconds);
 
