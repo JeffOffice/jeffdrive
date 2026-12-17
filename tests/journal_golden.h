@@ -1,5 +1,6 @@
 // Batches whose encoded bytes are pinned by the golden test in journal_test.cpp: the bytes were made by the
-// encoder as it was before version 4, so a batch without Free records must keep encoding to exactly them.
+// encoder as it was before version 4, so a version 3 batch (and a version 2 one) must keep encoding to exactly them.
+// Each batch names its version: a writer now writes 5, and a golden batch that says nothing would move with it.
 #pragma once
 #include <vector>
 #include "journal.h"
@@ -40,6 +41,7 @@ inline std::vector<jd::Batch> batches() {
     base.index = 5;
     {  // version 3: every kind of change, replaces, marks, a pack name
         Batch b;
+        b.version = 3;
         b.device = id(1);
         b.deviceName = "Jeff's laptop \xC3\xA9";
         b.sequence = 3;
@@ -78,6 +80,7 @@ inline std::vector<jd::Batch> batches() {
     }
     {  // version 3, one folder, nothing announced
         Batch b;
+        b.version = 3;
         b.device = id(5);
         b.deviceName = "A";
         b.sequence = 999;

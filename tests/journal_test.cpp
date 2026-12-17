@@ -62,8 +62,10 @@ Change folder(const std::string &path) {
     return c;
 }
 
+// A version 3 batch: several tests below patch bytes at offsets counted from its end, and it has no Free section.
 Batch sample() {
     Batch b;
+    b.version = 3;
     b.device = dev(1);
     b.deviceName = "Jeff's laptop \xC3\xA9";
     b.sequence = 3;
@@ -136,7 +138,7 @@ TEST(journal_batch_round_trip) {
     auto dec = decodeBatch(enc.value, journalKey(b.device, b.sequence));
     CHECK(dec.ok());
     const Batch &d = dec.value;
-    CHECK_EQ(d.version, kJournalVersion);
+    CHECK_EQ(d.version, b.version);
     CHECK(d.device == b.device);
     CHECK_EQ(d.deviceName, b.deviceName);
     CHECK_EQ(d.sequence, b.sequence);
@@ -415,6 +417,7 @@ TEST(journal_lying_counts_do_not_allocate) {
     }
     // a path length and a piece count that lie
     Batch one;
+    one.version = 3;  // (the offsets below count from the end of a version 3 batch)
     one.device = b.device;
     one.deviceName = "A";
     one.sequence = b.sequence;
@@ -668,6 +671,7 @@ TEST(journal_refuses_the_same_id_twice_in_one_list) {
 TEST(journal_refuses_more_than_100000_ids_in_a_batch) {
     // 25 puts of 4000 ids is exactly 100,000; one more id is refused by writer and reader
     Batch b;
+    b.version = 3;  // (the offsets below count from the end of a version 3 batch)
     b.device = dev(1);
     b.deviceName = "A";
     b.sequence = 1;
@@ -801,15 +805,44 @@ TEST(journal_v4_a_batch_without_free_records_encodes_to_the_bytes_of_version_3) 
     }
 }
 
-TEST(journal_v4_a_writer_with_no_free_records_writes_the_golden_bytes_plain_and_sealed) {
+// What a version 5 batch is, worked out from the version 3 golden bytes and not from the encoder: the same bytes with the
+// version field (bytes 8 to 11) set to 5 and the Free section appended (a count of 0).
+Bytes v5From(const char *v3Hex) {
+    Bytes b = fromHex(v3Hex);
+    b[8] = 5;
+    b.insert(b.end(), 4, 0);
+    return b;
+}
+
+TEST(journal_v5_a_batch_encodes_to_the_golden_bytes_of_its_version_3_form_with_the_stamp) {
     const auto bs = jdgolden::batches();
-    // Plain: append writes version 3 and the same bytes as the encoder gave before.
+    for (size_t i : {size_t(0), size_t(2)}) {
+        Batch b = bs[i];
+        CHECK_EQ(b.version, uint32_t(3));
+        b.version = 5;
+        auto e = encodeBatch(b);
+        CHECK(e.ok());
+        CHECK(e.value == v5From(kGoldenV3[i]));
+        auto d = decodeBatch(v5From(kGoldenV3[i]), journalKey(b.device, b.sequence));
+        CHECK(d.ok());
+        CHECK_EQ(d.value.version, uint32_t(5));
+        CHECK(d.value.freed.empty());
+        CHECK(encodeBatch(d.value).value == v5From(kGoldenV3[i]));
+    }
+    // The batches written before the stamp are still read, whatever their version.
+    for (size_t i = 0; i < 3; ++i) CHECK(decodeBatch(fromHex(kGoldenV3[i]), journalKey(bs[i].device, bs[i].sequence)).ok());
+}
+
+TEST(journal_v5_a_writer_writes_version_5_plain_and_sealed) {
+    const auto bs = jdgolden::batches();
+    CHECK_EQ(kJournalVersion, uint32_t(5));
+    // Plain: append writes the version 3 golden batch as a version 5 one.
     MemStore s;
     JournalWriter w(s, bs[2].device, "A", 999, 3999);
     auto r = w.append(bs[2].changes, bs[2].timeMs);
     CHECK(r.ok());
-    CHECK_EQ(r.value.version, uint32_t(3));
-    CHECK(s.objects[journalKey(bs[2].device, 999)] == fromHex(kGoldenV3[2]));
+    CHECK_EQ(r.value.version, uint32_t(5));
+    CHECK(s.objects[journalKey(bs[2].device, 999)] == v5From(kGoldenV3[2]));
     // Sealed: the plain content of the sealed object is those bytes.
     DriveKey k = DriveKey::generate();
     auto oc = OwnedCrypto::make(k);
@@ -819,7 +852,7 @@ TEST(journal_v4_a_writer_with_no_free_records_writes_the_golden_bytes_plain_and_
     const std::string key = journalKey(bs[2].device, 999);
     Opened o = open(*oc->crypto()->ring, Purpose::Journals, s2.objects[key], Bytes(key.begin(), key.end()));
     CHECK(o.ok());
-    CHECK(o.data == fromHex(kGoldenV3[2]));
+    CHECK(o.data == v5From(kGoldenV3[2]));
 }
 
 TEST(journal_v4_round_trips_with_none_one_and_many_free_records) {
@@ -856,15 +889,15 @@ TEST(journal_v4_a_batch_of_only_free_records_has_no_changes) {
     CHECK(d.ok());
     CHECK(d.value.changes.empty());
     CHECK_EQ(d.value.freed.size(), size_t(2));
-    // And through the writer: it takes a sequence number and a clock value, and sets the version itself.
+    // And through the writer: it takes a sequence number and a clock value, and sets the version itself (always 5).
     MemStore s;
     JournalWriter w(s, dev(1), "A");
     auto r = w.append({}, 1000, {}, {{"x/y"}, {"z"}});
     CHECK(r.ok());
-    CHECK_EQ(r.value.version, uint32_t(4));
+    CHECK_EQ(r.value.version, uint32_t(5));
     CHECK_EQ(r.value.sequence, uint64_t(1));
     CHECK_EQ(w.nextSequence(), uint64_t(2));
-    CHECK(w.append({put("a", 1)}, 2000).ok());  // the next ordinary batch is version 3 again
+    CHECK(w.append({put("a", 1)}, 2000).ok());  // the next ordinary batch is version 5 too
     JournalReader rd(s);
     auto got = rd.readAfter(dev(1), 0);
     CHECK(got.ok());
@@ -872,7 +905,7 @@ TEST(journal_v4_a_batch_of_only_free_records_has_no_changes) {
     if (got.value.size() == 2) {
         CHECK_EQ(got.value[0].freed.size(), size_t(2));
         CHECK_EQ(got.value[0].freed[1].path, std::string("z"));
-        CHECK_EQ(got.value[1].version, uint32_t(3));
+        CHECK_EQ(got.value[1].version, uint32_t(5));
         CHECK(got.value[1].freed.empty());
         CHECK_EQ(got.value[1].lamport, uint64_t(2));
     }
@@ -901,13 +934,16 @@ TEST(journal_v4_the_version_field_is_what_makes_the_difference) {
     Bytes as4 = e3;
     as4[8] = 4;
     CHECK_EQ(decodeBatch(as4, key).status.code, Status::Corrupt);
-    // A version 3 batch never carries records, and version 5 is not read.
+    // A version 3 batch never carries records; version 5 has the layout of 4, and version 6 is not read.
     Batch r3 = freeBatch({"a"});
     r3.version = 3;
     CHECK_EQ(encodeBatch(r3).status.code, Status::BadArgument);
     Bytes as5 = e;
     as5[8] = 5;
-    CHECK_EQ(decodeBatch(as5, key).status.code, Status::Corrupt);
+    CHECK(decodeBatch(as5, key).ok());
+    Bytes as6 = e;
+    as6[8] = 6;
+    CHECK_EQ(decodeBatch(as6, key).status.code, Status::Corrupt);
 }
 
 TEST(journal_v4_hostile_free_sections_are_refused) {

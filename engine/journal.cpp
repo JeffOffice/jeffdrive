@@ -241,7 +241,7 @@ Result<Bytes> encodeBatch(const Batch &b) {
     Result<Bytes> r;
     auto fail = [&](const std::string &m) { r.status = bad(m); return r; };
     if (b.version < kMinJournalVersion || b.version > kMaxJournalVersion) return fail("unknown journal version");
-    if (b.version < 4 && !b.freed.empty()) return fail("only a version 4 batch has free records");
+    if (b.version < 4 && !b.freed.empty()) return fail("only a version 4 or 5 batch has free records");
     if (b.freed.size() > kMaxFreesPerBatch) return fail("too many free records");
     if (!validDeviceName(b.deviceName)) return fail("bad device name");
     if (b.sequence == 0 || b.sequence > kMaxSequence || b.sequence > kMaxClock) return fail("bad sequence");
@@ -469,10 +469,7 @@ Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs,
     b.timeMs = timeMs;
     b.changes = std::move(changes);
     b.packs = std::move(packs);
-    if (!freed.empty()) {
-        b.version = 4;
-        b.freed = std::move(freed);
-    }
+    b.freed = std::move(freed);
     auto bytes = encodeBatch(b);
     if (!bytes.ok()) { r.status = bytes.status; return r; }
     const std::string key = journalKey(device_, b.sequence);

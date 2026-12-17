@@ -244,7 +244,7 @@ TEST(device_first_publish_lists_the_tree_and_restores_every_file) {
     CHECK(!fs::exists(rig.root / "snapshot"));
 }
 
-TEST(device_writes_version_3_batches_with_empty_lists) {
+TEST(device_writes_version_5_batches_with_empty_lists) {
     Rig rig("dev_v3");
     writeFile(rig.root / "a.txt", randomBytes(31, 900));
     writeFile(rig.root / "d/b.txt", randomBytes(32, 700));
@@ -254,16 +254,16 @@ TEST(device_writes_version_3_batches_with_empty_lists) {
     writeFile(rig.root / "a.txt", randomBytes(33, 910));
     fs::remove(rig.root / "d/b.txt");
     CHECK(dev.publish().ok());
-    // every batch, from the first one, is version 3 on the wire, and no change names anything
+    // every batch, from the first one, is version 5 (the stamp) on the wire, and no change names anything
     size_t seen = 0;
     for (uint64_t seq = 1; seq <= 2; ++seq) {
         const std::string key = journalKey(dev.id(), seq);
         CHECK(mem.objects.count(key) == 1);
         if (!mem.objects.count(key)) continue;
-        CHECK_EQ(int(mem.objects[key][8]), 3);
+        CHECK_EQ(int(mem.objects[key][8]), 5);
         auto b = decodeBatch(mem.objects[key], key);
         CHECK(b.ok());
-        CHECK_EQ(b.value.version, uint32_t(3));
+        CHECK_EQ(b.value.version, uint32_t(5));
         for (const Change &c : b.value.changes) {
             CHECK(c.replaces.empty());
             CHECK_EQ(int(c.marks), 0);

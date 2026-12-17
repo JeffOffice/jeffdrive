@@ -55,9 +55,11 @@ struct Change {
 // 2: a batch ends with the names of the packs its writer finished since its previous batch.
 // 3: every put and delete carries a marks byte and a list of replaced versions after its base.
 // 4: after the pack names, a list of "Free" records (docs/format.md, "Free records").
-// A writer writes version 3, and version 4 only for a batch that carries Free records; a reader reads 2 to 4.
-constexpr uint32_t kJournalVersion = 3;
-constexpr uint32_t kMaxJournalVersion = 4;
+// 5: the layout of version 4 (the Free section is always there, with a count of 0 when there are no records); the number is
+//    the stamp that says "this computer knows about cleanup of old versions" (docs/format.md, "Locking out older builds").
+// A writer writes version 5; a reader reads 2 to 5.
+constexpr uint32_t kJournalVersion = 5;
+constexpr uint32_t kMaxJournalVersion = 5;
 // The oldest version a reader still reads (as marks 0 and no replaces).
 constexpr uint32_t kMinJournalVersion = 2;
 // At most this many replaced versions in one change, and in one batch, for a writer and for a reader.
@@ -101,7 +103,7 @@ struct Batch {
     // The packs its writer finished since its previous batch, by name (the 32 bytes after "packs/").
     // A hint to readers where pieces are: it grants nothing, since a piece is checked by fingerprint.
     std::vector<Fingerprint> packs;
-    // Version 4 only (a batch of any other version has none): applied after the changes of the same batch, in
+    // Version 4 and 5 only (a version 2 or 3 batch has none): applied after the changes of the same batch, in
     // the order written; a path may repeat. A batch may hold these and no changes.
     std::vector<FreeRecord> freed;
 };
@@ -151,8 +153,8 @@ public:
     // Writes the next batch and returns it as written. Refuses to replace an
     // object that already exists: that would be two writers on one key (the
     // status is Exists then). `packs`: the names to announce, at most kMaxAnnouncedPacks.
-    // `freed` non-empty makes a version 4 batch (at most kFreesPerWrittenBatch), and then `changes` may be empty;
-    // with none the batch is version 3, byte for byte as before.
+    // `freed` may be non-empty (at most kFreesPerWrittenBatch), and then `changes` may be empty. Every batch is written
+    // as version 5.
     Result<Batch> append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs = {},
                          std::vector<FreeRecord> freed = {});
     uint64_t nextSequence() const { return next_; }

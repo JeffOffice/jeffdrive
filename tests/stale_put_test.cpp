@@ -304,7 +304,7 @@ std::string textOf(const fs::path &p) {
 
 bool markerAll(const fs::path &state) { return textOf(state / "doubt").find("\nall\n") != std::string::npos; }
 
-// The bytes of the batch objects of one computer, damaged in the middle of the newest.
+// The batch objects of one computer, the newest damaged (its magic broken, so it is damaged whatever the batch holds).
 void damageNewestBatch(MemStore &mem, const DeviceId &d) {
     const std::string prefix = journalPrefix(d);
     std::string last;
@@ -312,7 +312,7 @@ void damageNewestBatch(MemStore &mem, const DeviceId &d) {
         if (kv.first.compare(0, prefix.size(), prefix) == 0) last = std::max(last, kv.first);
     CHECK(!last.empty());
     Bytes &b = mem.objects[last];
-    b[b.size() / 2] ^= 0x55;
+    b[0] ^= 0x55;
 }
 
 }  // namespace

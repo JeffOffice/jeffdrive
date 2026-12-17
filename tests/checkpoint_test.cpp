@@ -1109,7 +1109,7 @@ TEST(a_checkpoint_carries_free_records_and_counts_each_as_a_change) {
             c.recipe.size = 10;
             b.changes.push_back(c);
         }
-        if (!frees.empty()) b.version = 4;
+        b.version = frees.empty() ? 3 : 4;  // (a checkpoint holds batches of every version it reads)
         for (auto &p : frees) b.freed.push_back({p});
         return std::make_shared<const Batch>(b);
     };
