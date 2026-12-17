@@ -45,6 +45,9 @@ struct PublishSummary {
     // Files held back (nothing published, nothing removed) because the drive could not be asked whether the old version they match is
     // still there (a request failed): they stay as they are, and the next walk asks again.
     uint64_t heldUnsure = 0;
+    // Files this computer holds that the drive deleted earlier, and whose bytes are no longer in the bucket: nothing was published for
+    // them, and they wait for the person's choice (Device::deleteHere / keepAsCopies; Observer::awaitingChoice). A count of this walk.
+    uint64_t awaitingChoice = 0;
     uint64_t deletesJournaled = 0;
     uint64_t foldersJournaled = 0;  // folder records written or removed
     uint64_t batchesWritten = 0;
@@ -508,8 +511,31 @@ public:
         // there, for at least 3 walks and 24 hours: "Some files are not backed up yet". `reason` is a plain sentence for the person.
         // Called when the set changes at the end of a walk; an empty list says it is over (the drive answered).
         std::function<void(const std::vector<std::string> &paths, const std::string &reason)> notBackedUp;
+        // publish(): the files of this computer that wait for the person's choice, as of the walk that just ended; called whenever the
+        // set changes (also with an empty list, when the last one is answered). They are files the drive deleted earlier, still held
+        // here because this computer had lost its records, whose bytes the bucket no longer has. Nothing is published for them and they
+        // stay where they are until deleteHere() or keepAsCopies() is called with them.
+        std::function<void(const std::vector<std::string> &paths)> awaitingChoice;
     };
     Observer observer;
+    // The person's choice for files that wait (see Observer::awaitingChoice). Call both only from the thread that runs the passes,
+    // between passes. Paths that are not waiting are ignored.
+    struct ChoiceResult {
+        std::vector<std::string> done;                            // the paths that were answered
+        std::vector<std::pair<std::string, std::string>> failed;  // path and a sentence for the person: the file stays as it is
+    };
+    // "Delete Here": each waiting file is moved to the system's Trash or Recycle Bin by `trashFunction` (never deleted for good), if it
+    // is still the bytes that were found (else it is the person's new file: left alone and decided again by the next walk). Nothing is
+    // journaled: the drive deleted these already. A file that cannot be moved stays, and still waits.
+    ChoiceResult deleteHere(const std::vector<std::string> &paths);
+    // "Keep as Copies": each waiting file is made a kept copy ("name (kept copy N).ext") and journaled there by the next publish(), by
+    // the rule that already makes kept copies (Observer::kept names each one). Returns how many paths were taken; call publish() after.
+    size_t keepAsCopies(const std::vector<std::string> &paths);
+    // Moves one file to the system's Trash or Recycle Bin and returns true, or returns false and leaves it. The app supplies it (Qt:
+    // QFile::moveToTrash). Empty (the default): deleteHere() leaves every file and says it could not.
+    std::function<bool(const std::filesystem::path &file)> trashFunction;
+    // The paths that wait for the person's choice now (as of the last finished walk), sorted.
+    std::vector<std::string> awaitingChoicePaths() const { return std::vector<std::string>(awaiting_.begin(), awaiting_.end()); }
     // The paths held back as "not backed up yet" (see Observer::notBackedUp) and why; empty while it has not gone on long enough.
     struct NotBackedUp {
         std::vector<std::string> paths;
@@ -862,6 +888,18 @@ private:
     uint64_t unsureWalks_ = 0;
     std::set<std::string> unsureReported_;
     void finishUnsureReport(const std::set<std::string> &unsure);
+    // A file the drive deleted, held here by a computer that lost its records, waiting for the person's choice.
+    struct AwaitInfo {
+        Recipe recipe;
+        uint64_t size = 0;
+        int64_t mtimeMs = 0;
+    };
+    std::set<std::string> awaiting_;  // waiting for the person's choice, as of the last finished walk
+    std::map<std::string, AwaitInfo> awaitInfo_;
+    std::set<std::string> awaitReported_;  // what Observer::awaitingChoice was last told
+    std::set<std::string> keepChosen_;     // the person chose "keep as copies": the next walk makes the copies
+    bool forgetMissingPacks(const Recipe &recipe);
+    void finishChoiceReport(std::set<std::string> awaiting, std::map<std::string, AwaitInfo> info, const std::set<std::string> &stillPending);
     static std::string notBackedUpReason();
     // History: a person's own restore of `path` is about to be put in place: settled, and written down durably first. False if
     // that could not be done (the restore must then change nothing).

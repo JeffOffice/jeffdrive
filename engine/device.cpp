@@ -1199,6 +1199,114 @@ void Device::finishUnsureReport(const std::set<std::string> &unsure) {
     if (observer.notBackedUp) observer.notBackedUp(std::vector<std::string>(unsureReported_.begin(), unsureReported_.end()), unsureReported_.empty() ? std::string() : notBackedUpReason());
 }
 
+// The files that wait for the person's choice are those this walk found; the choice "keep as copies" lasts until the copy is made (or the
+// file is gone or changed). What changed is told to the app.
+void Device::finishChoiceReport(std::set<std::string> awaiting, std::map<std::string, AwaitInfo> info, const std::set<std::string> &stillPending) {
+    for (auto it = keepChosen_.begin(); it != keepChosen_.end();)
+        it = stillPending.count(*it) ? std::next(it) : keepChosen_.erase(it);
+    awaiting_ = std::move(awaiting);
+    awaitInfo_ = std::move(info);
+    if (awaiting_ == awaitReported_) return;
+    awaitReported_ = awaiting_;
+    if (observer.awaitingChoice) observer.awaitingChoice(std::vector<std::string>(awaiting_.begin(), awaiting_.end()));
+}
+
+// "Delete Here": the file goes to the system's Trash (never deleted for good), when it is still the bytes that were found.
+Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
+    ChoiceResult out;
+    bool changed = false;
+    for (const std::string &path : paths) {
+        auto at = awaiting_.find(path);
+        if (at == awaiting_.end()) continue;
+        const fs::path disk = folder_ / fs::u8path(path);
+        const AwaitInfo info = awaitInfo_[path];
+        const FileFacts now = fileFacts(disk);
+        if (now.kind == FileFacts::Missing) {  // gone already: nothing to ask any more
+            out.done.push_back(path);
+            awaiting_.erase(at);
+            awaitInfo_.erase(path);
+            doubtSettled(path);
+            changed = true;
+            continue;
+        }
+        bool same = now.kind == FileFacts::File && now.size == info.size && now.mtimeMs == info.mtimeMs;
+        if (same) {
+            Result<Recipe> cut = cutRecipe(disk, crypto());
+            same = cut.ok() && sameRecipe(cut.value, info.recipe);
+        }
+        if (!same) {  // the person changed it since: it is theirs again, decided by the next walk
+            out.failed.push_back({path, "The file changed since this was found, so it was left as it is."});
+            awaiting_.erase(at);
+            awaitInfo_.erase(path);
+            changed = true;
+            continue;
+        }
+        if (!trashFunction) {
+            out.failed.push_back({path, "This computer cannot move files to the Trash, so the file was left as it is."});
+            continue;
+        }
+        if (!trashFunction(disk) || fileFacts(disk).kind != FileFacts::Missing) {
+            out.failed.push_back({path, "The file could not be moved to the Trash, so it was left as it is."});
+            continue;
+        }
+        out.done.push_back(path);
+        awaiting_.erase(at);
+        awaitInfo_.erase(path);
+        doubtSettled(path);  // (a file the person puts there again is the person's)
+        changed = true;
+    }
+    if (changed) {
+        if (doubtOn_) (void)flushDoubt();
+        awaitReported_ = awaiting_;
+        if (observer.awaitingChoice) observer.awaitingChoice(std::vector<std::string>(awaiting_.begin(), awaiting_.end()));
+    }
+    return out;
+}
+
+// The pieces of `recipe` that this computer's index places only in packs that are not in the bucket are marked bad, so that the next walk
+// stores them again (a kept copy must never be journaled with a recipe whose pieces are nowhere). False if the bucket could not say for
+// some pack: nothing is known, and nothing was marked for it.
+bool Device::forgetMissingPacks(const Recipe &recipe) {
+    bool told = true;
+    std::set<Fingerprint> seen;
+    std::map<std::string, int> there;
+    for (const RecipePiece &p : recipe.pieces) {
+        if (!seen.insert(p.fp).second) continue;
+        for (const PieceLocation &loc : index_.locations(p.fp)) {
+            if (index_.isBad(p.fp, loc.packKey)) continue;
+            auto it = there.find(loc.packKey);
+            if (it == there.end()) {
+                Result<bool> e = countedStore().exists(loc.packKey);
+                it = there.emplace(loc.packKey, e.ok() ? (e.value ? 1 : 0) : -1).first;
+            }
+            if (it->second < 0) told = false;
+            else if (it->second == 0) index_.markBad(p.fp, loc.packKey);
+        }
+    }
+    if (index_.badChanged()) saveBadList();
+    return told;
+}
+
+// "Keep as Copies": the next publish() makes the copies, by the rule that already makes a kept copy of a file the drive has not seen.
+// A file whose pieces the index places in packs that are gone is made ready to be stored again; if the bucket cannot say, it is not taken.
+size_t Device::keepAsCopies(const std::vector<std::string> &paths) {
+    size_t taken = 0;
+    for (const std::string &path : paths) {
+        auto at = awaiting_.find(path);
+        if (at == awaiting_.end()) continue;
+        if (!forgetMissingPacks(awaitInfo_[path].recipe)) continue;
+        keepChosen_.insert(path);
+        awaiting_.erase(at);
+        awaitInfo_.erase(path);
+        ++taken;
+    }
+    if (taken != 0) {
+        awaitReported_ = awaiting_;
+        if (observer.awaitingChoice) observer.awaitingChoice(std::vector<std::string>(awaiting_.begin(), awaiting_.end()));
+    }
+    return taken;
+}
+
 std::string Device::notBackedUpReason() {
     return "The drive could not be asked whether the old copies of these files are still there, so nothing has been uploaded for them yet. They are unchanged on this computer, and it keeps trying.";
 }
@@ -2882,6 +2990,8 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     std::vector<std::string> unlistable;  // the part of `blocked` that is a subfolder the system would not list
     std::set<std::string> doubtSkipped;  // what this walk could not decide (held back, left out, unreadable, changed while read)
     std::set<std::string> unsureNow;     // of those: files whose old version the drive could not be asked about (held, nothing published)
+    std::set<std::string> awaitNow;      // of those: files the drive deleted whose bytes are gone from it: they wait for the person's choice
+    std::map<std::string, AwaitInfo> awaitInfoNow;
     std::vector<Change> puts;
     std::map<std::string, std::pair<FileFacts, int64_t>> putFacts;  // what the system said when each put was read
     bool pausedScan = false;
@@ -3247,9 +3357,14 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             }
             // An older version of this path with these bytes and flag whose pieces the bucket still has.
             const VersionRef *older = nullptr;
+            bool equalFound = false;  // some Put of this path has these bytes (and flag, unless the newest event is a Delete)
+            for (const VersionRef &v : refs)
+                if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) { equalFound = true; break; }
+            // The person said "keep as copies" for this file: it is not asked about again, it becomes a kept copy below.
+            const bool chosenKeep = kComebackRules && deletedHead && equalFound && keepChosen_.count(c.path) != 0;
             bool unsure = false;  // some equal version could not be asked about: nothing is known, nothing is published
             for (const VersionRef &v : refs)
-                if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) {
+                if (!chosenKeep && v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) {
                     if (heldFor != c.path) {
                         heldFor = c.path;
                         held.clear();
@@ -3280,6 +3395,16 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 ++sum.heldUnsure;
                 continue;
             }
+            // The drive deleted these bytes, and no safe copy of them is in the bucket: this computer holds the only copy. Nothing is
+            // published and nothing is removed; the person is asked (Observer::awaitingChoice): delete it here too, or keep it as a copy.
+            if (kComebackRules && deletedHead && equalFound && !chosenKeep) {
+                doubtSkipped.insert(c.path);
+                awaitNow.insert(c.path);
+                awaitInfoNow[c.path] = AwaitInfo{c.recipe, pf->second.first.size, pf->second.first.mtimeMs};
+                ++sum.skipped;
+                ++sum.awaitingChoice;
+                continue;
+            }
 
             // Bytes the drive has never seen.
             const bool sameBytes = shown != drive.files.end() && sameRecipe(shown->second.recipe(), c.recipe);  // (only the flag differs)
@@ -3292,6 +3417,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 forCut = keep && (c.base == shown->second.version || sameBytes);
             } else if (anyDamaged && (!refs.empty() || snap_.files.count(c.path))) {
                 keep = forCut = true;
+            }
+            if (chosenKeep) {  // (the file is a person's now: the same bytes the drive deleted, kept beside the deleted name)
+                keep = true;
+                forCut = false;
+                if (keptCopyBase(c.path).empty()) {  // no name to keep it under: it stays, held, and is not put
+                    doubtSkipped.insert(c.path);
+                    ++sum.skipped;
+                    continue;
+                }
             }
             if (keep && heldWalk) {  // a kept copy writes into the folder: not while held. The file stays as it is, in doubt, not put.
                 doubtSkipped.insert(c.path);
@@ -3654,6 +3788,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     endHold();
     stoppedRestore_ = false;  // (the folder was not emptied: the stopped restore is not why anything is asked)
     finishUnsureReport(unsureNow);
+    finishChoiceReport(std::move(awaitNow), std::move(awaitInfoNow), doubtSkipped);
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
     // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).

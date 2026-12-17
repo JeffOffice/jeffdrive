@@ -1264,3 +1264,142 @@ TEST(comeback_m3_files_held_for_three_walks_and_a_day_are_reported_as_not_backed
     CHECK(!fs::exists(g.a.root / "f1.txt"));
     CHECK_EQ(putsIn(g.w.mem), puts);
 }
+
+namespace {
+
+// The packs of the version of `path` with this many bytes are gone from the bucket (retention, a lost pack).
+void erasePacksOf(MemStore &mem, const std::string &path, uint64_t size) {
+    for (const Batch &b : allBatches(mem))
+        for (const Change &c : b.changes)
+            if (c.kind == Change::Put && c.path == path && c.recipe.size == size)
+                for (const Fingerprint &n : b.packs) mem.objects.erase(packKeyOfName(n));
+}
+
+// What the app would supply: moves a file into a folder beside the computers (the system's Trash, here), never deletes it.
+std::function<bool(const fs::path &)> trashInto(const fs::path &dir) {
+    return [dir](const fs::path &file) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        fs::rename(file, dir / (std::to_string(std::rand()) + "-" + file.filename().string()), ec);
+        return !ec;
+    };
+}
+
+// f1.txt is a file the drive deleted, A still holds it (1010 bytes), A lost its snapshot, and the bytes are gone from the bucket.
+struct GoneForGood {
+    Gone g;
+    explicit GoneForGood(const std::string &name) : g(name, false) { erasePacksOf(g.p.w.mem, "f1.txt", 1010); }
+};
+
+}  // namespace
+
+// C1: the bytes of a file the drive deleted are not in the bucket and this computer holds them: nothing is put and nothing is removed;
+// the person is asked, and the file waits where it is.
+TEST(comeback_c1_a_deleted_file_whose_bytes_are_gone_waits_for_the_persons_choice) {
+    GoneForGood l("comeback_c1_wait");
+    std::vector<std::vector<std::string>> told;
+    l.g.p.a.dev->observer.awaitingChoice = [&](const std::vector<std::string> &paths) { told.push_back(paths); };
+    const size_t puts = putsIn(l.g.p.w.mem);
+    for (int walk = 0; walk < 2; ++walk) {
+        auto r = l.g.p.a.dev->publish();
+        CHECK(r.ok());
+        CHECK_EQ(putsIn(l.g.p.w.mem), puts);
+        CHECK_EQ(r.value.batchesWritten, uint64_t(0));
+        CHECK_EQ(r.value.keptCopies, uint64_t(0));
+        CHECK_EQ(r.value.awaitingChoice, uint64_t(1));
+        CHECK(l.g.p.a.dev->awaitingChoicePaths() == std::vector<std::string>{"f1.txt"});
+        CHECK(readFile(l.g.p.a.root / "f1.txt") == randomBytes(10, 1010));
+    }
+    CHECK(l.g.p.a.dev->pull().ok());
+    CHECK(readFile(l.g.p.a.root / "f1.txt") == randomBytes(10, 1010));  // a pull leaves it too
+    CHECK_EQ(told.size(), size_t(1));                                  // told once
+    CHECK(told.size() == 1 && told[0] == std::vector<std::string>{"f1.txt"});
+    CHECK_EQ(putsIn(l.g.p.w.mem), puts);
+    CHECK_EQ(deletesIn(l.g.p.w.mem), size_t(1));
+}
+
+// "Delete Here": the file goes to the Trash; nothing is journaled; the drive and this computer agree.
+TEST(comeback_c1_delete_here_moves_the_file_to_the_trash_and_journals_nothing) {
+    GoneForGood l("comeback_c1_delete");
+    auto &a = l.g.p.a;
+    std::vector<std::vector<std::string>> told;
+    a.dev->observer.awaitingChoice = [&](const std::vector<std::string> &paths) { told.push_back(paths); };
+    a.dev->trashFunction = trashInto(l.g.p.w.base / "trash");
+    const size_t puts = putsIn(l.g.p.w.mem);
+    CHECK(a.dev->publish().ok());
+    auto res = a.dev->deleteHere({"f1.txt", "not-waiting.txt"});
+    CHECK(res.done == std::vector<std::string>{"f1.txt"} && res.failed.empty());
+    CHECK(!fs::exists(a.root / "f1.txt"));
+    CHECK_EQ(filesOf(l.g.p.w.base / "trash").size(), size_t(1));  // moved, not deleted
+    CHECK(told.size() == 2 && told[1].empty());
+    CHECK(a.dev->awaitingChoicePaths().empty());
+    CHECK(a.dev->publish().ok());
+    CHECK(a.dev->pull().ok());
+    CHECK(a.dev->awaitingChoicePaths().empty() && told.size() == 2);
+    CHECK_EQ(putsIn(l.g.p.w.mem), puts);
+    CHECK_EQ(deletesIn(l.g.p.w.mem), size_t(1));
+    l.g.p.b.sync();
+    CHECK(filesOf(a.root) == filesOf(l.g.p.b.root));
+    CHECK(!fs::exists(a.root / "f1.txt"));
+}
+
+// Where the file cannot be moved (no function, or the system refuses), it stays and still waits.
+TEST(comeback_c1_delete_here_leaves_the_file_when_it_cannot_be_moved_to_the_trash) {
+    GoneForGood l("comeback_c1_notrash");
+    auto &a = l.g.p.a;
+    CHECK(a.dev->publish().ok());
+    auto res = a.dev->deleteHere({"f1.txt"});  // the engine's default function: leave the file, say so
+    CHECK(res.done.empty() && res.failed.size() == 1 && res.failed[0].first == "f1.txt" && !res.failed[0].second.empty());
+    CHECK(readFile(a.root / "f1.txt") == randomBytes(10, 1010));
+    CHECK(a.dev->awaitingChoicePaths() == std::vector<std::string>{"f1.txt"});
+    a.dev->trashFunction = [](const fs::path &) { return false; };
+    res = a.dev->deleteHere({"f1.txt"});
+    CHECK(res.done.empty() && res.failed.size() == 1);
+    CHECK(readFile(a.root / "f1.txt") == randomBytes(10, 1010));
+    CHECK(a.dev->awaitingChoicePaths() == std::vector<std::string>{"f1.txt"});
+    CHECK_EQ(putsIn(l.g.p.w.mem), putsIn(l.g.p.w.mem));
+}
+
+// A file the person changed since it was found is theirs: never trashed; the next walk puts it like any new file.
+TEST(comeback_c1_delete_here_never_trashes_a_file_changed_since_it_was_found) {
+    GoneForGood l("comeback_c1_changed");
+    auto &a = l.g.p.a;
+    a.dev->trashFunction = trashInto(l.g.p.w.base / "trash");
+    CHECK(a.dev->publish().ok());
+    writeFile(a.root / "f1.txt", randomBytes(77, 777));
+    auto res = a.dev->deleteHere({"f1.txt"});
+    CHECK(res.done.empty() && res.failed.size() == 1);
+    CHECK(readFile(a.root / "f1.txt") == randomBytes(77, 777));
+    CHECK(!fs::exists(l.g.p.w.base / "trash"));
+    const size_t puts = putsIn(l.g.p.w.mem);
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(putsIn(l.g.p.w.mem), puts + 1);  // the person's new bytes, at the name
+    CHECK(readFile(a.root / "f1.txt") == randomBytes(77, 777));
+}
+
+// "Keep as Copies": the existing kept-copy rule; the deleted name stays deleted.
+TEST(comeback_c1_keep_as_copies_publishes_a_kept_copy_and_the_name_stays_deleted) {
+    GoneForGood l("comeback_c1_keep");
+    auto &a = l.g.p.a;
+    std::vector<std::pair<std::string, std::string>> kept;
+    a.dev->observer.kept = [&](const std::string &path, const std::string &as, bool) { kept.push_back({path, as}); };
+    CHECK(a.dev->publish().ok());
+    const size_t puts = putsIn(l.g.p.w.mem);
+    CHECK_EQ(a.dev->keepAsCopies({"f1.txt", "not-waiting.txt"}), size_t(1));
+    CHECK(a.dev->awaitingChoicePaths().empty());
+    auto r = a.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.keptCopies, uint64_t(1));
+    CHECK_EQ(putsIn(l.g.p.w.mem), puts + 1);
+    CHECK(kept.size() == 1 && kept[0].first == "f1.txt" && kept[0].second == "f1 (kept copy 1).txt");
+    CHECK(readFile(a.root / "f1 (kept copy 1).txt") == randomBytes(10, 1010));
+    CHECK(!fs::exists(a.root / "f1.txt"));
+    CHECK(a.dev->pull().ok());
+    CHECK(a.dev->publish().ok());
+    CHECK(a.dev->awaitingChoicePaths().empty());
+    l.g.p.b.sync();
+    CHECK(readFile(l.g.p.b.root / "f1 (kept copy 1).txt") == randomBytes(10, 1010));
+    CHECK(!fs::exists(l.g.p.b.root / "f1.txt"));
+    CHECK(filesOf(a.root) == filesOf(l.g.p.b.root));
+    CHECK_EQ(deletesIn(l.g.p.w.mem), size_t(1));  // the drive's own delete, and no other
+}
