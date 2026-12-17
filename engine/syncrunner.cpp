@@ -107,6 +107,32 @@ SyncRunner::SyncRunner(std::unique_ptr<Device> device, RunnerOptions options)
     // A publish pass reads the whole folder; the watcher is told what it found, so that a file made since the watcher's
     // last look, published here, is also what the watcher compares the disk with next.
     device_->observer.walked = [this](const std::string &path, const FileFacts &facts) { watcher_->seen(path, facts); };
+    // A file the drive had never seen, on a computer in doubt, was moved to a visible name: say so once, with the newest few listed.
+    device_->observer.kept = [this](const std::string &path, const std::string &keptAs, bool) {
+        Problem p;
+        p.kind = ProblemKind::KeptCopy;
+        p.path = keptAs;
+        p.otherPath = path;
+        p.message = "a file the drive had not seen was kept under another name";
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            auto &all = st_.problems;
+            all.push_back(p);
+            size_t listed = 0;
+            for (const Problem &q : all) listed += q.kind == ProblemKind::KeptCopy;
+            for (auto it = all.begin(); listed > kNoticesMax && it != all.end();)
+                if (it->kind == ProblemKind::KeptCopy) {
+                    it = all.erase(it);
+                    --listed;
+                } else {
+                    ++it;
+                }
+            ++keptTotal_;
+            for (Problem &q : all)
+                if (q.kind == ProblemKind::KeptCopy) q.count = keptTotal_;
+        }
+        sampleProgress(false);
+    };
     device_->observer.applied = [this](const std::string &path, Device::Note n, const std::string &by, const std::string &copyOf,
                                        uint64_t size, int64_t mtimeMs) {
         const int64_t now = clock_->nowMs();
@@ -336,6 +362,13 @@ void SyncRunner::clearNotices() {
         auto &p = st_.problems;
         p.erase(std::remove_if(p.begin(), p.end(), [](const Problem &q) { return q.kind == ProblemKind::ConflictKept; }), p.end());
     }
+}
+
+void SyncRunner::clearKeptCopies() {
+    std::lock_guard<std::mutex> lock(m_);
+    auto &p = st_.problems;
+    p.erase(std::remove_if(p.begin(), p.end(), [](const Problem &q) { return q.kind == ProblemKind::KeptCopy; }), p.end());
+    keptTotal_ = 0;
 }
 
 RunnerStatus SyncRunner::status() const {

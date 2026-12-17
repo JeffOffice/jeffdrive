@@ -158,6 +158,14 @@ private Q_SLOTS:
         for (int i = 0; i < 3; ++i)
             three.issues.push_back(issue(IssueKind::ConflictKept, QString("Budget %1 (changed on Laptop).xlsx").arg(i), 0, QString("Budget %1.xlsx").arg(i)));
         shoot("conflicts-three", three, false, 820);
+        // files kept as copies: one, and many (the first three named)
+        SyncStatus kept = make(S::UpToDate);
+        kept.lastChecked = fixedNow().addSecs(-30);
+        kept.issues = {issue(IssueKind::KeptCopy, "Budget 2026 (kept copy 1).xlsx", 1, "Budget 2026.xlsx")};
+        shoot("kept-copy", kept, false, 640, 640);
+        kept.issues.clear();
+        for (int i = 1; i <= 5; ++i) kept.issues.push_back(issue(IssueKind::KeptCopy, QString("Letters/Letter %1 (kept copy 1).docx").arg(i), 12, QString("Letters/Letter %1.docx").arg(i)));
+        shoot("kept-copies", kept, false, 640, 640);
         // a name clash: the long sentence wraps (a narrow window, so that it does)
         SyncStatus clash = make(S::UpToDate);
         clash.lastChecked = fixedNow().addSecs(-30);

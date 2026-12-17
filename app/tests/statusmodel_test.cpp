@@ -702,6 +702,39 @@ private Q_SLOTS:
         s.issues = {issue(IssueKind::FileLocked, "Budget.xlsx", 1), issue(IssueKind::FileLockedIncoming, "Mail.db", 1)};
         QCOMPARE(view(s).headline, QString("Up to date, except 2 files"));
     }
+    void keptCopiesAreOneNoteCardThatNamesThemAndCanBeDismissed()
+    {
+        // the engine's kind reaches the page as its own kind, and is not a problem for the headline
+        jd::RunnerStatus st;
+        st.problems = {problem(jd::ProblemKind::KeptCopy, "f1 (kept copy 1).txt", 1, "")};
+        st.problems[0].otherPath = "f1.txt";
+        const auto issues = jd::StatusTracker::issuesFrom(st);
+        QCOMPARE(issues.at(0).kind, IssueKind::KeptCopy);
+        QCOMPARE(issues.at(0).otherPath, QString("f1.txt"));
+        QCOMPARE(jd::RunnerBridge::toStatus(st, 0, now).problemCount, 0);
+        QVERIFY(!StatusModel::needsThePerson(IssueKind::KeptCopy));
+        auto rows = StatusModel::problemRows(issues, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("1 file was kept as a copy."));
+        QCOMPARE(rows[0].file, QString("f1 (kept copy 1).txt"));
+        QVERIFY(!rows[0].needsYou);
+        QCOMPARE(rows[0].target, folder + "/f1 (kept copy 1).txt");
+        QCOMPARE(rows[0].actions.size(), size_t(2));
+        QCOMPARE(rows[0].actions[0].label, QString("Show in Folder"));
+        QCOMPARE(rows[0].actions[1].action, jd::RowAction::Dismiss);
+        // five of seven listed: the first three, then "and N more"; the count is the engine's
+        std::vector<Issue> list;
+        for (int i = 1; i <= 5; ++i) list.push_back(issue(IssueKind::KeptCopy, QString("f%1 (kept copy 1).txt").arg(i), 7, QString("f%1.txt").arg(i)));
+        rows = StatusModel::problemRows(list, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("7 files were kept as copies."));
+        QCOMPARE(rows[0].advice, QString("This computer had lost track of the folder, and these files did not match the drive. They are named “… (kept copy 1)”. Check them and delete the ones you do not need."));
+        QCOMPARE(rows[0].file, QString("f1 (kept copy 1).txt\nf2 (kept copy 1).txt\nf3 (kept copy 1).txt\nand 4 more"));
+        // a drive that is up to date stays up to date: the note does not make a file wait
+        SyncStatus s = make(S::UpToDate);
+        s.issues = list;
+        QCOMPARE(view(s).headline, QString("Everything is up to date"));
+    }
     void aFileTheEngineCannotReadForNoReasonItKnowsIsCouldNotRead()
     {
         jd::RunnerStatus st;

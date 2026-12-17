@@ -41,6 +41,8 @@ Q_SIGNALS:
     void reenterKeysRequested();
     // Delete All on the empty-folder notice that showed this many files.
     void deleteAllRequested(qint64 shown);
+    // Dismiss on the kept-copies card.
+    void dismissKeptCopiesRequested();
 
 protected:
     void changeEvent(QEvent *e) override;

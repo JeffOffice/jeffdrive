@@ -146,6 +146,7 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
         r.actions = {button(RowAction::OpenFolder)};
         break;   // (one file: the caller says its sentence, which names both files)
     case IssueKind::ConflictKept:
+    case IssueKind::KeptCopy:
         break;   // (told by the caller: it names the files)
     }
     return r;
@@ -226,7 +227,7 @@ QString StatusModel::busyLabel() { return QCoreApplication::translate("jd::Statu
 
 bool StatusModel::needsThePerson(IssueKind kind)
 {
-    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::FileLockedIncoming && kind != IssueKind::ConflictKept && kind != IssueKind::NameClash;
+    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::FileLockedIncoming && kind != IssueKind::ConflictKept && kind != IssueKind::KeptCopy && kind != IssueKind::NameClash;
 }
 
 QString StatusModel::whenText(const QDateTime &at, const QDateTime &now, const QLocale &locale)
@@ -245,10 +246,14 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         bool restoreStopped = false;   // FolderEmpty: the hold began right after a restore that was stopped (the issue's otherPath says so)
     };
     std::map<int, Group> groups;   // by kind, in the order the enum lists them: what needs the person first
-    std::vector<Issue> conflicts, clashes;
+    std::vector<Issue> conflicts, clashes, kept;
     for (const Issue &i : issues) {
         if (i.kind == IssueKind::NameClash) {
             if (std::find(clashes.begin(), clashes.end(), i) == clashes.end()) clashes.push_back(i);
+            continue;
+        }
+        if (i.kind == IssueKind::KeptCopy) {
+            if (std::find(kept.begin(), kept.end(), i) == kept.end()) kept.push_back(i);
             continue;
         }
         if (i.kind == IssueKind::ConflictKept) {
@@ -288,6 +293,23 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
             const int slash = wantedPath.lastIndexOf(QLatin1Char('/'));
             r.target = folder + QLatin1Char('/') + wantedPath.left(slash + 1) + clashes.front().otherPath;
         }
+        rows.push_back(std::move(r));
+    }
+    if (!kept.empty()) {   // (one card for all: a note, not a red one; the person dismisses it)
+        const qint64 n = std::max<qint64>(qint64(kept.size()), kept.front().count);
+        ProblemRow r = rowFor(IssueKind::KeptCopy, n, locale);
+        r.sentence = n == 1 ? QCoreApplication::translate("jd::StatusModel", "1 file was kept as a copy.")
+                            : QCoreApplication::translate("jd::StatusModel", "%1 files were kept as copies.").arg(locale.toString(n));
+        r.advice = n == 1 ? QCoreApplication::translate("jd::StatusModel", "This computer had lost track of the folder, and this file did not match the drive. It is named “… (kept copy 1)”. Check it and delete it if you do not need it.")
+                          : QCoreApplication::translate("jd::StatusModel", "This computer had lost track of the folder, and these files did not match the drive. They are named “… (kept copy 1)”. Check them and delete the ones you do not need.");
+        constexpr int kShown = 3;
+        QStringList lines;
+        for (size_t k = 0; k < kept.size() && k < size_t(kShown); ++k) lines << kept[k].path;
+        r.file = lines.join(QLatin1Char('\n'));
+        if (n > lines.size()) r.file += QLatin1Char('\n') + QCoreApplication::translate("jd::StatusModel", "and %1 more").arg(locale.toString(n - lines.size()));
+        if (!folder.isEmpty()) r.target = folder + QLatin1Char('/') + kept.front().path;
+        r.actions = {ActionButton{RowAction::OpenFolder, QCoreApplication::translate("jd::StatusModel", "Show in Folder")},
+                     ActionButton{RowAction::Dismiss, QCoreApplication::translate("jd::StatusModel", "Dismiss")}};
         rows.push_back(std::move(r));
     }
     if (conflicts.size() > 3) {   // (a card each up to three: more are one card with a count)

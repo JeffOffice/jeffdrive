@@ -844,6 +844,31 @@ TEST(runner_a_conflict_on_both_sides_keeps_both_and_says_so) {
 }
 #endif
 
+// A computer that lost its records holds a file the drive never saw, at a name the drive has another file at: the file is kept as
+// "name (kept copy N)", and the runner says so (KeptCopy: the copy and the name it had) until the person dismisses it.
+TEST(runner_says_a_kept_copy_until_it_is_dismissed) {
+    MemStore bucket;
+    auto b = makeComputer("Bravo", bucket, "runner_kept_b");
+    writeFile(b->folder / "f1.txt", body(60, 2000));
+    CHECK(startAndSettle(*b));
+    auto a = makeComputer("Alpha", bucket, "runner_kept_a");   // (a new computer: no records at all)
+    writeFile(a->folder / "f1.txt", body(61, 2100));
+    CHECK(startAndSettle(*a));
+    CHECK_EQ(a->countOf(ProblemKind::KeptCopy), size_t(1));
+    for (const Problem &p : a->st().problems)
+        if (p.kind == ProblemKind::KeptCopy) {
+            CHECK(p.path == "f1 (kept copy 1).txt");
+            CHECK(p.otherPath == "f1.txt");
+            CHECK_EQ(p.count, uint64_t(1));
+        }
+    CHECK(readFile(a->folder / "f1 (kept copy 1).txt") == body(61, 2100));
+    CHECK(a->st().state == RunState::UpToDate);   // the notice is not a problem to fix
+    a->runner->clearKeptCopies();
+    CHECK(!a->has(ProblemKind::KeptCopy));
+    a->runner->stop();
+    b->runner->stop();
+}
+
 TEST(runner_a_quiet_hour_wakes_only_for_the_polls) {
     MemStore bucket;
     auto a = makeComputer("Alpha", bucket, "runner_idle");

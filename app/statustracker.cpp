@@ -35,6 +35,11 @@ std::vector<Issue> StatusTracker::issuesFrom(const RunnerStatus &st)
             i.path = text(p.path);
             i.otherPath = text(p.otherPath);
             break;
+        case ProblemKind::KeptCopy:
+            i.kind = IssueKind::KeptCopy;
+            i.path = text(p.path);
+            i.otherPath = text(p.otherPath);
+            break;
         case ProblemKind::NameClash:
             i.kind = IssueKind::NameClash;
             i.path = text(p.path);

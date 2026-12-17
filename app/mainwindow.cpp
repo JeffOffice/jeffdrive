@@ -91,6 +91,7 @@ MainWindow::MainWindow(SyncController *controller, bool hasTray, QWidget *parent
             connect(page, &StatusPage::setUpRequested, this, &MainWindow::setUpRequested);
             connect(page, &StatusPage::reenterKeysRequested, this, &MainWindow::reenterKeysRequested);
             connect(page, &StatusPage::deleteAllRequested, this, &MainWindow::deleteAllRequested);
+            connect(page, &StatusPage::dismissKeptCopiesRequested, this, &MainWindow::dismissKeptCopiesRequested);
             return page;
         }
         if (key == QLatin1String("history")) {

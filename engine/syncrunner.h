@@ -51,6 +51,7 @@ enum class ProblemKind {
     DamagedPiece,         // a piece or journal in the bucket failed its check
     NameClash,            // the drive's file is not here: this disk holds another spelling of its name (path: wanted; otherPath: held; count: all such files)
     ConflictKept,         // both versions of a file were kept (information): path and otherPath
+    KeptCopy,             // a file this computer held that the drive had never seen was moved to "name (kept copy N)" (information): path is the copy, otherPath the name it had, count all such copies
     Other,                // anything else; `message` is the engine's own
 };
 
@@ -200,6 +201,8 @@ public:
     RunnerStatus status() const;
     // Forgets the informational problems (ConflictKept).
     void clearNotices();
+    // Forgets the kept-copy notices (KeptCopy): the person dismissed the card. Any thread.
+    void clearKeptCopies();
     uint64_t wakeUps() const { return wakeUps_; }   // times the thread woke up, for the idle test
     Device &device() { return *device_; }
 
@@ -328,6 +331,7 @@ private:
     // (5 s, doubling to 5 min) until none is held. Nothing is scheduled while no file waits.
     int64_t pullRetryAt_ = 0, pullBackoffMs_ = 0;
     std::vector<Problem> busyProblems_;
+    uint64_t keptTotal_ = 0;                // kept copies made since the notices were last cleared (under m_)
     std::vector<Problem> leftOutProblems_;  // drive files blocked by a folder of left-out files, as last said (under m_)
     bool heldNow_ = false;
     bool announcedPause_ = false;

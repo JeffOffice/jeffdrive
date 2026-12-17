@@ -112,6 +112,12 @@ void RunnerBridge::deleteAll(qint64 shown)
     m_runner->deleteAll(uint64_t(shown));
 }
 
+void RunnerBridge::dismissKeptCopies()
+{
+    m_runner->clearKeptCopies();
+    offer(m_runner->status());   // (the card goes now, not at the next status)
+}
+
 void RunnerBridge::tryAgain()
 {
     m_runner->networkBack();

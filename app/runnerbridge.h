@@ -60,6 +60,8 @@ public:
     void tryAgain();
     // The person chose Delete All on the empty-folder notice that showed `shown` files.
     void deleteAll(qint64 shown);
+    // The person dismissed the kept-copies card.
+    void dismissKeptCopies();
     // While the runner's task is an export, the status says "Exporting…" where it would say "Restoring…".
     void setExporting(bool on) { m_exporting = on; }
     // Does this status say something new, as against what was last delivered (a state, problems, a pause, a retry time, the

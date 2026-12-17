@@ -11,11 +11,11 @@
 #include <QApplication>
 #include <QDir>
 #include <QLabel>
+#include <QPushButton>
+#include <QSignalSpy>
 #include <QProgressBar>
 #include <QRegularExpression>
 #include <QTimer>
-#include <QPushButton>
-#include <QSignalSpy>
 #include <QTest>
 
 using jd::StatusModel;
@@ -140,6 +140,24 @@ private Q_SLOTS:
         s.issues = {issue(IssueKind::FileLocked, "Mail.db", 1)};
         c.setStatus(s);
         QVERIFY(!page.findChildren<QWidget *>("problemCard").last()->findChild<QLabel *>("problemAdvice")->isHidden());
+    }
+    void theKeptCopiesCardIsDismissedWithItsButton()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.resize(900, 700);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::KeptCopy, "f1 (kept copy 1).txt", 1, "f1.txt")};
+        c.setStatus(s);
+        const auto cardList = page.findChildren<QWidget *>("problemCard");
+        QCOMPARE(cardList.size(), 1);
+        QCOMPARE(cardList[0]->findChild<QLabel *>("problemSentence")->text(), QString("1 file was kept as a copy."));
+        QCOMPARE(cardList[0]->findChild<QPushButton *>("problemAction1")->text(), QString("Dismiss"));
+        QSignalSpy spy(&page, &StatusPage::dismissKeptCopiesRequested);
+        QTest::mouseClick(cardList[0]->findChild<QPushButton *>("problemAction1"), Qt::LeftButton);
+        QCOMPARE(spy.count(), 1);
     }
     void aNameClashCardShowsBothNamesAsPlainTextAndGoesWithTheClash()
     {
