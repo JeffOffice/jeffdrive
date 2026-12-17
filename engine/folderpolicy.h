@@ -1,0 +1,51 @@
+// The folder policy of one computer (online-only files, design 4.1): which folders keep their files on this computer's disk and
+// which do not. It is the one file `state/policy` of the state folder, and nothing of it is written to the bucket.
+//
+//   JDPOLICY 1
+//   default keep            (or: default off)
+//   keep <folder>           (a rule line: `keep` or `off`, one space, a folder path; sorted by path, each path once)
+//   off <folder>
+//   sha256 <64 hex digits>  (the SHA-256 of every byte before this line; the last line, and the file ends with its newline)
+//
+// The rule of a path is that of the longest folder rule that is the path's own folder or a folder above it (cut at a "/"); with
+// none, the default. A folder path is a drive path (journal.h validPath) with no "/" at either end.
+#pragma once
+#include <cstddef>
+#include <map>
+#include <string>
+#include <vector>
+#include "store.h"
+
+namespace jd {
+
+enum class FolderRule { Keep, Off };
+
+// A policy has at most this many rule lines; a file with more is not a policy (a person's folders are tens, not thousands).
+constexpr size_t kPolicyMaxRules = 10000;
+
+class FolderPolicy {
+public:
+    FolderRule defaultRule = FolderRule::Keep;
+    std::map<std::string, FolderRule> byFolder;
+
+    // Every folder is kept, no rule lines: what a computer that keeps everything writes.
+    static FolderPolicy keepEverything() { return FolderPolicy(); }
+    // Default off, with the given folders kept: what "Choose folders" writes.
+    static FolderPolicy chooseFolders(const std::vector<std::string> &keptFolders);
+
+    // The rule of a file (`isFolder` false) or a folder: a file is covered by the folders above it, a folder also by a rule of its own.
+    FolderRule ruleFor(const std::string &path, bool isFolder = false) const;
+    // True if every rule line names a valid folder path and there are at most kPolicyMaxRules of them.
+    bool valid() const;
+
+    // The bytes of the file; empty if the policy is not valid().
+    Bytes encode() const;
+    // False (and `out` untouched) unless `raw` is exactly a file encode() could have made: the head, one default line, rule lines in
+    // strictly increasing order, a last sha256 line that is right, and nothing after it.
+    static bool decode(const Bytes &raw, FolderPolicy &out);
+
+    bool operator==(const FolderPolicy &o) const { return defaultRule == o.defaultRule && byFolder == o.byFolder; }
+    bool operator!=(const FolderPolicy &o) const { return !(*this == o); }
+};
+
+}  // namespace jd

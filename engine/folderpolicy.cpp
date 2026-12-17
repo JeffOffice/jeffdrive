@@ -1,0 +1,100 @@
+#include "folderpolicy.h"
+
+#include <vector>
+#include "fingerprint.h"
+#include "journal.h"
+
+namespace jd {
+
+namespace {
+const char kHead[] = "JDPOLICY 1\n";
+constexpr size_t kMaxFileBytes = 16u << 20;  // 10,000 rules of 4,096 bytes each is far less than this
+
+bool validFolder(const std::string &f) {
+    return !f.empty() && f.front() != '/' && f.back() != '/' && validPath(f);
+}
+const char *ruleWord(FolderRule r) { return r == FolderRule::Keep ? "keep" : "off"; }
+}  // namespace
+
+FolderPolicy FolderPolicy::chooseFolders(const std::vector<std::string> &keptFolders) {
+    FolderPolicy p;
+    p.defaultRule = FolderRule::Off;
+    for (const std::string &f : keptFolders) p.byFolder[f] = FolderRule::Keep;
+    return p;
+}
+
+FolderRule FolderPolicy::ruleFor(const std::string &path, bool isFolder) const {
+    if (!byFolder.empty()) {
+        if (isFolder) {
+            auto it = byFolder.find(path);
+            if (it != byFolder.end()) return it->second;
+        }
+        for (size_t at = path.rfind('/'); at != std::string::npos && at > 0; at = path.rfind('/', at - 1)) {
+            auto it = byFolder.find(path.substr(0, at));
+            if (it != byFolder.end()) return it->second;
+        }
+    }
+    return defaultRule;
+}
+
+bool FolderPolicy::valid() const {
+    if (byFolder.size() > kPolicyMaxRules) return false;
+    for (const auto &kv : byFolder)
+        if (!validFolder(kv.first)) return false;
+    return true;
+}
+
+Bytes FolderPolicy::encode() const {
+    if (!valid()) return Bytes();
+    std::string t = kHead;
+    t += defaultRule == FolderRule::Keep ? "default keep\n" : "default off\n";
+    for (const auto &kv : byFolder) t += std::string(ruleWord(kv.second)) + " " + kv.first + "\n";
+    const Fingerprint f = fingerprint(reinterpret_cast<const uint8_t *>(t.data()), t.size());
+    t += "sha256 " + toHex(f) + "\n";
+    return Bytes(t.begin(), t.end());
+}
+
+bool FolderPolicy::decode(const Bytes &raw, FolderPolicy &out) {
+    if (raw.size() > kMaxFileBytes || raw.empty() || raw.back() != '\n') return false;
+    const std::string text(raw.begin(), raw.end());
+    const size_t headLen = sizeof(kHead) - 1;
+    if (text.compare(0, headLen, kHead) != 0) return false;
+    FolderPolicy p;
+    bool haveDefault = false;
+    std::string previous;
+    bool havePrevious = false;
+    size_t at = headLen;
+    while (at < text.size()) {
+        const size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) return false;
+        const std::string line = text.substr(at, nl - at);
+        const size_t lineStart = at;
+        at = nl + 1;
+        if (line.compare(0, 7, "sha256 ") == 0) {
+            if (at != text.size() || !haveDefault) return false;
+            const Fingerprint f = fingerprint(reinterpret_cast<const uint8_t *>(text.data()), lineStart);
+            if (line.substr(7) != toHex(f)) return false;
+            out = std::move(p);
+            return true;
+        }
+        if (!haveDefault) {
+            if (line == "default keep") p.defaultRule = FolderRule::Keep;
+            else if (line == "default off") p.defaultRule = FolderRule::Off;
+            else return false;
+            haveDefault = true;
+            continue;
+        }
+        FolderRule r;
+        if (line.compare(0, 5, "keep ") == 0) r = FolderRule::Keep;
+        else if (line.compare(0, 4, "off ") == 0) r = FolderRule::Off;
+        else return false;
+        const std::string folder = line.substr(r == FolderRule::Keep ? 5 : 4);
+        if (!validFolder(folder) || (havePrevious && !(previous < folder)) || p.byFolder.size() >= kPolicyMaxRules) return false;
+        p.byFolder[folder] = r;
+        previous = folder;
+        havePrevious = true;
+    }
+    return false;  // no sha256 line
+}
+
+}  // namespace jd
