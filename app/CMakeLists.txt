@@ -176,6 +176,14 @@ if(UNIX AND NOT APPLE)
   install(TARGETS jeffdrive RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(FILES ${JD_ROOT}/packaging/com.jeffoffice.jeffdrive.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
   install(FILES ${JD_ROOT}/resources/app.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps RENAME jeffdrive.png)
+  # The three emblems the file manager marks use (app/marksettings.h, tools/make_emblems.py): a file manager looks them up by name in the
+  # hicolor theme, so every Linux package (.deb, AppImage, snap) carries them because each copies what this install makes under share/.
+  foreach(JD_EMBLEM jeffdrive-synced jeffdrive-syncing jeffdrive-problem)
+    install(FILES ${JD_ROOT}/resources/emblems/scalable/${JD_EMBLEM}.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/emblems)
+    foreach(JD_PX 16 22 24 32)
+      install(FILES ${JD_ROOT}/resources/emblems/${JD_PX}x${JD_PX}/${JD_EMBLEM}.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${JD_PX}x${JD_PX}/emblems)
+    endforeach()
+  endforeach()
   # The license files, and every text the About page's manifest names (the manifest is read here, so the two cannot drift apart).
   set(JD_MANIFEST ${JD_ROOT}/resources/licenses/manifest.json)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${JD_MANIFEST})

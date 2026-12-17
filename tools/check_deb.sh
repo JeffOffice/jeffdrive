@@ -134,6 +134,12 @@ if [ -s "$doc/copyright" ]; then
   grep -q 'ADDITIONAL-TERMS.md' "$doc/copyright" || note "the copyright file does not name the Additional Terms"
 else note "the copyright file is missing"; fi
 
+# the emblems the file manager marks name (app/marksettings.h): the scalable icon and the four sizes, all in the hicolor theme
+for e in $(sed -n 's/^ *std::string emblem[A-Za-z]* = "\(jeffdrive-[a-z]*\)";.*/\1/p' "$root/app/marksettings.h"); do
+  for f in scalable/emblems/$e.svg 16x16/emblems/$e.png 22x22/emblems/$e.png 24x24/emblems/$e.png 32x32/emblems/$e.png; do
+    [ -s "$x/usr/share/icons/hicolor/$f" ] || note "the emblem icon $f is not installed"
+  done
+done
 # 3. desktop entry, icon, command link, program
 d=$x/usr/share/applications/com.jeffoffice.jeffdrive.desktop
 if [ ! -f "$d" ]; then note "the desktop entry is missing"

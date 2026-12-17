@@ -10,7 +10,7 @@ namespace jd {
 struct MarkSettings {
     // OWNER CHOICE 1: which files get a mark.
     //   FoldersAndUnsynced: every folder (a check when everything in it is in sync), and a file only while it is syncing or has a problem.
-    //   EveryFile: every file too (a check on each file in sync). With 100,000 files the first start writes 100,000 marks.
+    //   EveryFile: every file too (a check on each file in sync), up to maxMarks of them: past that, files in sync are left unmarked.
     enum class Scope { FoldersAndUnsynced, EveryFile };
     Scope scope = Scope::FoldersAndUnsynced;
     // OWNER CHOICE 2: when the app quits. true: the marks it set are taken off (at most quitRemoveMax at once; the rest at the next
@@ -26,11 +26,12 @@ struct MarkSettings {
     int rescanGapMs = 30000;          // at least this long between two walks of the folders after a pull
     size_t snapshotMax = 5000;        // changed paths asked of the runner in one look (MarkSnapshot::truncated says there were more)
 
-    // The emblem names. Not every theme has every one: the stock GNOME theme (Adwaita) has no "emblem-default", so a check shows only in
-    // themes that carry it (gnome, mate, high contrast); "emblem-synchronizing" and "emblem-important" are in the common themes.
-    std::string emblemSynced = "emblem-default";
-    std::string emblemSyncing = "emblem-synchronizing";
-    std::string emblemProblem = "emblem-important";
+    // The emblem names. They are JeffDrive's own (the icons are in the hicolor theme under emblems/, resources/emblems/, which every Linux
+    // package installs), so a person's own emblem on a file (emblem-important, say) is never taken for ours: this program adds and removes
+    // these three names and no other value of `metadata::emblems`.
+    std::string emblemSynced = "jeffdrive-synced";
+    std::string emblemSyncing = "jeffdrive-syncing";
+    std::string emblemProblem = "jeffdrive-problem";
 };
 
 }  // namespace jd

@@ -104,6 +104,44 @@ bool haveSessionBus()
 
 QString name(const std::string &s) { return QString::fromStdString(s); }
 
+// The real GIO metadata on temporary paths: what the test sets is cleared again when it ends, on every path out of it (a failed QVERIFY too).
+struct RealGio {
+    QString gio;
+    QStringList paths;
+    const char *why = "";
+    bool ready(const QString &)
+    {
+        if (!haveSessionBus()) { why = "no session bus: the fake backend above is all that is tested"; return false; }
+        if (!jd::makeSystemEmblemBackend({"x"})) { why = "no GIO library on this computer"; return false; }
+        gio = QStandardPaths::findExecutable("gio");
+        if (gio.isEmpty()) { why = "no gio program to read the marks back with"; return false; }
+        return true;
+    }
+    void track(const QStringList &p) { paths << p; }
+    int set(const QString &path, const QString &emblem) { return QProcess::execute(gio, {"set", "-t", "stringv", path, "metadata::emblems", emblem}); }
+    QStringList read(const QString &path)
+    {
+        QProcess p;
+        p.start(gio, {"info", "-a", "metadata::emblems", path});
+        p.waitForFinished(20000);
+        const QString out = QString::fromUtf8(p.readAllStandardOutput());
+        QStringList names;
+        const int at = out.indexOf("metadata::emblems:");
+        if (at >= 0) {
+            QString rest = out.mid(at + int(std::strlen("metadata::emblems:"))).trimmed();
+            if (rest.startsWith('[')) rest = rest.mid(1, rest.indexOf(']') - 1);
+            for (const QString &n : rest.split(',', Qt::SkipEmptyParts)) names << n.trimmed();
+        }
+        return names;
+    }
+    void clear()
+    {
+        if (gio.isEmpty()) return;
+        for (const QString &p : paths) QProcess::execute(gio, {"set", "-d", p, "metadata::emblems"});
+    }
+    ~RealGio() { clear(); }
+};
+
 }  // namespace
 
 class EmblemMarksTests : public QObject {
@@ -337,53 +375,40 @@ private Q_SLOTS:
         m2->stop(false);
     }
 
+    void ourEmblemsAreJeffDrivesOwnNames()
+    {
+        const MarkSettings d;
+        for (const std::string &n : {d.emblemSynced, d.emblemSyncing, d.emblemProblem}) QVERIFY2(n.compare(0, 10, "jeffdrive-") == 0, n.c_str());
+    }
+
     void realGioWritesAndReadsBackOnATemporaryFolderAndKeepsTheOthersEmblems()
     {
-        if (!haveSessionBus()) QSKIP("no session bus: the fake backend above is all that is tested");
+        RealGio g;
+        if (!g.ready(m_folder)) QSKIP(g.why);
         const MarkSettings d;
         std::unique_ptr<EmblemBackend> be = jd::makeSystemEmblemBackend({d.emblemSynced, d.emblemSyncing, d.emblemProblem});
-        if (!be) QSKIP("no GIO library on this computer");
-        const QString gio = QStandardPaths::findExecutable("gio");
-        if (gio.isEmpty()) QSKIP("no gio program to read the marks back with");
-        auto readBack = [&](const QString &path) {
-            QProcess p;
-            p.start(gio, {"info", "-a", "metadata::emblems", path});
-            p.waitForFinished(20000);
-            const QString out = QString::fromUtf8(p.readAllStandardOutput());
-            QStringList names;
-            const int at = out.indexOf("metadata::emblems:");
-            if (at >= 0) {
-                QString rest = out.mid(at + int(std::strlen("metadata::emblems:"))).trimmed();
-                if (rest.startsWith('[')) rest = rest.mid(1, rest.indexOf(']') - 1);
-                for (const QString &n : rest.split(',', Qt::SkipEmptyParts)) names << n.trimmed();
-            }
-            return names;
-        };
         const QString file = m_folder + "/top.txt", folder = m_folder + "/a";
-        auto clean = [&] {
-            for (const QString &p : {file, folder}) QProcess::execute(gio, {"set", "-d", p, "metadata::emblems"});
-        };
-        clean();
+        g.track({file, folder, m_folder, m_folder + "/a/b", m_folder + "/c"});
         // The person's own emblem is there first.
-        QCOMPARE(QProcess::execute(gio, {"set", "-t", "stringv", file, "metadata::emblems", "emblem-favorite"}), 0);
+        QCOMPARE(g.set(file, "emblem-favorite"), 0);
         QVERIFY(be->apply(file.toStdString(), d.emblemSyncing) == EmblemBackend::Result::Wrote);
-        QCOMPARE(readBack(file), (QStringList{"emblem-favorite", name(d.emblemSyncing)}));
+        QCOMPARE(g.read(file), (QStringList{"emblem-favorite", name(d.emblemSyncing)}));
         // Ours is replaced by the next one, not added to it, and the same one again writes nothing.
         QVERIFY(be->apply(file.toStdString(), d.emblemSynced) == EmblemBackend::Result::Wrote);
-        QCOMPARE(readBack(file), (QStringList{"emblem-favorite", name(d.emblemSynced)}));
+        QCOMPARE(g.read(file), (QStringList{"emblem-favorite", name(d.emblemSynced)}));
         QVERIFY(be->apply(file.toStdString(), d.emblemSynced) == EmblemBackend::Result::Unchanged);
         // Taken off: the person's stays.
         QVERIFY(be->apply(file.toStdString(), std::string()) == EmblemBackend::Result::Wrote);
-        QCOMPARE(readBack(file), (QStringList{"emblem-favorite"}));
+        QCOMPARE(g.read(file), (QStringList{"emblem-favorite"}));
         // A folder with nothing of the person's: marked, then clear.
         QVERIFY(be->apply(folder.toStdString(), d.emblemSynced) == EmblemBackend::Result::Wrote);
-        QCOMPARE(readBack(folder), (QStringList{name(d.emblemSynced)}));
+        QCOMPARE(g.read(folder), (QStringList{name(d.emblemSynced)}));
         QVERIFY(be->apply(folder.toStdString(), std::string()) == EmblemBackend::Result::Wrote);
-        QCOMPARE(readBack(folder), QStringList());
+        QCOMPARE(g.read(folder), QStringList());
         QVERIFY(be->apply((m_folder + "/nothing-here.txt").toStdString(), d.emblemSynced) == EmblemBackend::Result::Failed);
-        clean();
 
         // The whole thing, with the real backend, on this folder.
+        g.clear();
         FileMarks::Options o;
         o.folder = m_folder.toStdString();
         o.journalPath = (m_state + "/file-marks.journal").toStdString();
@@ -391,14 +416,30 @@ private Q_SLOTS:
         o.backend = jd::makeSystemEmblemBackend({d.emblemSynced, d.emblemSyncing, d.emblemProblem});
         FileMarks m(std::move(o));
         startAndLook(m, settled());
-        QCOMPARE(readBack(m_folder), (QStringList{name(d.emblemSynced)}));
-        QCOMPARE(readBack(m_folder + "/a/b"), (QStringList{name(d.emblemSynced)}));
-        QCOMPARE(readBack(m_folder + "/top.txt"), QStringList());
+        QCOMPARE(g.read(m_folder), (QStringList{name(d.emblemSynced)}));
+        QCOMPARE(g.read(m_folder + "/a/b"), (QStringList{name(d.emblemSynced)}));
+        QCOMPARE(g.read(m_folder + "/top.txt"), QStringList());
         QCOMPARE(m.counts().failed, uint64_t(0));
         m.stop(true);
-        QCOMPARE(readBack(m_folder), QStringList());
-        QCOMPARE(readBack(m_folder + "/a/b"), QStringList());
-        for (const QString &p : {m_folder, m_folder + "/a", m_folder + "/a/b", m_folder + "/c"}) QProcess::execute(gio, {"set", "-d", p, "metadata::emblems"});
+        QCOMPARE(g.read(m_folder), QStringList());
+        QCOMPARE(g.read(m_folder + "/a/b"), QStringList());
+    }
+
+    void aPersonsOwnEmblemImportantIsNeverTakenForOurs()
+    {
+        RealGio g;
+        if (!g.ready(m_folder)) QSKIP(g.why);
+        const MarkSettings d;
+        std::unique_ptr<EmblemBackend> be = jd::makeSystemEmblemBackend({d.emblemSynced, d.emblemSyncing, d.emblemProblem});
+        const QString file = m_folder + "/top.txt";
+        g.track({file});
+        QCOMPARE(g.set(file, "emblem-important"), 0);   // (the person marked it themselves; also the name the first version used for a problem)
+        QVERIFY(be->apply(file.toStdString(), d.emblemProblem) == EmblemBackend::Result::Wrote);
+        QCOMPARE(g.read(file), (QStringList{"emblem-important", name(d.emblemProblem)}));
+        QVERIFY(be->apply(file.toStdString(), std::string()) == EmblemBackend::Result::Wrote);
+        QCOMPARE(g.read(file), (QStringList{"emblem-important"}));
+        QVERIFY(be->apply(file.toStdString(), std::string()) == EmblemBackend::Result::Unchanged);   // (nothing of ours left to take off)
+        QCOMPARE(g.read(file), (QStringList{"emblem-important"}));
     }
 };
 

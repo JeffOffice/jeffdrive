@@ -150,6 +150,12 @@ done < <(find "$x/opt/jeffdrive" -type f \( -name '*.so' -o -name '*.so.*' \))
 ns=$(find "$x/usr/lib" -type f -name '*.so*' 2> /dev/null | wc -l)
 if [ "$ns" -gt 0 ] && ! grep -q 'stage-packages' "$x/snap/manifest.yaml" 2> /dev/null; then note "$ns staged libraries but no stage-packages list in snap/manifest.yaml"; fi
 
+# the emblems the file manager marks name (app/marksettings.h): the scalable icon and the four sizes, all in the hicolor theme
+for e in $(sed -n 's/^ *std::string emblem[A-Za-z]* = "\(jeffdrive-[a-z]*\)";.*/\1/p' "$root/app/marksettings.h"); do
+  for f in scalable/emblems/$e.svg 16x16/emblems/$e.png 22x22/emblems/$e.png 24x24/emblems/$e.png 32x32/emblems/$e.png; do
+    [ -s "$x/usr/share/icons/hicolor/$f" ] || note "the emblem icon $f is not installed"
+  done
+done
 # 3. desktop entry, icon
 d=$x/usr/share/applications/com.jeffoffice.jeffdrive.desktop
 if [ ! -f "$d" ]; then note "the desktop entry is missing"

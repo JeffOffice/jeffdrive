@@ -43,6 +43,12 @@ prog=$sq/usr/bin/jeffdrive
 [ -x "$prog" ] || note "usr/bin/jeffdrive is missing or not executable"
 [ -f "$sq/usr/bin/qt.conf" ] || note "usr/bin/qt.conf is missing"
 
+# the emblems the file manager marks name (app/marksettings.h): the scalable icon and the four sizes, all in the hicolor theme
+for e in $(sed -n 's/^ *std::string emblem[A-Za-z]* = "\(jeffdrive-[a-z]*\)";.*/\1/p' "$root/app/marksettings.h"); do
+  for f in scalable/emblems/$e.svg 16x16/emblems/$e.png 22x22/emblems/$e.png 24x24/emblems/$e.png 32x32/emblems/$e.png; do
+    [ -s "$sq/usr/share/icons/hicolor/$f" ] || note "the emblem icon $f is not installed"
+  done
+done
 # 2. desktop entry and icon
 d=$sq/com.jeffoffice.jeffdrive.desktop
 if [ ! -f "$d" ]; then note "the desktop entry is missing"
