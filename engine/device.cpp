@@ -2059,7 +2059,7 @@ Status Device::open() {
         doubtSet_.clear();
         if (Status st = flushDoubt(); !st.ok()) return st;
     } else if (doubtOn_) {
-        if (Status st = flushDoubt(); !st.ok()) return st;  // (says that a snapshot stands: a stop between a save and the flush is repaired here)
+        (void)flushDoubt();  // (says that a snapshot stands: a stop between a save and the flush is repaired here; a marker that cannot be written stays as it is)
     }
     placing_.clear();
     placingOpen_ = false;

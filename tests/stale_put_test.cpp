@@ -580,8 +580,9 @@ TEST(put_bytes_equal_to_the_drives_file_are_not_put_and_the_record_becomes_that_
     CHECK(readFile(l.p.a.root / "f1.txt") == randomBytes(20, 1020));
 }
 
-// Equal bytes with another executable flag are not the same file: they are put.
-TEST(put_equal_bytes_with_another_flag_are_put_not_followed) {
+// Equal bytes with another executable flag, with the record in doubt: the flag is as likely a stale one as a person's change, so the drive's
+// flag is adopted and nothing is put (review F1; before it, the flag was put over the drive's).
+TEST(put_equal_bytes_with_another_flag_follow_the_drives_flag_and_are_not_put) {
     if (!hasExecutableFlag()) return;
     Lost l("put_s3_flag");
     writeFile(l.p.a.root / "f1.txt", randomBytes(20, 1020));
@@ -589,8 +590,10 @@ TEST(put_equal_bytes_with_another_flag_are_put_not_followed) {
     const size_t puts = putsIn(l.p.w.mem);
     auto r = l.p.a.dev->publish();
     CHECK(r.ok());
-    CHECK_EQ(putsIn(l.p.w.mem), puts + 1);
+    CHECK_EQ(putsIn(l.p.w.mem), puts);
     CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK(!fileFacts(l.p.a.root / "f1.txt").executable);  // the drive's file has no flag
+    CHECK(readFile(l.p.a.root / "f1.txt") == randomBytes(20, 1020));
 }
 
 // B6: an older version whose pieces the bucket no longer has is no safe copy: the bytes are the person's, and are kept.
