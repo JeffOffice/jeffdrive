@@ -374,6 +374,12 @@ TEST(put_a_record_of_a_pull_or_a_marker_that_cannot_be_read_puts_every_path_in_d
 TEST(put_a_healthy_computer_never_makes_the_marker_and_a_quiet_sync_writes_nothing_in_the_state_folder) {
     Pair p("put_s2_healthy");
     p.a.restart();
+    // The files changed a moment ago (same size and modification time, a new change time), as when a computer is busy and a sync follows
+    // right after a write. A look inside the change-time window (kRacyChangeMs) reads them again and saves the snapshot: that is the
+    // engine's rule, and it holds until a look is made past the window. So the clock is set past it: the first sync below settles the
+    // files and the next ones are quiet, however fast or slow this machine runs.
+    for (const char *f : {"f1.txt", "f2.txt", "f3.txt"}) CHECK(setModifiedTime(p.a.root / f, fileFacts(p.a.root / f).mtimeMs));
+    p.a.dev->hooks.clock = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() + 100000; };
     CHECK(p.a.dev->open().ok());
     CHECK(!fs::exists(p.a.state / "doubt") && !fs::exists(p.a.state / "placing"));
     p.a.sync();
