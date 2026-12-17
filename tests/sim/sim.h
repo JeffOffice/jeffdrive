@@ -37,7 +37,7 @@ struct Options {
     // names and folder names are disjoint.
     bool kindSwaps = true;
     // Names of checks to leave out (for a seed that waits for a rule decision):
-    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete, no-stale-put.
+    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete, no-stale-put (off-is-today and settings are not left out by name).
     std::set<std::string> skip;
     // Whether the drive is encrypted. Auto: the seed decides (about half are). Every computer of
     // a seed shares one key made from the seed. Encrypted seeds also run the faults moved,
@@ -51,10 +51,14 @@ struct Options {
     bool printHash = false;
     // Also print, on a line of its own, how many puts the no-stale-put check let pass as a repeat of the drive's file (RunResult::exemptPuts).
     bool printExempt = false;
+    // Online-only files: every second computer (the 2nd, 4th) is made one that may choose folders (Device::Options::folderChoice): it is
+    // asked the setup question before its first pull, and some of its steps set its folder policy, damage the policy file, or start its
+    // program again with the option off. Off: every computer is off and nothing of this exists, so a run is what it was before.
+    bool folderChoice = false;
     // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
     // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
     // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
-    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, no-lost-delete, no-stale-put.
+    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, no-lost-delete, no-stale-put, off-is-today, settings (this one turns folderChoice on).
     std::string plant;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps

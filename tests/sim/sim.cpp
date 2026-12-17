@@ -734,6 +734,14 @@ struct Dev {
     bool folderChoice = false;  // the simulator's own field (the engine has no such option yet): may this computer keep folders off its disk
     bool online = false;        // it has freed folders now
     Policy policy;              // a mirror of the rules the computer was given
+    // The settings steps (online-only S4a). `onCapable`: this computer was made one that may choose folders (the option, as it started);
+    // `folderChoice` above is what its program is given now (a feature-off restart turns it off for a while).
+    bool onCapable = false;
+    bool policySet = false;        // setPolicy has written the policy file at least once (so the pin is, or will be on the next start, 2)
+    bool policyWritten = false;    // the engine's hook said the policy file is written (set by the hook, read by the step that called)
+    bool policyRotted = false;     // the policy file was damaged or removed and no setPolicy has written it since
+    bool appliedBeforePolicy = false;  // a pull applied a file before the first setPolicy had written the policy (the setup question's order)
+    int pinSeen = 0;               // the highest pin version the simulator has read from this computer's state folder
 };
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
@@ -844,7 +852,9 @@ struct Sim {
         o.transfers = 1 + int(rnd(4));  // the workers of its deferred pool (see makeDevice)
         o.checkpointEveryBatches = checkpointBatches[rnd(3)];
         o.checkpointEveryMs = rnd(2) ? 0 : 30000;  // a sim step is a second
-        d.folderChoice = false;
+        d.folderChoice = opt.folderChoice && d.idx % 2 == 1;  // with the option, every second computer may choose folders; no draw is taken for it
+        d.onCapable = d.folderChoice;
+        o.folderChoice = d.folderChoice;
         return o;
     }
 
@@ -1060,6 +1070,19 @@ struct Sim {
             dp->hookFired = true;  // counts as a fault that fired
             return true;
         };
+        if (d.onCapable) {
+            d.dev->hooks.afterPolicyWrite = [dp, hit]() {
+                dp->policyWritten = true;
+                if (hit("afterPolicyWrite")) throw PowerCut();
+            };
+            d.dev->hooks.afterPinRaise = [hit]() { if (hit("afterPinRaise")) throw PowerCut(); };
+            auto before = d.dev->observer.applied;
+            d.dev->observer.applied = [dp, before](const std::string &path, Device::Note kind, const std::string &by, const std::string &copyOf, uint64_t size, int64_t mtime) {
+                if (!dp->policySet) dp->appliedBeforePolicy = true;
+                if (before) before(path, kind, by, copyOf, size, mtime);
+            };
+            if (d.folderChoice && !d.policySet) answerSetup(d);  // the setup question comes before the first pull
+        }
     }
 
     // ---- "no-lost-delete" (online-only design, section 12, Checks, item 1): a file leaves the drive only because a person deleted it.
@@ -1872,6 +1895,7 @@ struct Sim {
         if (cut && fault == Fault::Power) powerLost(d);
         else if (cut) powerLost(d);
         checkLedger(d, "after a network step");
+        if (d.onCapable) watchPin(d);
     }
 
     // A delete this computer's publish has just journaled for a file must be for a file that is gone.
@@ -2422,6 +2446,180 @@ struct Sim {
         ++nCacheRot;
         logDev(d, "stops, and " + std::string(files.size() == 1 ? "its one" : "some of its") + " local cache file(s) are damaged or removed");
     }
+    // ---- online-only S4a: the settings of a computer that may choose folders (design 12: `policy`, `policy-rot`, `feature-off-restart`).
+    // Nothing here runs, and no random number is drawn for it, on a computer that is off (Options::folderChoice false): the steps are drawn
+    // by onStep, which doStep calls only for a computer made on.
+    uint64_t nPolicy = 0, nPolicyKilled = 0, nPolicyRot = 0, nFeatureOff = 0, nPolicyRefused = 0;
+    Policy randomPolicy() {
+        Policy p;
+        const uint64_t kind = rnd(4);
+        if (kind == 0) return p;  // keep everything
+        p.defaultRule = kind == 1 ? Rule::Off : Rule::Keep;
+        for (size_t i = 0, n = 1 + size_t(rnd(3)); i < n; ++i) {
+            const std::string &f = pick(folderNames);
+            p.byFolder[f] = kind == 1 ? Rule::Keep : kind == 2 ? Rule::Off : (chance(50) ? Rule::Keep : Rule::Off);
+        }
+        return p;
+    }
+    static FolderPolicy toEngine(const Policy &p) {
+        FolderPolicy f;
+        f.defaultRule = p.defaultRule == Rule::Keep ? FolderRule::Keep : FolderRule::Off;
+        for (const auto &kv : p.byFolder) f.byFolder[kv.first] = kv.second == Rule::Keep ? FolderRule::Keep : FolderRule::Off;
+        return f;
+    }
+    // The rule of a path, worked out here from the mirror (the longest folder rule that covers it; a folder is also covered by its own).
+    static Rule ruleOf(const Policy &p, const std::string &path, bool isFolder) {
+        Rule r = p.defaultRule;
+        size_t best = 0;
+        bool found = false;
+        for (const auto &kv : p.byFolder) {
+            const std::string &f = kv.first;
+            const bool covers = (isFolder && path == f) || (path.size() > f.size() && path.compare(0, f.size(), f) == 0 && path[f.size()] == '/');
+            if (covers && (!found || f.size() > best)) { found = true; best = f.size(); r = kv.second; }
+        }
+        return r;
+    }
+    // The first line of a state folder's pin file as a number (0: no pin, or not a pin).
+    static int pinVersionOnDisk(const Dev &d) {
+        const Bytes b = readFile(d.state / "pin");
+        const std::string t(b.begin(), b.end());
+        if (t.compare(0, 6, "JDPIN ") != 0) return 0;
+        const size_t nl = t.find('\n');
+        if (nl == std::string::npos || nl < 7) return 0;
+        return std::atoi(t.substr(6, nl - 6).c_str());
+    }
+    // The pin never goes down (promise 17, pin-one-way): looked at after every network step and every settings step of a computer that may choose folders.
+    void watchPin(Dev &d) {
+        const int v = pinVersionOnDisk(d);
+        if (v == 0 && d.pinSeen > 0) fail("settings", "", "pin-one-way: the pin file of " + d.name + " is gone or unreadable; it said " + std::to_string(d.pinSeen), 1u << d.idx);
+        if (v < d.pinSeen) fail("settings", "", "pin-one-way: the pin of " + d.name + " went down from " + std::to_string(d.pinSeen) + " to " + std::to_string(v), 1u << d.idx);
+        d.pinSeen = v;
+    }
+    // The person's first answer to the setup question, given to the program before its first pull (the O1 order).
+    void answerSetup(Dev &d) {
+        const Policy p = randomPolicy();
+        d.store->arm(0, false, 0);
+        d.policyWritten = false;
+        const Status st = d.dev->setPolicy(toEngine(p));
+        if (!st.ok()) fail("settings", "", d.name + ": setPolicy at the first start failed: " + st.message, 1u << d.idx);
+        d.policy = p;
+        d.policySet = true;
+        d.policyRotted = false;
+        modes[d.name].everOn = true;
+        logDev(d, "answers the setup question: " + std::to_string(p.byFolder.size()) + " folder rule(s), the rest " + (p.defaultRule == Rule::Keep ? "kept" : "off"));
+        watchPin(d);
+    }
+    void policyStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable) return;
+        if (!d.dev) makeDevice(d);
+        ++nPolicy;
+        const Policy p = randomPolicy();
+        if (!d.folderChoice) {
+            // The option is off now: the program refuses, and nothing changes (the folder policy is started by an option, never by a call alone).
+            const Bytes before = readFile(d.state / "policy");
+            const bool had = fileFacts(d.state / "policy").kind != FileFacts::Missing;
+            const int pinBefore = pinVersionOnDisk(d);
+            d.store->arm(0, false, 0);
+            const Status st = d.dev->setPolicy(toEngine(p));
+            if (st.ok() || st.code != Status::BadArgument)
+                fail("settings", "", d.name + ": setPolicy was not refused although the option is off", 1u << d.idx);
+            if ((fileFacts(d.state / "policy").kind != FileFacts::Missing) != had || readFile(d.state / "policy") != before || pinVersionOnDisk(d) != pinBefore)
+                fail("settings", "", d.name + ": a refused setPolicy changed the policy or the pin", 1u << d.idx);
+            ++nPolicyRefused;
+            logDev(d, "is asked to choose folders with the option off: refused");
+            return;
+        }
+        const uint64_t how = rnd(8);  // 4: stop after the policy file, 5: stop after the pin, 6: stop after the policy and again at the pin's re-raise
+        disarm(d);
+        d.hookFired = false;
+        d.policyWritten = false;
+        if (how == 4 || how == 6) { d.cutHook = "afterPolicyWrite"; d.cutCount = 1; }
+        else if (how == 5) { d.cutHook = "afterPinRaise"; d.cutCount = 1; }
+        d.store->arm(0, false, 0);
+        bool lost = false;
+        Status st;
+        try {
+            st = d.dev->setPolicy(toEngine(p));
+        } catch (const PowerCut &) {
+            lost = true;
+        }
+        const bool wrote = d.policyWritten;
+        disarm(d);
+        if (!lost && !st.ok()) fail("settings", "", d.name + ": setPolicy failed with nothing to blame: " + st.message, 1u << d.idx);
+        if (wrote) {
+            d.policy = p;
+            d.policySet = true;
+            d.policyRotted = false;
+            modes[d.name].everOn = true;
+        }
+        logDev(d, std::string("sets the folder policy (") + std::to_string(p.byFolder.size()) + " rule(s), the rest " + (p.defaultRule == Rule::Keep ? "kept" : "off") + ")" +
+                      (lost ? " and loses power" + std::string(how == 4 || how == 6 ? " after the policy file, before the pin" : " after the pin is raised") : ""));
+        if (lost) {
+            ++nPolicyKilled;
+            powerLost(d);
+            if (how == 6) {
+                // It starts again at once and loses power a second time, in the re-raise of the pin that the first stop left at 1.
+                d.down = false;
+                makeDevice(d);
+                d.hookFired = false;
+                d.cutHook = "afterPinRaise";
+                d.cutCount = 1;
+                d.store->arm(0, false, 0);
+                try {
+                    (void)d.dev->publish();
+                } catch (const PowerCut &) {
+                    lost = true;
+                }
+                const bool again = d.hookFired;
+                disarm(d);
+                if (again) { logDev(d, "starts again and loses power while its pin is raised"); powerLost(d); }
+            }
+        }
+        watchPin(d);
+    }
+    // The policy file is damaged, cut short, or removed while the program is stopped. The program that starts again must say it has lost its policy.
+    void policyRotStep(Dev &d) {
+        if (d.down || !d.onCapable || !d.policySet || fileFacts(d.state / "policy").kind != FileFacts::File) return;
+        d.dev.reset();
+        d.checkKnown = true;
+        const fs::path f = d.state / "policy";
+        std::error_code ec;
+        Bytes b = readFile(f);
+        const uint64_t how = rnd(5);
+        if (how == 0 || b.empty()) fs::remove(f, ec);
+        else if (how == 1) fs::resize_file(f, b.size() / 2, ec);
+        else if (how == 2) fs::resize_file(f, 0, ec);
+        else {
+            for (size_t k = 0, flips = 1 + size_t(rnd(3)); k < flips; ++k) b[size_t(rnd(b.size()))] ^= uint8_t(1 + rnd(255));
+            std::ofstream o(f, std::ios::binary | std::ios::trunc);
+            o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+        }
+        d.policyRotted = true;
+        ++nPolicyRot;
+        logDev(d, "stops, and its folder policy file is damaged or removed");
+    }
+    // The program starts again with the option off on a state folder whose pin says 2 (or, the next time, with it on again).
+    void featureOffRestartStep(Dev &d) {
+        if (d.down || !d.onCapable || !d.policySet) return;
+        d.dev.reset();
+        d.checkKnown = true;
+        d.folderChoice = !d.folderChoice;
+        d.opts.folderChoice = d.folderChoice;
+        modes[d.name].folderChoice = d.folderChoice;
+        modes[d.name].everOn = true;
+        ++nFeatureOff;
+        logDev(d, std::string("stops, and starts again with the option ") + (d.folderChoice ? "on" : "off"));
+    }
+    // One draw, taken only for a computer made on: the settings steps, about 18 in 1000 of its turns. True if a step was made.
+    bool onStep(Dev &d) {
+        const uint64_t r = rnd(1000);
+        if (r < 10) policyStep(d);
+        else if (r < 14) policyRotStep(d);
+        else if (r < 18) featureOffRestartStep(d);
+        else return false;
+        return true;
+    }
+
     // A checkpoint in the bucket is damaged, removed, copied under another name, or forged: a checkpoint of
     // the wrong kind for the drive, one with huge counts, and one that is ahead of a journal (it holds a batch
     // that the journal does not have). Every computer that joins must skip it and read the journals, and end
@@ -3011,6 +3209,7 @@ struct Sim {
         for (auto &dp : devs) if (!dp->down) up.push_back(dp.get());
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
+        if (opt.folderChoice && d.onCapable && onStep(d)) return;  // (no draw at all on a computer that is off)
         if (anyFaultOn()) {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
             // The last is not a fault: a computer's Leave Out list changes (about 6 in 1000 steps).
@@ -3281,6 +3480,29 @@ struct Sim {
                     if (!did.empty()) break;
                 }
             }
+        } else if (what == "off-is-today") {
+            // A computer that is off grows the reserved folder with a file in it (the first computer, which is off in this run).
+            for (auto &dp : devs) {
+                if (!allOff({dp->name})) continue;
+                fs::create_directories(dp->root / kReservedFolder);
+                std::ofstream(dp->root / kReservedFolder / "index.00000000", std::ios::binary) << "JDSPARE 1\n";
+                did = "the reserved folder made on " + dp->name + ", which is off";
+                break;
+            }
+            if (did.empty()) plantWhy = "every computer is on";
+        } else if (what == "settings") {
+            // A computer whose policy was written has its pin put back to 1 (a lowered pin).
+            for (auto &dp : devs) {
+                if (!dp->onCapable || !dp->policySet || !dp->dev || pinVersionOnDisk(*dp) != 2) continue;
+                Bytes b = readFile(dp->state / "pin");
+                if (b.size() < 8) continue;
+                b[6] = '1';
+                std::ofstream o(dp->state / "pin", std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+                did = "the pin of " + dp->name + " lowered from 2 to 1";
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer has a policy and a pin of 2";
         } else if (what == "secrecy" && !encrypted) {
             plantWhy = "a plain drive keeps no names secret";
         } else if (what == "secrecy") {
@@ -3888,6 +4110,75 @@ struct Sim {
         for (auto &dp : devs) ids.push_back(dp->dev ? dp->dev->id() : dp->id);
         return ids;
     }
+    // ---- online-only S4a: promise 21, off-is-today. A computer that has never been on (modes) holds nothing of the feature: no reserved folder,
+    // no policy, unsure, or proved file in its state folder, a pin of 1, and every batch of its own is the writer's plain version (kJournalVersion) with no Free records. Reads only.
+    std::map<DeviceId, uint64_t> offSeq;  // batches of each journal the check has already read
+    void checkOffIsToday() {
+        Scope prof("checkOffIsToday");
+        std::set<std::string> offNames;
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            if (!allOff({d.name})) continue;
+            offNames.insert(d.name);
+            if (fileFacts(d.root / kReservedFolder).kind != FileFacts::Missing)
+                fail("off-is-today", kReservedFolder, "off-is-today: " + d.name + " is off and its folder holds " + kReservedFolder, 1u << d.idx);
+            for (const char *n : {"policy", "unsure", "proved"})
+                if (fileFacts(d.state / n).kind != FileFacts::Missing)
+                    fail("off-is-today", n, std::string("off-is-today: ") + d.name + " is off and its state folder holds " + n, 1u << d.idx);
+            const Bytes pin = readFile(d.state / "pin");
+            if (!pin.empty() && std::string(pin.begin(), pin.end()).compare(0, 8, "JDPIN 1\n") != 0)
+                fail("off-is-today", "pin", "off-is-today: the pin of " + d.name + " is not JDPIN 1 although it is off", 1u << d.idx);
+        }
+        if (offNames.empty()) return;
+        JournalReader reader(truth, cr());
+        auto ids = reader.devices();
+        if (!ids.ok()) return;
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            const uint64_t had = offSeq.count(id) ? offSeq[id] : 0;
+            auto got = reader.readAfter(id, had);
+            if (!got.ok()) continue;  // a flipped batch is still in the bucket: the next check looks again from here
+            uint64_t top = had;
+            for (const Batch &b : got.value) {
+                top = std::max(top, b.sequence);
+                if (offNames.count(b.deviceName) && (b.version != kJournalVersion || !b.freed.empty()))
+                    fail("off-is-today", journalKey(id, b.sequence), "off-is-today: batch " + std::to_string(b.sequence) + " of " + b.deviceName + ", a computer that is off, is version " + std::to_string(b.version) + (b.freed.empty() ? "" : " and holds Free records"));
+            }
+            offSeq[id] = top;
+        }
+    }
+    // ---- online-only S4a: promise 17, settings (the parts that exist before any file is freed): pin-one-way, policy-lost-honest, the rules
+    // the computer works by, and the setup question's order. Reads only (after a settle: every computer has started and synced).
+    void checkSettings() {
+        Scope prof("checkSettings");
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            if (!d.onCapable) continue;
+            watchPin(d);
+            if (!d.dev) continue;
+            if (d.appliedBeforePolicy)
+                fail("settings", "", "policy-lost-safe: " + d.name + " applied a file from the drive before setPolicy had written its policy", 1u << d.idx);
+            if (!d.policySet) continue;
+            if (d.pinSeen != 2)
+                fail("settings", "", "pin-one-way: " + d.name + " wrote its policy but its pin says " + std::to_string(d.pinSeen) + ", not 2", 1u << d.idx);
+            if (d.dev->policyLost() != d.policyRotted)
+                fail("settings", "", std::string("policy-lost-honest: ") + d.name + (d.policyRotted ? " has lost its policy file and does not say so" : " says it has lost its policy, but nothing damaged it"), 1u << d.idx);
+            if (d.policyRotted) continue;
+            std::vector<std::pair<std::string, bool>> probes;
+            for (const std::string &f : folderNames) {
+                probes.push_back({f, true});
+                probes.push_back({f + "/x.txt", false});
+                probes.push_back({f + "/s0/y.txt", false});
+            }
+            for (const std::string &l : leaves) probes.push_back({l, false});
+            for (const auto &pr : probes) {
+                const FolderRule got = d.dev->folderRule(pr.first, pr.second);
+                const FolderRule want = ruleOf(d.policy, pr.first, pr.second) == Rule::Keep ? FolderRule::Keep : FolderRule::Off;
+                if (got != want)
+                    fail("settings", pr.first, "settings: " + d.name + " works by another rule for " + pr.first + " than the policy it was given", 1u << d.idx);
+            }
+        }
+    }
     void check(bool final) {
         Scope prof("check");
         ++nChecks;
@@ -3917,6 +4208,10 @@ struct Sim {
         }
         plantAt("secrecy");
         checkSecrecy(final);
+        plantAt("off-is-today");
+        checkOffIsToday();
+        plantAt("settings");
+        checkSettings();
         log(~0u, "-- checked");
     }
 
@@ -4067,6 +4362,7 @@ RunResult run(const Options &options) {
     setDurableCalls(options.durable);
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
+    if (o.plant == "settings") o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
     gDet.active = true;
@@ -4098,6 +4394,9 @@ RunResult run(const Options &options) {
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
         << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
+    if (o.folderChoice)  // (a run with the option off prints exactly what it always did)
+        sum << std::dec << ", settings: " << sim.nPolicy << " policy steps (" << sim.nPolicyKilled << " stopped by a power cut, " << sim.nPolicyRefused << " refused with the option off), "
+            << sim.nPolicyRot << " policy files damaged, " << sim.nFeatureOff << " restarts with the option turned over";
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;
     res.exemptHiddenPuts = sim.nExemptHidden;
