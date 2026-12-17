@@ -14,11 +14,14 @@ add_library(jdapp STATIC
   drivedisconnect.cpp
   drivestab.cpp
   drivestore.cpp
+  emblembackend.cpp
+  emblemmarks.cpp
   exportmodel.cpp
   exportpage.cpp
   historymodel.cpp
   historyscreens.cpp
   look.cpp
+  markindex.cpp
   pagekit.cpp
   runnerbridge.cpp
   sharemodel.cpp
@@ -60,6 +63,11 @@ elseif(APPLE)
 elseif(TARGET Qt6::DBus)
   target_link_libraries(jdapp PUBLIC Qt6::DBus)
   target_compile_definitions(jdapp PUBLIC JD_HAVE_DBUS)
+endif()
+# Linux file manager marks (emblems): GIO's library is opened at run time (dlopen), so there is no GLib header or link, only libdl.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(jdapp PRIVATE gioemblems.cpp)
+  target_link_libraries(jdapp PUBLIC ${CMAKE_DL_LIBS})
 endif()
 if(MSVC)
   target_compile_options(jdapp PRIVATE /W4)
@@ -127,6 +135,8 @@ add_executable(jeffdriveapptests
   tests/traymenu_test.cpp
   tests/trayicons_test.cpp
   tests/mainwindow_test.cpp
+  tests/markindex_test.cpp
+  tests/emblemmarks_test.cpp
   tests/quit_test.cpp
   tests/singleinstance_test.cpp
   tests/realhome_test.cpp

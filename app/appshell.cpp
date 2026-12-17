@@ -260,6 +260,7 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
     if (m_bridge) {
         connect(m_bridge.get(), &RunnerBridge::conflictCopiesKept, &m_conflicts, &ConflictNotice::add);
         m_bridge->start();
+        m_bridge->enableMarks(m_stateFolder, tuning.leaveOut);   // (Linux only: other systems write no marks)
         m_history = std::make_unique<HistoryModel>(&m_bridge->runner());
         m_window.setHistoryModel(m_history.get());
         m_export = std::make_unique<ExportModel>(&m_bridge->runner());
@@ -334,6 +335,7 @@ void AppShell::stopDrive()
     m_window.setHistoryModel(nullptr);
     m_history.reset();
     if (m_bridge) {
+        m_bridge->stopMarks(true);   // (a drive that is stopped, disconnected, or restarted leaves no marks, whatever the quit setting says)
         m_bridge->quit();
         m_bridge.reset();
     }

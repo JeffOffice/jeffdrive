@@ -103,6 +103,7 @@ static int runEachClassApart(int argc, char *argv[])
 
 int main(int argc, char *argv[])
 {
+    qputenv("JD_NO_FILE_MARKS", "1");   // (a test that starts a drive writes no file manager mark; the marks have tests of their own)
     if (qEnvironmentVariableIsEmpty("JD_TEST_ONLY")) return runEachClassApart(argc, argv);
     qputenv("QT_QPA_PLATFORM", qEnvironmentVariableIsSet("QT_QPA_PLATFORM") ? qgetenv("QT_QPA_PLATFORM") : QByteArray("offscreen"));
     qputenv("JP_TESTING", "1");   // the settings of a test run are kept apart from the person's

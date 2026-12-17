@@ -1,0 +1,407 @@
+#include "testmain.h"
+
+#include "emblembackend.h"
+#include "emblemmarks.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+
+#include <unistd.h>
+
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using jd::EmblemBackend;
+using jd::FileMarks;
+using jd::MarkSettings;
+using jd::MarkSnapshot;
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// The "disk" a fake backend writes to, and the count of its calls.
+struct FakeDisk {
+    std::mutex m;
+    std::map<std::string, std::string> emblems;   // absolute path -> our emblem
+    uint64_t calls = 0;
+    bool failAll = false;
+    std::string get(const std::string &p)
+    {
+        std::lock_guard<std::mutex> lock(m);
+        auto it = emblems.find(p);
+        return it == emblems.end() ? std::string() : it->second;
+    }
+    size_t size()
+    {
+        std::lock_guard<std::mutex> lock(m);
+        return emblems.size();
+    }
+    uint64_t callCount()
+    {
+        std::lock_guard<std::mutex> lock(m);
+        return calls;
+    }
+};
+
+class FakeBackend : public EmblemBackend {
+public:
+    explicit FakeBackend(std::shared_ptr<FakeDisk> d) : d_(std::move(d)) {}
+    Result apply(const std::string &path, const std::string &emblem) override
+    {
+        std::lock_guard<std::mutex> lock(d_->m);
+        ++d_->calls;
+        std::error_code ec;
+        if (d_->failAll || !fs::exists(fs::u8path(path), ec)) return Result::Failed;
+        auto it = d_->emblems.find(path);
+        const std::string now = it == d_->emblems.end() ? std::string() : it->second;
+        if (now == emblem) return Result::Unchanged;
+        if (emblem.empty()) d_->emblems.erase(path);
+        else d_->emblems[path] = emblem;
+        return Result::Wrote;
+    }
+
+private:
+    std::shared_ptr<FakeDisk> d_;
+};
+
+MarkSnapshot settled()
+{
+    MarkSnapshot s;
+    s.firstScanDone = true;
+    return s;
+}
+
+void touch(const QString &path)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly)) f.write("x");
+}
+
+MarkSettings quick()
+{
+    MarkSettings s;
+    s.batchGapMs = 0;
+    return s;
+}
+
+bool haveSessionBus()
+{
+    if (!qEnvironmentVariableIsEmpty("DBUS_SESSION_BUS_ADDRESS")) return true;
+    return QFileInfo::exists(QStringLiteral("/run/user/%1/bus").arg(qulonglong(::getuid())));
+}
+
+QString name(const std::string &s) { return QString::fromStdString(s); }
+
+}  // namespace
+
+class EmblemMarksTests : public QObject {
+    Q_OBJECT
+    QTemporaryDir m_tmp;
+    QString m_folder, m_state;
+    std::shared_ptr<FakeDisk> m_disk;
+
+    std::unique_ptr<FileMarks> make(MarkSettings s, std::vector<std::string> leaveOut = {})
+    {
+        FileMarks::Options o;
+        o.folder = m_folder.toStdString();
+        o.journalPath = (m_state + "/file-marks.journal").toStdString();
+        o.leaveOut = std::move(leaveOut);
+        o.settings = s;
+        o.backend = std::make_unique<FakeBackend>(m_disk);
+        return std::make_unique<FileMarks>(std::move(o));
+    }
+    std::string at(const QString &rel) { return m_disk->get(rel.isEmpty() ? m_folder.toStdString() : (m_folder + "/" + rel).toStdString()); }
+    // Starts it, lets its first walk end, and takes one look.
+    void startAndLook(FileMarks &m, const MarkSnapshot &s)
+    {
+        m.start();
+        m.waitIdle();   // (the walk)
+        m.refresh(s, 0);
+        m.waitIdle();
+    }
+
+private Q_SLOTS:
+    void init()
+    {
+        QVERIFY(m_tmp.isValid());
+        QDir(m_tmp.path()).removeRecursively();
+        QDir().mkpath(m_tmp.path() + "/drive");
+        QDir().mkpath(m_tmp.path() + "/state");
+        m_folder = m_tmp.path() + "/drive";
+        m_state = m_tmp.path() + "/state";
+        m_disk = std::make_shared<FakeDisk>();
+        QDir().mkpath(m_folder + "/a/b");
+        QDir().mkpath(m_folder + "/c");
+        touch(m_folder + "/a/b/f.txt");
+        touch(m_folder + "/a/g.txt");
+        touch(m_folder + "/c/h.txt");
+        touch(m_folder + "/top.txt");
+        touch(m_folder + "/.jd-abc-1");
+        touch(m_folder + "/skip.tmp");
+    }
+
+    void bydefaultFoldersGetACheckAndFilesInSyncGetNothing()
+    {
+        auto m = make(quick(), {"*.tmp"});
+        startAndLook(*m, settled());
+        const std::string synced = MarkSettings().emblemSynced;
+        QCOMPARE(name(at("")), name(synced));
+        QCOMPARE(name(at("a")), name(synced));
+        QCOMPARE(name(at("a/b")), name(synced));
+        QCOMPARE(name(at("c")), name(synced));
+        QCOMPARE(m_disk->size(), size_t(4));   // (no file, no ".jd-" file, no left-out name)
+        QCOMPARE(m->counts().written, uint64_t(4));
+        QCOMPARE(m->counts().queued, uint64_t(4));
+        QCOMPARE(m->counts().walks, uint64_t(1));
+        // Looking again at the same news writes nothing.
+        m->refresh(settled(), 1);
+        m->waitIdle();
+        QCOMPARE(m->counts().queued, uint64_t(4));
+        QCOMPARE(m_disk->callCount(), uint64_t(4));
+        m->stop(false);
+    }
+
+    void aFileThatIsSyncingOrInTroubleIsMarkedAndItsFoldersFollowThenItAllReturns()
+    {
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        const MarkSettings d;
+        MarkSnapshot s = settled();
+        s.syncing = {"a/b/f.txt"};
+        s.problem = {"c/h.txt"};
+        s.passRunning = true;   // (a pass is running: no new check is written, what is listed shows)
+        m->refresh(s, 1);
+        m->waitIdle();
+        QCOMPARE(name(at("a/b/f.txt")), name(d.emblemSyncing));
+        QCOMPARE(name(at("a/b")), name(d.emblemSyncing));
+        QCOMPARE(name(at("a")), name(d.emblemSyncing));
+        QCOMPARE(name(at("c/h.txt")), name(d.emblemProblem));
+        QCOMPARE(name(at("c")), name(d.emblemProblem));
+        QCOMPARE(name(at("")), name(d.emblemProblem));   // the worst of what is inside
+        QCOMPARE(m->counts().written, uint64_t(4 + 6));   // (the four checks, then six changes)
+        // Settled again: the file marks come off and the folders go back to a check.
+        m->refresh(settled(), 2);
+        m->waitIdle();
+        QCOMPARE(at("a/b/f.txt"), std::string());
+        QCOMPARE(at("c/h.txt"), std::string());
+        QCOMPARE(name(at("a/b")), name(d.emblemSynced));
+        QCOMPARE(name(at("")), name(d.emblemSynced));
+        QCOMPARE(m->counts().written, uint64_t(4 + 6 + 6));
+        QCOMPARE(m_disk->size(), size_t(4));
+        m->stop(false);
+    }
+
+    void beforeTheFirstScanOnlyTheDrivesFolderSaysSyncing()
+    {
+        auto m = make(quick());
+        MarkSnapshot s;   // no first scan
+        startAndLook(*m, s);
+        QCOMPARE(name(at("")), name(MarkSettings().emblemSyncing));
+        QCOMPARE(m_disk->size(), size_t(1));
+        QCOMPARE(m->counts().written, uint64_t(1));
+        m->stop(false);
+    }
+
+    void everyFileIsTheOtherChoice()
+    {
+        MarkSettings s = quick();
+        s.scope = MarkSettings::Scope::EveryFile;
+        auto m = make(s, {"*.tmp"});
+        startAndLook(*m, settled());
+        // 4 folders and 4 files (f, g, h, top); not ".jd-abc-1", not skip.tmp.
+        QCOMPARE(m_disk->size(), size_t(8));
+        QCOMPARE(name(at("a/b/f.txt")), name(s.emblemSynced));
+        QCOMPARE(name(at("top.txt")), name(s.emblemSynced));
+        QCOMPARE(at("skip.tmp"), std::string());
+        QCOMPARE(m->counts().written, uint64_t(8));
+        m->stop(true);
+        QCOMPARE(m_disk->size(), size_t(0));
+    }
+
+    void theCapHoldsAndTroubleComesBeforeChecks()
+    {
+        for (int i = 0; i < 30; ++i) QDir().mkpath(m_folder + "/many/d" + QString::number(i));
+        MarkSettings s = quick();
+        s.maxMarks = 10;
+        s.batchSize = 3;
+        auto m = make(s);
+        touch(m_folder + "/many/d29/x.txt");
+        MarkSnapshot snap = settled();
+        snap.problem = {"many/d29/x.txt", "top.txt"};
+        startAndLook(*m, snap);
+        QCOMPARE(m_disk->size(), size_t(10));
+        QCOMPARE(m->counts().written, uint64_t(10));
+        QCOMPARE(m->shown().size(), size_t(10));
+        QCOMPARE(name(at("top.txt")), name(s.emblemProblem));   // (trouble first)
+        QCOMPARE(name(at("many/d29")), name(s.emblemProblem));
+        QCOMPARE(name(at("")), name(s.emblemProblem));
+        m->stop(false);
+    }
+
+    void writesGoInBatchesWithARestAndLeaveTheCallerFree()
+    {
+        for (int i = 0; i < 24; ++i) QDir().mkpath(m_folder + "/n/d" + QString::number(i));
+        MarkSettings s;
+        s.batchSize = 5;
+        s.batchGapMs = 1;   // (a rest, kept short: nothing here depends on how long it is)
+        auto m = make(s);
+        m->start();
+        m->waitIdle();
+        m->refresh(settled(), 0);   // returns with the writes queued: they are the worker's
+        QVERIFY(m->counts().queued >= 24);
+        m->waitIdle();
+        QCOMPARE(m->counts().written, m->counts().queued);
+        m->stop(false);
+    }
+
+    void aBackendThatNeverWorksIsGivenUpOnAndNothingHangs()
+    {
+        for (int i = 0; i < 60; ++i) QDir().mkpath(m_folder + "/z/d" + QString::number(i));
+        m_disk->failAll = true;
+        MarkSettings s = quick();
+        s.batchSize = 20;
+        auto m = make(s);
+        startAndLook(*m, settled());
+        QCOMPARE(m->counts().failed, uint64_t(50));
+        QCOMPARE(m->counts().written, uint64_t(0));
+        m->refresh(settled(), 1);
+        m->waitIdle();   // (returns: the worker has given up)
+        m->stop(true);
+    }
+
+    void atTheNextStartWhatWasLeftIsPutRight()
+    {
+        MarkSettings s = quick();
+        s.removeOnQuit = false;
+        {
+            auto m = make(s);
+            startAndLook(*m, settled());
+            QCOMPARE(m_disk->size(), size_t(4));
+            m->stop(m->removeOnQuit());   // (leave them)
+        }
+        QCOMPARE(m_disk->size(), size_t(4));
+        // Meanwhile: folder c is gone, folder e is new, and a file is changed.
+        QDir(m_folder + "/c").removeRecursively();
+        QDir().mkpath(m_folder + "/e");
+        auto m2 = make(s);
+        m2->start();
+        m2->waitIdle();
+        // Before the first scan nothing is taken off: what is shown is what was shown.
+        MarkSnapshot unsure;
+        m2->refresh(unsure, 0);
+        m2->waitIdle();
+        QCOMPARE(name(at("c")), name(s.emblemSynced));
+        // Once settled: e gets a check, and c's mark comes off (its folder is gone, so that fails, and is not tried again).
+        MarkSnapshot now = settled();
+        now.syncing = {"a/g.txt"};
+        m2->refresh(now, 1);
+        m2->waitIdle();
+        QCOMPARE(name(at("e")), name(s.emblemSynced));
+        QCOMPARE(name(at("a/g.txt")), name(s.emblemSyncing));
+        QCOMPARE(name(at("a")), name(s.emblemSyncing));
+        QVERIFY(m2->counts().failed >= 1);
+        QVERIFY(m2->shown().count("c") == 0);
+        m2->stop(true);
+        QCOMPARE(m_disk->size(), size_t(1));   // (c's stays: the folder is gone and nothing can reach it)
+    }
+
+    void theQuitCapTakesOffSomeAndTheNextStartKeepsTheRest()
+    {
+        MarkSettings s = quick();
+        s.quitRemoveMax = 3;
+        {
+            auto m = make(s);
+            startAndLook(*m, settled());
+            QCOMPARE(m_disk->size(), size_t(4));
+            m->stop(true);
+            QCOMPARE(m_disk->size(), size_t(1));   // (4 marks, 3 taken off)
+        }
+        // The next start finds the rest in the journal. All four are wanted again: three are written, one was there already.
+        auto m2 = make(s);
+        startAndLook(*m2, settled());
+        QCOMPARE(m_disk->size(), size_t(4));
+        QCOMPARE(m2->counts().written, uint64_t(3));
+        QCOMPARE(m2->counts().queued, uint64_t(3));
+        m2->stop(false);
+    }
+
+    void realGioWritesAndReadsBackOnATemporaryFolderAndKeepsTheOthersEmblems()
+    {
+        if (!haveSessionBus()) QSKIP("no session bus: the fake backend above is all that is tested");
+        const MarkSettings d;
+        std::unique_ptr<EmblemBackend> be = jd::makeSystemEmblemBackend({d.emblemSynced, d.emblemSyncing, d.emblemProblem});
+        if (!be) QSKIP("no GIO library on this computer");
+        const QString gio = QStandardPaths::findExecutable("gio");
+        if (gio.isEmpty()) QSKIP("no gio program to read the marks back with");
+        auto readBack = [&](const QString &path) {
+            QProcess p;
+            p.start(gio, {"info", "-a", "metadata::emblems", path});
+            p.waitForFinished(20000);
+            const QString out = QString::fromUtf8(p.readAllStandardOutput());
+            QStringList names;
+            const int at = out.indexOf("metadata::emblems:");
+            if (at >= 0) {
+                QString rest = out.mid(at + int(std::strlen("metadata::emblems:"))).trimmed();
+                if (rest.startsWith('[')) rest = rest.mid(1, rest.indexOf(']') - 1);
+                for (const QString &n : rest.split(',', Qt::SkipEmptyParts)) names << n.trimmed();
+            }
+            return names;
+        };
+        const QString file = m_folder + "/top.txt", folder = m_folder + "/a";
+        auto clean = [&] {
+            for (const QString &p : {file, folder}) QProcess::execute(gio, {"set", "-d", p, "metadata::emblems"});
+        };
+        clean();
+        // The person's own emblem is there first.
+        QCOMPARE(QProcess::execute(gio, {"set", "-t", "stringv", file, "metadata::emblems", "emblem-favorite"}), 0);
+        QVERIFY(be->apply(file.toStdString(), d.emblemSyncing) == EmblemBackend::Result::Wrote);
+        QCOMPARE(readBack(file), (QStringList{"emblem-favorite", name(d.emblemSyncing)}));
+        // Ours is replaced by the next one, not added to it, and the same one again writes nothing.
+        QVERIFY(be->apply(file.toStdString(), d.emblemSynced) == EmblemBackend::Result::Wrote);
+        QCOMPARE(readBack(file), (QStringList{"emblem-favorite", name(d.emblemSynced)}));
+        QVERIFY(be->apply(file.toStdString(), d.emblemSynced) == EmblemBackend::Result::Unchanged);
+        // Taken off: the person's stays.
+        QVERIFY(be->apply(file.toStdString(), std::string()) == EmblemBackend::Result::Wrote);
+        QCOMPARE(readBack(file), (QStringList{"emblem-favorite"}));
+        // A folder with nothing of the person's: marked, then clear.
+        QVERIFY(be->apply(folder.toStdString(), d.emblemSynced) == EmblemBackend::Result::Wrote);
+        QCOMPARE(readBack(folder), (QStringList{name(d.emblemSynced)}));
+        QVERIFY(be->apply(folder.toStdString(), std::string()) == EmblemBackend::Result::Wrote);
+        QCOMPARE(readBack(folder), QStringList());
+        QVERIFY(be->apply((m_folder + "/nothing-here.txt").toStdString(), d.emblemSynced) == EmblemBackend::Result::Failed);
+        clean();
+
+        // The whole thing, with the real backend, on this folder.
+        FileMarks::Options o;
+        o.folder = m_folder.toStdString();
+        o.journalPath = (m_state + "/file-marks.journal").toStdString();
+        o.settings = quick();
+        o.backend = jd::makeSystemEmblemBackend({d.emblemSynced, d.emblemSyncing, d.emblemProblem});
+        FileMarks m(std::move(o));
+        startAndLook(m, settled());
+        QCOMPARE(readBack(m_folder), (QStringList{name(d.emblemSynced)}));
+        QCOMPARE(readBack(m_folder + "/a/b"), (QStringList{name(d.emblemSynced)}));
+        QCOMPARE(readBack(m_folder + "/top.txt"), QStringList());
+        QCOMPARE(m.counts().failed, uint64_t(0));
+        m.stop(true);
+        QCOMPARE(readBack(m_folder), QStringList());
+        QCOMPARE(readBack(m_folder + "/a/b"), QStringList());
+        for (const QString &p : {m_folder, m_folder + "/a", m_folder + "/a/b", m_folder + "/c"}) QProcess::execute(gio, {"set", "-d", p, "metadata::emblems"});
+    }
+};
+
+JD_TEST(EmblemMarksTests);
+
+#include "emblemmarks_test.moc"

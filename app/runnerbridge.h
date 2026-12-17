@@ -6,6 +6,7 @@
 
 #include "conflictnotice.h"
 #include "driveconfig.h"
+#include "emblemmarks.h"
 #include "statuscoalescer.h"
 #include "statustracker.h"
 #include "storetuning.h"
@@ -70,6 +71,11 @@ public:
     // Stops the runner (it asks the pass in progress to pause) and returns once its thread has ended.
     void quit();
     SyncRunner &runner() { return *m_runner; }
+    // Linux: puts the file manager marks (emblemmarks.h) on this drive's folder. Does nothing on other systems, where no mark is written, and when
+    // the environment has JD_NO_FILE_MARKS. `leaveOut`: this computer's Leave Out list. Call after start().
+    void enableMarks(const QString &stateFolder, const std::vector<std::string> &leaveOut);
+    // Ends the marks now (true: takes them off first; quit() ends them by the settings otherwise).
+    void stopMarks(bool remove);
 
     // The runner's words as the app says them. `runnerNowMs` is the runner's clock now, `now` the app's.
     static SyncStatus toStatus(const RunnerStatus &st, qint64 runnerNowMs, const QDateTime &now);
@@ -96,6 +102,7 @@ private:
     std::set<std::pair<std::string, std::string>> m_seenConflicts;   // the copies already reported (by copy path and other path)
     std::shared_ptr<RunnerClock> m_clock;
     std::unique_ptr<SyncRunner> m_runner;
+    std::unique_ptr<FileMarks> m_marks;
 };
 
 } // namespace jd

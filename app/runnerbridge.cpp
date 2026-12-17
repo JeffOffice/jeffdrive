@@ -7,6 +7,7 @@
 #include "driveconfig.h"
 
 #include <QMetaObject>
+#include <QtGlobal>
 
 #include <algorithm>
 #include <optional>
@@ -137,6 +138,25 @@ void RunnerBridge::quit()
     m_refresh.stop();
     m_flush.stop();
     m_runner->stop();
+    if (m_marks) m_marks->stop(m_marks->removeOnQuit());
+}
+
+void RunnerBridge::enableMarks(const QString &stateFolder, const std::vector<std::string> &leaveOut)
+{
+    if (m_marks || qEnvironmentVariableIsSet("JD_NO_FILE_MARKS")) return;
+    SyncRunner *runner = m_runner.get();
+    const MarkSettings settings;
+    m_marks = FileMarks::forDrive(m_folder.toStdString(), stateFolder.toStdString(), leaveOut,
+                                  [runner, max = settings.snapshotMax] { return runner->markSnapshot(max); }, settings);
+    if (m_marks) {
+        m_marks->start();
+        m_marks->poke();
+    }
+}
+
+void RunnerBridge::stopMarks(bool remove)
+{
+    if (m_marks) m_marks->stop(remove);
 }
 
 void RunnerBridge::offer(const RunnerStatus &st)
@@ -187,6 +207,7 @@ void RunnerBridge::apply(const RunnerStatus &st)
         recent << m_folder + QLatin1Char('/') + QString::fromStdString(c.path);
     }
     if (recent != m_controller->recentFiles()) m_controller->setRecentFiles(recent);
+    if (m_marks) m_marks->poke();
     SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
     status.exporting = m_exporting && status.restoring;
     if (status != m_controller->status()) m_controller->setStatus(status);
