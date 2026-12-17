@@ -1931,27 +1931,37 @@ Result<RetentionState> Device::retention() {
     }
     auto set = readPolicies(*store_, crypto());
     if (!set.ok()) { r.status = set.status; return r; }
-    if (set.value.unreadable > 0) {
-        r.status = Status::error(Status::Corrupt, "a policy of the drive cannot be read");
-        return r;
-    }
     auto now = store_->serviceTime();
     if (!now.ok()) { r.status = now.status; return r; }
-    r.value = retentionState(set.value.entries, now.value);
+    // A policy that cannot be read does not fail the call: the state says so (Forever is in effect, nothing is shortened) and a
+    // change of the setting is still possible.
+    r.value = retentionState(set.value.entries, now.value, set.value.unreadable);
     return r;
 }
 
-Status Device::setRetention(uint64_t days) {
+Status Device::setRetention(uint64_t days, uint64_t seenDays, bool *changedElsewhere) {
+    if (changedElsewhere) *changedElsewhere = false;
     if (days == 0) return Status::error(Status::BadArgument, "a retention of zero days");
     auto now = retention();
     if (!now.ok()) return now.status;
+    // The person chose against what the window showed: if the drive's setting is another one now, the choice was made on a
+    // wrong picture (a shorter one would have skipped its question), so nothing is written.
+    if (now.value.chosenDays != seenDays) {
+        if (changedElsewhere) *changedElsewhere = true;
+        return Status::error(Status::BadArgument, "the setting was changed on another computer");
+    }
     if (now.value.chosenDays == days) return Status::good();
     return writePolicy(*store_, crypto(), id_, days).status;
 }
 
-Status Device::undoRetention() {
+Status Device::undoRetention(const DeviceId &newestDevice, uint64_t newestNumber, bool *changedElsewhere) {
+    if (changedElsewhere) *changedElsewhere = false;
     auto now = retention();
     if (!now.ok()) return now.status;
+    if (now.value.newestDevice != newestDevice || now.value.newestNumber != newestNumber) {
+        if (changedElsewhere) *changedElsewhere = true;
+        return Status::error(Status::BadArgument, "the setting was changed on another computer");
+    }
     if (!now.value.canUndo) return Status::error(Status::BadArgument, "no shorter setting is waiting");
     return writePolicy(*store_, crypto(), id_, now.value.previousDays).status;
 }

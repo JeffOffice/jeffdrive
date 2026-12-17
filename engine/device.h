@@ -400,14 +400,18 @@ public:
     uint64_t driveGeneration() const { return driveGeneration_.load(); }
     const OpenReport &openReport() const { return openReport_; }
     // How long the drive keeps old versions and deleted files (policy.h), read from the bucket now (opens the drive first
-    // when it is not open). An error when the policies or the service's time cannot be read, or one policy is damaged: the
-    // caller then treats the drive as keeping everything.
+    // when it is not open). An error when the policies or the service's time cannot be read. A policy that cannot be read is not
+    // an error: the state then says so (RetentionState::unreadable) and keeps everything.
     Result<RetentionState> retention();
     // Writes a new policy of this computer: keep for `days` (kForeverDays: forever). Nothing is removed from the bucket,
-    // and no policy is ever replaced. Writing what is already the setting (the one in force now) changes nothing.
-    Status setRetention(uint64_t days);
-    // Writes the setting before the newest one again, while a shorter one waits for its 7 days. BadArgument when none waits.
-    Status undoRetention();
+    // and no policy is ever replaced. `seenDays` is the setting the person SAW when choosing: when the drive's setting is
+    // another one now, nothing is written and *changedElsewhere is set (BadArgument). Writing what is already the setting
+    // changes nothing.
+    Status setRetention(uint64_t days, uint64_t seenDays, bool *changedElsewhere = nullptr);
+    // Undo of a shorter setting that waits for its 7 days: writes the value before it (RetentionState::previousDays) as
+    // this computer's newest policy. The person's view names the newest policy it saw (newestDevice, newestNumber): when it is
+    // no longer the newest, nothing is written and *changedElsewhere is set (BadArgument). BadArgument too when none waits.
+    Status undoRetention(const DeviceId &newestDevice, uint64_t newestNumber, bool *changedElsewhere = nullptr);
     const DeviceId &id() const { return id_; }
     // What this computer's snapshot says about a path next to what is on disk now, and which branch of trusted() decides
     // (for a failure report; changes nothing).

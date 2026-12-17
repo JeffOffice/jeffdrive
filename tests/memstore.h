@@ -82,7 +82,7 @@ public:
             if (kv.first.compare(0, prefix.size(), prefix) != 0) continue;
             if (!startAfter.empty() && kv.first <= startAfter) continue;
             auto t = modified.find(kv.first);
-            r.value.push_back({kv.first, t == modified.end() ? jd::kNoTime : t->second});
+            r.value.push_back({kv.first, t == modified.end() || listsNoTimes ? jd::kNoTime : t->second});
         }
         return r;
     }
@@ -91,6 +91,7 @@ public:
         modified[key] = seconds;
     }
     std::function<int64_t()> modifiedClock;
+    bool listsNoTimes = false;   // a store that lists no LastModified (listTimed gives kNoTime for every key)
     std::map<std::string, int64_t> modified;
     jd::Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override {
         std::lock_guard<std::mutex> lock(m_);

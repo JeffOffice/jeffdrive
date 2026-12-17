@@ -19,13 +19,99 @@ uint64_t getU64(const uint8_t *p) {
     return v;
 }
 
-// a is newer than b.
-bool newer(const PolicyEntry &a, const PolicyEntry &b) {
-    if (a.when() != b.when()) return a.when() > b.when();
-    if (a.device != b.device) return a.device > b.device;
-    return a.number > b.number;
+int64_t addSat(int64_t a, int64_t b) { return b > 0 && a > INT64_MAX - b ? INT64_MAX : a + b; }
+int64_t subSat(int64_t a, int64_t b) { return b > 0 && a < INT64_MIN + b ? INT64_MIN : a - b; }
+
+using Refs = std::vector<const PolicyEntry *>;
+
+// The newest of `r` (null when empty): the latest time; at that time each computer's highest number stands for it, and of those the
+// longest setting wins, then the larger id. (Not a pairwise "newer": that would not be transitive.)
+const PolicyEntry *newestOf(const Refs &r) {
+    if (r.empty()) return nullptr;
+    int64_t at = INT64_MIN;
+    for (const PolicyEntry *e : r) at = std::max(at, e->when());
+    const PolicyEntry *best = nullptr;
+    for (const PolicyEntry *e : r) {
+        if (e->when() != at) continue;
+        bool last = true;   // no other policy of the same computer at that time has a higher number
+        for (const PolicyEntry *o : r)
+            if (o->when() == at && o->device == e->device && o->number > e->number) last = false;
+        if (!last) continue;
+        if (!best || e->days > best->days || (e->days == best->days && e->device > best->device)) best = e;
+    }
+    return best;
+}
+
+// What holds before the first policy: its own setting when the first one is an initial one, else Forever. Of several at the very
+// first time, Forever unless every one is initial (then the longest): never the shorter of two.
+uint64_t beforeFirst(const Refs &r) {
+    if (r.empty()) return kForeverDays;
+    int64_t at = INT64_MAX;
+    for (const PolicyEntry *e : r) at = std::min(at, e->when());
+    uint64_t longest = 0;
+    for (const PolicyEntry *e : r) {
+        if (e->when() != at) continue;
+        if (!e->initial) return kForeverDays;
+        longest = std::max(longest, e->days);
+    }
+    return longest;
+}
+
+uint64_t inForceAt(const Refs &r, int64_t at) {
+    Refs before;
+    for (const PolicyEntry *e : r)
+        if (e->when() <= at) before.push_back(e);
+    if (const PolicyEntry *n = newestOf(before)) return n->days;
+    return beforeFirst(r);
+}
+
+// The longest setting in force at any moment of [start, end]: the one in force at start, and every setting written after start up to end.
+uint64_t effectiveAt(const Refs &r, int64_t start, int64_t end) {
+    uint64_t longest = inForceAt(r, start);
+    for (const PolicyEntry *e : r)
+        if (e->when() > start && e->when() <= end) longest = std::max(longest, e->days);
+    return longest;
+}
+
+Refs allOf(const std::vector<PolicyEntry> &entries) {
+    Refs r;
+    for (const PolicyEntry &e : entries) r.push_back(&e);
+    return r;
+}
+
+// The policies as of `now`: those not in the future (written by now plus the slack), and what the ones in the future can do.
+struct Split {
+    Refs usable;
+    uint64_t futureLongest = 0;   // 0: none
+    size_t futureCount = 0;
+    int64_t horizon = 0;
+};
+Split splitAt(const std::vector<PolicyEntry> &entries, int64_t now) {
+    Split s;
+    s.horizon = addSat(now, kPolicyFutureSlackSeconds);
+    for (const PolicyEntry &e : entries) {
+        if (e.when() <= s.horizon) {
+            s.usable.push_back(&e);
+        } else {
+            ++s.futureCount;
+            s.futureLongest = std::max(s.futureLongest, e.days);
+        }
+    }
+    return s;
+}
+
+// A policy key under policy/ that has the shape of one ("policy/<32 hex>/<something>"): if it does not parse, it may be a damaged policy.
+bool looksLikePolicyKey(const std::string &key) {
+    const size_t pre = std::strlen(kPolicyPrefix);
+    DeviceId d;
+    return key.size() > pre + 33 && key.compare(0, pre, kPolicyPrefix) == 0 && key[pre + 32] == '/' && deviceFromHex(key.substr(pre, 32), d);
 }
 }  // namespace
+
+int64_t daysToSeconds(uint64_t days) {
+    constexpr uint64_t kDay = 24 * 3600;
+    return days > uint64_t(INT64_MAX) / kDay ? INT64_MAX : int64_t(days * kDay);
+}
 
 std::string policyPrefix(const DeviceId &d) { return std::string(kPolicyPrefix) + toHex(d) + "/"; }
 
@@ -82,6 +168,8 @@ Result<PolicyEntry> decodePolicy(const Bytes &bytes, const DeviceId &d, uint64_t
     r.value.days = getU64(plain.data() + 10);
     r.value.atSeconds = int64_t(getU64(plain.data() + 18));
     if (r.value.days == 0) return bad("zero days");
+    if (r.value.days != kForeverDays && r.value.days > kMaxPolicyDays) return bad("too many days");
+    if (r.value.atSeconds < kEarliestPolicySeconds || r.value.atSeconds >= kLatestPolicySeconds) return bad("a time out of range");
     return r;
 }
 
@@ -103,12 +191,17 @@ Result<PolicySet> readPolicies(ObjectStore &store, const DriveCrypto *crypto) {
         const std::string &k = o.key;
         DeviceId d;
         uint64_t n = 0;
-        if (!parsePolicyKey(k, d, n)) { ++r.value.unreadable; continue; }
+        if (!parsePolicyKey(k, d, n)) {
+            if (looksLikePolicyKey(k)) ++r.value.unreadable;   // (a policy's key, damaged)
+            else ++r.value.stray;
+            continue;
+        }
         auto got = store.getRange(k, 0, kMaxPolicyObjectBytes + 1);
         if (!got.ok() || got.value.size() > kMaxPolicyObjectBytes) { ++r.value.unreadable; continue; }
         auto e = decodePolicy(got.value, d, n, crypto);
         if (!e.ok()) { ++r.value.unreadable; continue; }
-        e.value.modified = o.modified;
+        // A LastModified no real service gives (before 2020, after 2200) is no time: the recorded time orders it.
+        e.value.modified = o.modified >= kEarliestPolicySeconds && o.modified < kLatestPolicySeconds ? o.modified : kNoTime;
         r.value.entries.push_back(e.value);
     }
     return r;
@@ -117,7 +210,11 @@ Result<PolicySet> readPolicies(ObjectStore &store, const DriveCrypto *crypto) {
 Result<PolicyEntry> writePolicy(ObjectStore &store, const DriveCrypto *crypto, const DeviceId &d, uint64_t days, bool initial) {
     Result<PolicyEntry> r;
     if (days == 0) { r.status = Status::error(Status::BadArgument, "a retention of zero days"); return r; }
-    // The next free number of this computer's own row.
+    if (days != kForeverDays && days > kMaxPolicyDays) { r.status = Status::error(Status::BadArgument, "a retention of too many days"); return r; }
+    // Every policy of the drive, so that this one is ordered after all of them; and the next free number of this computer's own row.
+    auto seen = readPolicies(store, crypto);
+    if (!seen.ok()) { r.status = seen.status; return r; }
+    const PolicyEntry *newest = newestPolicy(seen.value.entries);
     uint64_t next = 1;
     std::string cursor;
     for (;;) {
@@ -134,11 +231,25 @@ Result<PolicyEntry> writePolicy(ObjectStore &store, const DriveCrypto *crypto, c
     for (int tries = 0; tries < 8; ++tries, ++next) {
         auto now = store.serviceTime();
         if (!now.ok()) { r.status = now.status; return r; }
+        int64_t stamp = now.value;
+        if (newest) {
+            // The service orders by its own LastModified, which this write cannot move: while its time is behind the newest policy's, this
+            // one would be ordered before it and be lost. Refuse (nothing is written).
+            if (newest->modified != kNoTime && now.value < newest->modified) {
+                r.status = Status::error(Status::Unavailable, "the service's time is before the drive's newest retention setting");
+                return r;
+            }
+            stamp = std::max(stamp, addSat(newest->when(), 1));
+        }
+        if (stamp < kEarliestPolicySeconds || stamp >= kLatestPolicySeconds) {
+            r.status = Status::error(Status::Unavailable, "the service's time is not a time a retention setting can carry");
+            return r;
+        }
         PolicyEntry e;
         e.device = d;
         e.number = next;
         e.days = days;
-        e.atSeconds = now.value;
+        e.atSeconds = stamp;
         e.initial = initial;
         Status s = store.putIfAbsent(policyKey(d, next), encodePolicy(e, crypto));
         if (s.ok()) { r.value = e; return r; }
@@ -148,54 +259,55 @@ Result<PolicyEntry> writePolicy(ObjectStore &store, const DriveCrypto *crypto, c
     return r;
 }
 
-const PolicyEntry *newestPolicy(const std::vector<PolicyEntry> &entries) {
-    const PolicyEntry *best = nullptr;
-    for (const PolicyEntry &e : entries)
-        if (!best || newer(e, *best)) best = &e;
-    return best;
-}
+const PolicyEntry *newestPolicy(const std::vector<PolicyEntry> &entries) { return newestOf(allOf(entries)); }
 
-uint64_t retentionInForce(const std::vector<PolicyEntry> &entries, int64_t atSeconds) {
-    const PolicyEntry *best = nullptr, *first = nullptr;
-    for (const PolicyEntry &e : entries) {
-        if (!first || newer(*first, e)) first = &e;
-        if (e.when() <= atSeconds && (!best || newer(e, *best))) best = &e;
-    }
-    if (best) return best->days;
-    return first && first->initial ? first->days : kForeverDays;
-}
+const PolicyEntry *newestPolicy(const std::vector<PolicyEntry> &entries, int64_t nowSeconds) { return newestOf(splitAt(entries, nowSeconds).usable); }
+
+uint64_t retentionInForce(const std::vector<PolicyEntry> &entries, int64_t atSeconds) { return inForceAt(allOf(entries), atSeconds); }
 
 uint64_t effectiveRetention(const std::vector<PolicyEntry> &entries, int64_t nowSeconds) {
-    const int64_t start = nowSeconds - kRetentionWaitSeconds;
-    uint64_t longest = retentionInForce(entries, start);
-    for (const PolicyEntry &e : entries)
-        if (e.when() > start && e.when() <= nowSeconds) longest = std::max(longest, e.days);
-    return longest;
+    const Split sp = splitAt(entries, nowSeconds);
+    return std::max(effectiveAt(sp.usable, subSat(nowSeconds, kRetentionWaitSeconds), sp.horizon), sp.futureLongest);
 }
 
-RetentionState retentionState(const std::vector<PolicyEntry> &entries, int64_t nowSeconds) {
+RetentionState retentionState(const std::vector<PolicyEntry> &entries, int64_t nowSeconds, size_t unreadable) {
     RetentionState s;
-    s.chosenDays = retentionInForce(entries, nowSeconds);
-    s.effectiveDays = effectiveRetention(entries, nowSeconds);
-    s.pending = s.effectiveDays > s.chosenDays;
-    if (s.pending) {
-        // The effective value changes only when a policy leaves the 7-day window: look at those moments.
-        std::vector<int64_t> moments;
-        for (const PolicyEntry &e : entries)
-            if (e.when() + kRetentionWaitSeconds > nowSeconds) moments.push_back(e.when() + kRetentionWaitSeconds);
-        std::sort(moments.begin(), moments.end());
-        for (int64_t m : moments)
-            if (effectiveRetention(entries, m) <= s.chosenDays) { s.takesEffectAt = m; break; }
+    s.nowSeconds = nowSeconds;
+    s.unreadable = unreadable;
+    const Split sp = splitAt(entries, nowSeconds);
+    s.ignoredFuture = sp.futureCount;
+    s.chosenDays = inForceAt(sp.usable, sp.horizon);
+    const uint64_t usableEffective = effectiveAt(sp.usable, subSat(nowSeconds, kRetentionWaitSeconds), sp.horizon);
+    s.effectiveDays = std::max(usableEffective, sp.futureLongest);
+    const PolicyEntry *newest = newestOf(sp.usable);
+    if (newest) {
+        s.newestDevice = newest->device;
+        s.newestNumber = newest->number;
     }
-    // The previous setting: the policy just before the one in force now.
-    const PolicyEntry *cur = nullptr, *prev = nullptr;
-    for (const PolicyEntry &e : entries)
-        if (e.when() <= nowSeconds && (!cur || newer(e, *cur))) cur = &e;
-    if (cur)
-        for (const PolicyEntry &e : entries)
-            if (&e != cur && newer(*cur, e) && (!prev || newer(e, *prev))) prev = &e;
-    if (prev) s.previousDays = prev->days;
-    s.canUndo = s.pending;   // (the first policy of a drive has Forever before it)
+    if (unreadable > 0) {   // a computer's setting cannot be read: it may be the longest of all, so nothing is shortened
+        s.effectiveDays = kForeverDays;
+        return s;
+    }
+    s.pending = usableEffective > s.chosenDays;
+    if (!s.pending) return s;
+    // The effective value changes only when a policy leaves the 7-day window: look at those moments.
+    std::vector<int64_t> moments;
+    for (const PolicyEntry *e : sp.usable) {
+        const int64_t m = addSat(e->when(), kRetentionWaitSeconds);
+        if (m > nowSeconds) moments.push_back(m);
+    }
+    std::sort(moments.begin(), moments.end());
+    for (int64_t m : moments)
+        if (effectiveAt(sp.usable, subSat(m, kRetentionWaitSeconds), std::max(m, sp.horizon)) <= s.chosenDays) { s.takesEffectAt = m; break; }
+    // Undo: back to what was in force before the newest policy (see RetentionState::previousDays).
+    if (newest) {
+        Refs others;
+        for (const PolicyEntry *e : sp.usable)
+            if (e != newest) others.push_back(e);
+        const int64_t p = newest->when();
+        s.previousDays = effectiveAt(others, subSat(p, kRetentionWaitSeconds), p);
+        s.canUndo = s.previousDays > s.chosenDays;
+    }
     return s;
 }
 
