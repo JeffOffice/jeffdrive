@@ -1074,6 +1074,8 @@ void Device::loadDoubt() {
     doubtSet_.clear();
     doubtDone_.clear();
     doubtOnDisk_.clear();
+    unsureSinceMs_ = 0;
+    unsureWalks_ = 0;
     const fs::path file = state_ / "doubt";
     if (fileFacts(file).kind == FileFacts::Missing) return;
     doubtOn_ = true;
@@ -1091,6 +1093,8 @@ void Device::loadDoubt() {
     size_t at = headLen;
     bool all = false, set = false, ended = false;
     std::set<std::string> in, done;
+    int64_t sureSince = 0;
+    uint64_t sureWalks = 0;
     while (at < text.size() && !ended) {
         const size_t nl = text.find('\n', at);
         if (nl == std::string::npos) return;  // torn
@@ -1101,12 +1105,20 @@ void Device::loadDoubt() {
         else if (line == "set") set = true;
         else if (!line.empty() && line[0] == '+') in.insert(line.substr(1));
         else if (!line.empty() && line[0] == '-') done.insert(line.substr(1));
-        else return;  // not a line of this file
+        else if (line.compare(0, 6, "?sure ") == 0) {  // since when (ms), and over how many walks, files were held for want of an answer
+            long long since = 0;
+            unsigned long long walks = 0;
+            if (std::sscanf(line.c_str() + 6, "%lld %llu", &since, &walks) != 2 || since < 0) return;
+            sureSince = since;
+            sureWalks = walks;
+        } else return;  // not a line of this file
     }
     if (!ended || at != text.size() || all == set) return;
     doubtAll_ = all;
     if (set) doubtSet_ = std::move(in);
     doubtDone_ = std::move(done);
+    unsureSinceMs_ = sureSince;
+    unsureWalks_ = sureWalks;
 }
 
 // Writes the file if what it should say differs from what it says (nothing is written for a marker that did not change).
@@ -1118,6 +1130,7 @@ Status Device::flushDoubt() {
         if (!doubtAll_)
             for (const std::string &p : doubtSet_) text += "+" + p + "\n";
         for (const std::string &p : doubtDone_) text += "-" + p + "\n";
+        if (unsureWalks_ != 0) text += "?sure " + std::to_string((long long)unsureSinceMs_) + " " + std::to_string((unsigned long long)unsureWalks_) + "\n";
         text += "end\n";
     }
     if (text == doubtOnDisk_) return Status::good();
@@ -1163,6 +1176,38 @@ bool Device::personActed(const std::string &path) {
 void Device::doubtSettled(const std::string &path) {
     if (!doubtOn_ || path.find('\n') != std::string::npos || doubtDone_.size() >= kDoubtMax) return;
     doubtDone_.insert(path);
+}
+
+// Files held for want of an answer (see publish(): M2): when a walk ends, the count of walks and the day the hold began are kept in the
+// doubt file. After 3 walks and 24 hours, whichever is later, the person is told ("Some files are not backed up yet"); the hold itself
+// goes on (nothing is put or removed on a guess) until the drive answers.
+void Device::finishUnsureReport(const std::set<std::string> &unsure) {
+    constexpr int64_t kReportAfterMs = 24ll * 3600 * 1000;
+    constexpr uint64_t kReportAfterWalks = 3;
+    if (unsure.empty()) {
+        unsureWalks_ = 0;
+        unsureSinceMs_ = 0;
+    } else {
+        if (unsureWalks_ == 0) unsureSinceMs_ = clockMs();
+        ++unsureWalks_;
+    }
+    const bool tell = !unsure.empty() && unsureWalks_ >= kReportAfterWalks && clockMs() - unsureSinceMs_ >= kReportAfterMs;
+    std::set<std::string> now;
+    if (tell) now = unsure;
+    if (now == unsureReported_) return;
+    unsureReported_ = std::move(now);
+    if (observer.notBackedUp) observer.notBackedUp(std::vector<std::string>(unsureReported_.begin(), unsureReported_.end()), unsureReported_.empty() ? std::string() : notBackedUpReason());
+}
+
+std::string Device::notBackedUpReason() {
+    return "The drive could not be asked whether the old copies of these files are still there, so nothing has been uploaded for them yet. They are unchanged on this computer, and it keeps trying.";
+}
+
+Device::NotBackedUp Device::notBackedUpNow() const {
+    NotBackedUp n;
+    n.paths.assign(unsureReported_.begin(), unsureReported_.end());
+    if (!n.paths.empty()) n.reason = notBackedUpReason();
+    return n;
 }
 
 // ---- the packs written and not announced yet
@@ -3608,6 +3653,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     }
     endHold();
     stoppedRestore_ = false;  // (the folder was not emptied: the stopped restore is not why anything is asked)
+    finishUnsureReport(unsureNow);
     // The walk finished (it was not paused) and what it decided is saved: what is still in doubt is only what it could not
     // decide, so the doubt shrinks to that. Worst case: a path that is held back, left out, blocked, or unreadable at every walk
     // stays in doubt until a walk reads it (and a list that breaks, or past kDoubtMax names, keeps all of it).

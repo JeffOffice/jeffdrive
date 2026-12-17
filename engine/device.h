@@ -504,8 +504,18 @@ public:
         // `becauseCutView`: the put was an edit of the drive's own file, and the copy was made only because a journal of another
         // computer is damaged (the drive's record may be cut); false: the drive's file at the name is not what the put was made from.
         std::function<void(const std::string &path, const std::string &keptAs, bool becauseCutView)> kept;
+        // publish(): files held back (nothing published) because the drive could not be asked whether their old version is still
+        // there, for at least 3 walks and 24 hours: "Some files are not backed up yet". `reason` is a plain sentence for the person.
+        // Called when the set changes at the end of a walk; an empty list says it is over (the drive answered).
+        std::function<void(const std::vector<std::string> &paths, const std::string &reason)> notBackedUp;
     };
     Observer observer;
+    // The paths held back as "not backed up yet" (see Observer::notBackedUp) and why; empty while it has not gone on long enough.
+    struct NotBackedUp {
+        std::vector<std::string> paths;
+        std::string reason;
+    };
+    NotBackedUp notBackedUpNow() const;
     const Progress &progress() const { return progress_; }
     // How many files the drive has, as of the batches this computer has read. Call it only from the thread
     // that runs the passes, between passes.
@@ -846,6 +856,13 @@ private:
     Status setDoubtAll();
     bool doubtful(const std::string &path) const;
     void doubtSettled(const std::string &path);
+    // Files held for want of an answer: since when (ms) and over how many finished walks (kept in the doubt file), what was last
+    // told to Observer::notBackedUp.
+    int64_t unsureSinceMs_ = 0;
+    uint64_t unsureWalks_ = 0;
+    std::set<std::string> unsureReported_;
+    void finishUnsureReport(const std::set<std::string> &unsure);
+    static std::string notBackedUpReason();
     // History: a person's own restore of `path` is about to be put in place: settled, and written down durably first. False if
     // that could not be done (the restore must then change nothing).
     bool personActed(const std::string &path);

@@ -1216,3 +1216,51 @@ TEST(comeback_m2_an_unanswered_question_holds_the_file_and_the_next_walk_follows
     CHECK(filesOf(g.a.root) == filesOf(g.b.root));
     CHECK_EQ(deletesIn(g.w.mem), size_t(1));
 }
+
+// M3: a hold is not forever silent: after 3 walks and 24 hours, whichever is later, the person is told; the hold itself goes on (nothing is
+// put or removed on a guess) until the drive answers. The count survives a restart.
+TEST(comeback_m3_files_held_for_three_walks_and_a_day_are_reported_as_not_backed_up_and_stay_held) {
+    GoneFlaky g("comeback_m3_report");
+    int64_t now = 1900000000000LL;
+    std::vector<std::vector<std::string>> told;
+    std::vector<std::string> reasons;
+    auto wire = [&] {
+        g.a.dev->hooks.clock = [&now] { return now; };
+        g.a.dev->observer.notBackedUp = [&](const std::vector<std::string> &paths, const std::string &why) {
+            told.push_back(paths);
+            reasons.push_back(why);
+        };
+    };
+    const int64_t hour = 3600 * 1000;
+    const size_t puts = putsIn(g.w.mem);
+    wire();
+    g.fa.failExists = true;
+    CHECK(g.a.dev->publish().ok());           // walk 1
+    now += hour;
+    CHECK(g.a.dev->publish().ok());           // walk 2, an hour on
+    CHECK(told.empty());
+    g.a.restart();
+    wire();
+    now += hour;
+    CHECK(g.a.dev->publish().ok());           // walk 3 (after a restart), two hours on: three walks, not a day
+    CHECK(told.empty() && g.a.dev->notBackedUpNow().paths.empty());
+    now += 25 * hour;
+    auto r = g.a.dev->publish();              // walk 4, a day on
+    CHECK(r.ok());
+    CHECK_EQ(r.value.heldUnsure, uint64_t(1));
+    CHECK_EQ(told.size(), size_t(1));
+    CHECK(told.size() == 1 && told[0] == std::vector<std::string>{"f1.txt"} && !reasons[0].empty());
+    CHECK(g.a.dev->notBackedUpNow().paths == std::vector<std::string>{"f1.txt"} && !g.a.dev->notBackedUpNow().reason.empty());
+    CHECK_EQ(putsIn(g.w.mem), puts);          // still held: nothing put, nothing removed
+    CHECK(readFile(g.a.root / "f1.txt") == randomBytes(10, 1010));
+    CHECK(g.a.dev->publish().ok());
+    CHECK_EQ(told.size(), size_t(1));         // said once, not at every walk
+    g.fa.failExists = false;                  // the drive answers: followed, and the notice is over
+    CHECK(g.a.dev->publish().ok());
+    CHECK_EQ(told.size(), size_t(2));
+    CHECK(told.size() == 2 && told[1].empty());
+    CHECK(g.a.dev->notBackedUpNow().paths.empty());
+    CHECK(g.a.dev->pull().ok());
+    CHECK(!fs::exists(g.a.root / "f1.txt"));
+    CHECK_EQ(putsIn(g.w.mem), puts);
+}
