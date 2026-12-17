@@ -5,6 +5,7 @@
 #include "drivekey.h"
 #include "drivestore.h"
 #include "journal.h"
+#include "policy.h"
 #include "realhome.h"
 
 #include <QCoreApplication>
@@ -1562,6 +1563,20 @@ void SetupModel::startFinish()
             return true;
         };
         out.ok = work();
+
+        // A new drive's first setting: keep old versions and deleted files 30 days (policy.h; an existing drive has none, which keeps everything).
+        // Written last, once the drive is made, so a setup that is taken back leaves nothing of it; a write that fails costs nothing but the
+        // setting (the drive then keeps everything). It is a computer's own row of the policy objects; this one has no computer yet, so it has an id of its own.
+        if (out.ok && !joining && store) {
+            static const std::atomic<bool> never{false};
+            const std::shared_ptr<const OwnedCrypto> sealed = encrypted && hold ? OwnedCrypto::make(hold->key.drive.key) : nullptr;
+            Result<PolicyEntry> written;
+            callWithLimit<Result<PolicyEntry>>(
+                std::function<Result<PolicyEntry>()>([store = store, sealed] {
+                    return writePolicy(*store, sealed ? sealed->crypto() : nullptr, randomDeviceId(), kNewDriveRetentionDays, true);
+                }),
+                written, never, limitMs, graceMs, nullptr);
+        }
 
         QStringList left;   // what the take-back could not remove
         if (!out.ok) {

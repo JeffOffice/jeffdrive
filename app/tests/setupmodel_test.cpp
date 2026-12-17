@@ -4,6 +4,7 @@
 
 #include "drivekey.h"
 #include "folderstore.h"
+#include "policy.h"
 #include "setupmodel.h"
 
 #include <QDir>
@@ -864,7 +865,7 @@ private Q_SLOTS:
         const QStringList files = r.bucketFiles();
         QVERIFY(files.contains("photos/a.jpg"));
         for (const QString &f : files)
-            if (f != "photos/a.jpg") QVERIFY2(f.startsWith("jeffdrive/keys/"), qPrintable(f));
+            if (f != "photos/a.jpg") QVERIFY2(f.startsWith("jeffdrive/keys/") || f.startsWith("jeffdrive/policy/"), qPrintable(f));
         QCOMPARE(r.settings->value("drive/prefix").toString(), QString("jeffdrive/"));
     }
 
@@ -957,10 +958,16 @@ private Q_SLOTS:
         QVERIFY(m->result().driveKey.isEmpty());
         QVERIFY(m->result().passphrase.isEmpty());
         QVERIFY(QDir(c.folder).exists());
-        // the bucket holds exactly the one key object
+        // the bucket holds the one key object and the drive's first policy (30 days), which is sealed: it does not read without the key
         const QStringList files = r.bucketFiles();
-        QCOMPARE(files.size(), 1);
+        QCOMPARE(files.size(), 2);
         QVERIFY(files[0].startsWith("keys/"));
+        QVERIFY(files[1].startsWith("policy/"));
+        jd::FolderStore sealedBucket(std::filesystem::u8path(r.bucketDir().toStdString()));
+        const auto sealedPolicies = jd::readPolicies(sealedBucket, nullptr);
+        QVERIFY(sealedPolicies.ok());
+        QCOMPARE(sealedPolicies.value.unreadable, size_t(1));
+        QVERIFY(sealedPolicies.value.entries.empty());
         // the password store holds the keys, the settings file holds the rest
         QCOMPARE(r.secrets->names(), (QStringList{"drive/accessKey", "drive/driveKey", "drive/secretKey"}));
         QCOMPARE(r.secrets->value("drive/secretKey"), kSecret64);
@@ -1258,8 +1265,15 @@ private Q_SLOTS:
         QVERIFY(m->result().driveKey.isEmpty());
         QCOMPARE(r.secrets->names(), (QStringList{"drive/accessKey", "drive/secretKey"}));
         QCOMPARE(r.settings->value("drive/encrypted").toBool(), false);
-        QCOMPARE(r.bucketFiles().size(), 1);   // a key object that says "no encryption", so a second computer can tell
+        QCOMPARE(r.bucketFiles().size(), 2);   // a key object that says "no encryption", so a second computer can tell, and the first policy
         jd::FolderStore bucket(std::filesystem::u8path(r.bucketDir().toStdString()));
+        const auto policies = jd::readPolicies(bucket, nullptr);   // a new drive keeps old versions 30 days, from the start
+        QVERIFY(policies.ok());
+        QCOMPARE(policies.value.entries.size(), size_t(1));
+        QCOMPARE(policies.value.entries[0].days, jd::kNewDriveRetentionDays);
+        QVERIFY(policies.value.entries[0].initial);
+        const auto state = jd::retentionState(policies.value.entries, policies.value.entries[0].atSeconds);
+        QVERIFY(!state.pending && state.effectiveDays == jd::kNewDriveRetentionDays);
         QCOMPARE(int(jd::openUnencryptedDrive(bucket).error), int(jd::KeyError::None));
     }
 
@@ -1698,7 +1712,7 @@ private Q_SLOTS:
             STEP(encrypted ? readyToFinish(r, *m) : readyToFinishPlain(r, *m));
             m->next();
             QTRY_COMPARE_WITH_TIMEOUT(m->step(), Step::Done, kWait);
-            QCOMPARE(r.bucketFiles().size(), 2);
+            QCOMPARE(r.bucketFiles().size(), 3);   // (the rival's object, this one's key object, and this one's first policy)
             QVERIFY(!m->canJoinInstead());
         }
     }
@@ -1717,7 +1731,7 @@ private Q_SLOTS:
             QCOMPARE(t.mw->step(), Step::Folder);
             QCOMPARE(t.mw->problem(), kRivalSentence);
             QVERIFY(t.mw->canJoinInstead());
-            QCOMPARE(t.l.bucketFiles().size(), 1);   // only this computer's object is left
+            QCOMPARE(t.l.bucketFiles().size(), 2);   // only this computer's key object is left, and its first policy
             QVERIFY(t.w.secrets->names().isEmpty());
             QVERIFY(!QDir(t.w.homeDir() + "/JeffDrive").exists());
         }
