@@ -61,7 +61,8 @@ KeyError parse(const Bytes &o, Parsed &p, uint16_t knownVersion = kKeyObjectVers
     if (o.size() > kMaxKeyObjectBytes || o.size() < kHeaderBytes) return KeyError::Damaged;
     if (std::memcmp(o.data(), kMagic, 4) != 0) return KeyError::Damaged;
     const uint64_t version = getLE(&o[4], 2);
-    if (version < kKeyObjectOldestVersion || version > knownVersion) return KeyError::Unsupported;
+    if (version < kKeyObjectOldestVersion) return KeyError::Damaged;   // (no build ever wrote version 0: it is not "newer")
+    if (version > knownVersion) return KeyError::Unsupported;
     uint8_t mode = o[6];
     if (mode > 1) return KeyError::Unsupported;
     if (getLE(&o[7], 4) != 0) return KeyError::Unsupported;

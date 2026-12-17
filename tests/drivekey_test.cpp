@@ -801,3 +801,20 @@ TEST(drivekey_two_computers_that_make_the_key_object_of_a_plain_drive_make_the_s
     CHECK(o.drive.driveId == ra.drive.driveId);
     CHECK(!upgradeKeyObject(shared, nullptr).upgraded);
 }
+
+TEST(drivekey_version_0_is_damaged_not_newer) {
+    jdtest::MemStore s;
+    createUnencryptedDrive(s);
+    s.objects.begin()->second = withVersion(s.objects.begin()->second, nullptr, 0);
+    KeyResult r = openUnencryptedDrive(s);
+    CHECK(r.error == KeyError::NoKeyObject);   // skipped as damaged, as any damaged object is
+    CHECK_EQ(r.drive.skipped.size(), size_t(1));
+    const auto before = s.objects;
+    KeyResult u = upgradeKeyObject(s, nullptr);
+    CHECK(u.ok());
+    CHECK(s.objects == before);
+    jdtest::MemStore e;
+    KeyResult c = createEncryptedDrive(e, "pw", kFast);
+    e.objects.begin()->second = withVersion(e.objects.begin()->second, &c.drive.key, 0);
+    CHECK(openWithPassphrase(e, "pw").error != KeyError::Unsupported);
+}

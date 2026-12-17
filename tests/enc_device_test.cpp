@@ -841,3 +841,60 @@ TEST(encdev_an_upgrade_that_cannot_write_does_not_stop_the_drive) {
     CHECK(now.ok());
     CHECK_EQ(now.drive.sequence, uint64_t(2));
 }
+
+TEST(encdev_without_the_option_no_key_object_is_written_on_either_kind_of_drive) {
+    fs::path base = freshDir("encdev_keyupgrade_off");
+    MemStore enc;
+    KeyResult made = createEncryptedDrive(enc, "pw", kFast);
+    makeVersionOne(enc, &made.drive.key);
+    const auto before = keyObjectsOf(enc);
+    Node a(base, "A", enc, cryptoOf(made));
+    writeFile(a.root / "x.txt", kNote);
+    CHECK(a.sync());
+    CHECK(keyObjectsOf(enc) == before);   // the same objects, byte for byte: none added, none changed, none removed
+    MemStore plain;   // a plain drive with no key object at all
+    Node p(base, "P", plain, nullptr);
+    writeFile(p.root / "x.txt", kNote);
+    CHECK(p.sync());
+    CHECK(keyObjectsOf(plain).empty());
+}
+
+TEST(encdev_a_plain_drive_is_brought_up_to_date_by_the_open_when_the_option_is_on) {
+    fs::path base = freshDir("encdev_keyupgrade_plain");
+    MemStore none;   // made before plain drives had key objects
+    Node a(base, "A", none, nullptr);
+    a.options.upgradeKeyObject = true;
+    a.restart();
+    writeFile(a.root / "x.txt", kNote);
+    CHECK(a.sync());
+    CHECK_EQ(keyObjectsOf(none).size(), size_t(1));
+    KeyResult first = openUnencryptedDrive(none);
+    CHECK(first.ok());
+    // A second computer of the drive adds nothing and agrees on the id.
+    Node b(base, "B", none, nullptr);
+    b.options.upgradeKeyObject = true;
+    b.restart();
+    CHECK(b.sync());
+    CHECK_EQ(keyObjectsOf(none).size(), size_t(1));
+    CHECK(openUnencryptedDrive(none).drive.driveId == first.drive.driveId);
+    // A version 1 object becomes version 2.
+    MemStore old;
+    createUnencryptedDrive(old);
+    makeVersionOne(old, nullptr);
+    Node c(base, "C", old, nullptr);
+    c.options.upgradeKeyObject = true;
+    c.restart();
+    CHECK(c.sync());
+    CHECK(testing::openUnencryptedDriveAs(old, 1).error == KeyError::Unsupported);
+    CHECK(openUnencryptedDrive(old).ok());
+    // A newer one refuses, and says why in a way the runner can tell.
+    MemStore newer;
+    createUnencryptedDrive(newer);
+    newer.objects.begin()->second[4] = 9;
+    Node d(base, "D", newer, nullptr);
+    d.options.upgradeKeyObject = true;
+    d.restart();
+    auto r = d.dev->sync();
+    CHECK(!r.ok());
+    CHECK(r.status.why == Status::Why::DriveTooNew);
+}
