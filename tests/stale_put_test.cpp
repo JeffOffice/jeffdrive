@@ -1433,3 +1433,46 @@ TEST(comeback_m4_a_pack_this_computer_wrote_is_not_a_safe_copy_of_a_deleted_file
         if (walk == 1) a.restart();  // (the index and the list of unannounced packs are read again)
     }
 }
+
+// S2: another computer that lost its records already kept the same bytes under a kept-copy name of the path (the drive shows that copy):
+// this one follows the drive, makes no second copy, and asks nobody.
+TEST(comeback_s2_a_kept_copy_the_drive_already_shows_is_followed_not_copied_again) {
+    World w("comeback_s2");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem), c(w.base, "C", w.mem);
+    writeFile(a.root / "f1.txt", randomBytes(1, 900));
+    writeFile(a.root / "f2.txt", randomBytes(2, 1100));
+    a.sync();
+    b.sync();
+    c.sync();
+    writeFile(b.root / "f1.txt", randomBytes(10, 1010));
+    b.sync();
+    a.sync();
+    c.sync();
+    fs::remove(b.root / "f1.txt");
+    b.sync();
+    erasePacksOf(w.mem, "f1.txt", 1010);
+    for (Node *n : {&a, &c}) {
+        fs::remove(n->state / "snapshot");
+        n->restart();
+    }
+    std::vector<std::vector<std::string>> toldC;
+    c.dev->observer.awaitingChoice = [&](const std::vector<std::string> &paths) { toldC.push_back(paths); };
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(a.dev->keepAsCopies({"f1.txt"}), size_t(1));
+    CHECK(a.dev->publish().ok());
+    CHECK(readFile(a.root / "f1 (kept copy 1).txt") == randomBytes(10, 1010));
+    const size_t puts = putsIn(w.mem);
+    auto r = c.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(w.mem), puts);  // nothing put: not at the name, not as another copy
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK_EQ(r.value.awaitingChoice, uint64_t(0));
+    CHECK(toldC.empty());
+    CHECK(c.dev->pull().ok());
+    CHECK(!fs::exists(c.root / "f1.txt"));
+    CHECK(readFile(c.root / "f1 (kept copy 1).txt") == randomBytes(10, 1010));
+    CHECK_EQ(keptCopiesIn(c.root), size_t(1));
+    a.sync();
+    b.sync();
+    CHECK(filesOf(a.root) == filesOf(b.root) && filesOf(b.root) == filesOf(c.root));
+}

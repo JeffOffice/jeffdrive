@@ -179,11 +179,28 @@ std::string keptCopyBase(const std::string &path) {
     return dir + stem.substr(0, at) + ext;
 }
 
+// True if the drive shows a file with these bytes under a kept-copy name of `path` ("name (kept copy N).ext"): another computer already made
+// the copy, so this computer need not make one.
+bool keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe);
+
 bool sameRecipe(const Recipe &a, const Recipe &b) {
     if (a.size != b.size || a.pieces.size() != b.pieces.size()) return false;
     for (size_t i = 0; i < a.pieces.size(); ++i)
         if (a.pieces[i].length != b.pieces[i].length || a.pieces[i].fp != b.pieces[i].fp) return false;
     return true;
+}
+
+bool keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe) {
+    const std::string base = keptCopyBase(path);
+    if (base.empty()) return false;
+    const size_t slash = base.rfind('/');
+    const std::string dir = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
+    const std::string leaf = slash == std::string::npos ? base : base.substr(slash + 1);
+    const size_t dot = leaf.rfind('.');
+    const std::string prefix = dir + (dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot)) + " (kept copy ";
+    for (auto it = drive.files.lower_bound(prefix); it != drive.files.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+        if (isKeptCopyName(it->first) && keptCopyBase(it->first) == base && sameRecipe(it->second.recipe(), recipe)) return true;
+    return false;
 }
 
 // Every folder above `path`, nearest last: "a/b/c" gives "a", "a/b".
@@ -3422,6 +3439,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 }
             if (older) {
                 setRecord(older->version, older->change().recipe, older->change().executable, false);
+                continue;
+            }
+            // Another computer already kept these bytes under a kept-copy name of this path (a visible file of the drive): follow the drive, as
+            // for bytes that are safe in the bucket. No second copy is made and nobody is asked.
+            if (kComebackRules && deletedHead && equalFound && keptCopyStands(drive, c.path, c.recipe)) {
+                const VersionRef *deleted = nullptr;
+                for (const VersionRef &v : refs)
+                    if (v.kind == Change::Put && sameRecipe(v.change().recipe, c.recipe) && sameFlag(v.change().executable, c.executable)) deleted = &v;
+                setRecord(deleted->version, deleted->change().recipe, deleted->change().executable, false);
                 continue;
             }
             if (unsure) {  // the drive could not say whether those bytes are safe in it: nothing is put or removed; the next walk asks again
