@@ -134,7 +134,9 @@ private:
             const auto deadline = m_deadline;
             const uint64_t generation = m_generation;
             if (m_cv.wait_until(lock, deadline, [&] { return m_quit || !m_armed || m_generation != generation; })) continue;
-            m_armed = false;
+            // A cancel that arrives before the backend has started its call finds nothing to cancel and is lost, so it is sent
+            // again every 20 ms until the call returns and disarm() is called.
+            m_deadline = Clock::now() + std::chrono::milliseconds(20);
             lock.unlock();
             m_backend.cancel();
             lock.lock();

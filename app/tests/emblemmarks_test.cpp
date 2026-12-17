@@ -44,6 +44,7 @@ struct FakeDisk {
     bool vanish = false;           // each call deletes the file it is asked about, and fails (it was deleted while the call ran)
     int delayMs = 0;               // each call takes this long
     bool hang = false;             // each call waits until it is cancelled (or a second and a half has passed: a test must end)
+    int lateStartMs = 0;           // a hanging call starts this late: a cancel sent before then finds no call to cancel
     bool inCall = false, cancelled = false;
     std::condition_variable cv;
     std::string get(const std::string &p)
@@ -93,6 +94,12 @@ public:
         ++d_->calls;
         d_->log.push_back(path);
         if (d_->hang) {
+            if (d_->lateStartMs > 0) {
+                const int ms = d_->lateStartMs;
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                lock.lock();
+            }
             d_->inCall = true;
             d_->cancelled = false;
             d_->cv.wait_for(lock, std::chrono::milliseconds(1500), [&] { return d_->cancelled; });
@@ -655,6 +662,34 @@ private Q_SLOTS:
         QVERIFY2(t.elapsed() < 200, "stop() waited for the worker");
         QVERIFY(m->waitStopped(5000));
         QVERIFY2(t.elapsed() < 1400, qPrintable(QString::number(t.elapsed())));   // (the call was cancelled, not waited out: the fake gives up after 1.5 s)
+    }
+
+    void aCancelSentBeforeTheCallStartsIsSentAgain()
+    {
+        MarkSettings s = quick();
+        s.callTimeoutMs = 50;
+        auto m = make(s);
+        startAndLook(*m, settled());
+        m_disk->set(&FakeDisk::hang, true);
+        {
+            std::lock_guard<std::mutex> lock(m_disk->m);
+            m_disk->lateStartMs = 200;   // (the watchdog fires at 50 ms, while the call has not started)
+        }
+        MarkSnapshot snap = settled();
+        snap.syncing = {"a/g.txt"};
+        QElapsedTimer t;
+        t.start();
+        m->refresh(snap, 1);
+        m->waitIdle();   // (three calls, each started late and each cancelled)
+        QCOMPARE(m->counts().failed, uint64_t(3));
+        QVERIFY2(t.elapsed() < 1400, qPrintable(QString::number(t.elapsed())));   // (a lost cancel waits out the fake's 1.5 s)
+        {
+            std::lock_guard<std::mutex> lock(m_disk->m);
+            m_disk->lateStartMs = 0;
+        }
+        m_disk->set(&FakeDisk::hang, false);
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
     }
 
     void aCallThatHangsIsCancelledAfterTheCallTimeoutAndCountsAsAFailure()
