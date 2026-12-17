@@ -5,7 +5,7 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy]
+#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice]
 #                     [--no-fault NAME]... | --replay-check [--steps N] [--first N]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
@@ -14,6 +14,8 @@
 #   --timeout  seconds one seed may take (default 1200; 3600 with --restore-heavy)
 #   --encrypted / --plain  force every seed to one kind (default: the seed decides, about half each)
 #   --restore-heavy  the restore step is about 30 times as frequent (a dedicated run; the default mix is unchanged)
+#   --folder-choice  every second computer (the 2nd, 4th) may choose folders (online-only files): it is asked the setup question first, and some steps set its
+#              policy, damage the policy file, or start its program again with the option off. Checks: settings (pin, policy), off-is-today. Without it every computer is off.
 #   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, leave-out
 #              (the changes of a computer's Leave Out list, in the default mix at about 6 steps in 1000), and on
 #              encrypted drives moved, plain-plant, flip); may be given several times
@@ -32,7 +34,7 @@
 # engine/platform.h): it models a power cut by destroying the program at
 # chosen points, never by losing unflushed writes, and the flushes only cost time.
 root=$(cd "$(dirname "$0")/.." && pwd)
-seeds=200; steps=5000; first=1; jobs=8; limit=1200; limitgiven=""; swaps=""; crypt=""; nofault=""; replay=""; stepsgiven=""
+seeds=200; steps=5000; first=1; jobs=8; limit=1200; limitgiven=""; swaps=""; crypt=""; nofault=""; replay=""; stepsgiven=""; fchoice=""
 
 if [ "$1" = "--run-one" ]; then
     # internal: one seed. Environment: JD_SIM_STEPS, JD_SIM_LIMIT, JD_SIM_SWAPS.
@@ -76,6 +78,7 @@ while [ $# -gt 0 ]; do
         --encrypted) crypt="--encrypted"; shift ;;
         --plain) crypt="--plain"; shift ;;
         --restore-heavy) crypt="$crypt --restore-heavy"; heavy=1; shift ;;
+        --folder-choice) fchoice="--folder-choice"; shift ;;
         --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
         --replay-check) replay=1; shift ;;
         --kind-swaps) shift ;;
@@ -122,7 +125,7 @@ if [ -n "$replay" ]; then
     exit $?
 fi
 rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3
-export JD_SIM_ARGS="$crypt $nofault"
+export JD_SIM_ARGS="$crypt $nofault $fchoice"
 export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
 seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# The planted-bug run: proves the old simulator checks still fail when they must. For each old check, one run of
+# The planted-bug run: proves the simulator checks still fail when they must (the old ones, and off-is-today and settings, which are new). For each old check, one run of
 # drivesim with --plant <check> makes ONE disk or bucket edit (see Options::plant in tests/sim/sim.h) and the run must
 # fail with that check's own name and message. A check that does not fail, or a run that fails in another check, is
 # a plant that was not caught. A plant that finds nothing to edit on a seed (drivesim prints "plant <check>: no target (why)",
@@ -23,7 +23,7 @@
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete no-stale-put"
+plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete no-stale-put off-is-today settings"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
