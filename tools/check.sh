@@ -53,11 +53,13 @@ tail -n 12 "$log"
 # The app's tests, when the app was built (they run on the offscreen platform).
 if [ -x "$dir/b/app/jeffdriveapptests" ]; then
     {
-        (cd "$dir/b" && QT_QPA_PLATFORM=offscreen timeout -k 10 600 ./app/jeffdriveapptests 2>&1; echo $? >"$dir/appcode")
+        # Each class has its own limit (JD_TEST_CLASS_SECONDS, 900 s); the whole run gets 1800 s. It once had 600 s, and on a busy
+        # machine (Dec 17) the run was cut off in its last class with no test failed.
+        (cd "$dir/b" && QT_QPA_PLATFORM=offscreen timeout -k 10 1800 ./app/jeffdriveapptests 2>&1; echo $? >"$dir/appcode")
     } | head -c 50000000 >"$dir/app.log"
     appcode=$(cat "$dir/appcode" 2>/dev/null)
     [ -n "$appcode" ] || appcode=1
-    grep -E "^FAIL" "$dir/app.log" | tail -n 14
+    grep -E "^FAIL|^CLASS FAILED" "$dir/app.log" | tail -n 14
     # Every test class prints a "Start testing" line and a "Totals" line. A class that ran no test at all (0 passed, 0 failed)
     # is a failure unless it is one of the picture or live-server classes, which skip by design when their folder or server is not
     # given. (A skipping class once silenced every class after it, and the run still ended OK.)
@@ -75,6 +77,7 @@ if [ -x "$dir/b/app/jeffdriveapptests" ]; then
         }' "$dir/app.log"
     emptycode=$?
     echo "app tests: exit $appcode"
+    [ "$appcode" -eq 124 ] || [ "$appcode" -eq 137 ] && echo "app tests: the run was stopped at its time limit"
     [ "$appcode" -eq 0 ] || code=$appcode
     [ "$emptycode" -eq 0 ] || { [ "$code" -ne 0 ] || code=1; }
 fi
