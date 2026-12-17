@@ -780,3 +780,63 @@ TEST(encdev_open_upgrades_a_version_1_key_object_once_and_refuses_a_newer_one) {
     CHECK(r.status.code == Status::DriveMismatch);
     CHECK_EQ(r.status.message, std::string(kNewerDriveText));
 }
+
+namespace {
+// A bucket whose key cannot write under keys/ (a read-only or prefix-scoped key): every put there is refused.
+class NoKeysWriteStore : public MemStore {
+public:
+    bool refuse = true;
+    Status put(const std::string &k, const Bytes &d) override {
+        if (refuse && k.compare(0, 5, "keys/") == 0) return Status::error(Status::AccessRefused, "access denied");
+        return MemStore::put(k, d);
+    }
+};
+
+void makeVersionOne(MemStore &m, const DriveKey *key) {
+    for (auto &o : m.objects) {
+        if (o.first.compare(0, 5, "keys/") != 0) continue;
+        Bytes b = o.second;
+        b[4] = 1;
+        if (key) {
+            b.resize(b.size() - 32);
+            b = testing::signKeyObject(*key, b);
+        }
+        o.second = b;
+    }
+}
+
+std::map<std::string, Bytes> keyObjectsOf(const MemStore &m) {
+    std::map<std::string, Bytes> r;
+    for (const auto &o : m.objects)
+        if (o.first.compare(0, 5, "keys/") == 0) r.insert(o);
+    return r;
+}
+}  // namespace
+
+TEST(encdev_an_upgrade_that_cannot_write_does_not_stop_the_drive) {
+    fs::path base = freshDir("encdev_keyupgrade_denied");
+    NoKeysWriteStore mem;
+    mem.refuse = false;
+    KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+    makeVersionOne(mem, &made.drive.key);
+    mem.refuse = true;
+    const auto before = keyObjectsOf(mem);
+    Node a(base, "A", mem, cryptoOf(made));
+    a.options.upgradeKeyObject = true;
+    a.restart();
+    writeFile(a.root / "x.txt", kNote);
+    CHECK(a.sync());   // the drive syncs although the key object could not be written
+    CHECK(keyObjectsOf(mem) == before);
+    Node b(base, "B", mem, cryptoOf(made));
+    b.options.upgradeKeyObject = true;
+    b.restart();
+    CHECK(b.sync());
+    CHECK(readFile(b.root / "x.txt") == kNote);
+    // The next open, with the write allowed again, does it.
+    mem.refuse = false;
+    a.restart();
+    CHECK(a.sync());
+    KeyResult now = openWithPassphrase(mem, "pw");
+    CHECK(now.ok());
+    CHECK_EQ(now.drive.sequence, uint64_t(2));
+}
