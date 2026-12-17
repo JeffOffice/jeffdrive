@@ -676,6 +676,18 @@ A running computer asks for each computer it knows, one small request each, but 
 
 **Reading.** On every poll, pull, and open, a computer asks for the next number it has not seen (a ranged GET of at most 1,025 bytes) and goes on while entries exist, at most 256 per refresh. A missing object ends the walk (as does Amazon's 403 for a missing key). An entry that is longer than 1,024 bytes, does not open, or has the wrong shape is skipped for good. Each id read that this computer did not know is added to the computers it asks about, as if a list had found it. An entry for a computer that has no journal costs that computer's one request per poll and nothing else. A hostile or broken roster can only make a computer ask about more computers, never believe a batch: batches are read, checked, and opened exactly as before.
 
+## The retention policy
+
+How long old versions and deleted files are kept is a setting of the whole drive, stored in the bucket. Nothing removes anything yet; the setting is read by History ("Kept until") and by the cleanup that is to come.
+
+**Key.** `policy/<computer id as 32 hex digits>/<number as 8 decimal digits, zero-padded>`, numbers from 1 in each computer's own row. A computer writes its next number with a write that refuses to replace; no object is ever replaced or removed.
+
+**Body.** The 8 bytes `4A 44 50 4F 4C 43 1A 0A` ("JDPOLC", then 1A and a newline), the version (1), a flags byte (bit 0: initial; no other bit is used), the setting in days as 8 bytes little-endian (all ones is Forever; zero is damaged), and the service's time when it was written as 8 bytes little-endian signed seconds since 1970: 26 bytes. The time is the service's own (the Date header of its reply), never the computer's clock. On an encrypted drive the body is one sealed object (the Journals purpose) bound to its key.
+
+**Setting in force.** The newest policy by that time (ties: the larger computer id, then the larger number); a drive with no policy keeps everything (Forever). A policy marked initial, written by the setup for a new drive (30 days), also holds for the time before it.
+
+**Effective retention.** The longest setting in force at any moment of the last 7 days of service time. A longer setting therefore takes effect at once and a shorter one 7 days after it was chosen; choosing the old setting again within those 7 days means nothing ever went shorter. The app shows the day a shorter setting takes effect and an Undo, which writes the previous setting as a new policy.
+
 ## Shared copies
 
 A share link is a whole, readable copy of one file, kept apart from the drive. It is not encrypted, even on an encrypted drive, and it is not a piece of the drive's data: nothing in the packs or the journals refers to it.
