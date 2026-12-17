@@ -4,7 +4,27 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <random>
+#ifdef _WIN32
+#include <process.h>
+#define JD_GETPID _getpid
+#else
+#include <unistd.h>
+#define JD_GETPID getpid
+#endif
 #include "check.h"
+
+namespace jdtest {
+const std::filesystem::path &tmpRoot() {
+    static const std::filesystem::path p = [] {
+        std::filesystem::path d = std::filesystem::path(JD_TEST_BASE) / ("p" + std::to_string(JD_GETPID()) + "-" + std::to_string(std::random_device{}()));
+        std::error_code ec;
+        std::filesystem::create_directories(d, ec);
+        return d;
+    }();
+    return p;
+}
+}  // namespace jdtest
 
 // The test that is running, for the crash handlers below (a crash gives a system's own message no name: on macOS only
 // "Abort trap: 6"). JD_TEST_NAMES=1 also prints each name as the test starts.
@@ -74,6 +94,7 @@ int main(int argc, char **argv) {
             std::cout << "  in test " << c.name << "\n";
         }
     }
+    jdtest::removeTmpRoot();
     std::cout << ran << " tests, " << failedTests << " failed";
     if (skipped) std::cout << ", " << skipped << " slow tests skipped (run with --slow)";
     std::cout << "\n";

@@ -178,7 +178,7 @@ add_executable(drivetests
 target_include_directories(drivetests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(drivetests PRIVATE driveengine drivexportcli)
 target_compile_definitions(drivetests PRIVATE
-  JD_TEST_TMP="${CMAKE_BINARY_DIR}/testtmp")
+  JD_TEST_BASE="${CMAKE_BINARY_DIR}/testtmp")
 if(MSVC)
   target_compile_options(drivetests PRIVATE /W4)
 else()

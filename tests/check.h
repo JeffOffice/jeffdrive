@@ -11,6 +11,10 @@
 #include <vector>
 
 namespace jdtest {
+// This process's own scratch folder, under the build's testtmp (JD_TEST_BASE): its name holds the process id and a random
+// number, so test programs running at the same time (even from one build folder) never share a folder. main.cpp makes it on first use and removes it at the end.
+const std::filesystem::path &tmpRoot();
+inline void removeTmpRoot() { std::error_code ec; std::filesystem::remove_all(tmpRoot(), ec); }
 struct Case { const char *name; void (*fn)(); bool slow; };
 inline std::vector<Case> &registry() { static std::vector<Case> r; return r; }
 inline int &failuresInCurrent() { static int n = 0; return n; }
@@ -44,6 +48,7 @@ inline bool canMakeName(const std::filesystem::path &dir, const std::string &nam
 }
 inline void skip(const char *test, const char *why) { std::cout << "SKIP " << test << ": " << why << "\n"; }
 }  // namespace jdtest
+#define JD_TEST_TMP (::jdtest::tmpRoot())
 
 #define TEST(name)                                                        \
     static void jdtest_##name();                                          \

@@ -872,7 +872,7 @@ TEST(s3_two_computers_sync_end_to_end_on_a_service_that_refuses_the_condition) {
     Slept sl;
     FakeS3 b2;
     b2.refusesIfNoneMatch = true;
-    const std::filesystem::path base = std::filesystem::temp_directory_path() / "jd_s3_refused_sync";
+    const std::filesystem::path base = std::filesystem::path(JD_TEST_TMP) / "s3_refused_sync";
     std::error_code ec;
     std::filesystem::remove_all(base, ec);
     auto sa = open(settings(), refTo(b2), fastOptions(sl));
