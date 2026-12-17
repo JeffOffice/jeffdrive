@@ -40,7 +40,7 @@ struct Options {
     // names and folder names are disjoint.
     bool kindSwaps = true;
     // Names of checks to leave out (for a seed that waits for a rule decision):
-    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete, no-stale-put (off-is-today and settings are not left out by name).
+    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete, no-stale-put, no-comeback (off-is-today and settings are not left out by name).
     std::set<std::string> skip;
     // Whether the drive is encrypted. Auto: the seed decides (about half are). Every computer of
     // a seed shares one key made from the seed. Encrypted seeds also run the faults moved,
@@ -50,6 +50,10 @@ struct Options {
     // A dedicated run of the restore step (about 30 times as often as the default mix; the default weights, and so the
     // request ledger caps, do not change).
     bool restoreHeavy = false;
+    // The fault step state-loss, and one computer in about two of three seeds that keeps no executable flag (as a computer on Windows):
+    // a computer loses its snapshot and state while its files stay (about 10 steps in 1000), and the promise no-comeback judges what it
+    // does with files the drive deleted meanwhile. Off by default and drawing nothing then, so every other run is what it was.
+    bool stateLoss = false;
     // Also compute RunResult::stateHash (it only reads; no step or random choice changes).
     bool printHash = false;
     // Also print, on a line of its own, how many puts the no-stale-put check let pass as a repeat of the drive's file (RunResult::exemptPuts).

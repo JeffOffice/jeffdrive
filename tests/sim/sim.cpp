@@ -742,6 +742,8 @@ struct Dev {
     bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
     bool checkKnown = false;             // the program has started again: its next successful pull is checked against the bucket
     int listBreakK = 0;
+    bool noExec = false;        // a computer whose system keeps no executable flag (every Device call of it runs with the platform switch on)
+    bool stateLost = false;     // the computer has lost its snapshot and state at least once (its files stayed)
     bool folderChoice = false;  // the simulator's own field (the engine has no such option yet): may this computer keep folders off its disk
     bool online = false;        // it has freed folders now
     Policy policy;              // a mirror of the rules the computer was given
@@ -757,6 +759,15 @@ struct Dev {
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
                         "afterDiskChange", "stopAfterGroupRestored", "stopAfterGroupDurable"};
+
+// While a computer whose system keeps no executable flag runs the program, the platform says so (the switch is global: the previous
+// state is put back at the end, so scopes nest).
+bool gBaseNoExec = false;  // the system's own state when the run began (a test may switch the flag off for every computer)
+struct NoFlag {
+    bool prev;
+    explicit NoFlag(const Dev &d) : prev(!hasExecutableFlag()) { setNoExecutableFlag(gBaseNoExec || d.noExec); }
+    ~NoFlag() { setNoExecutableFlag(prev); }
+};
 
 struct Sim {
     Options opt;
@@ -789,6 +800,7 @@ struct Sim {
     std::map<std::pair<int, DeviceId>, int> asksOfNameWithNoJournal;  // a name with no journal is dropped after a few asks
     uint64_t nRosterOwed = 0;
     uint64_t nUnknown = 0, nListing = 0, nQuiet = 0, nRot = 0, nJunk = 0, nRoster = 0;
+    uint64_t nStateLoss = 0, nNoticeDelete = 0, nNoticeKeep = 0, nNoticeFiles = 0;  // state-loss steps, and how the sim's person answered the notices
     uint64_t nMoved = 0, nPlain = 0, nFlipJournal = 0, nFlipPack = 0, nSecrecy = 0, nCacheRot = 0;
     std::vector<std::string> tempForged;  // forged just before a join, taken away after it
     std::set<std::string> forgedCkpt;  // checkpoints the sim made that no computer may start from
@@ -1040,6 +1052,7 @@ struct Sim {
                 std::ofstream(d->state / "pin", std::ios::binary) << "JDPIN 1\nencrypted " << toHex(drive) << "\n";
             }
             d->opts = optionsFor(*d, OptionsRole::Setup);
+            d->noExec = opt.stateLoss && (opt.seed + uint64_t(i)) % 3 == 1;  // no draw: the seed and the place decide
             d->store.reset(new SimStore(mem));
             devs.push_back(std::move(d));
         }
@@ -1161,7 +1174,7 @@ struct Sim {
     // The old bytes of every path, kept only for the no-stale-put plant.
     std::map<std::string, std::vector<Bytes>> plantOld;
     struct StaleFound { std::string path, message; unsigned devices; };
-    std::vector<StaleFound> stalePending;
+    std::vector<StaleFound> stalePending, comebackPending;
     // The content key of the file at `rel` on this computer's disk now; "" if there is no file.
     std::string diskKey(const Dev &d, const std::string &rel) {
         std::error_code ec;
@@ -1296,6 +1309,7 @@ struct Sim {
             const bool copy = isProgramCopyName(c.path);
             const bool moved = isMoveOnlinePut(d, c);
             std::string bad;
+            bool comeback = false;
             if (!copy && !moved) {  // (i) the bytes were on this disk, at the start or the end of the pass
                 const auto wk = walkKey[d.idx].find(c.path);
                 if ((wk == walkKey[d.idx].end() || wk->second.key != k) && diskKey(d, c.path) != k)
@@ -1325,6 +1339,7 @@ struct Sim {
                         }
                         if (freshIgnoringOwn) ++nExemptUnreadableOwn;
                         else {
+                            comeback = d.stateLost && drive.newestIsDelete;
                             const char *cell = drive.visible ? "older bytes over a newer version (the drive's file at that path has other bytes)"
                                              : drive.newestIsDelete ? "brings back a removed file (the newest event at that path is a delete)"
                                                                     : "other (the drive shows no file at that path and its newest event is not a delete)";
@@ -1333,7 +1348,12 @@ struct Sim {
                     }
                 }
             }
-            if (!bad.empty() && stalePending.empty())
+            if (!bad.empty() && comeback) {
+                // The one comeback this promise is about: a computer that lost its records put a file the drive had deleted back under its
+                // own name, and no person wrote those bytes there since. It is reported before no-stale-put, which sees the same put.
+                if (comebackPending.empty())
+                    comebackPending.push_back({c.path, "no-comeback: " + d.name + " had lost its snapshot and state, and put " + c.path + " in batch " + std::to_string(b.sequence) + " of journal " + toHex(b.device).substr(0, 8) + " under its own name though the drive's newest event at that path was a delete and no person wrote those bytes there since; the deleted file came back", 1u << d.idx});
+            } else if (!bad.empty() && stalePending.empty())
                 stalePending.push_back({c.path, "no-stale-put: " + d.name + " put " + c.path + " in batch " + std::to_string(b.sequence) + " of journal " + toHex(b.device).substr(0, 8) + ", and " + bad, 1u << d.idx});
             putInfo[v] = {c.path, k, c.executable};
             {
@@ -1343,6 +1363,17 @@ struct Sim {
                 ownArrival[d.idx][c.path] = OwnArrival{b.device, b.sequence, before};
             }
         }
+    }
+    // A computer that lost its records must never bring back, under its own name, a file the drive deleted (judged where the put is
+    // journaled: the oracle's own tables say whether a person wrote the bytes; a kept copy, a trashed file, or a file followed away
+    // is all that may remain).
+    void checkNoComeback() {
+        Scope prof("checkNoComeback");
+        if (skipped("no-comeback")) { comebackPending.clear(); return; }
+        if (comebackPending.empty()) return;
+        const StaleFound f = comebackPending.front();
+        comebackPending.clear();
+        fail("no-comeback", f.path, f.message, f.devices);
     }
     void checkNoStalePut() {
         Scope prof("checkNoStalePut");
@@ -1567,6 +1598,7 @@ struct Sim {
             if (!b.empty()) o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
             if (!o) return false;
         }
+        if (d.noExec) exec = false;
         setExecutable(d.root / rel, exec);
         stamp(d.root / rel);
         ledgerNote(d, rel, b, exec);
@@ -1710,7 +1742,7 @@ struct Sim {
             return;
         }
         if (r < 61) {  // flip the executable flag
-            if (files.empty()) return;
+            if (files.empty() || d.noExec) return;
             const std::string &p = pick(files);
             bool ex = !now[p].exec;
             setExecutable(d.root / p, ex);
@@ -1820,7 +1852,8 @@ struct Sim {
         std::string failure;
         struct InDevice {  // the faults of the system apply only to the program's own looks
             Sim &s;
-            InDevice(Sim &sim, Dev &dev) : s(sim) { s.inDevice = true; s.current = &dev; }
+            NoFlag flag;
+            InDevice(Sim &sim, Dev &dev) : s(sim), flag(dev) { s.inDevice = true; s.current = &dev; }
             ~InDevice() { s.inDevice = false; s.current = nullptr; }
         };
         // A step with no fault of any kind: what the roster promises is only checked after such steps.
@@ -2037,6 +2070,7 @@ struct Sim {
     void restoreStep(Dev &d) {
         Scope prof("restoreStep");
         if (skipped("restore")) return;
+        NoFlag flag(d);
         ++nRestore;
         healFlips();  // a bit flipped in a journal batch stays in the bucket until a check: verify() would rightly see a checkpoint ahead of the journals
         if (!converge()) return;
@@ -2633,6 +2667,24 @@ struct Sim {
         return true;
     }
 
+    // A computer loses its records: the program stops, its snapshot is removed (and sometimes the doubt marker and the placing record
+    // too), and the program starts again on the same folders: every file is still there, and nothing says who wrote it. What it
+    // does with a file that the drive deleted meanwhile is judged by "no-comeback" (see noteJournalPut).
+    void stateLossStep(Dev &d) {
+        std::error_code ec;
+        d.dev.reset();
+        d.checkKnown = true;
+        fs::remove(d.state / "snapshot", ec);
+        // The doubt marker goes with the snapshot: a marker left from an earlier, unfinished doubt still lists paths as "put or pulled
+        // since", which says nothing about a snapshot lost later (a partial loss that the real state folder does not have).
+        const bool placingToo = chance(25);
+        fs::remove(d.state / "doubt", ec);
+        if (placingToo) fs::remove(d.state / "placing", ec);
+        d.stateLost = true;
+        ++nStateLoss;
+        logDev(d, std::string("loses its snapshot and state") + (placingToo ? " (and the placing record)" : "") + "; its files stay");
+        net(d, "sprg"[rnd(4)], Fault::None);
+    }
     // A checkpoint in the bucket is damaged, removed, copied under another name, or forged: a checkpoint of
     // the wrong kind for the drive, one with huge counts, and one that is ahead of a journal (it holds a batch
     // that the journal does not have). Every computer that joins must skip it and read the journals, and end
@@ -3149,6 +3201,7 @@ struct Sim {
             Dev &d = *dp;
             if (!d.dev) makeDevice(d);
             d.store->arm(0, false, 0);
+            NoFlag flag(d);
             auto v = d.dev->verify();
             if (!v.ok()) fail("verify", "", d.name + " verify failed with nothing to blame: " + v.status.message, 1u << d.idx);
             // With no rot or flip ever made, every piece is good: nothing may be condemned.
@@ -3227,13 +3280,15 @@ struct Sim {
         if (anyFaultOn()) {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
             // The last is not a fault: a computer's Leave Out list changes (about 6 in 1000 steps).
-            static const char *const names[13] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "restore", "leave-out"};
-            static const uint64_t weight[13] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12, 14, 5, 6};
+            // state-loss (about 10 in 1000, only with Options::stateLoss, so that no other run draws differently): a computer loses its
+            // snapshot and state, and its files stay.
+            static const char *const names[14] = {"unknown", "listing", "quiet-edit", "rot", "junk", "moved", "plain-plant", "flip", "cache-rot", "checkpoint-rot", "roster", "restore", "leave-out", "state-loss"};
+            static const uint64_t weight[14] = {8, 8, 12, 4, 2, 3, 3, 6, 25, 12, 14, 5, 6, 10};
             const uint64_t restoreWeight = opt.restoreHeavy ? 150 : weight[11];
-            uint64_t w[13];
-            for (int k = 0; k < 13; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) ? (k == 11 ? restoreWeight : weight[k]) : 0;
+            uint64_t w[14];
+            for (int k = 0; k < 14; ++k) w[k] = faultOn(names[k]) && (k < 5 || k >= 8 || encrypted) && (k != 13 || opt.stateLoss) ? (k == 11 ? restoreWeight : weight[k]) : 0;
             uint64_t f = rnd(1000);
-            for (int k = 0; k < 13; ++k) {
+            for (int k = 0; k < 14; ++k) {
                 if (f < w[k]) {
                     if (k == 0) unknownStep(d);
                     else if (k == 1) listingStep(d);
@@ -3247,6 +3302,7 @@ struct Sim {
                     else if (k == 9) checkpointRotStep();
                     else if (k == 10) rosterStep(d);
                     else if (k == 12) leaveOutStep(d);
+                    else if (k == 13) stateLossStep(d);
                     else {
                         if (!opt.plant.empty()) plantRestoreStart(d);
                         restoreStepWatched(d);
@@ -3670,6 +3726,7 @@ struct Sim {
             if (plantFired) settle();    // the sync that journals the delete, or the old bytes
         }
         checkNoLostDelete();
+        checkNoComeback();
         checkNoStalePut();
     }
     // Every Delete with a base journaled since the previous check is in userDeleted of the computer that journaled it.
@@ -3780,6 +3837,7 @@ struct Sim {
         Scope prof("syncClean");
         if (!d.dev) makeDevice(*&d);
         d.store->arm(0, false, 0);
+        NoFlag flag(d);
         auto p = d.dev->publish();
         if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
         if (p.value.held && d.emptiedWhileOff) {
@@ -3817,6 +3875,7 @@ struct Sim {
         const fs::path &root;
         const LeaveOutList *list;
         std::string name;
+        bool noExec = false;  // the computer keeps no executable flag: its files say nothing of it
         bool left(const std::string &p) const { return list && !list->empty() && list->matchesPath(p); }
         std::string said() const {   // for a failure's words: the name and what it leaves out
             std::string t = name + " (leaves out";
@@ -3878,7 +3937,7 @@ struct Sim {
             if (a->second.dir) continue;
             if (a->second.size != b->second.size || readFile(x.root / p) != readFile(y.root / p))
                 fail(check, p, "bytes differ between " + x.name + " and " + y.name, mask);
-            if (a->second.exec != b->second.exec) fail(check, p, "executable flag differs between " + x.name + " and " + y.name, mask);
+            if (a->second.exec != b->second.exec && !x.noExec && !y.noExec) fail(check, p, "executable flag differs between " + x.name + " and " + y.name, mask);
         }
     }
     void checkSame() {
@@ -3891,7 +3950,7 @@ struct Sim {
         for (auto &dp : devs) disks.push_back(scan(dp->root));
         for (size_t i = 0; i < devs.size(); ++i)
             for (size_t j = i + 1; j < devs.size(); ++j)
-                samePair("same", Side{disks[i], devs[i]->root, &devs[i]->left, devs[i]->name}, Side{disks[j], devs[j]->root, &devs[j]->left, devs[j]->name},
+                samePair("same", Side{disks[i], devs[i]->root, &devs[i]->left, devs[i]->name, devs[i]->noExec}, Side{disks[j], devs[j]->root, &devs[j]->left, devs[j]->name, devs[j]->noExec},
                          (1u << i) | (1u << j), drive);
     }
     // Each computer holds the drive's state, except for the names it leaves out.
@@ -3914,7 +3973,7 @@ struct Sim {
                 if (f->second.size != kv.second.size) fail("state", kv.first, "size differs from the drive state", 1u << d.idx);
                 if (keyOfRecipe(f->second.recipe()) != keyOfBytes(readFile(d.root / kv.first)))
                     fail("state", kv.first, "contents differ from the drive state", 1u << d.idx);
-                if (f->second.executable != kv.second.exec) fail("state", kv.first, "executable flag differs from the drive state", 1u << d.idx);
+                if (f->second.executable != kv.second.exec && !d.noExec) fail("state", kv.first, "executable flag differs from the drive state", 1u << d.idx);
             }
             for (const auto &kv : s.files)
                 if (!side.left(kv.first) && !disk.count(kv.first)) fail("state", kv.first, "the drive state has this file; the folders have not", 1u << d.idx);
@@ -4037,6 +4096,7 @@ struct Sim {
             Dev &d = *dp;
             uint64_t puts = d.store->puts, removes = d.store->removes;
             size_t objects = mem.objects.size();
+            NoFlag flag(d);
             auto p = d.dev->publish();
             if (!p.ok()) fail("quiet", "", d.name + " publish failed: " + p.status.message, 1u << d.idx);
             auto g = d.dev->pull();
@@ -4142,7 +4202,7 @@ struct Sim {
         // The new computer leaves nothing out; the first computer's own left-out names are its own business.
         std::map<std::string, Facts> mine = scan(base / "folder"), theirs = scan(devs[0]->root);
         const fs::path newRoot = base / "folder";
-        samePair("join", Side{theirs, devs[0]->root, &devs[0]->left, devs[0]->name}, Side{mine, newRoot, nullptr, "the new computer"}, ~0u, [&] { DriveState dj; readAll(dj); return dj.state(); }());
+        samePair("join", Side{theirs, devs[0]->root, &devs[0]->left, devs[0]->name, devs[0]->noExec}, Side{mine, newRoot, nullptr, "the new computer"}, ~0u, [&] { DriveState dj; readAll(dj); return dj.state(); }());
         fs::remove_all(base, ec);
         for (const std::string &k : tempForged) {
             mem.objects.erase(k);
@@ -4382,6 +4442,7 @@ std::string selfTestHiddenExemption() {
 
 RunResult run(const Options &options) {
     RunResult res;
+    gBaseNoExec = !hasExecutableFlag();
     if (!rotAllLostSelfCheck()) {
         res.ok = false;
         res.report = "FAILED seed=" + std::to_string(options.seed) + " step=0 check=self\n  the rule for which damaged pieces block a restore check does not tell a repairable piece from a lost one";
@@ -4447,6 +4508,7 @@ RunResult run(const Options &options) {
     if (o.folderChoice)  // (a run with the option off prints exactly what it always did)
         sum << std::dec << ", settings: " << sim.nPolicy << " policy steps (" << sim.nPolicyKilled << " stopped by a power cut, " << sim.nPolicyRefused << " refused with the option off), "
             << sim.nPolicyRot << " policy files damaged, " << sim.nFeatureOff << " restarts with the option turned over";
+    if (o.stateLoss) sum << std::dec << ", state-loss: " << sim.nStateLoss << " steps, notices answered " << sim.nNoticeDelete << " delete here / " << sim.nNoticeKeep << " keep (" << sim.nNoticeFiles << " files)";
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;
     res.exemptHiddenPuts = sim.nExemptHidden;

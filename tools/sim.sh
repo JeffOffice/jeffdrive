@@ -5,7 +5,7 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice]
+#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--state-loss]
 #                     [--no-fault NAME]... | --replay-check [--steps N] [--first N]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
@@ -16,6 +16,7 @@
 #   --restore-heavy  the restore step is about 30 times as frequent (a dedicated run; the default mix is unchanged)
 #   --folder-choice  every second computer (the 2nd, 4th) may choose folders (online-only files): it is asked the setup question first, and some steps set its
 #              policy, damage the policy file, or start its program again with the option off. Checks: settings (pin, policy), off-is-today. Without it every computer is off.
+#   --state-loss  the fault step state-loss (a computer loses its snapshot and state, its files stay) and a computer with no executable flag; the promise no-comeback judges them (off by default: the default mix draws nothing for it)
 #   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, leave-out
 #              (the changes of a computer's Leave Out list, in the default mix at about 6 steps in 1000), and on
 #              encrypted drives moved, plain-plant, flip); may be given several times
@@ -79,6 +80,7 @@ while [ $# -gt 0 ]; do
         --plain) crypt="--plain"; shift ;;
         --restore-heavy) crypt="$crypt --restore-heavy"; heavy=1; shift ;;
         --folder-choice) fchoice="--folder-choice"; shift ;;
+        --state-loss) loss=" --state-loss"; shift ;;
         --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
         --replay-check) replay=1; shift ;;
         --kind-swaps) shift ;;
@@ -125,7 +127,7 @@ if [ -n "$replay" ]; then
     exit $?
 fi
 rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3
-export JD_SIM_ARGS="$crypt $nofault $fchoice"
+export JD_SIM_ARGS="$crypt$loss $nofault $fchoice"
 export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
 seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
 

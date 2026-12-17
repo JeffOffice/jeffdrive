@@ -3,7 +3,7 @@
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
-//            [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--no-stamp] [--print-hash] [--print-exempt]
+//            [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--no-stamp] [--state-loss] [--print-hash] [--print-exempt]
 //            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete|no-stale-put|off-is-today|settings]
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +33,7 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--plain")) o.crypt = jdsim::Options::Crypt::Plain;
         else if (!std::strcmp(argv[i], "--restore-heavy")) o.restoreHeavy = true;
         else if (!std::strcmp(argv[i], "--folder-choice")) o.folderChoice = true;
+        else if (!std::strcmp(argv[i], "--state-loss")) o.stateLoss = true;
         else if (!std::strcmp(argv[i], "--print-hash")) o.printHash = true;
         else if (!std::strcmp(argv[i], "--print-exempt")) o.printExempt = true;
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
