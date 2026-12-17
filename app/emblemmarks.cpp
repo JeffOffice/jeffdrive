@@ -26,7 +26,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr uintmax_t kJournalMaxBytes = 4u << 20;   // a journal over this is not read (20,000 marks take about 2 MB), nor is a line over kJournalLineMax
 constexpr size_t kJournalLineMax = 4096;
-constexpr int kDeadAfterFailures = 50;   // this many failed writes in a row, none between: the backend is not working (no session bus, say)
+constexpr int kDeadAfterFailures = 50;   // this many failed writes in a row, none between: the backend is not working (no session bus, say). A path that is gone never counts.
 
 std::string escaped(const std::string &s)
 {
@@ -457,7 +457,13 @@ private:
         if (m_watchdog) m_watchdog->arm(std::max(1, timeoutMs));
         const EmblemBackend::Result r = m_backend->apply(abs, emblem);
         if (m_watchdog) m_watchdog->disarm();
-        return r == EmblemBackend::Result::Wrote ? Outcome::Wrote : r == EmblemBackend::Result::Unchanged ? Outcome::Unchanged : Outcome::Failed;
+        if (r == EmblemBackend::Result::Wrote) return Outcome::Wrote;
+        if (r == EmblemBackend::Result::Unchanged) return Outcome::Unchanged;
+        // A call that failed on a path that is gone now (deleted or moved since it was looked at) says nothing about the system's marks.
+        std::error_code ec;
+        const fs::file_status st = fs::symlink_status(fs::u8path(abs), ec);
+        if (st.type() == fs::file_type::not_found || ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) return Outcome::Gone;
+        return Outcome::Failed;
     }
 
     // Counts what came of a call; true when the backend should be given up on.
@@ -467,7 +473,7 @@ private:
         case Outcome::Wrote: ++m_written; break;
         case Outcome::Unchanged: ++m_unchanged; break;
         case Outcome::Failed: ++m_failedCount; break;
-        case Outcome::Refused: ++m_refused; break;
+        case Outcome::Refused: ++m_refused; break;   // (refused and gone paths are not the system's failures: the count of failures in a row is left as it is)
         case Outcome::Gone: ++m_gone; break;
         }
         if (r == Outcome::Failed) ++m_streak;

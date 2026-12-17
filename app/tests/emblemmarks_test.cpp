@@ -41,6 +41,7 @@ struct FakeDisk {
     uint64_t calls = 0;
     std::vector<std::string> log;   // every path asked about
     bool failAll = false;
+    bool vanish = false;           // each call deletes the file it is asked about, and fails (it was deleted while the call ran)
     int delayMs = 0;               // each call takes this long
     bool hang = false;             // each call waits until it is cancelled (or a second and a half has passed: a test must end)
     bool inCall = false, cancelled = false;
@@ -105,6 +106,10 @@ public:
             lock.lock();
         }
         std::error_code ec;
+        if (d_->vanish && fs::is_regular_file(fs::u8path(path), ec)) {
+            fs::remove(fs::u8path(path), ec);
+            return Result::Failed;
+        }
         if (d_->failAll || !fs::exists(fs::u8path(path), ec)) return Result::Failed;
         auto it = d_->emblems.find(path);
         const std::string now = it == d_->emblems.end() ? std::string() : it->second;
@@ -378,6 +383,58 @@ private Q_SLOTS:
         QTRY_VERIFY(m->counts().queued >= 24);
         m->waitIdle();
         QCOMPARE(m->counts().written, m->counts().queued);
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void deletingAHundredFilesDoesNotLatchTheMarksDead()
+    {
+        QStringList files;
+        for (int i = 0; i < 100; ++i) files << "gone/f" + QString::number(i) + ".txt";
+        for (const QString &f : files) touch(m_folder + "/" + f);
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        const MarkSettings d;
+        MarkSnapshot snap = settled();   // (the runner still lists the files that were deleted a moment ago)
+        for (const QString &f : files) snap.syncing.push_back(f.toStdString());
+        QDir(m_folder + "/gone").removeRecursively();
+        QDir().mkpath(m_folder + "/gone");
+        m->refresh(snap, 1);
+        m->waitIdle();
+        QCOMPARE(m->counts().failed, uint64_t(0));
+        // The marks still work.
+        touch(m_folder + "/gone/new.txt");
+        MarkSnapshot next = settled();
+        next.syncing = {"gone/new.txt"};
+        m->refresh(next, 2);
+        m->waitIdle();
+        QCOMPARE(name(at("gone/new.txt")), name(d.emblemSyncing));
+        m->stop(false);
+        QVERIFY(m->waitStopped(5000));
+    }
+
+    void filesDeletedWhileTheCallRunsAreNotFailuresEither()
+    {
+        QStringList files;
+        for (int i = 0; i < 100; ++i) files << "gone/f" + QString::number(i) + ".txt";
+        for (const QString &f : files) touch(m_folder + "/" + f);
+        auto m = make(quick());
+        startAndLook(*m, settled());
+        const MarkSettings d;
+        MarkSnapshot snap = settled();
+        for (const QString &f : files) snap.syncing.push_back(f.toStdString());
+        m_disk->set(&FakeDisk::vanish, true);   // (each file is deleted inside the call that writes to it, and the call fails)
+        m->refresh(snap, 1);
+        m->waitIdle();
+        QCOMPARE(m->counts().failed, uint64_t(0));
+        QVERIFY(m->counts().gone >= 100);
+        m_disk->set(&FakeDisk::vanish, false);
+        touch(m_folder + "/gone/new.txt");
+        MarkSnapshot next = settled();
+        next.syncing = {"gone/new.txt"};
+        m->refresh(next, 2);
+        m->waitIdle();
+        QCOMPARE(name(at("gone/new.txt")), name(d.emblemSyncing));
         m->stop(false);
         QVERIFY(m->waitStopped(5000));
     }
