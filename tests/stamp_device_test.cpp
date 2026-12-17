@@ -141,3 +141,45 @@ TEST(stamp_the_option_off_writes_nothing_and_a_refused_write_does_not_fail_the_o
 }
 
 // ---- the report a person sees, and retiring a computer ----
+
+TEST(stamp_a_device_reports_what_cleanup_would_do_and_retires_a_computer_that_is_gone) {
+    Dirs d("stamp_report");
+    MemStore mem;
+    Device dev(mem, d.root, d.state, small());
+    writeText(d.root / "a.txt", "hello");
+    CHECK(dev.publish().ok());
+    // Another computer's journal is damaged (cut short): the drive is paused, naming it.
+    Batch b;
+    b.version = 5;
+    b.device = DeviceId{9};
+    b.deviceName = "old laptop";
+    b.sequence = 1;
+    b.lamport = 1;
+    b.timeMs = 1700000000000LL;
+    Change f;
+    f.kind = Change::Folder;
+    f.path = "x";
+    b.changes = {f};
+    auto e = encodeBatch(b);
+    CHECK(e.ok());
+    Bytes cut = e.value;
+    cut.resize(cut.size() / 2);
+    mem.objects[journalKey(b.device, 1)] = cut;
+    const auto before = mem.objects;
+    auto rep = dev.cleanupReport();
+    CHECK(rep.ok());
+    CHECK(rep.value.refused);
+    CHECK(rep.value.refusal.paused);
+    CHECK(rep.value.refusal.hasDevice && rep.value.refusal.device == b.device);
+    CHECK(!rep.value.figures.known);
+    CHECK(mem.objects == before);   // a report only reads
+    // It cannot retire itself; it can retire the other, which un-pauses the drive.
+    CHECK_EQ(dev.retireComputer(dev.id()).code, Status::BadArgument);
+    CHECK(dev.retireComputer(b.device).ok());
+    CHECK_EQ(mem.objects.count(retiredKey(b.device)), size_t(1));
+    rep = dev.cleanupReport();
+    CHECK(rep.ok());
+    CHECK(rep.value.figures.known);
+    CHECK(rep.value.refusal.why != Why::DamagedBatch);
+    CHECK(!rep.value.refusal.paused);
+}

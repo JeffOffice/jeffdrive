@@ -15,6 +15,7 @@
 #include "drivekey.h"
 #include "history.h"
 #include "nameclash.h"
+#include "cleanread.h"
 #include "protocol.h"
 #include "platform.h"
 
@@ -2054,6 +2055,40 @@ Result<RetentionState> Device::retention() {
     // change of the setting is still possible.
     r.value = retentionState(set.value.entries, now.value, set.value.unreadable);
     return r;
+}
+
+Result<Device::CleanupReport> Device::cleanupReport(bool listAfterWriteProven) {
+    Result<CleanupReport> r;
+    if (!opened_ || !drive_) {
+        r.status = open();
+        if (!r.ok()) return r;
+    }
+    GatherOptions o;
+    o.self = id_;
+    o.localNow = clockMs() / 1000;
+    o.listAfterWriteProven = listAfterWriteProven;
+    auto in = gatherPlanInput(*store_, crypto(), o);
+    if (!in.ok()) { r.status = in.status; return r; }
+    r.value.figures = dryRun(in.value);
+    const PlanResult p = plan(in.value);
+    if (const Refused *x = std::get_if<Refused>(&p)) {
+        r.value.refused = true;
+        r.value.refusal = *x;
+    } else {
+        r.value.planPacks = std::get<Plan>(p).packs.size();
+    }
+    return r;
+}
+
+Status Device::retireComputer(const DeviceId &other) {
+    if (other == id_) return Status::error(Status::BadArgument, "this computer cannot retire itself");
+    JournalReader reader(*store_, crypto());
+    // The last batch that can be read: the readable ones before a damaged one or a gap.
+    auto got = reader.readAfter(other, 0);
+    if (!got.ok() && got.status.code != Status::Corrupt) return got.status;
+    auto now = store_->serviceTime();
+    if (!now.ok()) return now.status;
+    return jd::retireComputer(*store_, crypto(), other, got.value.size(), now.value);
 }
 
 Status Device::setRetention(uint64_t days, uint64_t seenDays, bool *changedElsewhere) {

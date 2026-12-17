@@ -22,6 +22,7 @@
 #include "journal.h"
 #include "leaveout.h"
 #include "checkpoint.h"
+#include "cleanplan.h"
 #include "pieceindex.h"
 #include "platform.h"
 #include "policy.h"
@@ -425,6 +426,21 @@ public:
     // this computer's newest policy. The person's view names the newest policy it saw (newestDevice, newestNumber): when it is
     // no longer the newest, nothing is written and *changedElsewhere is set (BadArgument). BadArgument too when none waits.
     Status undoRetention(const DeviceId &newestDevice, uint64_t newestNumber, bool *changedElsewhere = nullptr);
+    // What the cleanup of old versions would do, read from the bucket now (cleanplan.h, cleanread.h; opens the drive first when it is not
+    // open). It only reads: nothing is written, copied, or removed, and nothing in this build acts on it. `figures` are what the person is
+    // told ("Can be freed now", "Held by pieces still in use"), known when every computer's records could be read; `refusal` is why a plan
+    // is refused (cleanup paused, a computer not stamped, ...), none when a plan could be made. The bucket test's list-after-write result is
+    // not kept anywhere yet, so until it is passed in the plan is refused for that (ListNotProven) while the figures are still given.
+    struct CleanupReport {
+        Figures figures;
+        bool refused = false;
+        Refused refusal;
+        size_t planPacks = 0;   // when not refused: the packs a plan would take
+    };
+    Result<CleanupReport> cleanupReport(bool listAfterWriteProven = false);
+    // O4, "This computer is gone for good": writes retired/<id> for another computer, with the number of the last batch of its journal that
+    // can be read now (the cleanup stops waiting for it, and for its stamp). BadArgument for this computer itself. Removes nothing.
+    Status retireComputer(const DeviceId &other);
     const DeviceId &id() const { return id_; }
     // What this computer's snapshot says about a path next to what is on disk now, and which branch of trusted() decides
     // (for a failure report; changes nothing).
