@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <unordered_map>
 #include <unordered_set>
 #include "checkpoint.h"
 #include "drivekey.h"
@@ -706,6 +707,51 @@ Status Device::setPolicy(const FolderPolicy &p) {
         if (hooks.afterPinRaise) hooks.afterPinRaise();
     }
     return Status::good();
+}
+
+namespace {
+// The rule of a drive file's folder under a policy, asked once for each folder (the pull and the online list ask it of every file).
+class OffFolders {
+public:
+    OffFolders(const FolderPolicy &policy, bool lost) : policy_(policy), lost_(lost) {}
+    bool lost() const { return lost_; }
+    // True if the policy turns off the folder that holds the file (never when the policy is lost: nothing is known then).
+    bool off(const std::string &path) {
+        if (lost_) return false;
+        const size_t at = path.rfind('/');
+        const std::string folder = at == std::string::npos ? std::string() : path.substr(0, at);
+        auto it = memo_.find(folder);
+        if (it == memo_.end()) it = memo_.emplace(folder, policy_.ruleFor(path, false) == FolderRule::Off).first;
+        return it->second;
+    }
+
+private:
+    const FolderPolicy &policy_;
+    bool lost_;
+    std::unordered_map<std::string, bool> memo_;
+};
+}  // namespace
+
+OnlineList Device::onlineList(const std::string &folder, size_t limit) {
+    OnlineList out;
+    if (!drive_ || !oo()) return out;
+    out.policyLost = policyLost_;
+    const State &drive = currentState();
+    const std::shared_ptr<const LeaveOutList> left = leaveOut();
+    OffFolders rules(policy_, policyLost_);
+    const std::string from = folder.empty() ? std::string() : folder + "/";
+    for (auto it = drive.files.lower_bound(from); it != drive.files.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
+        const std::string &path = it->first;
+        if (snap_.files.count(path) || parked_.count(path)) continue;
+        if (!left->empty() && left->matchesPath(path)) continue;
+        if (!policyLost_ && !rules.off(path)) continue;
+        // (the pull brings the computer's own conflict copy whatever its folder says: it is not online-only)
+        if (!policyLost_ && it->second.conflictCopy && it->second.version.device == id_) continue;
+        ++out.total;
+        out.totalBytes += it->second.size;
+        if (out.files.size() < limit) out.files.push_back({path, it->second.size, it->second.mtimeMs, it->second.executable});
+    }
+    return out;
 }
 
 Status Device::loadIdentity() {
@@ -4029,6 +4075,17 @@ Status Device::pullInner(PullSummary &sum) {
     forgetLeftOut(*left);
     const bool anyLeftOut = !left->empty();
     auto leftOut = [&](const std::string &path) { return anyLeftOut && left->matchesPath(path); };
+    // Online-only files (design 4.4), only while the feature has been started here (oo()): a drive file this computer has no record of is not
+    // brought when its folder is off, or when the policy is lost; the one rule decides the pieces the pull asks for as well. A file that has a
+    // record (resident, so kept current), and the person's own conflict copy, are brought as always.
+    const bool online = oo();
+    OffFolders offFolders(policy_, policyLost_);
+    auto heldBack = [&](const std::string &path, const FileEntry &fe, bool hasRecord) {
+        if (!online || hasRecord) return false;
+        if (policyLost_) return true;
+        if (!offFolders.off(path)) return false;
+        return !(fe.conflictCopy && fe.version.device == id_);
+    };
     std::set<std::string> keptFolders;  // folders a delete by another computer did not remove, because they hold left-out files
     std::set<std::string> waiting;  // paths left alone, counted once each
     std::set<std::string> busy;     // of those, the ones another program holds open (a later pull tries them again)
@@ -4623,6 +4680,7 @@ Status Device::pullInner(PullSummary &sum) {
     std::unordered_set<Fingerprint, FingerprintHash> wantedPieces;
     for (const auto &kv : drive.files) {
         auto have = snap_.files.find(kv.first);
+        if (heldBack(kv.first, kv.second, have != snap_.files.end())) continue;
         if (have == snap_.files.end() || have->second.version != kv.second.version)
             for (const RecipePiece &p : kv.second.recipe().pieces) wantedPieces.insert(p.fp);
     }
@@ -4634,6 +4692,7 @@ Status Device::pullInner(PullSummary &sum) {
     std::map<const Batch *, uint64_t> wantedVersionBytes;
     for (const auto &kv : drive.files) {
         auto have = snap_.files.find(kv.first);
+        if (heldBack(kv.first, kv.second, have != snap_.files.end())) continue;
         if (have == snap_.files.end() || have->second.version != kv.second.version) wantedVersionBytes[kv.second.batch.get()] += kv.second.recipe().size;
     }
     std::map<const Batch *, bool> wholeBatch;
@@ -4712,6 +4771,10 @@ Status Device::pullInner(PullSummary &sum) {
         }
         if (leftOut(path)) { ++sum.leftOut; continue; }
         if (parked_.count(path)) continue;  // the user's file, not back yet (it is in `busy`)
+        if (heldBack(path, fe, have != snap_.files.end())) {  // online-only: no look at the disk, nothing fetched
+            ++(policyLost_ ? sum.policyHeld : sum.onlineOnly);
+            continue;
+        }
         const fs::path dest = diskPath(path);
         // Safe to replace: the very file this device synced, or nothing at all
         // when this device has no record of the path.

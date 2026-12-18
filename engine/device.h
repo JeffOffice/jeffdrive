@@ -97,6 +97,24 @@ struct NameClash {
 constexpr size_t kNameClashListMax = 50;
 constexpr size_t kBusyListMax = 100;
 
+// One file of the drive that is online-only on this computer: the drive has it, this computer has no record of it, its folder is off, and its
+// name is not on the Leave Out list (Device::onlineList).
+struct OnlineFile {
+    std::string path;
+    uint64_t size = 0;
+    int64_t mtimeMs = 0;
+    bool executable = false;
+};
+// What Device::onlineList() says: the first `limit` files by path (those under the folder asked about), and how many there are in all.
+struct OnlineList {
+    std::vector<OnlineFile> files;
+    uint64_t total = 0;
+    uint64_t totalBytes = 0;  // of all of them, not only the listed ones
+    // The computer has lost its folder policy: the list is every drive file it has no record of, not what the policy turns off.
+    bool policyLost = false;
+};
+constexpr size_t kOnlineListDefaultLimit = 1000;
+
 // What pull() did.
 struct PullSummary {
     // The folder is held (docs/design.md, "An empty folder is not a deletion"): nothing was pulled and nothing was written into it.
@@ -114,6 +132,12 @@ struct PullSummary {
     std::vector<NameClash> nameClashes;
     uint64_t nameClashTotal = 0;
     uint64_t leftOut = 0;  // the drive's files, and folders, not brought here because their names are on this computer's Leave Out list
+    // The drive's files this computer has no record of and did not bring because the folder they are in is off (online-only files). Counted
+    // after leftOut, so a left-out name is not counted here. Always 0 while Device::oo() is false.
+    uint64_t onlineOnly = 0;
+    // The same, when the computer has lost its folder policy (Device::policyLost): every file it has no record of waits, and nothing is
+    // downloaded, until the person answers the question again.
+    uint64_t policyHeld = 0;
     // Drive files that cannot be put here because a folder of that name holds only files on the Leave Out list (the first 100).
     std::vector<std::string> blockedByLeftOut;
     uint64_t foldersKept = 0;  // folders another computer deleted that stay here because they hold files on the Leave Out list
@@ -573,6 +597,11 @@ public:
     // oo() is true by the policy, and the next open() raises the pin). Refused unless Options::folderChoice. Opens the device first if it
     // is not open. Call it from the thread that runs the passes, and call it before the first pull of a new computer (the setup question).
     Status setPolicy(const FolderPolicy &policy);
+    // The drive's files that are online-only here (see OnlineFile), by path, those at or under `folder` ("" for all; no "/" at either end),
+    // the first `limit` of them. Worked out from memory (the drive's state as read, the snapshot, the policy, the Leave Out list); nothing is
+    // read from the disk or the bucket. Empty while oo() is false. With the policy lost it lists every drive file this computer has no record
+    // of (none of them is brought here), and says so. Call it only from the thread that runs the passes, between passes (like knownFileCount).
+    OnlineList onlineList(const std::string &folder = std::string(), size_t limit = kOnlineListDefaultLimit);
 
     // The empty-folder guard. Call these only from the thread that runs the passes, between passes.
     // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded file is back
