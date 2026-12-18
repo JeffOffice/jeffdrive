@@ -141,6 +141,7 @@ add_executable(drivetests
   tests/protocol_test.cpp
   tests/stamp_device_test.cpp
   tests/cleanplan_test.cpp
+  tests/cleanplan_oracle_test.cpp
   tests/cleanread_test.cpp
   tests/servicetime_test.cpp
   tests/roster_test.cpp
