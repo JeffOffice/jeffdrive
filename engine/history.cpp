@@ -45,12 +45,6 @@ std::string faultText(PathFault f) {
 
 // The names a pull gives its temporary files (device.cpp pullTempName): ".jd-", the first 8 hex digits of the id, "-", a number.
 std::string stageName(const std::string &idPrefix, uint64_t n) { return ".jd-" + idPrefix + "-" + std::to_string(n); }
-// Removes a file moved aside, and the folder it was in (the folder form of asidePath).
-bool removeAside(const fs::path &q, std::error_code &ec) {
-    const bool gone = fs::remove(q, ec);
-    asideDropRoom(q);
-    return gone;
-}
 
 // Moves a file with no replace; a system without the call gets a rename when the name is free.
 MoveResult moveNoReplace(const fs::path &from, const fs::path &to) {

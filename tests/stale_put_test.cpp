@@ -1717,3 +1717,68 @@ TEST(comeback_f3_a_second_snapshot_loss_in_one_doubt_window_drops_the_settled_li
     CHECK(!fs::exists(b.root / "p.txt"));
     CHECK(readFile(a.root / "held.txt") == randomBytes(7, 1234));
 }
+
+// keptCopyStands: one kept copy of two cut names with the same bytes stands for neither of them; one copy each stands for each.
+// (The walk reaches this only when an older version of the bytes is not found safe by itself, so it is asked directly.)
+TEST(comeback_s2_a_kept_copy_of_one_cut_name_is_not_taken_for_the_copy_of_another_with_the_same_bytes) {
+    const std::string L1 = std::string(240, 'x') + "1.txt", L2 = std::string(240, 'x') + "2.txt";
+    const std::string cutStem(235, 'x');
+    const std::string K1 = cutStem + " (kept copy 1).txt", K2 = cutStem + " (kept copy 2).txt";
+    Recipe same, other;
+    same.size = 1010;
+    RecipePiece rp;
+    rp.fp[0] = 7;
+    rp.length = 1010;
+    same.pieces.push_back(rp);
+    other = same;
+    other.pieces[0].fp[0] = 8;
+    DeviceId d{};
+    d[0] = 1;
+    uint64_t seq = 0;
+    std::vector<Batch> bs;
+    auto put = [&](const std::string &path, const Recipe &r) {
+        Batch b;
+        b.device = d;
+        b.deviceName = "A";
+        b.sequence = ++seq;
+        b.lamport = seq;
+        b.timeMs = 1700000000000LL + int64_t(seq);
+        Change c;
+        c.kind = Change::Put;
+        c.path = path;
+        c.recipe = r;
+        b.changes.push_back(c);
+        bs.push_back(b);
+        return VersionId{d, seq, 0};
+    };
+    auto del = [&](const std::string &path, const VersionId &base) {
+        Batch b;
+        b.device = d;
+        b.deviceName = "A";
+        b.sequence = ++seq;
+        b.lamport = seq;
+        b.timeMs = 1700000000000LL + int64_t(seq);
+        Change c;
+        c.kind = Change::Delete;
+        c.path = path;
+        c.base = base;
+        b.changes.push_back(c);
+        bs.push_back(b);
+    };
+    del(L1, put(L1, same));
+    del(L2, put(L2, same));
+    put(K1, same);
+    auto stands = [&](const std::string &path, const Recipe &r) {
+        DriveState ds;
+        for (const Batch &b : bs) ds.addBatch(b);
+        const State st = ds.state();
+        return keptCopyStandsForTest(st, ds, path, r, [](const std::string &, const VersionId &) { return 1; });
+    };
+    CHECK_EQ(stands(L1, same), 0);  // one copy, two files of these bytes cut to its name: it is not known whose it is
+    CHECK_EQ(stands(L2, same), 0);
+    put(K2, same);
+    CHECK_EQ(stands(L1, same), 1);  // a copy each
+    CHECK_EQ(stands(L2, same), 1);
+    put(K1.substr(0, K1.size() - 4) + "x.txt", other);
+    CHECK_EQ(stands(L1, other), 0);  // other bytes: not that copy
+}

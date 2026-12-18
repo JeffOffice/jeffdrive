@@ -111,13 +111,6 @@ bool pullTempName(const std::string &name, const std::string &idPrefix) {
     return i == name.size() || name.compare(i, 7, ".jdpart") == 0;
 }
 
-// Removes a file that was moved aside, and the aside folder around it if it had one.
-bool removeAside(const fs::path &q, std::error_code &ec) {
-    const bool gone = fs::remove(q, ec);
-    asideDropRoom(q);
-    return gone;
-}
-
 // Moves a file to a visible name beside `dest` ("name (kept copy 1).ext"); the
 // user's next publish takes it as a new file. False if that was not possible.
 bool keepBeside(const fs::path &file, const fs::path &dest, fs::path *made = nullptr, const std::function<bool(const fs::path &)> &taken = nullptr) {
@@ -176,7 +169,7 @@ std::string keptCopyBase(const std::string &path) {
 // 1 if the drive shows a file with these bytes under a kept-copy name of `path` ("name (kept copy N).ext") whose pieces are safe in the
 // bucket (`safe` says, for that name and version: 1 safe, 0 not, -1 could not be told): another computer already made the copy, so this
 // computer need not make one. -1 if none is safe and some could not be told, else 0.
-int keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe,
+int keptCopyStands(const State &drive, const DriveState &history, const std::string &path, const Recipe &recipe,
                    const std::function<int(const std::string &, const VersionId &)> &safe);
 
 bool sameRecipe(const Recipe &a, const Recipe &b) {
@@ -186,27 +179,55 @@ bool sameRecipe(const Recipe &a, const Recipe &b) {
     return true;
 }
 
-int keptCopyStands(const State &drive, const std::string &path, const Recipe &recipe,
-                   const std::function<int(const std::string &, const VersionId &)> &safe) {
-    const std::string base = keptCopyBase(path);
-    if (base.empty()) return 0;
+// A name as a kept copy of it would be made beside it: the directory, the stem cut, the extension cut (keepBeside).
+std::string keptCopyCutBase(const std::string &base) {
     const size_t slash = base.rfind('/');
     const std::string dir = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
     const std::string leaf = slash == std::string::npos ? base : base.substr(slash + 1);
     const size_t dot = leaf.rfind('.');
     const std::string ext = dot == std::string::npos || dot == 0 ? std::string() : leaf.substr(dot);
-    // The kept copy of a long name is made with the stem cut (keepBeside), so it is matched on the cut stem.
-    const std::string cutStem = keptCopyStem(dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot), ext);
-    if (cutStem.empty()) return 0;
-    const std::string prefix = dir + cutStem + " (kept copy ";
-    const std::string cutBase = dir + cutStem + ext;
+    const std::string stem = dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot);
+    const std::string cutStem = keptCopyStem(stem, ext);
+    if (cutStem.empty()) return std::string();
+    return dir + cutStem + keptCopyExt(stem, ext);
+}
+
+int keptCopyStands(const State &drive, const DriveState &history, const std::string &path, const Recipe &recipe,
+                   const std::function<int(const std::string &, const VersionId &)> &safe) {
+    const std::string base = keptCopyBase(path);
+    if (base.empty()) return 0;
+    // The kept copy of a long name is made with the stem (and a very long extension) cut (keepBeside), so it is matched on the cut name.
+    const std::string cutBase = keptCopyCutBase(base);
+    if (cutBase.empty()) return 0;
+    const std::string cutLeaf = cutBase.substr(cutBase.rfind('/') == std::string::npos ? 0 : cutBase.rfind('/') + 1);
+    const size_t dot = cutLeaf.rfind('.');
+    const size_t at = cutBase.size() - cutLeaf.size();
+    const std::string prefix = cutBase.substr(0, at) + (dot == std::string::npos || dot == 0 ? cutLeaf : cutLeaf.substr(0, dot)) + " (kept copy ";
     bool unknown = false;
+    size_t copies = 0;
+    std::vector<std::pair<std::string, const FileEntry *>> found;
     for (auto it = drive.files.lower_bound(prefix); it != drive.files.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
         if (isKeptCopyName(it->first) && keptCopyBase(it->first) == cutBase && sameRecipe(it->second.recipe(), recipe)) {
-            const int got = safe(it->first, it->second.version);
-            if (got > 0) return 1;
-            if (got < 0) unknown = true;
+            ++copies;
+            found.push_back({it->first, &it->second});
         }
+    if (found.empty()) return 0;
+    // Nothing on the drive ties a kept copy to the name it was made from. When the name was cut, another deleted file of the same
+    // bytes may have been cut to the same name, so the copies must be as many as those files: else one of them has none of its own.
+    if (cutBase != base) {
+        size_t originals = 0;
+        history.forEachPathTail([&](const PathTail &t) {
+            if (!t.hasPut || t.last.kind != Change::Delete || !sameRecipe(t.lastPut.change().recipe, recipe)) return;
+            const std::string b = keptCopyBase(*t.path);
+            if (!b.empty() && keptCopyCutBase(b) == cutBase) ++originals;
+        });
+        if (originals > copies) return 0;
+    }
+    for (const auto &f : found) {
+        const int got = safe(f.first, f.second->version);
+        if (got > 0) return 1;
+        if (got < 0) unknown = true;
+    }
     return unknown ? -1 : 0;
 }
 
@@ -367,6 +388,11 @@ Bytes segmentBytes(const std::vector<const Bytes *> &batches) {
 }
 
 }  // namespace
+
+int keptCopyStandsForTest(const State &drive, const DriveState &history, const std::string &path, const Recipe &recipe,
+                          const std::function<int(const std::string &, const VersionId &)> &safe) {
+    return keptCopyStands(drive, history, path, recipe, safe);
+}
 
 Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder)
     : Device(store, std::move(folder), std::move(stateFolder), Options()) {}
@@ -2161,6 +2187,9 @@ Status Device::open() {
                 ++openReport_.quarantineRemoved;
             } else if (keepBeside(q, dest)) {
                 ++openReport_.quarantineKeptAside;
+            } else {  // no visible name could be made: it stays where it is, no publish takes its name for deleted, and a pull says so
+                parked_[rel] = q;
+                ++openReport_.quarantineStuck;
             }
         }
         for (const fs::path &q : aside) asideDropRoom(q);  // (the folder of the folder form, once its file is gone)
@@ -3510,7 +3539,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (kComebackRules && deletedHead && equalFound) {
                 // The kept copy counts only if its own pieces are in the bucket (the same test as for an older version above): a kept copy
                 // whose pieces are lost is no copy, and following it would leave nowhere a copy of the bytes.
-                const int stands = keptCopyStands(drive, c.path, c.recipe, [&](const std::string &keptPath, const VersionId &kv) {
+                const int stands = keptCopyStands(drive, *drive_, c.path, c.recipe, [&](const std::string &keptPath, const VersionId &kv) {
                     HistoryOptions ho;
                     ho.packsExist = ho.searchPacks = true;
                     History asking(*this, ho);
@@ -4116,6 +4145,12 @@ Status Device::pullInner(PullSummary &sum) {
             return true;
         }
         parked_[path] = q;
+        if (m == MoveResult::Exists && hold != Hold::Open) {  // the name is taken and no visible name could be made for the file
+            ++sum.failed;
+            if (sum.failures.size() < 100)
+                sum.failures.push_back({path, "A file of yours was moved out of the way and could not be given a name next to this one, "
+                                              "so it is still saved under a hidden name. Give this file a shorter name, and it will be tried again."});
+        }
         if (hold == Hold::Open) leftBusy(path);
         else waiting.insert(path);  // (not held: the folder is gone, or access is refused; kept and tried again, nothing raised)
         return false;

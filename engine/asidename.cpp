@@ -44,6 +44,12 @@ void asideDropRoom(const fs::path &aside) {
     fs::remove(folder, ec);  // refuses a folder that holds something
 }
 
+bool removeAside(const fs::path &aside, std::error_code &ec) {
+    const bool gone = fs::remove(aside, ec);
+    asideDropRoom(aside);
+    return gone;
+}
+
 bool asideLeaf(const std::string &name, const std::string &idPrefix, std::string &leaf) {
     size_t i = 0;
     if (!idDigitsAndDash(name, idPrefix, i)) return false;
@@ -57,20 +63,34 @@ bool asideFolder(const std::string &name, const std::string &idPrefix) {
     return idDigitsAndDash(name, idPrefix, i) && name.size() == i + 5 && name.compare(i, 5, ".jdqd") == 0;
 }
 
+namespace {
+// The most of the stem a kept copy keeps when a very long extension has to be cut as well.
+constexpr size_t kKeptStemWish = 20;
+size_t boundaryAtOrBefore(const std::string &s, size_t cut) {
+    if (cut >= s.size()) return s.size();
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;  // not inside a character
+    return cut;
+}
+}  // namespace
+
+std::string keptCopyExt(const std::string &stem, const std::string &ext) {
+    const size_t mark = std::string(" (kept copy 999)").size();
+    const size_t wish = boundaryAtOrBefore(stem, kKeptStemWish);
+    if (ext.size() + mark + wish <= 255) return ext;
+    return ext.substr(0, boundaryAtOrBefore(ext, 255 - mark - wish));
+}
+
 std::string keptCopyStem(const std::string &stem, const std::string &ext) {
     const size_t mark = std::string(" (kept copy 999)").size();
-    if (ext.size() + mark >= 255) return std::string();
-    const size_t room = 255 - mark - ext.size();
-    if (stem.size() <= room) return stem;
-    size_t cut = room;
-    while (cut > 0 && (static_cast<unsigned char>(stem[cut]) & 0xC0) == 0x80) --cut;  // not inside a character
-    return stem.substr(0, cut);
+    const std::string e = keptCopyExt(stem, ext);
+    if (e.size() + mark >= 255) return std::string();
+    return stem.substr(0, boundaryAtOrBefore(stem, 255 - mark - e.size()));
 }
 
 std::string keptCopyLeaf(const std::string &stem, const std::string &ext, int n) {
     const std::string s = keptCopyStem(stem, ext);
     if (s.empty() && !stem.empty()) return std::string();
-    return s + " (kept copy " + std::to_string(n) + ")" + ext;
+    return s + " (kept copy " + std::to_string(n) + ")" + keptCopyExt(stem, ext);
 }
 
 }  // namespace jd

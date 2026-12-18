@@ -183,6 +183,7 @@ struct OpenReport {
     uint64_t quarantineMovedBack = 0;   // the name was free: the file is back where it was
     uint64_t quarantineRemoved = 0;     // the name was taken and the file is what was last synced
     uint64_t quarantineKeptAside = 0;   // the name was taken and the file is not: kept under a visible name
+    uint64_t quarantineStuck = 0;       // the name was taken and no visible name could be made: the file stays hidden, and the next pull says so
     uint64_t cacheFilesDamaged = 0;     // local journal-cache files that failed their check (and were read from the bucket again)
     bool cacheIgnored = false;          // the whole local cache was left unused: this computer's journal differed from it
     bool checkpointUsed = false;        // this computer had no journals of its own and started from a drive checkpoint
@@ -211,6 +212,10 @@ struct SyncSummary {
 
 // The most distinct pieces a pull counts over the whole history of a drive to judge which batches it wants most of.
 constexpr uint64_t kBatchEstimateMaxPieces = 2000000;
+
+// Whether the drive shows a kept copy of `path` made for it (device.cpp keptCopyStands), for the tests.
+int keptCopyStandsForTest(const State &drive, const DriveState &history, const std::string &path, const Recipe &recipe,
+                          const std::function<int(const std::string &, const VersionId &)> &safe);
 
 class Device {
 public:

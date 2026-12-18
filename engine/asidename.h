@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <system_error>
 
 namespace jd {
 
@@ -26,6 +27,8 @@ std::filesystem::path asidePath(const std::filesystem::path &dest, const std::st
 bool asideMakeRoom(const std::filesystem::path &aside);
 // Takes away the empty folder of the folder form after its file is gone (nothing for the plain form, or a folder that holds something).
 void asideDropRoom(const std::filesystem::path &aside);
+// Removes the file at an aside path, and the aside folder around it if it had one. Like fs::remove: true if the file was removed.
+bool removeAside(const std::filesystem::path &aside, std::error_code &ec);
 
 // The leaf a plain aside name was made from (false: not an aside name of this computer).
 bool asideLeaf(const std::string &name, const std::string &idPrefix, std::string &leaf);
@@ -33,9 +36,11 @@ bool asideLeaf(const std::string &name, const std::string &idPrefix, std::string
 bool asideFolder(const std::string &name, const std::string &idPrefix);
 
 // The leaf of a kept copy: stem + " (kept copy N)" + ext, with the stem cut (never inside a character) so that the leaf stays within 255
-// bytes for any N up to 999. Empty if the extension leaves no room for a stem.
+// bytes for any N up to 999. An extension too long to leave room for a stem of about 20 bytes is cut as well, so the same name comes
+// out on every computer. Empty only if no name can be made.
 std::string keptCopyLeaf(const std::string &stem, const std::string &ext, int n);
-// The stem as it is after that cut (the same stem if it fits).
+// The stem and the extension as they are after that cut (the same if they fit).
 std::string keptCopyStem(const std::string &stem, const std::string &ext);
+std::string keptCopyExt(const std::string &stem, const std::string &ext);
 
 }  // namespace jd
