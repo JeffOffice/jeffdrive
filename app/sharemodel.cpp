@@ -523,6 +523,8 @@ ShareProblem ShareModel::share(const QString &localPath, ShareLifetime lifetime)
                     const ShareRow row = self->makeRow(key, name, expiry);
                     self->noteAdded(row);
                     if (!self->m_loaded) return;
+                    for (const ShareRow &have : self->m_rows)
+                        if (have.key == key) return;   // a list read after the upload already holds it
                     QVector<ShareRow> rows = self->m_rows;
                     rows.push_back(row);
                     std::stable_sort(rows.begin(), rows.end(), [](const ShareRow &a, const ShareRow &b) { return a.key < b.key; });

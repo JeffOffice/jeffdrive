@@ -17,6 +17,7 @@
 #include <QMutex>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTest>
 
 #include <atomic>
@@ -190,6 +191,36 @@ private Q_SLOTS:
         QVERIFY(key.find("shared/") == 0);
         QVERIFY2(stored.begin()->second == jd::Bytes({'h', 'e', 'l', 'l', 'o', ' ', 's', 'h', 'a', 'r', 'e'}), "the copy is not the file");
         QTRY_VERIFY(!m.sharing());
+    }
+
+    void aListReadAfterTheUploadAndBeforeTheNewRowJoinsShowsTheShareOnce()
+    {
+        Rig r;
+        const QString path = r.put("sub/report.txt", "hello share");
+        ShareModel::Options o = r.opts();
+        std::atomic<bool> armed{false}, held{false}, release{false}, claimed{false};
+        const auto clock = o.now;
+        // The engine reads the clock on the sending thread only after the file is up: hold that thread there.
+        o.now = [&, clock]() -> int64_t {
+            if (armed && QThread::currentThread() != qApp->thread() && r.sharedObjects() > 0 && !claimed.exchange(true)) {
+                held = true;
+                while (!release) std::this_thread::yield();
+            }
+            return clock();
+        };
+        ShareModel m(std::move(o));
+        Rig::load(m);
+        QSignalSpy done(&m, &ShareModel::shareFinished), failed(&m, &ShareModel::shareFailed);
+        armed = true;
+        QVERIFY(m.share(path).ok());
+        QTRY_VERIFY_WITH_TIMEOUT(held.load(), kWait);
+        QCOMPARE(r.sharedObjects(), size_t(1));
+        Rig::load(m);   // a list that already holds the new share, answered before the sender posts its row
+        QCOMPARE(m.rowCount(), 1);
+        release = true;
+        QTRY_VERIFY_WITH_TIMEOUT(done.count() + failed.count() == 1, kWait);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(m.rowCount(), 1);
     }
 
     void eachLifetimeSetsTheExpiry()
