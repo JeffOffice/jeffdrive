@@ -23,13 +23,14 @@ namespace {
 struct Comp {
     QString folder, state;
     jdtest::MemStore &bucket;
+    std::shared_ptr<Flags> flags = std::make_shared<Flags>();
     jd::SyncController controller{[] { return QDateTime::currentDateTime(); }};
     std::unique_ptr<jd::RunnerBridge> bridge;
     Comp(const QString &root, const QString &name, jdtest::MemStore &b) : folder(root + "/" + name), state(root + "/" + name + "-state"), bucket(b) { QDir().mkpath(folder); }
     void start(std::function<bool(const std::filesystem::path &)> trash = nullptr)
     {
         jd::RunnerBridge::Setup setup;
-        setup.store = std::make_unique<TestStore>(bucket, std::make_shared<Flags>());
+        setup.store = std::make_unique<TestStore>(bucket, flags);
         setup.folder = folder;
         setup.stateFolder = state;
         setup.computerName = QFileInfo(folder).fileName();
@@ -93,8 +94,9 @@ struct Comeback {
     Comp other{dir.path(), "Other", bucket};
     FakeTrash trash;
     bool ok = false;
-    explicit Comeback(bool startDesk = true) { build(startDesk); }
-    void build(bool startDesk)
+    // `two`: a second file, f2.txt, made after the first was settled (so the drive holds it in a pack of its own).
+    explicit Comeback(bool startDesk = true, bool two = false) { build(startDesk, two); }
+    void build(bool startDesk, bool two)
     {
         trash.dir = dir.path() + "/trash";
         jd::createUnencryptedDrive(bucket);
@@ -104,11 +106,17 @@ struct Comeback {
         writeFile(other.file("f1.txt"), randomBytes(10, 1010));
         QTRY_VERIFY_WITH_TIMEOUT(desk.has("f1.txt") && desk.has("keep.txt"), kWait);
         QTRY_VERIFY_WITH_TIMEOUT(desk.upToDate() && other.upToDate(), kWait);
+        if (two) {
+            writeFile(other.file("f2.txt"), randomBytes(10, 3030));
+            QTRY_VERIFY_WITH_TIMEOUT(desk.has("f2.txt"), kWait);
+            QTRY_VERIFY_WITH_TIMEOUT(desk.upToDate() && other.upToDate(), kWait);
+        }
         desk.bridge->quit();
         desk.bridge.reset();
         QTest::qWait(1500);   // (the other computer has settled)
         QTRY_VERIFY_WITH_TIMEOUT(other.upToDate(), kWait);
         const size_t before = bytesIn(bucket);
+        if (two) QVERIFY(QFile::remove(other.file("f2.txt")));
         QVERIFY(QFile::remove(other.file("f1.txt")));   // (Desk pulled the file Other made: the drive's record of it is Other's)
         QTRY_VERIFY_WITH_TIMEOUT(bytesIn(bucket) != before, kWait);   // (the delete is written)
         QTRY_VERIFY_WITH_TIMEOUT(other.upToDate(), kWait);
@@ -181,6 +189,49 @@ private Q_SLOTS:
         QVERIFY(c.trash.asked.isEmpty());
         QVERIFY(!c.other.has("f1.txt"));
         QTRY_VERIFY_WITH_TIMEOUT(c.desk.card(IssueKind::KeptCopy), kWait);
+    }
+    void keepAsCopiesWhenTheBucketCannotVouchForOneFileReportsThatOneAndKeepsTheOther()
+    {
+        Comeback c(true, true);
+        QVERIFY(c.ok);
+        jd::ComebackModel *m = c.desk.bridge->comeback();
+        QTRY_COMPARE_WITH_TIMEOUT(m->awaiting(), QStringList({"f1.txt", "f2.txt"}), kWait);
+        c.desk.flags->existsFailures = 1;   // (the first file's pack cannot be asked about; the second's can)
+        QSignalSpy answered(m, &jd::ComebackModel::answered);
+        m->keepAsCopies();
+        QTRY_COMPARE_WITH_TIMEOUT(answered.count(), 1, kWait);
+        const jd::ChoiceAnswer a = answered.first().first().value<jd::ChoiceAnswer>();
+        QCOMPARE(a.done, QStringList({"f2.txt"}));   // (not "the first one": the one that was taken)
+        QCOMPARE(a.failed.size(), 1);
+        QCOMPARE(a.failed.first().path, QString("f1.txt"));
+        QVERIFY(!a.failed.first().sentence.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(m->awaiting(), QStringList({"f1.txt"}), kWait);
+        QCOMPARE(m->failures().size(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(c.desk.card(IssueKind::ChoiceFailed) && c.desk.card(IssueKind::AwaitingChoice), kWait);
+        QTRY_VERIFY_WITH_TIMEOUT(c.other.has("f2 (kept copy 1).txt"), kWait);
+        QVERIFY(c.desk.has("f1.txt"));
+        QVERIFY(!c.other.has("f1 (kept copy 1).txt"));
+    }
+    void keepAsCopiesWhileSyncingIsPausedUploadsNothingUntilItIsResumed()
+    {
+        Comeback c;
+        QVERIFY(c.ok);
+        jd::ComebackModel *m = c.desk.bridge->comeback();
+        QTRY_COMPARE_WITH_TIMEOUT(m->awaiting(), QStringList({"f1.txt"}), kWait);
+        c.desk.bridge->runner().pause();
+        QTRY_VERIFY_WITH_TIMEOUT(c.desk.controller.status().state == S::Paused, kWait);
+        const size_t objects = c.bucket.objects.size();
+        QSignalSpy answered(m, &jd::ComebackModel::answered);
+        m->keepAsCopies();
+        QTRY_COMPARE_WITH_TIMEOUT(answered.count(), 1, kWait);
+        QTRY_VERIFY_WITH_TIMEOUT(m->awaiting().isEmpty(), kWait);
+        QTest::qWait(500);
+        QCOMPARE(packsIn(c.bucket), size_t(0));   // (the person paused: nothing is sent)
+        QCOMPARE(c.bucket.objects.size(), objects);
+        QVERIFY(!c.other.has("f1 (kept copy 1).txt"));
+        c.desk.bridge->runner().resume();   // (the runner's own publish after the resume sends the copy)
+        QTRY_VERIFY_WITH_TIMEOUT(c.other.has("f1 (kept copy 1).txt"), kWait);
+        QVERIFY(packsIn(c.bucket) > 0);
     }
     void aFileTheSystemWillNotTrashStaysAndStatusSaysWhy()
     {

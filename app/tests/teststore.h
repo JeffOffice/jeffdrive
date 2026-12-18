@@ -90,6 +90,7 @@ struct Flags {
     std::atomic<int> putDelayMs{0};    // every put takes this long
     std::atomic<int> puts{0};
     std::atomic<int> puttingNow{0};    // puts in progress
+    std::atomic<int> existsFailures{0};   // the next this many exists() calls fail as "no connection" (the bucket cannot say)
 };
 
 class TestStore : public jd::ObjectStore {
@@ -108,7 +109,15 @@ public:
     jd::Result<jd::Bytes> get(const std::string &k) override { return pass<jd::Bytes>([&] { return inner_.get(k); }); }
     jd::Result<jd::Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { return pass<jd::Bytes>([&] { return inner_.getRange(k, o, l); }); }
     jd::Result<jd::Tail> getTail(const std::string &k, uint64_t l) override { return pass<jd::Tail>([&] { return inner_.getTail(k, l); }); }
-    jd::Result<bool> exists(const std::string &k) override { return pass<bool>([&] { return inner_.exists(k); }); }
+    jd::Result<bool> exists(const std::string &k) override
+    {
+        if (f_->existsFailures > 0 && f_->existsFailures-- > 0) {
+            jd::Result<bool> r;
+            r.status = jd::Status::error(jd::Status::Unavailable, "no connection");
+            return r;
+        }
+        return pass<bool>([&] { return inner_.exists(k); });
+    }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override
     {
         return pass<std::vector<std::string>>([&] { return inner_.list(p, a, n); });

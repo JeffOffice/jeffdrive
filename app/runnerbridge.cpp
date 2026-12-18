@@ -42,15 +42,25 @@ public:
     }
     ChoiceAnswer keepAsCopies(const QStringList &paths) override
     {
-        size_t taken = 0;
-        // (the copies are journaled by the publish that follows; if it cannot be done now, the next walk does it)
+        // The engine says how many it took, not which: the waiting set before and after says which (it skips a file the bucket cannot vouch for).
+        std::set<std::string> before, after;
+        // (the copies are journaled by the publish that follows; while syncing is paused or held, the runner's own publish after it goes on does that)
         const bool ran = run([&](Device &d) {
-            taken = d.keepAsCopies(toStd(paths));
-            d.publish();
+            for (const std::string &p : d.awaitingChoicePaths()) before.insert(p);
+            d.keepAsCopies(toStd(paths));
+            for (const std::string &p : d.awaitingChoicePaths()) after.insert(p);
+            if (m_runner->status().state != RunState::Paused) d.publish();
         }, paths);
         if (!ran) return notRun(paths);
         ChoiceAnswer a;
-        a.done = paths.mid(0, int(std::min<size_t>(taken, size_t(paths.size()))));
+        for (const QString &p : paths) {
+            const std::string name = p.toStdString();
+            if (before.count(name) && !after.count(name)) a.done << p;
+            else if (before.count(name))
+                a.failed.push_back({p, QCoreApplication::translate("jd::RunnerBridge", "JeffDrive could not check with the drive about this file just now, so it was left as it is.")});
+            else
+                a.failed.push_back({p, QCoreApplication::translate("jd::RunnerBridge", "This file is not waiting for an answer any more, so nothing was done.")});
+        }
         return a;
     }
 
