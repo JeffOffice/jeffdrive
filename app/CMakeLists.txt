@@ -8,6 +8,7 @@ add_library(jdapp STATIC
   appsettings.cpp
   autostart.cpp
   comebackmodel.cpp
+  comebacknotice.cpp
   conflictnotice.cpp
   clipboardguard.cpp
   bucketcheck.cpp
@@ -129,6 +130,7 @@ add_executable(jeffdriveapptests
   tests/autostart_test.cpp
   tests/conflictnotice_test.cpp
   tests/comebackmodel_test.cpp
+  tests/comebacknotice_test.cpp
   tests/settingspage_test.cpp
   tests/drivestab_test.cpp
   tests/aboutpage_test.cpp
