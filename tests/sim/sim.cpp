@@ -120,7 +120,12 @@ public:
     std::function<void(const std::string &, const Bytes &)> onPut;
 
     Status put(const std::string &k, const Bytes &d) override {
-        if (gSimDropsStamp && k.compare(0, 6, "stamp/") == 0) return Status::good();
+        if (gSimDropsStamp && k.compare(0, 6, "stamp/") == 0) {
+            // A sealed stamp (longer than the 20 plain bytes) took its 24-byte nonce, three draws, from the run's random stream before it got here:
+            // they are given back, so that everything that is drawn after it is what a build without a stamp draws.
+            if (d.size() > 20) gDet.state -= 3 * 0x9E3779B97F4A7C15ULL;
+            return Status::good();
+        }
         int a = before();
         ++puts;
         if (a == 1) return bad<Status>();
