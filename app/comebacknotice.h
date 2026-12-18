@@ -4,12 +4,15 @@
 // is "decide later": the files stay where they are and the notice comes back from the Status card.
 
 #include <QDialog>
+#include <QPointer>
 #include <QStringList>
 
 class QLabel;
 class QPushButton;
 
 namespace jd {
+
+class ComebackModel;
 
 class ComebackNotice : public QDialog {
     Q_OBJECT
@@ -36,6 +39,21 @@ private:
     QStringList m_paths;
     QLabel *m_text, *m_files;
     QPushButton *m_delete, *m_keep;
+};
+
+// Shows the notice when the model asks for it, keeps its list right while it is open, closes it when nothing waits, and carries the choice
+// to the model. One notice for the computer.
+class ComebackNoticeHost : public QObject {
+    Q_OBJECT
+public:
+    // `model` is not owned and must outlive the host.
+    ComebackNoticeHost(ComebackModel *model, QWidget *parent = nullptr);
+    ~ComebackNoticeHost() override;
+    ComebackNotice *notice() { return m_notice.data(); }
+
+private:
+    ComebackModel *m_model;
+    QPointer<ComebackNotice> m_notice;
 };
 
 } // namespace jd

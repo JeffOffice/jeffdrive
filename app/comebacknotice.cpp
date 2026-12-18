@@ -1,5 +1,7 @@
 #include "comebacknotice.h"
 
+#include "comebackmodel.h"
+
 #include <QCoreApplication>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -88,5 +90,23 @@ void ComebackNotice::reject()
     QDialog::reject();
     if (wasOpen) Q_EMIT decideLater();
 }
+
+ComebackNoticeHost::ComebackNoticeHost(ComebackModel *model, QWidget *parent) : QObject(nullptr), m_model(model), m_notice(new ComebackNotice(parent))
+{
+    connect(model, &ComebackModel::noticeWanted, this, [this] {
+        m_notice->setPaths(m_model->awaiting());
+        m_notice->show();
+        m_notice->raise();
+        m_notice->activateWindow();
+    });
+    connect(model, &ComebackModel::awaitingChanged, this, [this] {
+        if (m_model->awaiting().isEmpty()) m_notice->hide();   // (answered, or gone: not "decide later")
+        else if (m_notice->isVisible()) m_notice->setPaths(m_model->awaiting());
+    });
+    connect(m_notice, &ComebackNotice::deleteHereChosen, model, &ComebackModel::deleteHere);
+    connect(m_notice, &ComebackNotice::keepChosen, model, &ComebackModel::keepAsCopies);
+}
+
+ComebackNoticeHost::~ComebackNoticeHost() { delete m_notice.data(); }   // (a window that is gone first took it along)
 
 } // namespace jd

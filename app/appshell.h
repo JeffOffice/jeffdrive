@@ -4,6 +4,7 @@
 
 #include "appsettings.h"
 #include "autostart.h"
+#include "comebacknotice.h"
 #include "conflictnotice.h"
 #include "mainwindow.h"
 #include "driveconfig.h"
@@ -109,6 +110,7 @@ private:
     std::unique_ptr<RunnerBridge> m_bridge;
     std::shared_ptr<ConnectionRecord> m_connection;   // how the drive's last connection is protected (a new one for each start)
     std::unique_ptr<HistoryModel> m_history;
+    std::unique_ptr<ComebackNoticeHost> m_comebackNotice;   // (the notice for files the drive deleted; gone before the runner)
     std::unique_ptr<RetentionModel> m_retention;   // (the Drives tab's "keep old versions for" row; gone before the runner)
     std::unique_ptr<ShareModel> m_share;   // (one for each drive configuration: made when the drive starts, gone when it stops)
     std::unique_ptr<ExportModel> m_export;   // (after the history model, which it asks: gone first)   // (after the bridge: gone first, because it uses the runner)

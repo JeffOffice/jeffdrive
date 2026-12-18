@@ -1,5 +1,6 @@
 #include "testmain.h"
 
+#include "comebackmodel.h"
 #include "comebacknotice.h"
 
 #include <QKeyEvent>
@@ -11,6 +12,12 @@
 using jd::ComebackNotice;
 
 namespace {
+class Recorder : public jd::ComebackBackend {
+public:
+    jd::ChoiceAnswer deleteHere(const QStringList &p) override { calls << "delete:" + p.join("|"); return {p, {}, true}; }
+    jd::ChoiceAnswer keepAsCopies(const QStringList &p) override { calls << "keep:" + p.join("|"); return {p, {}, true}; }
+    QStringList calls;
+};
 const QLocale en(QLocale::English, QLocale::UnitedStates);
 
 QStringList names(int n)
@@ -100,6 +107,41 @@ private Q_SLOTS:
         QCOMPARE(keep.count(), 1);
         QCOMPARE(del.count(), 1);
         QCOMPARE(later.count(), 0);   // (a choice is not "later")
+    }
+    void theNoticeComesWhenFilesWaitComesBackAfterEscapeAndGoesWhenNoneWait()
+    {
+        Recorder b;
+        jd::ComebackModel m(&b);
+        jd::ComebackNoticeHost host(&m);
+        ComebackNotice *n = host.notice();
+        m.setAwaiting(names(2));
+        QVERIFY(n->isVisible());
+        QCOMPARE(n->paths(), names(2));
+        QTest::keyClick(n, Qt::Key_Escape);   // decide later: nothing is answered, the files stay
+        QVERIFY(!n->isVisible());
+        QVERIFY(b.calls.isEmpty());
+        m.reopen();   // the Status card's button
+        QVERIFY(n->isVisible());
+        m.setAwaiting(names(3));   // (a new file while it is open: the list follows)
+        QCOMPARE(n->paths(), names(3));
+        m.setAwaiting({});
+        QVERIFY(!n->isVisible());
+    }
+    void aChoiceInTheNoticeIsOneAnswerForEveryFileNotJustTheOnesShown()
+    {
+        Recorder b;
+        jd::ComebackModel m(&b);
+        jd::ComebackNoticeHost host(&m);
+        m.setAwaiting(names(9));
+        QTest::mouseClick(host.notice()->findChild<QPushButton *>("comebackDelete"), Qt::LeftButton);
+        QTRY_COMPARE(b.calls.size(), 1);
+        QCOMPARE(b.calls.first(), "delete:" + names(9).join("|"));
+        QTRY_VERIFY(!m.busy());
+        m.setAwaiting({});
+        m.setAwaiting(names(2));
+        QTest::mouseClick(host.notice()->findChild<QPushButton *>("comebackKeep"), Qt::LeftButton);
+        QTRY_COMPARE(b.calls.size(), 2);
+        QCOMPARE(b.calls.last(), "keep:" + names(2).join("|"));
     }
 };
 

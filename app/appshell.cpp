@@ -46,6 +46,12 @@ AppShell::AppShell(bool trayAvailable, QObject *parent)
     connect(&m_window, &MainWindow::dismissKeptCopiesRequested, this, [this] {
         if (m_bridge) m_bridge->dismissKeptCopies();
     });
+    connect(&m_window, &MainWindow::choiceRequested, this, [this] {
+        if (m_bridge) m_bridge->comeback()->reopen();
+    });
+    connect(&m_window, &MainWindow::dismissChoiceProblemRequested, this, [this] {
+        if (m_bridge) m_bridge->comeback()->dismissFailures();
+    });
     connect(&m_window, &MainWindow::retryRequested, this, [this] {
         if (m_bridge) m_bridge->tryAgain();   // a running drive tries its trouble again; one that never started starts
         else retryStart();
@@ -253,6 +259,7 @@ void AppShell::settle(int generation, DriveConfig config, StoreTuning tuning)
 void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
 {
     m_controller.setFolder(config.folder);
+    m_comebackNotice.reset();
     m_bridge = RunnerBridge::open(&m_controller, config, m_stateFolder, tuning);
     if (!m_bridge) {   // (no drive is running: no link of an older one is kept)
         m_window.setShareModel(nullptr);
@@ -260,6 +267,7 @@ void AppShell::begin(const DriveConfig &config, const StoreTuning &tuning)
     }
     if (m_bridge) {
         connect(m_bridge.get(), &RunnerBridge::conflictCopiesKept, &m_conflicts, &ConflictNotice::add);
+        m_comebackNotice = std::make_unique<ComebackNoticeHost>(m_bridge->comeback(), &m_window);
         m_bridge->start();
         m_bridge->enableMarks(m_stateFolder, tuning.leaveOut);   // (Linux only: other systems write no marks)
         m_history = std::make_unique<HistoryModel>(&m_bridge->runner());
@@ -310,6 +318,7 @@ void AppShell::shutDown()
     m_export.reset();   // (it stops an export at the end of its round, and lets go of the runner)
     m_window.setRetentionModel(nullptr);
     m_retention.reset();   // (a request under way is waited for)
+    m_comebackNotice.reset();   // (it uses the bridge's model: first)
     m_window.setHistoryModel(nullptr);
     m_history.reset();   // (it stops a restore at its next file, and lets go of the runner)
     if (m_bridge) {
@@ -342,6 +351,7 @@ void AppShell::stopDrive()
     m_export.reset();
     m_window.setRetentionModel(nullptr);
     m_retention.reset();
+    m_comebackNotice.reset();
     m_window.setHistoryModel(nullptr);
     m_history.reset();
     if (m_bridge) {
