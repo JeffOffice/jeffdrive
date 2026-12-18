@@ -130,6 +130,13 @@ SharePage *pageOf(QWidget &w)
     return nullptr;
 }
 QString nameOfRow(QWidget *row) { return row->findChild<QLabel *>("rowName")->text(); }
+// For a wait: a rebuilt list shows its new rows a moment after the model has them (Qt shows a new child on a later turn of the event
+// loop), so until then there is no row to read. Indexing the empty list would crash; this answers an empty name instead.
+QString nameOfRowAt(QWidget &w, int i)
+{
+    const QList<QWidget *> rows = rowsOf(w);
+    return i < rows.size() ? nameOfRow(rows.at(i)) : QString();
+}
 
 // What a person sees must not be cut off: a wrapped label has the height its text needs, a plain one its whole width, a button its
 // whole text. (A file's name is shown cut short in the middle on purpose, with the whole name in the tip.)
@@ -312,6 +319,7 @@ private Q_SLOTS:
         f.shareFile(f.r.put("a.txt", "x"));
         click(f.page, "createLink");
         QTRY_COMPARE_WITH_TIMEOUT(f.page.step(), Step::Ready, kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(f.m->rowCount(), 1, kWait);   // (the new row joins the list when the list that is still loading arrives)
         QCOMPARE(f.m->rows().first().expiry, QDateTime::fromSecsSinceEpoch(kNow + 7 * 86400));
     }
 
@@ -498,7 +506,7 @@ private Q_SLOTS:
         f.r.putShare(kNow + 3600, "newcomer.txt", "11111111111111111111111111111111");
         f.m->refresh();
         QTRY_COMPARE_WITH_TIMEOUT(f.m->rowCount(), 3, kWait);
-        QTRY_COMPARE_WITH_TIMEOUT(nameOfRow(rowsOf(f.page)[0]), QString("newcomer.txt"), kWait);
+        QTRY_COMPARE_WITH_TIMEOUT(nameOfRowAt(f.page, 0), QString("newcomer.txt"), kWait);
         QSignalSpy stopped(f.m.get(), &ShareModel::stopped);
         box->findChild<QPushButton *>("stopConfirm")->click();
         QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, kWait);
