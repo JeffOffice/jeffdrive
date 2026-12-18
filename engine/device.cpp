@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include "checkpoint.h"
 #include "drivekey.h"
+#include "asidename.h"
 #include "history.h"
 #include "nameclash.h"
 #include "cleanread.h"
@@ -131,7 +132,9 @@ bool quarantineLeaf(const std::string &name, const std::string &idPrefix, std::s
 bool keepBeside(const fs::path &file, const fs::path &dest, fs::path *made = nullptr, const std::function<bool(const fs::path &)> &taken = nullptr) {
     const std::string stem = dest.stem().u8string(), ext = dest.extension().u8string();
     for (int n = 1; n < 1000; ++n) {
-        const fs::path target = dest.parent_path() / fs::u8path(stem + " (kept copy " + std::to_string(n) + ")" + ext);
+        const std::string leaf = keptCopyLeaf(stem, ext, n);  // the stem is cut so that the name fits
+        if (leaf.empty()) return false;
+        const fs::path target = dest.parent_path() / fs::u8path(leaf);
         if (taken && taken(target)) continue;  // a name the drive or this computer's records already hold
         MoveResult m = renameNoReplace(file, target);
         if (m == MoveResult::NotSupported && fileFacts(target).kind == FileFacts::Missing) {
@@ -200,10 +203,15 @@ int keptCopyStands(const State &drive, const std::string &path, const Recipe &re
     const std::string dir = slash == std::string::npos ? std::string() : base.substr(0, slash + 1);
     const std::string leaf = slash == std::string::npos ? base : base.substr(slash + 1);
     const size_t dot = leaf.rfind('.');
-    const std::string prefix = dir + (dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot)) + " (kept copy ";
+    const std::string ext = dot == std::string::npos || dot == 0 ? std::string() : leaf.substr(dot);
+    // The kept copy of a long name is made with the stem cut (keepBeside), so it is matched on the cut stem.
+    const std::string cutStem = keptCopyStem(dot == std::string::npos || dot == 0 ? leaf : leaf.substr(0, dot), ext);
+    if (cutStem.empty()) return 0;
+    const std::string prefix = dir + cutStem + " (kept copy ";
+    const std::string cutBase = dir + cutStem + ext;
     bool unknown = false;
     for (auto it = drive.files.lower_bound(prefix); it != drive.files.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
-        if (isKeptCopyName(it->first) && keptCopyBase(it->first) == base && sameRecipe(it->second.recipe(), recipe)) {
+        if (isKeptCopyName(it->first) && keptCopyBase(it->first) == cutBase && sameRecipe(it->second.recipe(), recipe)) {
             const int got = safe(it->first, it->second.version);
             if (got > 0) return 1;
             if (got < 0) unknown = true;

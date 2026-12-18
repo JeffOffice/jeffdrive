@@ -1484,6 +1484,55 @@ TEST(comeback_s2_a_kept_copy_the_drive_already_shows_is_followed_not_copied_agai
     CHECK(filesOf(a.root) == filesOf(b.root) && filesOf(b.root) == filesOf(c.root));
 }
 
+static bool someFileHolds(const fs::path &root, const Bytes &bytes) {
+    for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it)
+        if (it->is_regular_file() && readFile(it->path()) == bytes) return true;
+    return false;
+}
+
+TEST(comeback_s2_a_kept_copy_of_a_250_byte_name_is_cut_and_still_followed_not_copied_again) {
+    const std::string L = std::string(246, 'x') + ".txt";
+    World w("comeback_s2_long");
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem), c(w.base, "C", w.mem);
+    writeFile(a.root / L, randomBytes(1, 900));
+    writeFile(a.root / "f2.txt", randomBytes(2, 1100));
+    a.sync();
+    b.sync();
+    c.sync();
+    writeFile(b.root / L, randomBytes(10, 1010));
+    b.sync();
+    a.sync();
+    c.sync();
+    fs::remove(b.root / L);
+    b.sync();
+    erasePacksOf(w.mem, L, 1010);
+    for (Node *n : {&a, &c}) {
+        fs::remove(n->state / "snapshot");
+        n->restart();
+    }
+    std::vector<std::vector<std::string>> toldC;
+    c.dev->observer.awaitingChoice = [&](const std::vector<std::string> &paths) { toldC.push_back(paths); };
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(a.dev->keepAsCopies({L}), size_t(1));
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(keptCopiesIn(a.root), size_t(1));
+    CHECK(someFileHolds(a.root, randomBytes(10, 1010)));
+    const size_t puts = putsIn(w.mem);
+    auto r = c.dev->publish();
+    CHECK(r.ok());
+    CHECK_EQ(putsIn(w.mem), puts);  // nothing put: not at the name, not as another copy
+    CHECK_EQ(r.value.keptCopies, uint64_t(0));
+    CHECK_EQ(r.value.awaitingChoice, uint64_t(0));
+    CHECK(toldC.empty());
+    CHECK(c.dev->pull().ok());
+    CHECK(!fs::exists(c.root / L));
+    CHECK(someFileHolds(c.root, randomBytes(10, 1010)));
+    CHECK_EQ(keptCopiesIn(c.root), size_t(1));
+    a.sync();
+    b.sync();
+    CHECK(filesOf(a.root) == filesOf(b.root) && filesOf(b.root) == filesOf(c.root));
+}
+
 // S4: a restore of more files than the doubt file can hold: the files that cannot be written down as settled are not restored (the restore
 // says so), so none is left in doubt to be followed away or asked about later. The ones that were restored are published.
 TEST(comeback_s4_a_restore_past_the_doubt_limit_fails_for_the_rest_and_leaves_nothing_in_doubt) {

@@ -52,6 +52,7 @@ add_library(driveengine STATIC
   engine/connectiontuner.cpp
   engine/cutter.cpp
   engine/crypto.cpp
+  engine/asidename.cpp
   engine/device.cpp
   engine/drivekey.cpp
   engine/fingerprint.cpp
