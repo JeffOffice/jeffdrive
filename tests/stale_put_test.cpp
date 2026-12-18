@@ -131,8 +131,9 @@ std::set<std::string> filesOf(const fs::path &root) {
 VersionId driveVersion(ObjectStore &store, const std::string &path) {
     DriveState ds;
     for (Batch &b : allBatches(store)) ds.addBatch(std::move(b));
-    auto it = ds.state().files.find(path);
-    return it == ds.state().files.end() ? VersionId() : it->second.version;
+    const State st = ds.state();  // state() returns by value: an iterator into it would dangle
+    auto it = st.files.find(path);
+    return it == st.files.end() ? VersionId() : it->second.version;
 }
 
 // A and B with three synced files.
@@ -1550,6 +1551,10 @@ TEST(comeback_f1_a_lost_record_with_the_same_bytes_and_another_flag_follows_the_
     a.sync();
     CHECK(fileFacts(a.root / "f1.txt").executable);      // A's flag stands
     CHECK(fileFacts(b.root / "f1.txt").executable);      // and B follows it
+    const VersionId drive = driveVersion(w.mem, "f1.txt");
+    CHECK(!drive.none());
+    CHECK(a.entry("f1.txt") && a.entry("f1.txt")->version == drive);  // both name the version the drive shows
+    CHECK(b.entry("f1.txt") && b.entry("f1.txt")->version == drive);
 }
 
 // F5: the person saves the file after it was read and compared, and before it is moved: the new bytes are theirs and are never moved.
