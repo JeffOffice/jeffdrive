@@ -2497,7 +2497,9 @@ struct Sim {
     }
     void restoreStepShadow(Dev &d) {
         Scope prof("restoreStep");
+        // shadow-exemption begin
         shadowStepActive = false;
+        // shadow-exemption end
         if (skipped("restore")) return;
         ++nRestore;
         healFlips();  // a bit flipped in a journal batch stays in the bucket until a check: verify() would rightly see a checkpoint ahead of the journals
@@ -2540,7 +2542,9 @@ struct Sim {
         const VersionRef ver = kind == 1 ? puts.back() : pick(puts);
         std::string saveAs;
         std::map<std::string, std::string> expect;   // path -> key every computer must hold afterward
-        std::map<std::string, std::pair<std::string, std::string>> derived;   // name -> (the path it is a copy of, key); names in `expect` that the moment's state only rendered, from a file shadowed by another's folder entries
+        // shadow-exemption begin
+        std::map<std::string, std::pair<std::string, std::string>> derived;   // name -> (the path it is a copy of, key): names in `expect` that the moment's state only rendered, from a file shadowed by another's folder entries
+        // shadow-exemption end
         std::string keptBytesKey, kept;
         std::string plan;
         int64_t moment = 0;
@@ -2737,11 +2741,10 @@ struct Sim {
             const State then = ds.stateAsOf(moment);
             for (const auto &kv : then.files) {
                 const FileFacts f = fileFacts(d.root / kv.first);
-                if (f.kind == FileFacts::File && !isTempName(kv.first) && !isLeft(d, kv.first)) {
-                    expect[kv.first] = keyOfRecipe(kv.second.recipe());
-                    const std::string origin = shadowOrigin(then, kv.first);
-                    if (!origin.empty()) { derived[kv.first] = {origin, expect[kv.first]}; shadowStepActive = true; }
-                }
+                if (f.kind == FileFacts::File && !isTempName(kv.first) && !isLeft(d, kv.first)) expect[kv.first] = keyOfRecipe(kv.second.recipe());
+                // shadow-exemption begin
+                if (expect.count(kv.first) && !shadowOrigin(then, kv.first).empty()) { derived[kv.first] = {shadowOrigin(then, kv.first), expect[kv.first]}; shadowStepActive = true; }
+                // shadow-exemption end
             }
             if (!removeNewer)
                 for (const std::string &n : newerBefore)
@@ -2794,7 +2797,9 @@ struct Sim {
             if (!repairable && (needsLost || !converged)) ++nRestoreAside;
             return;
         }  // a file of the drive needs a piece lost for good: the folders may differ for that reason
+        // shadow-exemption begin
         if (!derived.empty()) settleDerived(derived, expect);
+        // shadow-exemption end
         for (const auto &e : expect) {
             for (auto &dp : devs) {
                 if (isLeft(*dp, e.first)) continue;   // that computer leaves the name out: it neither got the restored file nor lost its own

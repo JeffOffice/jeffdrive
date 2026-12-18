@@ -59,6 +59,22 @@ echo "$funcs" | while IFS= read -r line; do
         echo x >>"$tmp/bad"
     fi
 done
+# The twin guard: restoreStepShadow (the restore step for a moment whose state holds a copy name the shadow rule made) is a copy of
+# restoreStep, and most restore steps run through it. Its body must equal restoreStep's body in the file being checked, line for
+# line, except the lines between "// shadow-exemption begin" and "// shadow-exemption end" (markers included), at most 12 lines.
+part "$cur" "    void restoreStep(" body >"$tmp/twa" || { echo "twin guard: restoreStep not found"; echo x >>"$tmp/bad"; }
+part "$cur" "    void restoreStepShadow(" body >"$tmp/twb" || { echo "twin guard: restoreStepShadow not found"; echo x >>"$tmp/bad"; }
+awk '/\/\/ shadow-exemption begin$/ { if (inx) bad = 1; inx = 1; n++; next }
+     /\/\/ shadow-exemption end$/ { if (!inx) bad = 1; inx = 0; n++; next }
+     inx { n++; next }
+     { print }
+     END { if (inx || bad || n > 12) print "twin guard: exemption markers are unbalanced or cover more than 12 lines" > "/dev/stderr" }' "$tmp/twb" >"$tmp/twc" 2>"$tmp/twerr"
+if [ -s "$tmp/twerr" ]; then cat "$tmp/twerr"; echo x >>"$tmp/bad"; fi
+if ! cmp -s "$tmp/twa" "$tmp/twc"; then
+    echo "twin guard: restoreStepShadow differs from restoreStep outside the shadow-exemption blocks:"
+    diff "$tmp/twa" "$tmp/twc" | head -n 6
+    echo x >>"$tmp/bad"
+fi
 if [ -s "$tmp/bad" ]; then
     echo "check_old_checks: FAILED"
     exit 1
