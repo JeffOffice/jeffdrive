@@ -57,6 +57,8 @@ std::vector<Issue> ComebackModel::issues() const
         i.kind = IssueKind::ChoiceFailed;
         i.path = f.path;
         i.otherPath = f.sentence;
+        i.stillWaits = m_awaiting.contains(f.path);
+        i.keepFailed = m_failuresAreKeep;
         i.count = m_failures.size();
         out.push_back(i);
     }
@@ -107,7 +109,8 @@ void ComebackModel::answer(bool keep)
         QMetaObject::invokeMethod(this, [this, keep, a = std::move(a)] {
             m_busy = false;
             Q_EMIT busyChanged();
-            m_failures = keep ? QList<ChoiceFailure>() : a.failed;   // (the card says "could not be deleted": nothing is said of a keep that did not happen, the files still wait)
+            m_failures = a.failed;
+            m_failuresAreKeep = keep;
             Q_EMIT issuesChanged();
             Q_EMIT answered(a);
         }, Qt::QueuedConnection);

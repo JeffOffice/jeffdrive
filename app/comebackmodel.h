@@ -60,9 +60,10 @@ public:
 
     QStringList awaiting() const { return m_awaiting; }
     bool busy() const { return m_busy; }
-    // What the last answer could not do (until the next answer or dismissFailures()).
+    // What the last answer could not do (until the next answer or dismissFailures()), for Delete Here and for Keep as Copies.
     QList<ChoiceFailure> failures() const { return m_failures; }
-    // What Status shows: one issue for each waiting file, each file that could not be moved (otherPath: the sentence), and each file held
+    // What Status shows: one issue for each waiting file, each file that could not be answered (otherPath: the sentence; stillWaits says whether the engine still
+    // asks about it, as of now), and each file held
     // back (otherPath: the reason).
     std::vector<Issue> issues() const;
 
@@ -87,6 +88,7 @@ private:
     QStringList m_unsure;
     QString m_unsureReason;
     QList<ChoiceFailure> m_failures;
+    bool m_failuresAreKeep = false;
     bool m_busy = false;
     std::mutex m_mutex;
     std::thread m_thread;

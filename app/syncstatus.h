@@ -21,7 +21,9 @@ struct Issue {
     QString path;            // relative to the drive's folder ("" when the issue is not about one file)
     QString otherPath;       // ConflictKept: the other version; NameClash: the name this computer holds instead; KeptCopy: the name the file had; HeldUnsure: why it is held; ChoiceFailed: why it stayed
     qint64 count = 0;        // files this issue stands for when the list names only some of them (0: not counted)
-    bool operator==(const Issue &o) const { return kind == o.kind && path == o.path && otherPath == o.otherPath && count == o.count; }
+    bool stillWaits = true;  // ChoiceFailed: the engine still has the file in its waiting set (false: it dropped it, and the person is not asked again)
+    bool keepFailed = false; // ChoiceFailed: the answer was Keep as Copies (else Delete Here)
+    bool operator==(const Issue &o) const { return kind == o.kind && path == o.path && otherPath == o.otherPath && count == o.count && stillWaits == o.stillWaits && keepFailed == o.keepFailed; }
 };
 // A file that was sent or fetched, for the Recent list.
 struct RecentEntry {

@@ -353,10 +353,22 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         if (!choiceFailed.empty()) {
             const qint64 n = countOf(choiceFailed);
             ProblemRow r = rowFor(IssueKind::ChoiceFailed, n, locale);
-            r.sentence = n == 1 ? QCoreApplication::translate("jd::StatusModel", "1 file could not be deleted here.")
-                                : QCoreApplication::translate("jd::StatusModel", "%1 files could not be deleted here.").arg(locale.toString(n));
-            r.advice = n == 1 ? QCoreApplication::translate("jd::StatusModel", "It is still on this computer and still waits for your choice.")
-                              : QCoreApplication::translate("jd::StatusModel", "They are still on this computer and still wait for your choice.");
+            const bool keep = choiceFailed.front().keepFailed;
+            r.sentence = keep ? (n == 1 ? QCoreApplication::translate("jd::StatusModel", "1 file could not be kept as a copy.")
+                                        : QCoreApplication::translate("jd::StatusModel", "%1 files could not be kept as copies.").arg(locale.toString(n)))
+                              : (n == 1 ? QCoreApplication::translate("jd::StatusModel", "1 file could not be deleted here.")
+                                        : QCoreApplication::translate("jd::StatusModel", "%1 files could not be deleted here.").arg(locale.toString(n)));
+            // (the engine drops a file from its waiting set when it changed or is gone: that one no longer waits)
+            const size_t waits = size_t(std::count_if(choiceFailed.begin(), choiceFailed.end(), [](const Issue &i) { return i.stillWaits; }));
+            const bool one = n == 1;
+            if (waits == choiceFailed.size())
+                r.advice = one ? QCoreApplication::translate("jd::StatusModel", "It is still on this computer and still waits for your choice.")
+                               : QCoreApplication::translate("jd::StatusModel", "They are still on this computer and still wait for your choice.");
+            else if (waits == 0)
+                r.advice = one ? QCoreApplication::translate("jd::StatusModel", "It is still on this computer, but it no longer waits for your choice.")
+                               : QCoreApplication::translate("jd::StatusModel", "They are still on this computer, but they no longer wait for your choice.");
+            else
+                r.advice = QCoreApplication::translate("jd::StatusModel", "They are still on this computer. Some still wait for your choice, and the rest no longer do.");
             r.file = named(choiceFailed, n, true);
             if (!folder.isEmpty()) r.target = folder + QLatin1Char('/') + choiceFailed.front().path;
             r.actions = {ActionButton{RowAction::OpenFolder, QCoreApplication::translate("jd::StatusModel", "Show in Folder")}, button(RowAction::DismissChoiceProblem)};

@@ -790,6 +790,23 @@ private Q_SLOTS:
         s.issues = {issue(IssueKind::AwaitingChoice, "a.txt", 1), issue(IssueKind::ChoiceFailed, "a.txt", 1, why)};
         QCOMPARE(view(s).headline, QString("Up to date, except 1 file"));
     }
+    void theChoiceCardIsTrueWhetherTheFilesStillWaitOrTheEngineDroppedThem()
+    {
+        auto failed = [](const QString &path, bool waits, bool keep, qint64 count) {
+            Issue i = issue(IssueKind::ChoiceFailed, path, count, "It changed.");
+            i.stillWaits = waits;
+            i.keepFailed = keep;
+            return i;
+        };
+        auto row = [&](std::vector<Issue> list) { return StatusModel::problemRows(list, folder, en).at(0); };
+        QCOMPARE(row({failed("a.txt", true, false, 1)}).advice, QString("It is still on this computer and still waits for your choice."));
+        QCOMPARE(row({failed("a.txt", false, false, 1)}).advice, QString("It is still on this computer, but it no longer waits for your choice."));
+        QCOMPARE(row({failed("a.txt", false, false, 2), failed("b.txt", false, false, 2)}).advice, QString("They are still on this computer, but they no longer wait for your choice."));
+        QCOMPARE(row({failed("a.txt", true, false, 2), failed("b.txt", false, false, 2)}).advice, QString("They are still on this computer. Some still wait for your choice, and the rest no longer do."));
+        QCOMPARE(row({failed("a.txt", true, true, 1)}).sentence, QString("1 file could not be kept as a copy."));
+        QCOMPARE(row({failed("a.txt", true, true, 2), failed("b.txt", true, true, 2)}).sentence, QString("2 files could not be kept as copies."));
+        QCOMPARE(row({failed("a.txt", true, false, 1)}).sentence, QString("1 file could not be deleted here."));
+    }
     void aFileTheEngineCannotReadForNoReasonItKnowsIsCouldNotRead()
     {
         jd::RunnerStatus st;

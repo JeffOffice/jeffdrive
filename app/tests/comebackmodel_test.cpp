@@ -164,6 +164,50 @@ private Q_SLOTS:
         QVERIFY(m.failures().isEmpty());
         for (const jd::Issue &i : m.issues()) QVERIFY(i.kind != IssueKind::ChoiceFailed);
     }
+    void aFileTheEngineNoLongerHasWaitingIsNotSaidToStillWait()
+    {
+        FakeBackend b;
+        b.failPaths = {"a.txt", "b.txt"};
+        ComebackModel m(&b);
+        m.setAwaiting({"a.txt", "b.txt"});
+        QSignalSpy answered(&m, &ComebackModel::answered);
+        m.deleteHere();
+        QTRY_COMPARE(answered.count(), 1);
+        m.setAwaiting({"a.txt"});   // (b changed since it was found: the engine dropped it)
+        std::map<QString, bool> waits;
+        for (const jd::Issue &i : m.issues())
+            if (i.kind == IssueKind::ChoiceFailed) waits[i.path] = i.stillWaits;
+        QCOMPARE(waits.size(), size_t(2));
+        QVERIFY(waits["a.txt"]);
+        QVERIFY(!waits["b.txt"]);
+        m.setAwaiting({"a.txt", "b.txt"});   // (found again by a later walk: it waits again)
+        for (const jd::Issue &i : m.issues())
+            if (i.kind == IssueKind::ChoiceFailed) QVERIFY(i.stillWaits);
+    }
+    void aKeepThatDidNotHappenIsListedAndMarkedAsAKeep()
+    {
+        FakeBackend b;
+        b.failPaths = {"b.txt"};
+        ComebackModel m(&b);
+        m.setAwaiting({"a.txt", "b.txt"});
+        QSignalSpy answered(&m, &ComebackModel::answered);
+        m.keepAsCopies();
+        QTRY_COMPARE(answered.count(), 1);
+        m.setAwaiting({"b.txt"});
+        QCOMPARE(m.failures().size(), 1);
+        QCOMPARE(m.failures().first().path, QString("b.txt"));
+        int n = 0;
+        for (const jd::Issue &i : m.issues())
+            if (i.kind == IssueKind::ChoiceFailed) {
+                ++n;
+                QVERIFY(i.keepFailed);
+            }
+        QCOMPARE(n, 1);
+        b.failPaths.clear();   // (a Delete Here afterwards is not a keep)
+        m.deleteHere();
+        QTRY_COMPARE(answered.count(), 2);
+        QVERIFY(m.failures().isEmpty());
+    }
     void aNewAnswerForgetsTheLastOnesFailures()
     {
         FakeBackend b;
