@@ -974,7 +974,8 @@ struct Sim {
     bool onlineRestoreHeld() const {
         for (const auto &dp : devs) {
             const Dev &d = *dp;
-            if (!d.onCapable || !d.policySet) continue;
+            if (!d.onCapable) continue;
+            if (!d.policySet) { if (d.folderChoice) return true; continue; }  // (it is asked the setup question when its program first starts)
             if (d.policyRotted || d.policy.defaultRule == Rule::Off) return true;
             for (const auto &kv : d.policy.byFolder)
                 if (kv.second == Rule::Off) return true;
