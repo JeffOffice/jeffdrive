@@ -16,6 +16,7 @@
 #else
 #include <unistd.h>
 #endif
+#include "asidename.h"
 #include "check.h"
 #include "device.h"
 #include "drivestate.h"
@@ -2381,4 +2382,132 @@ TEST(sync_a_pull_looks_again_at_the_packs_when_a_piece_fails_its_check) {
     CHECK(r.ok());
     CHECK_EQ(r.value.failed, uint64_t(0));
     CHECK(readFile(b.root / "g") == data);
+}
+
+// ---- names over 200 bytes (seed 30547): a long name is moved aside in a folder of its own
+
+namespace {
+// B has the file at the first version, A has made a second and published it.
+struct LongWorld {
+    World w;
+    Node a, b;
+    std::string leaf;
+    Bytes v1 = randomBytes(1, 2000), v2 = randomBytes(2, 3000);
+    explicit LongWorld(const std::string &name, size_t leafBytes) : w(name), a(w.base, "A", w.mem), b(w.base, "B", w.mem) {
+        leaf = std::string(leafBytes - 4, 'q') + ".dat";
+        writeFile(a.root / leaf, v1);
+        writeFile(a.root / "zz-keep.txt", randomBytes(99, 100));
+        a.sync();
+        b.sync();
+        writeFile(a.root / leaf, v2);
+        CHECK(a.dev->publish().ok());
+    }
+};
+}  // namespace
+
+TEST(sync_a_pull_replaces_a_file_whose_name_is_255_bytes) {
+    LongWorld g("sync_long255_pull", 255);
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(r.value.waiting, uint64_t(0));
+    CHECK_EQ(r.value.fetched, uint64_t(1));
+    CHECK(readFile(g.b.root / g.leaf) == g.v2);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_an_edit_between_the_last_check_and_the_replace_of_a_255_byte_name_is_not_lost) {
+    LongWorld g("sync_long255_edit", 255);
+    const Bytes user = randomBytes(9, 2500);
+    int fired = 0;
+    g.b.dev->hooks.afterLastCheck = [&](const std::string &p) {
+        if (p == g.leaf && fired++ == 0) writeFile(g.b.root / g.leaf, user);
+    };
+    auto r = g.b.dev->pull();
+    CHECK(r.ok());
+    CHECK_EQ(fired, 1);
+    CHECK(readFile(g.b.root / g.leaf) == user);
+    CHECK_EQ(r.value.waiting, uint64_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_a_stop_after_moving_a_255_byte_file_aside_puts_it_back_at_open) {
+    LongWorld g("sync_long255_stop", 255);
+    g.b.dev->hooks.afterQuarantine = [](const std::string &) { return true; };
+    CHECK(!g.b.dev->pull().ok());
+    CHECK(!fs::exists(g.b.root / g.leaf));
+    size_t folders = 0;
+    for (const auto &e : fs::directory_iterator(g.b.root))
+        folders += asideFolder(e.path().filename().string(), toHex(g.b.dev->id()).substr(0, 8)) && fs::is_directory(e.path());
+    CHECK_EQ(folders, size_t(1));
+    g.b.restart();
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(g.b.dev->openReport().quarantineMovedBack, uint64_t(1));
+    CHECK(readFile(g.b.root / g.leaf) == g.v1);
+    CHECK_EQ(p.value.putsJournaled + p.value.deletesJournaled, uint64_t(0));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+    CHECK(g.b.sync().ok());
+    CHECK(readFile(g.b.root / g.leaf) == g.v2);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_a_stop_before_the_file_enters_its_aside_folder_leaves_nothing_behind) {
+    LongWorld g("sync_long255_emptyfolder", 255);
+    const std::string id8 = toHex(g.b.dev->id()).substr(0, 8);
+    fs::create_directory(g.b.root / asideFolderName(id8, 7));
+    g.b.restart();
+    CHECK(g.b.sync().ok());
+    CHECK(readFile(g.b.root / g.leaf) == g.v2);
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_a_long_aside_file_whose_name_was_taken_is_kept_under_a_name_that_fits) {
+    LongWorld g("sync_long250_keep", 250);
+    const std::string id8 = toHex(g.b.dev->id()).substr(0, 8);
+    const Bytes other = randomBytes(5, 900), mine = randomBytes(6, 700);
+    // the pull stopped after the aside; then another program put a file at the name
+    fs::remove(g.b.root / g.leaf);
+    fs::create_directory(g.b.root / asideFolderName(id8, 7));
+    writeFile(g.b.root / asideFolderName(id8, 7) / g.leaf, mine);
+    writeFile(g.b.root / g.leaf, other);
+    g.b.restart();
+    auto p = g.b.dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(g.b.dev->openReport().quarantineKeptAside, uint64_t(1));
+    CHECK(readFile(g.b.root / g.leaf) == other);
+    CHECK(someFileHolds(g.b.root, mine));
+    size_t kept = 0;
+    for (const auto &e : fs::directory_iterator(g.b.root)) {
+        const std::string n = e.path().filename().string();
+        if (n.find(" (kept copy ") != std::string::npos) {
+            ++kept;
+            CHECK(n.size() <= 255);
+            CHECK(n.size() > 200);
+            CHECK(n.substr(n.size() - 4) == ".dat");
+        }
+    }
+    CHECK_EQ(kept, size_t(1));
+    CHECK_EQ(jdNames(g.b.root), size_t(0));
+}
+
+TEST(sync_a_kept_copy_name_is_cut_in_the_stem_and_never_inside_a_character) {
+    const std::string ext = ".dat";
+    const std::string stem(250, 'z');
+    for (const int n : {1, 9, 10, 999}) {
+        const std::string leaf = keptCopyLeaf(stem, ext, n);
+        CHECK(!leaf.empty());
+        CHECK(leaf.size() <= 255);
+        CHECK(leaf.substr(leaf.size() - 4) == ext);
+        CHECK(leaf.find(" (kept copy " + std::to_string(n) + ")") != std::string::npos);
+    }
+    CHECK_EQ(keptCopyLeaf("short", ".txt", 2), std::string("short (kept copy 2).txt"));
+    // a stem of two-byte characters is cut between them
+    std::string two;
+    for (int i = 0; i < 150; ++i) two += "\xC3\xA9";
+    const std::string cut = keptCopyStem(two, ext);
+    CHECK(cut.size() % 2 == 0 && cut.size() <= 255 - 16 - 4);
+    CHECK(two.compare(0, cut.size(), cut) == 0);
+    CHECK(keptCopyLeaf(two, ext, 999).size() <= 255);
+    // an extension that leaves no room is refused
+    CHECK(keptCopyLeaf("a", "." + std::string(250, 'x'), 1).empty());
 }

@@ -1,4 +1,5 @@
 #include "history.h"
+#include "asidename.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -44,9 +45,11 @@ std::string faultText(PathFault f) {
 
 // The names a pull gives its temporary files (device.cpp pullTempName): ".jd-", the first 8 hex digits of the id, "-", a number.
 std::string stageName(const std::string &idPrefix, uint64_t n) { return ".jd-" + idPrefix + "-" + std::to_string(n); }
-// A file moved aside before it is replaced (device.cpp quarantineName): open() puts it back or keeps it after a stop.
-std::string asideName(const std::string &idPrefix, uint64_t n, const std::string &leaf) {
-    return ".jd-" + idPrefix + "-" + std::to_string(n) + ".jdq." + leaf;
+// Removes a file moved aside, and the folder it was in (the folder form of asidePath).
+bool removeAside(const fs::path &q, std::error_code &ec) {
+    const bool gone = fs::remove(q, ec);
+    asideDropRoom(q);
+    return gone;
 }
 
 // Moves a file with no replace; a system without the call gets a rename when the name is free.
@@ -739,11 +742,11 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
             return o;
         }
         if (before.kind != FileFacts::File) { fs::remove(stage, ec); o.result = RestoreResult::InTheWay; o.detail = "something other than a file is at that name"; return o; }
-        const std::string leaf = dest.filename().u8string();
-        if (leaf.size() > 200) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the name is too long to give the old file a second name"; return o; }
         // The second name: the file stays where it is.
-        const fs::path q = dest.parent_path() / fs::u8path(asideName(id8, ++d_.tmpCounter_, leaf));
-        if (fileFacts(q).kind != FileFacts::Missing) continue;
+        const fs::path q = asidePath(dest, id8, ++d_.tmpCounter_, testPathLimit ? testPathLimit : kMaxPathBytes);
+        if (q.empty()) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the path is too long to give the old file a second name"; return o; }
+        if (!asideMakeRoom(q)) { fs::remove(stage, ec); o.result = RestoreResult::Failed; o.detail = "the file there could not be set aside"; return o; }
+        if (fileFacts(q).kind != FileFacts::Missing) { asideDropRoom(q); continue; }
         bool linked = true;
         {
             std::error_code lec;
@@ -751,7 +754,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
             if (lec) {
                 linked = false;
                 if (!copyFileDurably(dest, q)) {
-                    fs::remove(q, ec);
+                    removeAside(q, ec);
                     fs::remove(stage, ec);
                     o.result = RestoreResult::Failed;
                     o.detail = "the file there could not be copied aside";
@@ -762,7 +765,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         }
         // It is still the file that was looked at (not replaced between the look and the second name)?
         const FileFacts at = fileFacts(dest);
-        if (at.kind != FileFacts::File || at.size != before.size || at.mtimeMs != before.mtimeMs || at.inode != before.inode) { fs::remove(q, ec); continue; }
+        if (at.kind != FileFacts::File || at.size != before.size || at.mtimeMs != before.mtimeMs || at.inode != before.inode) { removeAside(q, ec); continue; }
         if (killAt && killAt("aside", w.target)) { o.result = RestoreResult::Killed; return o; }
         // Is what is there safe in the bucket? The snapshot's version unchanged since the look, or bytes that
         // a version of this path already has.
@@ -779,7 +782,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
             }
         }
         if (safety == Safety::CannotTell) {  // the bucket could not be asked: the file stays as it is, with no copy, and the restore can be run again
-            fs::remove(q, ec);
+            removeAside(q, ec);
             fs::remove(stage, ec);
             o.result = RestoreResult::Failed;
             o.detail = "the bucket could not be searched for the pieces";
@@ -791,7 +794,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
             // A stopped attempt may have made the copy already: then that one is the kept copy, and no second is made.
             std::string kept = findKeptCopy(dest, w.target, q);
             if (!kept.empty()) {
-                fs::remove(q, ec);
+                removeAside(q, ec);
             } else {
                 bool done = false;
                 for (int n = 1; n < 1000 && !done; ++n) {
@@ -801,7 +804,7 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
                     else if (m != MoveResult::Exists) break;
                 }
                 if (!done) {  // no name fits: the file stays, and nothing is restored
-                    fs::remove(q, ec);
+                    removeAside(q, ec);
                     fs::remove(stage, ec);
                     o.result = RestoreResult::Failed;
                     o.detail = "the file there has changes that are not saved yet, and no name was free to keep them under";
@@ -809,27 +812,28 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
                 }
             }
             o.keptAs = kept;
+            asideDropRoom(q);
             if (killAt && killAt("kept", w.target)) { o.result = RestoreResult::Killed; return o; }
         }
         // Still the same file at the name? Then the new one replaces it in one step.
         const FileFacts last = fileFacts(dest);
         if (last.kind != FileFacts::File || last.size != before.size || last.mtimeMs != before.mtimeMs || last.inode != before.inode) {
             fs::remove(stage, ec);
-            if (safe) fs::remove(q, ec);
+            if (safe) removeAside(q, ec);
             o.result = RestoreResult::Failed;
             o.detail = "another program changed the file there; nothing was changed";
             return o;
         }
         if (!replaceFile(stage, dest, ec)) {
             fs::remove(stage, ec);
-            if (safe) fs::remove(q, ec);
+            if (safe) removeAside(q, ec);
             o.result = RestoreResult::Failed;
             o.detail = "the file could not be put in place";
             return o;
         }
         placed = true;
         if (killAt && killAt("placed", w.target)) { o.result = RestoreResult::Killed; return o; }
-        if (safe) fs::remove(q, ec);
+        if (safe) removeAside(q, ec);
     }
     if (!placed) {  // the name was taken again and again: nothing was changed
         fs::remove(stage, ec);

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include "asidename.h"
 #include "check.h"
 #include "device.h"
 #include "history.h"
@@ -2804,4 +2805,80 @@ SLOW_TEST(history_query_costs_on_a_100000_file_drive) {
         std::printf("  COST packs on this drive: %zu\n", mem.list("packs/", "", 100000).value.size());
     }
     fs::remove_all(base, ec);
+}
+
+// ---- names over 200 bytes (seed 30547): the second name of a long file is a folder, and nothing refuses
+
+TEST(history_a_restore_over_a_file_with_a_255_byte_name_gives_the_old_file_a_second_name) {
+    const std::string leaf = std::string(251, 'a') + ".txt";
+    for (const bool changed : {false, true}) {
+        Pair p(std::string("hist_long255_") + (changed ? "changed" : "same"));
+        const Bytes v1 = bytesOf(200, 9000), v2 = bytesOf(201, 9100), mine = bytesOf(202, 300);
+        put(p.root(0) / leaf, v1);
+        p.sync(0);
+        p.tick();
+        put(p.root(0) / leaf, v2);
+        p.both();
+        History h(p.dev(1));
+        auto v = allVersions(h, leaf);
+        CHECK_EQ(v.size(), size_t(2));
+        if (changed) put(p.root(1) / leaf, mine);
+        auto o = h.restoreVersion(leaf, v[1].id);
+        CHECK(o.result == RestoreResult::Restored);
+        CHECK(slurp(p.root(1) / leaf) == v1);
+        CHECK(leftovers(p.root(1)).empty());
+        if (changed) {
+            CHECK(!o.keptAs.empty());
+            CHECK(o.keptAs.size() <= 255 + 0);
+            CHECK(validPath(o.keptAs));
+            CHECK(slurp(p.root(1) / fs::u8path(o.keptAs)) == mine);
+        } else {
+            CHECK(o.keptAs.empty());
+        }
+    }
+}
+
+TEST(history_the_second_name_keeps_the_plain_form_up_to_217_bytes_and_uses_a_folder_beyond) {
+    const std::string id8 = "0123abcd";
+    const uint64_t big = ~uint64_t(0);
+    for (const size_t n : {size_t(200), size_t(217), size_t(218), size_t(255)}) {
+        const fs::path dest = fs::path("/x") / fs::u8path(std::string(n, 'a'));
+        const fs::path q = asidePath(dest, id8, big, 4096);
+        CHECK(!q.empty());
+        const std::string name = q.filename().u8string();
+        CHECK(name.size() <= 255);
+        if (n <= 217) {
+            CHECK(q.parent_path() == dest.parent_path());
+            std::string leaf;
+            CHECK(asideLeaf(name, id8, leaf) && leaf == dest.filename().u8string());
+        } else {
+            CHECK(asideFolder(q.parent_path().filename().u8string(), id8));
+            CHECK(q.parent_path().filename().u8string().size() <= 255);
+            CHECK(name == dest.filename().u8string());
+        }
+    }
+    // A path too near the limit has no room for the folder: nothing is made, and the caller says so.
+    const std::string deep = "/" + std::string(3810, 'd') + "/" + std::string(255, 'a');  // 4067 bytes: valid, but no room for 39 more
+    CHECK(asidePath(fs::u8path(deep), id8, 1, kMaxPathBytes).empty());
+    const std::string nearly = "/" + std::string(3790, 'd') + "/" + std::string(255, 'a');  // 4047: the folder form still fits
+    CHECK(!asidePath(fs::u8path(nearly), id8, 1, kMaxPathBytes).empty());
+}
+
+TEST(history_a_restore_that_cannot_make_room_for_the_second_name_says_so_in_plain_words) {
+    const std::string leaf = std::string(251, 'a') + ".txt";
+    Pair p("hist_long_toodeep");
+    const Bytes v1 = bytesOf(210, 5000), v2 = bytesOf(211, 5100);
+    put(p.root(0) / leaf, v1);
+    p.sync(0);
+    p.tick();
+    put(p.root(0) / leaf, v2);
+    p.both();
+    History h(p.dev(1));
+    auto v = allVersions(h, leaf);
+    h.testPathLimit = 100;  // as if the folder were already deep
+    auto o = h.restoreVersion(leaf, v[1].id);
+    CHECK(o.result == RestoreResult::Failed);
+    CHECK_EQ(o.detail, std::string("the path is too long to give the old file a second name"));
+    CHECK(slurp(p.root(1) / leaf) == v2);
+    CHECK(leftovers(p.root(1)).empty());
 }

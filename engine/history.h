@@ -261,6 +261,8 @@ public:
     // and the path; true stops the restore there, as if the program were killed. A removal of a newer file adds "removing"
     // (about to remove) and "removed".
     std::function<bool(const std::string &point, const std::string &path)> killAt;
+    // Only for tests: the longest path (in bytes) a restore may make a second name for; 0 is kMaxPathBytes.
+    size_t testPathLimit = 0;
 
 private:
     struct Want;

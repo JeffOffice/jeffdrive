@@ -111,20 +111,11 @@ bool pullTempName(const std::string &name, const std::string &idPrefix) {
     return i == name.size() || name.compare(i, 7, ".jdpart") == 0;
 }
 
-// A file a pull moves aside before replacing or deleting it: ".jd-", this
-// device's id prefix, "-", a number, ".jdq.", and the file's own name, so that
-// open() can find where it belongs after a stop. Never deleted without a check:
-// it may be the only copy of what the user changed.
-std::string quarantineName(const std::string &idPrefix, uint64_t n, const std::string &leaf) {
-    return ".jd-" + idPrefix + "-" + std::to_string(n) + ".jdq." + leaf;
-}
-bool quarantineLeaf(const std::string &name, const std::string &idPrefix, std::string &leaf) {
-    if (name.size() < 14 || name.compare(0, 4, ".jd-") != 0 || name[12] != '-' || name.compare(4, 8, idPrefix) != 0) return false;
-    size_t i = 13;
-    while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) ++i;
-    if (i == 13 || name.compare(i, 5, ".jdq.") != 0 || name.size() == i + 5) return false;
-    leaf = name.substr(i + 5);
-    return true;
+// Removes a file that was moved aside, and the aside folder around it if it had one.
+bool removeAside(const fs::path &q, std::error_code &ec) {
+    const bool gone = fs::remove(q, ec);
+    asideDropRoom(q);
+    return gone;
 }
 
 // Moves a file to a visible name beside `dest` ("name (kept copy 1).ext"); the
@@ -2105,22 +2096,37 @@ Status Device::open() {
             if (Status st = index_.addPack(*store_, packKeyOfName(n), crypto()); !st.ok()) return st;
     // Temporary files of a pull that was stopped, and files it had moved aside.
     {
-        std::vector<fs::path> leftovers, aside;
+        std::vector<fs::path> leftovers, aside, emptyFolders;
         std::error_code lec;
         const std::string prefix = toHex(id_).substr(0, 8);
         std::string leaf;
         for (fs::recursive_directory_iterator it(folder_, lec), end; !lec && it != end; it.increment(lec)) {
             const std::string name = it->path().filename().u8string();
-            if (pullTempName(name, prefix) && fileFacts(it->path()).kind == FileFacts::File) leftovers.push_back(it->path());
-            else if (quarantineLeaf(name, prefix, leaf) && fileFacts(it->path()).kind == FileFacts::File) aside.push_back(it->path());
+            const FileFacts nf = fileFacts(it->path());
+            if (nf.kind == FileFacts::Folder && asideFolder(name, prefix) && fs::is_directory(it->path(), lec)) {
+                // The folder form of an aside: the file in it has its own leaf. Nothing in it is looked at as a name of the folder.
+                it.disable_recursion_pending();
+                std::vector<fs::path> inside;
+                for (fs::directory_iterator in(it->path(), lec), inEnd; !lec && in != inEnd; in.increment(lec)) inside.push_back(in->path());
+                lec.clear();
+                if (inside.empty()) emptyFolders.push_back(it->path());
+                for (const fs::path &c : inside)
+                    if (fileFacts(c).kind == FileFacts::File) aside.push_back(c);
+                continue;
+            }
+            if (pullTempName(name, prefix) && nf.kind == FileFacts::File) leftovers.push_back(it->path());
+            else if (asideLeaf(name, prefix, leaf) && nf.kind == FileFacts::File) aside.push_back(it->path());
         }
+        for (const fs::path &e : emptyFolders) fs::remove(e, lec);
         for (const fs::path &l : leftovers) fs::remove(l, lec);
         openReport_ = OpenReport();
         parked_.clear();  // (found again below, by their hidden names)
         for (const fs::path &q : aside) {
             std::string qleaf;
-            quarantineLeaf(q.filename().u8string(), prefix, qleaf);
-            const fs::path dest = q.parent_path() / fs::u8path(qleaf);
+            const bool inFolder = asideFolder(q.parent_path().filename().u8string(), prefix);
+            if (inFolder) qleaf = q.filename().u8string();
+            else asideLeaf(q.filename().u8string(), prefix, qleaf);
+            const fs::path dest = (inFolder ? q.parent_path().parent_path() : q.parent_path()) / fs::u8path(qleaf);
             const FileFacts df = fileFacts(dest);
             const std::string rel = fs::relative(dest, folder_).generic_u8string();
             if (df.kind == FileFacts::Unknown) {  // cannot tell; leave it for the next open, and no publish takes its name for deleted
@@ -2157,6 +2163,7 @@ Status Device::open() {
                 ++openReport_.quarantineKeptAside;
             }
         }
+        for (const fs::path &q : aside) asideDropRoom(q);  // (the folder of the folder form, once its file is gone)
     }
     openReport_.cacheFilesDamaged = cacheDamaged_;
     openReport_.cacheIgnored = ignoredCache;
@@ -4044,11 +4051,11 @@ Status Device::pullInner(PullSummary &sum) {
         return st;
     };
     const Status kStopped = io("stopped during a pull (test)");
-    // Where a file goes while it is moved aside (empty: the name is too long for that).
+    // Where a file goes while it is moved aside (empty: the path is too long for that). A long name goes into a folder of its own.
     auto asideName = [&](const fs::path &dest) {
-        const std::string leaf = dest.filename().u8string();
-        if (leaf.size() > 200) return fs::path();
-        return dest.parent_path() / fs::u8path(quarantineName(toHex(id_).substr(0, 8), ++tmpCounter_, leaf));
+        const fs::path q = asidePath(dest, toHex(id_).substr(0, 8), ++tmpCounter_, kMaxPathBytes);
+        if (q.empty() || !asideMakeRoom(q)) return fs::path();
+        return q;
     };
     // Waiting for a file another program holds open. `once` makes one try and says in `hold` what stopped it; it is called again
     // (kBusyPauseMs later, at most kBusyTries tries in all) while another program holds the file or the system refuses access,
@@ -4082,7 +4089,9 @@ Status Device::pullInner(PullSummary &sum) {
     // (fs::remove, with a way for a test to make it refuse as a held file does)
     auto removed = [&](const std::string &path, const fs::path &file, std::error_code &ec) {
         if (hooks.removeFails && (ec = hooks.removeFails(path))) return false;
-        return fs::remove(file, ec) && !ec;
+        const bool gone = fs::remove(file, ec) && !ec;
+        if (gone) asideDropRoom(file);  // (a file moved aside in its own folder: the folder goes with it)
+        return gone;
     };
     // The moved-aside file `q` goes back to `dest`. If something took the name in the meantime,
     // it is kept under a visible name beside it: it may be the only copy of the user's change. If it cannot go back
@@ -4103,6 +4112,7 @@ Status Device::pullInner(PullSummary &sum) {
         }
         if (m == MoveResult::Moved) {
             parked_.erase(path);
+            asideDropRoom(q);
             return true;
         }
         parked_[path] = q;
@@ -4140,7 +4150,10 @@ Status Device::pullInner(PullSummary &sum) {
 
     // 0. The user's files an earlier pull could not put back: again, before anything else is done to those names.
     for (const auto &kv : std::map<std::string, fs::path>(parked_)) {
-        if (fileFacts(kv.second).kind != FileFacts::File) parked_.erase(kv.first);  // (the file is not there any more: nothing to keep)
+        if (fileFacts(kv.second).kind != FileFacts::File) {  // (the file is not there any more: nothing to keep)
+            parked_.erase(kv.first);
+            asideDropRoom(kv.second);
+        }
         else putBack(kv.first, kv.second, diskPath(kv.first));
     }
 
@@ -4220,8 +4233,13 @@ Status Device::pullInner(PullSummary &sum) {
         if (hooks.afterLastCheck) hooks.afterLastCheck(path);
         // Moved aside first, then looked at again, so an edit in the instant since the last look is seen.
         const fs::path dest = diskPath(path), q = asideName(dest);
+        if (q.empty()) {  // no room for a second name (the path is too long): the file stays, and a later pull tries again
+            waiting.insert(path);
+            continue;
+        }
         Hold hold = Hold::None;
-        const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, dest, q, hold);
+        const MoveResult mv = movedWhenFree(path, dest, q, hold);
+        if (mv != MoveResult::Moved) asideDropRoom(q);
         if (mv == MoveResult::Moved) {
             if (hooks.afterQuarantine && hooks.afterQuarantine(path)) return finish(kStopped, true);
             if (!stillTheSame(q, f, it->second)) {
@@ -4468,8 +4486,14 @@ Status Device::pullInner(PullSummary &sum) {
                 }
             } else {
                 q = asideName(w.dest);
+                if (q.empty()) {  // no room for a second name (the path is too long): the file stays, the fetched copy is dropped
+                    fs::remove(w.tmp, ec);
+                    waiting.insert(path);
+                    continue;
+                }
                 Hold hold = Hold::None;
-                const MoveResult mv = q.empty() ? MoveResult::NotSupported : movedWhenFree(path, w.dest, q, hold);
+                const MoveResult mv = movedWhenFree(path, w.dest, q, hold);
+                if (mv != MoveResult::Moved) asideDropRoom(q);
                 if (mv == MoveResult::Exists || mv == MoveResult::Failed) {
                     // Another program holds the file: it stays as it is, the fetched copy is dropped, and a later pull tries again.
                     fs::remove(w.tmp, ec);
@@ -4505,7 +4529,7 @@ Status Device::pullInner(PullSummary &sum) {
                         // A file took the name in the instant between: it stays. What was moved aside is
                         // what was last synced, which the bucket has, so it can go.
                         fs::remove(w.tmp, ec);
-                        if (in == MoveResult::Exists) fs::remove(q, ec);
+                        if (in == MoveResult::Exists) removeAside(q, ec);
                         else putBack(path, q, w.dest);
                         if (inHold == Hold::Open) leftBusy(path);
                         else waiting.insert(path);
@@ -4519,7 +4543,7 @@ Status Device::pullInner(PullSummary &sum) {
                 groupKilled = true;
                 return true;
             }
-            if (!q.empty()) fs::remove(q, ec);
+            if (!q.empty()) removeAside(q, ec);
             const FileFacts now = fileFacts(w.dest);
             Entry e;
             e.mtimeMs = now.mtimeMs;
