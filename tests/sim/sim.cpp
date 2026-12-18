@@ -118,6 +118,9 @@ public:
     // The oracle's look at what this computer wrote (no-stale-put): called after every successful put of an object, with its key and bytes.
     // It only reads; it never changes a request, a count, or a result.
     std::function<void(const std::string &, const Bytes &)> onPut;
+    // The request log of reads (off-means-off): called after every range read that answered, with the key, the offset and length asked, and the bytes answered.
+    // It only reads; it never changes a request, a count, or a result.
+    std::function<void(const std::string &, uint64_t, uint64_t, uint64_t)> onRead;
 
     Status put(const std::string &k, const Bytes &d) override {
         if (gSimDropsStamp && k.compare(0, 6, "stamp/") == 0) {
@@ -157,6 +160,7 @@ public:
         int a = before();
         if (a == 1) return bad<Result<Bytes>>();
         auto r = inner_.getRange(k, o, l);
+        if (onRead && r.ok()) onRead(k, o, l, r.value.size());
         // A stale read: the roster entry that is there is not yet shown (the next few asks answer "not there").
         if (staleRoster > 0 && k.compare(0, 7, "roster/") == 0 && r.ok()) {
             --staleRoster;
@@ -1281,9 +1285,72 @@ struct Sim {
         if (userWrote[d.idx].count(path) || arrived[d.idx].count(path)) return;
         if (offPending.size() < 8) offPending.push_back({d.idx, path});
     }
+    // ---- promise 22, the request-log half: every read of a pack the program makes is judged as it is made, against the oracle's tables (never the disk).
+    // pieceOwners: every path of the drive that a put (of any version) names a piece in, kept from the journal objects the computers put.
+    // A path is held back on `d` when its folder is off by the policy the person gave and it is none of: a copy the program makes of the person's own
+    // file, a file the person wrote there, a file that already arrived there (it had bytes: it stays current), and (no feature yet) a hydrated file.
+    // A piece is off-only when it has owners and every one is held back. A read of a pack is a violation if (a) it is not the whole pack and it takes in
+    // a piece that is off-only, or (b) it is the whole pack, some piece is off-only, and the pieces with an owner that is not held back are under half of it.
+    std::map<Fingerprint, std::set<std::string>> pieceOwners;
+    std::map<std::string, std::vector<PackEntry>> packEntries;  // packs never change; the index of one, read once
+    struct OffRead { int dev; std::string pack, why; };
+    std::vector<OffRead> offReadPending;
+    uint64_t nOffReadsJudged = 0;
+    bool heldBack(const Dev &d, const std::string &path) {
+        return onRuleOff(d, path) && !isProgramCopyName(path) && !userWrote[d.idx].count(path) && !arrived[d.idx].count(path);
+    }
+    int pieceState(const Dev &d, const Fingerprint &fp) {  // 0: no known owner, 1: off-only, 2: an owner that is not held back wants it
+        const auto it = pieceOwners.find(fp);
+        if (it == pieceOwners.end() || it->second.empty()) return 0;
+        for (const std::string &p : it->second)
+            if (!heldBack(d, p)) return 2;
+        return 1;
+    }
+    const std::vector<PackEntry> *entriesOf(const std::string &pack) {
+        auto it = packEntries.find(pack);
+        if (it != packEntries.end()) return &it->second;
+        auto idx = readPackIndex(mem, pack, cr());
+        if (!idx.ok()) return nullptr;
+        return &(packEntries[pack] = std::move(idx.value));
+    }
+    // Why a read of `pack` from `off` (the answer was `got` bytes) breaks promise 22 on `d`; "" if it does not.
+    std::string offReadWhy(Dev &d, const std::string &pack, uint64_t off, uint64_t got) {
+        if (!d.onCapable || !d.folderChoice || !d.policySet || pack.compare(0, 6, kPackPrefix) != 0) return std::string();  // (run with the option off, a program is as it is today)
+        const auto obj = mem.objects.find(pack);
+        if (obj == mem.objects.end() || got == 0) return std::string();
+        const std::vector<PackEntry> *entries = entriesOf(pack);
+        if (!entries) return std::string();
+        const uint64_t size = obj->second.size();
+        const bool whole = off == 0 && got >= size;
+        uint64_t wanted = 0;
+        int nIn = 0, nWanted = 0, nOff = 0;
+        bool offOnly = false;
+        std::string which;
+        for (const PackEntry &e : *entries) {
+            if (!whole && (e.offset >= off + got || e.offset + e.length <= off)) continue;  // not in the range read
+            const int st = pieceState(d, e.fp);
+            ++nIn;
+            if (st == 2) { wanted += e.length; ++nWanted; }
+            if (st == 1) ++nOff;
+            if (st == 1 && !offOnly) { offOnly = true; which = toHex(e.fp).substr(0, 12) + " (of " + *pieceOwners[e.fp].begin() + ")"; }
+        }
+        if (!offOnly) return std::string();
+        if (!whole) return "read piece " + which + " of pack " + pack.substr(6, 12) + " (bytes " + std::to_string(off) + " to " + std::to_string(off + got) + "), which belongs only to files of folders it keeps off (the read takes in " + std::to_string(nIn) + " pieces: " + std::to_string(nWanted) + " wanted, " + std::to_string(nOff) + " off-only)";
+        if (wanted * 2 < size)
+            return "read the whole of pack " + pack.substr(6, 12) + " (" + std::to_string(size) + " bytes), of which files of folders it keeps on want only " + std::to_string(wanted) + " bytes, and piece " + which + " belongs only to files of folders it keeps off";
+        return std::string();
+    }
+    void noteOffRead(Dev &d, const std::string &pack, uint64_t off, uint64_t len, uint64_t got) {
+        (void)len;
+        if (pack.compare(0, 6, kPackPrefix) != 0) return;
+        ++nOffReadsJudged;
+        const std::string why = offReadWhy(d, pack, off, got);
+        if (!why.empty() && offReadPending.size() < 8) offReadPending.push_back({d.idx, pack, why});
+    }
     void watchForStalePuts(Dev &d) {
         Dev *dp = &d;
         d.store->onPut = [this, dp](const std::string &key, const Bytes &bytes) { noteJournalPut(*dp, key, bytes); };
+        d.store->onRead = [this, dp](const std::string &key, uint64_t off, uint64_t len, uint64_t got) { noteOffRead(*dp, key, off, len, got); };
         d.dev->observer.applied = [this, dp](const std::string &path, Device::Note kind, const std::string &, const std::string &, uint64_t, int64_t) {
             if (kind != Device::Note::Deleted) {
                 noteOffArrival(*dp, path);
@@ -1399,6 +1466,7 @@ struct Sim {
         for (size_t i = 0; i < b.changes.size(); ++i) {
             const Change &c = b.changes[i];
             if (c.kind != Change::Put) continue;
+            for (const RecipePiece &rp : c.recipe.pieces) pieceOwners[rp.fp].insert(c.path);
             const VersionId v{b.device, b.sequence, uint32_t(i)};
             if (putInfo.count(v)) continue;  // the same batch put again
             const std::string k = keyOfRecipe(c.recipe);
@@ -4181,6 +4249,27 @@ struct Sim {
                 }
             }
             if (did.empty()) plantWhy = "no computer keeps a folder off";
+        } else if (what == "off-fetch") {
+            // A computer asks the bucket for one piece of a file of a folder it keeps off (a range read through its own store, so the request log sees it)
+            // and puts nothing on its disk, so the placement half cannot see it.
+            for (auto &dp : devs) {
+                if (!did.empty()) break;
+                if (!dp->onCapable || !dp->policySet) continue;
+                for (const auto &kv : mem.objects) {
+                    if (kv.first.compare(0, 6, kPackPrefix) != 0) continue;
+                    const std::vector<PackEntry> *es = entriesOf(kv.first);
+                    if (!es) continue;
+                    for (const PackEntry &e : *es)
+                        if (pieceState(*dp, e.fp) == 1 && (e.offset > 0 || e.length < kv.second.size())) {  // (one piece, not a read of the whole pack)
+                            dp->store->disarm();
+                            (void)dp->store->getRange(kv.first, e.offset, e.length);
+                            did = "one piece of a file of a folder kept off read from the bucket by " + dp->name + ", and not placed";
+                            break;
+                        }
+                    if (!did.empty()) break;
+                }
+            }
+            if (did.empty()) plantWhy = "no computer keeps a folder off whose files have a piece in the bucket";
         } else if (what == "state" || what == "state-online" || what == "history" || what == "vanish") {
             const std::string k = what == "vanish" ? plantVanishKey() : (what == "state" || what == "state-online") ? plantStateKey() : plantHistoryKey();
             if (!k.empty() && mem.objects.erase(k)) did = "the first journal batch of one computer removed from the bucket";
@@ -5201,6 +5290,14 @@ struct Sim {
         offPending.clear();
         fail("off-means-off", a.path, "off-means-off: " + devs[size_t(a.dev)]->name + " placed " + a.path + " in a folder it keeps off, though it had never held bytes at that name and it is not a copy of the person's own file", 1u << a.dev);
     }
+    // off-means-off (promise 22), the request-log half: see noteOffRead.
+    void checkOffFetches() {
+        Scope prof("checkOffFetches");
+        if (skipped("off-means-off") || offReadPending.empty()) return;
+        const OffRead r = offReadPending.front();
+        offReadPending.clear();
+        fail("off-means-off", r.pack, "off-means-off: " + devs[size_t(r.dev)]->name + " " + r.why, 1u << r.dev);
+    }
     // ---- online-only S4a: promise 21, off-is-today. A computer that has never been on (modes) holds nothing of the feature: no reserved folder,
     // no policy, unsure, or proved file in its state folder, a pin of 1, and every batch of its own is the writer's plain version (kJournalVersion) with no Free records. Reads only.
     std::map<DeviceId, uint64_t> offSeq;  // batches of each journal the check has already read
@@ -5314,6 +5411,8 @@ struct Sim {
         checkSettings();
         plantAt("off-means-off");
         checkOffMeansOff();
+        plantAt("off-fetch");
+        checkOffFetches();
         log(~0u, "-- checked");
     }
 
@@ -5469,7 +5568,7 @@ RunResult run(const Options &options) {
     gSimDropsStamp = options.noStamp;
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
-    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off")
+    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
