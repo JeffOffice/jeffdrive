@@ -348,8 +348,12 @@ struct Facts {
 // The folder a computer that keeps some folders off its disk reserves for itself; an on computer's visible-folder comparisons leave it out.
 const char *const kReservedFolder = ".jd-freed";
 enum class ScanMode { All, SkipReserved };
+// What a computer's files say of the executable flag, when its system keeps none: the drive's own flag stands for its files (so that a flag
+// the system cannot hold is no difference). Set while a run is on (null: every computer's disk says what it says).
+std::function<std::function<bool(const std::string &, bool)>(const fs::path &)> gExecView;
 std::map<std::string, Facts> scan(const fs::path &root, ScanMode mode = ScanMode::All) {
     std::map<std::string, Facts> out;
+    const std::function<bool(const std::string &, bool)> view = gExecView ? gExecView(root) : nullptr;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         if (mode == ScanMode::SkipReserved && it.depth() == 0 && it->path().filename() == kReservedFolder) {
@@ -359,7 +363,7 @@ std::map<std::string, Facts> scan(const fs::path &root, ScanMode mode = ScanMode
         FileFacts f = fileFacts(it->path());
         std::string rel = fs::relative(it->path(), root).generic_string();
         if (f.kind == FileFacts::Folder) out[rel].dir = true;
-        else if (f.kind == FileFacts::File) out[rel] = {false, f.size, f.mtimeMs, f.executable};
+        else if (f.kind == FileFacts::File) out[rel] = {false, f.size, f.mtimeMs, view ? view(rel, f.executable) : f.executable};
     }
     return out;
 }
@@ -718,13 +722,40 @@ struct Policy {
     std::map<std::string, Rule> byFolder;
 };
 
+bool gBaseNoExec = false;  // the system's own state when the run began (a test may switch the flag off for every computer)
+
+// The program of one computer. Every call made through the arrow runs with the platform's executable-flag switch set as that computer's
+// system has it (a computer that keeps no flag runs with it off), and puts it back when the call ends.
+class DevPtr {
+public:
+    struct Call {
+        Device *d;
+        bool prev;
+        Call(Device *dd, bool off) : d(dd), prev(!hasExecutableFlag()) { setNoExecutableFlag(gBaseNoExec || off); }
+        ~Call() { setNoExecutableFlag(prev); }
+        Call(const Call &) = delete;
+        Call &operator=(const Call &) = delete;
+        Device *operator->() const { return d; }
+    };
+    const bool *noExec = nullptr;
+    Call operator->() const { return Call(p_.get(), noExec && *noExec); }
+    Device &operator*() const { return *p_; }
+    explicit operator bool() const { return bool(p_); }
+    void reset(Device *d = nullptr) { p_.reset(d); }
+    Device *get() const { return p_.get(); }
+
+private:
+    std::unique_ptr<Device> p_;
+};
+
 struct Dev {
+    Dev() { dev.noExec = &noExec; }
     int idx = 0;
     DeviceId id{};  // the fixed identity the computer starts with
     std::string name;
     fs::path root, state;
     std::unique_ptr<SimStore> store;
-    std::unique_ptr<Device> dev;
+    DevPtr dev;
     Device::Options opts;
     bool down = false;  // the power is out, the program is not running
     int downLeft = 0;
@@ -762,7 +793,6 @@ const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "b
 
 // While a computer whose system keeps no executable flag runs the program, the platform says so (the switch is global: the previous
 // state is put back at the end, so scopes nest).
-bool gBaseNoExec = false;  // the system's own state when the run began (a test may switch the flag off for every computer)
 struct NoFlag {
     bool prev;
     explicit NoFlag(const Dev &d) : prev(!hasExecutableFlag()) { setNoExecutableFlag(gBaseNoExec || d.noExec); }
@@ -2068,9 +2098,9 @@ struct Sim {
         return out;
     }
     void restoreStep(Dev &d) {
+        NoFlag flag(d);
         Scope prof("restoreStep");
         if (skipped("restore")) return;
-        NoFlag flag(d);
         ++nRestore;
         healFlips();  // a bit flipped in a journal batch stays in the bucket until a check: verify() would rightly see a checkpoint ahead of the journals
         if (!converge()) return;
@@ -3917,7 +3947,6 @@ struct Sim {
         const fs::path &root;
         const LeaveOutList *list;
         std::string name;
-        bool noExec = false;  // the computer keeps no executable flag: its files say nothing of it
         bool left(const std::string &p) const { return list && !list->empty() && list->matchesPath(p); }
         std::string said() const {   // for a failure's words: the name and what it leaves out
             std::string t = name + " (leaves out";
@@ -3979,7 +4008,7 @@ struct Sim {
             if (a->second.dir) continue;
             if (a->second.size != b->second.size || readFile(x.root / p) != readFile(y.root / p))
                 fail(check, p, "bytes differ between " + x.name + " and " + y.name, mask);
-            if (a->second.exec != b->second.exec && !x.noExec && !y.noExec) fail(check, p, "executable flag differs between " + x.name + " and " + y.name, mask);
+            if (a->second.exec != b->second.exec) fail(check, p, "executable flag differs between " + x.name + " and " + y.name, mask);
         }
     }
     void checkSame() {
@@ -3992,7 +4021,7 @@ struct Sim {
         for (auto &dp : devs) disks.push_back(scan(dp->root));
         for (size_t i = 0; i < devs.size(); ++i)
             for (size_t j = i + 1; j < devs.size(); ++j)
-                samePair("same", Side{disks[i], devs[i]->root, &devs[i]->left, devs[i]->name, devs[i]->noExec}, Side{disks[j], devs[j]->root, &devs[j]->left, devs[j]->name, devs[j]->noExec},
+                samePair("same", Side{disks[i], devs[i]->root, &devs[i]->left, devs[i]->name}, Side{disks[j], devs[j]->root, &devs[j]->left, devs[j]->name},
                          (1u << i) | (1u << j), drive);
     }
     // Each computer holds the drive's state, except for the names it leaves out.
@@ -4015,7 +4044,7 @@ struct Sim {
                 if (f->second.size != kv.second.size) fail("state", kv.first, "size differs from the drive state", 1u << d.idx);
                 if (keyOfRecipe(f->second.recipe()) != keyOfBytes(readFile(d.root / kv.first)))
                     fail("state", kv.first, "contents differ from the drive state", 1u << d.idx);
-                if (f->second.executable != kv.second.exec && !d.noExec) fail("state", kv.first, "executable flag differs from the drive state", 1u << d.idx);
+                if (f->second.executable != kv.second.exec) fail("state", kv.first, "executable flag differs from the drive state", 1u << d.idx);
             }
             for (const auto &kv : s.files)
                 if (!side.left(kv.first) && !disk.count(kv.first)) fail("state", kv.first, "the drive state has this file; the folders have not", 1u << d.idx);
@@ -4138,7 +4167,6 @@ struct Sim {
             Dev &d = *dp;
             uint64_t puts = d.store->puts, removes = d.store->removes;
             size_t objects = mem.objects.size();
-            NoFlag flag(d);
             auto p = d.dev->publish();
             if (!p.ok()) fail("quiet", "", d.name + " publish failed: " + p.status.message, 1u << d.idx);
             auto g = d.dev->pull();
@@ -4244,7 +4272,7 @@ struct Sim {
         // The new computer leaves nothing out; the first computer's own left-out names are its own business.
         std::map<std::string, Facts> mine = scan(base / "folder"), theirs = scan(devs[0]->root);
         const fs::path newRoot = base / "folder";
-        samePair("join", Side{theirs, devs[0]->root, &devs[0]->left, devs[0]->name, devs[0]->noExec}, Side{mine, newRoot, nullptr, "the new computer"}, ~0u, [&] { DriveState dj; readAll(dj); return dj.state(); }());
+        samePair("join", Side{theirs, devs[0]->root, &devs[0]->left, devs[0]->name}, Side{mine, newRoot, nullptr, "the new computer"}, ~0u, [&] { DriveState dj; readAll(dj); return dj.state(); }());
         fs::remove_all(base, ec);
         for (const std::string &k : tempForged) {
             mem.objects.erase(k);
@@ -4520,6 +4548,22 @@ RunResult run(const Options &options) {
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
     gDet.active = true;
     Sim sim(o);
+    struct ExecViewScope {  // (the view names the simulation, which ends with this function)
+        ~ExecViewScope() { gExecView = nullptr; }
+    } execViewScope;
+    if (o.stateLoss)
+        gExecView = [&sim](const fs::path &root) -> std::function<bool(const std::string &, bool)> {
+            bool noExec = false;
+            for (const auto &dp : sim.devs) noExec = noExec || (dp->root == root && dp->noExec);
+            if (!noExec) return nullptr;
+            DriveState ds;
+            sim.readAll(ds);
+            const State st = ds.state();
+            return [st](const std::string &rel, bool real) {
+                auto f = st.files.find(rel);
+                return f == st.files.end() ? real : f->second.executable;
+            };
+        };
     try {
         sim.run(res);
     } catch (const Fail &f) {
