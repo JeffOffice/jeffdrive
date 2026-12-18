@@ -1300,7 +1300,35 @@ struct Sim {
     bool heldBack(const Dev &d, const std::string &path) {
         return onRuleOff(d, path) && !isProgramCopyName(path) && !userWrote[d.idx].count(path) && !arrived[d.idx].count(path);
     }
+    // The pieces of every version that arrived on a computer under any name (a conflict copy is placed under a name derived on that computer, which no
+    // journal names): what the drive showed at the name the pull placed, read from the simulator's truth journals when the pull reported it (never the
+    // disk). A computer has a record of such a file, so its pieces are wanted there whatever folder the paths that own them are in.
+    std::map<int, std::set<Fingerprint>> arrivedPieces;
+    uint64_t truthEpoch = 0;       // counts the journal objects computers put; the cached state below is of that many
+    uint64_t truthStateEpoch = ~uint64_t(0);
+    State truthStateCache;
+    void noteArrivedPieces(Dev &d, const std::string &path) {
+        if (truthStateEpoch != truthEpoch) {
+            DriveState ds;
+            JournalReader reader(truth, cr());
+            auto ids = reader.devices();
+            if (!ids.ok()) return;
+            for (const DeviceId &id : ids.value) {
+                if (junkIds.count(id)) continue;
+                auto got = reader.readAfter(id, 0);
+                if (!got.ok()) return;
+                for (Batch &b : got.value) ds.addBatch(std::move(b));
+            }
+            truthStateCache = ds.state();
+            truthStateEpoch = truthEpoch;
+        }
+        const auto f = truthStateCache.files.find(path);
+        if (f == truthStateCache.files.end()) return;
+        for (const RecipePiece &rp : f->second.recipe().pieces) arrivedPieces[d.idx].insert(rp.fp);
+    }
     int pieceState(const Dev &d, const Fingerprint &fp) {  // 0: no known owner, 1: off-only, 2: an owner that is not held back wants it
+        const auto ap = arrivedPieces.find(d.idx);
+        if (ap != arrivedPieces.end() && ap->second.count(fp)) return 2;
         const auto it = pieceOwners.find(fp);
         if (it == pieceOwners.end() || it->second.empty()) return 0;
         for (const std::string &p : it->second)
@@ -1355,6 +1383,7 @@ struct Sim {
         d.store->onRead = [this, dp](const std::string &key, uint64_t off, uint64_t len, uint64_t got) { noteOffRead(*dp, key, off, len, got); };
         d.dev->observer.applied = [this, dp](const std::string &path, Device::Note kind, const std::string &, const std::string &, uint64_t, int64_t) {
             if (kind != Device::Note::Deleted) {
+                noteArrivedPieces(*dp, path);
                 noteOffArrival(*dp, path);
                 arrived[dp->idx][path] = nextTick(*dp);
                 ownArrival[dp->idx].erase(path);
@@ -1462,6 +1491,7 @@ struct Sim {
     // A computer's journal object is in the bucket: every put in it is judged now, and what is found is reported by the next settleAndCheck.
     void noteJournalPut(Dev &d, const std::string &objectKey, const Bytes &bytes) {
         if (objectKey.compare(0, 8, "journal/") != 0) return;
+        ++truthEpoch;
         auto got = decodeBatch(bytes, objectKey, cr());
         if (!got.ok()) return;
         const Batch &b = got.value;
