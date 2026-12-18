@@ -1452,11 +1452,83 @@ struct Sim {
         restoreWas.clear();
         restoreWasExec.clear();
     }
+    // A restore to a moment that takes newer files out was killed while it removed them, and the folder it left has no file (the one
+    // newer file was the folder's only file) while the drive records files. The program then starts again and its retry is refused, as
+    // it must be: an unfinished removal record is dropped at the start, so the folder looks emptied (docs/design.md, "An empty folder is
+    // not a deletion"). restoreStep fails any retry that is not ok; this is the one refusal it must not fail, and only in exactly this
+    // situation: (1) the failure is the retry's "folder is empty" hold, (2) the step's log line says removeNewer with a kill at
+    // "removing" or "removed", (3) the disk held a file when the restore began, (4) it holds none now, (5) the drive records files.
+    // It is not skipped. Nothing may be lost: every file the restore took off the disk is in a version of the drive, and no unpublished
+    // file of the person is gone. The person answers the program's question as everywhere else (Delete All), and after a full sync the
+    // taken files are listed as deleted on every computer, with their bytes in the drive, so a person can bring each back.
+    // Returns false when the situation is not exactly this one (the failure then stands).
+    bool restoreHoldRoute(Dev &d, const Fail &f) {
+        if (f.check != "restore" || !f.path.empty() || f.detail != "applying the plan failed: the folder is empty, and held files at the last sync") return false;
+        if (restoreWatch != &d || !d.dev) return false;
+        bool killedRemoving = false;
+        const std::string said = d.name + " restores the drive to a moment, ";
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it)
+            if (it->text.compare(0, said.size(), said) == 0) {
+                killedRemoving = it->text.find(", newer files move") != std::string::npos &&
+                                 (it->text.find("(interrupted, kind 1 at removing)") != std::string::npos || it->text.find("(interrupted, kind 1 at removed)") != std::string::npos);
+                break;
+            }
+        if (!killedRemoving) return false;
+        std::vector<std::pair<std::string, std::string>> had;
+        for (const auto &w : restoreWas)
+            if (!isTempName(w.first)) had.push_back(w);
+        if (had.empty()) return false;
+        uint64_t files = 0;
+        if (!d.dev->emptyNow(files) || files == 0) return false;
+        if (opt.plant == "restore-hold" && !plantFired) {  // the engine says "empty" while the person's file is there: the route must not take it
+            const std::string &rel = had.front().first;
+            if (ensureParents(d, rel)) {
+                std::ofstream(d.root / rel, std::ios::binary) << "x";
+                plantFired = true;
+                log(~0u, "-- planted for restore-hold: " + rel + " put back on " + d.name + " while the program says the folder is empty");
+            }
+        }
+        for (const auto &kv : scan(d.root))
+            if (!kv.second.dir && !isTempName(kv.first)) return false;
+        for (const auto &kv : d.ledger)
+            if (!isLeft(d, kv.first) && fileFacts(d.root / kv.first).kind != FileFacts::File)
+                fail("restore", kv.first, "a file the person had not synced yet was removed by a restore that was killed (the folder was left empty)", 1u << d.idx);
+        for (const auto &w : had)
+            if (!inJournals(w.first, w.second))
+                fail("restore", w.first, "a restore that was killed took a file off the disk, and its bytes are in no version of the drive", 1u << d.idx);
+        log(1u << d.idx, d.name + " is asked about its empty folder after a killed restore, and answers Delete All");
+        ++nRestoreHold;
+        personChoosesDeleteAllIfEmptied(d);
+        restoreWatchEnd();  // the files the restore took are the person's own removals; the settle below must see them as that
+        if (d.dev->held() || !lightConverge()) return true;  // a piece lost for good (or a hold that stays): nothing more can be compared
+        for (auto &dp : devs) {
+            if (!dp->dev) continue;
+            History hd(*dp->dev);
+            std::set<std::string> listed;
+            DeletedCursor cur;
+            for (;;) {
+                auto page = hd.deleted("", cur, 500);
+                if (!page.ok()) break;
+                for (const DeletedFile &x : page.value.items) listed.insert(x.path);
+                if (!page.value.more) break;
+                cur = page.value.next;
+            }
+            for (const auto &w : had)
+                if (!isLeft(*dp, w.first) && !listed.count(w.first))
+                    fail("restore", w.first, dp->name + " does not list a file as deleted that a killed restore took out of an emptied folder", 1u << dp->idx);
+        }
+        return true;
+    }
+    uint64_t nRestoreHold = 0;
     void restoreStepWatched(Dev &d) {
         restoreWatch = &d;
         const uint64_t lostBefore = nConvergeLost;
-        if (shadowPossible()) restoreStepShadow(d);
-        else restoreStep(d);
+        try {
+            if (shadowPossible()) restoreStepShadow(d);
+            else restoreStep(d);
+        } catch (const Fail &f) {
+            if (!restoreHoldRoute(d, f)) throw;
+        }
         if (nConvergeLost != lostBefore) ++nRestoreLost;  // a current file needs a piece lost for good: the folders cannot be expected to agree, so no restore can be verified
         if (restoreWatch) restoreWatchEnd();
     }
