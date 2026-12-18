@@ -942,6 +942,46 @@ struct Sim {
     // scan of a computer's disk as the visible-folder comparisons see it: without the reserved folder, but only for a computer that is on.
     std::map<std::string, Facts> scanVisible(const Dev &d) { return scan(d.root, d.online ? ScanMode::SkipReserved : ScanMode::All); }
 
+    // ---- online-only S4b: what the simulator expects of a computer that keeps folders off its disk (design 12, `oracleOnline`). Worked out from
+    // the mirror of the policy it was given and from the drive's files, never from the engine.
+    // Is any computer on (made one that may choose folders, or started the feature)? Then the checks that compare computers use their online arms.
+    bool anyOn() const {
+        for (const auto &dp : devs)
+            if (!allOff({dp->name})) return true;
+        return false;
+    }
+    // The policy this computer works by turns off the folder of `path` (a lost policy holds every file it has no record of back, so it counts as off).
+    bool onRuleOff(const Dev &d, const std::string &path) const {
+        if (!d.onCapable || !d.policySet) return false;
+        if (d.policyRotted) return true;
+        return ruleOf(d.policy, path, false) == Rule::Off;
+    }
+    // The drive's files that are online-only on `d`: no file of the name on its disk, not left out, the folder off (`disk` is its scan).
+    std::set<std::string> oracleOnline(const Dev &d, const State &drive, const std::map<std::string, Facts> &disk) const {
+        std::set<std::string> out;
+        for (const auto &kv : drive.files) {
+            const auto at = disk.find(kv.first);
+            if ((at == disk.end() || at->second.dir) && !isLeft(d, kv.first) && onRuleOff(d, kv.first)) out.insert(kv.first);  // (a folder of that name is no file of it)
+        }
+        return out;
+    }
+    static bool anyUnder(const std::set<std::string> &paths, const std::string &dir) {
+        const std::string from = dir + "/";
+        auto it = paths.lower_bound(from);
+        return it != paths.end() && it->compare(0, from.size(), from) == 0;
+    }
+    // Could a computer hold online-only files now (so that a restore, which online-only files do not take part in before S7, is not run)?
+    bool onlineRestoreHeld() const {
+        for (const auto &dp : devs) {
+            const Dev &d = *dp;
+            if (!d.onCapable || !d.policySet) continue;
+            if (d.policyRotted || d.policy.defaultRule == Rule::Off) return true;
+            for (const auto &kv : d.policy.byFolder)
+                if (kv.second == Rule::Off) return true;
+        }
+        return false;
+    }
+
     explicit Sim(const Options &o) : opt(o), g(o.seed * 0x9E3779B97F4A7C15ULL + 12345), truth(mem) {}
 
     // ---- randomness
@@ -1228,11 +1268,24 @@ struct Sim {
     static bool isProgramCopyName(const std::string &path) {
         return isCopyName(path) || path.find(" (kept copy ") != std::string::npos;
     }
+    // ---- online-only S4b, promise 22 (off-means-off): a pull places a file in a folder that is off only if this computer already had bytes at that
+    // name (the file had a record: resident files stay current, D5) or the file is a copy the program makes of the person's own. The allowed set comes
+    // from the oracle's tables (userWrote, arrived), never from the disk. The observer calls noteOffArrival; the check reads what it kept.
+    struct OffArrival { int dev; std::string path; };
+    std::vector<OffArrival> offPending;
+    uint64_t nOffArrivalsSeen = 0;
+    void noteOffArrival(Dev &d, const std::string &path) {
+        if (!d.onCapable || !d.policySet || !onRuleOff(d, path) || isProgramCopyName(path)) return;
+        ++nOffArrivalsSeen;
+        if (userWrote[d.idx].count(path) || arrived[d.idx].count(path)) return;
+        if (offPending.size() < 8) offPending.push_back({d.idx, path});
+    }
     void watchForStalePuts(Dev &d) {
         Dev *dp = &d;
         d.store->onPut = [this, dp](const std::string &key, const Bytes &bytes) { noteJournalPut(*dp, key, bytes); };
         d.dev->observer.applied = [this, dp](const std::string &path, Device::Note kind, const std::string &, const std::string &, uint64_t, int64_t) {
             if (kind != Device::Note::Deleted) {
+                noteOffArrival(*dp, path);
                 arrived[dp->idx][path] = nextTick(*dp);
                 ownArrival[dp->idx].erase(path);
             }
@@ -1527,7 +1580,7 @@ struct Sim {
         }
         return true;
     }
-    uint64_t nRestoreHold = 0;
+    uint64_t nRestoreHold = 0, nRestoreOnlineHeld = 0;
     void restoreStepWatched(Dev &d) {
         restoreWatch = &d;
         const uint64_t lostBefore = nConvergeLost;
@@ -3223,11 +3276,31 @@ struct Sim {
         logDev(d, std::string("stops, and starts again with the option ") + (d.folderChoice ? "on" : "off"));
     }
     // One draw, taken only for a computer made on: the settings steps, about 18 in 1000 of its turns. True if a step was made.
+    // `set-folder-off` (online-only S4b): the policy it has now, with one more folder turned off; nothing is removed (resident files stay current, D5).
+    uint64_t nSetFolderOff = 0, nOnlineChecked = 0, nOnlinePeak = 0;
+    void setFolderOffStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || d.policyRotted) return;
+        if (!d.dev) makeDevice(d);
+        Policy p = d.policySet ? d.policy : Policy();
+        const std::string f = pick(folderNames);
+        p.byFolder[f] = Rule::Off;
+        d.store->arm(0, false, 0);
+        d.policyWritten = false;
+        const Status st = d.dev->setPolicy(toEngine(p));
+        if (!st.ok()) fail("settings", "", d.name + ": setPolicy failed with nothing to blame: " + st.message, 1u << d.idx);
+        d.policy = p;
+        d.policySet = true;
+        modes[d.name].everOn = true;
+        ++nSetFolderOff;
+        logDev(d, "turns the folder " + f + " off");
+        watchPin(d);
+    }
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
         else if (r < 14) policyRotStep(d);
         else if (r < 18) featureOffRestartStep(d);
+        else if (r < 24) setFolderOffStep(d);
         else return false;
         return true;
     }
@@ -3619,12 +3692,12 @@ struct Sim {
         if (!before || !after) return;
         if (!deleted.empty())
             for (auto &dp : devs)
-                if (!isLeft(*dp, deleted) && fileFacts(dp->root / deleted).kind != FileFacts::File) {   // (a computer that leaves the name out never held the drive's file)
+                if (!isLeft(*dp, deleted) && !onRuleOff(*dp, deleted) && fileFacts(dp->root / deleted).kind != FileFacts::File) {   // (a computer that leaves the name out never held the drive's file, nor does one that keeps its folder off)
                     if (fileFacts(dp->root / deleted).kind == FileFacts::Folder && folderHoldsLeftOutFile(diskFiles(dp->root), dp->left, deleted)) continue;   // its folder of left-out files stays, and the drive's file waits
                     fail("planted", deleted, "a file was deleted by a planted batch on " + dp->name, 1u << dp->idx);
                 }
-        checkSame();
-        checkState();
+        if (anyOn()) { checkSameOnline(); checkStateOnline(); }
+        else { checkSame(); checkState(); }
     }
     // A sealed batch of a real computer, copied into the journal folder of another computer.
     void movedStep() {
@@ -3867,7 +3940,9 @@ struct Sim {
                     else if (k == 10) rosterStep(d);
                     else if (k == 12) leaveOutStep(d);
                     else if (k == 13) stateLossStep(d);
-                    else {
+                    else if (onlineRestoreHeld()) {
+                        ++nRestoreOnlineHeld;  // online-only files do not take part in a restore before S7 (deleteOnline, adoptAsEdit)
+                    } else {
                         if (!opt.plant.empty()) plantRestoreStart(d);
                         restoreStepWatched(d);
                         if (!opt.plant.empty()) plantRestoreEnd();
@@ -4029,8 +4104,84 @@ struct Sim {
                 o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
                 did = "one byte of " + f + " flipped on " + devs[0]->name;
             }
-        } else if (what == "state" || what == "history" || what == "vanish") {
-            const std::string k = what == "vanish" ? plantVanishKey() : what == "state" ? plantStateKey() : plantHistoryKey();
+        } else if (what == "same-online") {
+            // A file that two computers both hold (neither leaves it out): one byte of it is flipped on the first.
+            for (size_t i = 0; i < devs.size() && did.empty(); ++i)
+                for (const auto &kv : scan(devs[i]->root)) {
+                    if (kv.second.dir || kv.second.size == 0 || isLeft(*devs[i], kv.first)) continue;
+                    bool other = false;
+                    for (size_t j = 0; j < devs.size(); ++j)
+                        if (j != i && !isLeft(*devs[j], kv.first) && fileFacts(devs[j]->root / kv.first).kind == FileFacts::File) other = true;
+                    if (!other) continue;
+                    Bytes b = readFile(devs[i]->root / kv.first);
+                    b[0] ^= 1;
+                    std::ofstream o(devs[i]->root / kv.first, std::ios::binary | std::ios::trunc);
+                    o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+                    did = "one byte of " + kv.first + " flipped on " + devs[i]->name;
+                    break;
+                }
+        } else if (what == "state-online-list") {
+            // A file that is online-only on one computer is put on its disk (with the bytes another computer holds): the program's list still names it.
+            DriveState ds;
+            readAll(ds);
+            const State drive = ds.state();
+            for (auto &dp : devs) {
+                if (!did.empty()) break;
+                const std::map<std::string, Facts> disk = scanVisible(*dp);
+                for (const std::string &p : oracleOnline(*dp, drive, disk)) {
+                    for (auto &ep : devs) {
+                        if (ep.get() == dp.get() || fileFacts(ep->root / p).kind != FileFacts::File) continue;
+                        fs::create_directories((dp->root / p).parent_path());
+                        std::error_code cec;
+                        fs::copy_file(ep->root / p, dp->root / p, fs::copy_options::overwrite_existing, cec);
+                        if (cec) continue;
+                        did = p + " put on the disk of " + dp->name + ", which keeps it online-only";
+                        break;
+                    }
+                    if (!did.empty()) break;
+                }
+            }
+            if (did.empty()) plantWhy = "no file is online-only on one computer and held by another";
+        } else if (what == "join-online") {
+            if (!plantJoinDir.empty()) {
+                std::ofstream(plantJoinDir / "plant-join.txt", std::ios::binary) << "a file";
+                did = "a file made on the new computer that has every folder off";
+            } else plantWhy = "the final check did not reach the join of a computer with every folder off";
+        } else if (what == "quiet-online") {
+            for (auto &kv : quietBefore.lists) {
+                kv.second.insert("plant-quiet-online.txt");  // the list the check holds as the one before the quiet round
+                did = "the list of " + kv.first + " before the quiet round given a file it does not have";
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer has the feature";
+        } else if (what == "temp-online") {
+            for (auto &dp : devs)
+                if (!allOff({dp->name})) {
+                    fs::create_directories(dp->root / kReservedFolder);
+                    std::ofstream(dp->root / kReservedFolder / "plant-temp", std::ios::binary) << "x";
+                    did = "a name that does not belong made in the reserved folder of " + dp->name;
+                    break;
+                }
+            if (did.empty()) plantWhy = "no computer is on";
+        } else if (what == "off-means-off") {
+            // The program's own observer is told of a file placed in an off folder with no bytes ever there before (the observer is the one the
+            // check relies on, so a broken wiring shows).
+            for (auto &dp : devs) {
+                if (!did.empty()) break;
+                if (!dp->onCapable || !dp->policySet || !dp->dev || !dp->dev->observer.applied) continue;
+                std::vector<std::string> names = folderNames;
+                names.push_back("");
+                for (const std::string &f : names) {
+                    const std::string cand = (f.empty() ? "" : f + "/") + "plant-off.txt";
+                    if (!onRuleOff(*dp, cand)) continue;
+                    dp->dev->observer.applied(cand, Device::Note::Added, "", "", 1, 1700000000000LL);
+                    did = cand + " reported as placed on " + dp->name + ", in a folder it keeps off, with no record of it";
+                    break;
+                }
+            }
+            if (did.empty()) plantWhy = "no computer keeps a folder off";
+        } else if (what == "state" || what == "state-online" || what == "history" || what == "vanish") {
+            const std::string k = what == "vanish" ? plantVanishKey() : (what == "state" || what == "state-online") ? plantStateKey() : plantHistoryKey();
             if (!k.empty() && mem.objects.erase(k)) did = "the first journal batch of one computer removed from the bucket";
         } else if (what == "no-lost-delete") {
             // After a settle, a file every computer holds goes off the first computer's disk with no person's act and no log entry; the sync that follows
@@ -4845,6 +4996,210 @@ struct Sim {
         for (auto &dp : devs) ids.push_back(dp->dev ? dp->dev->id() : dp->id);
         return ids;
     }
+    // ---- online-only S4b, promise 18 (the old checks taught about online-only files). When any computer is on, `same` and `state` run these arms instead
+    // of the old ones (which stay as they are, for a run of off computers); `quiet` and `temp` also have an arm.
+    // same-online: every computer shows the same files, counting the online-only ones. Two computers are compared on what both hold; a file one holds
+    // and the other keeps online is not held to the other's disk, but the other must show it (online) somewhere.
+    void checkSameOnline() {
+        Scope prof("checkSameOnline");
+        if (skipped("same")) return;
+        DriveState dstate;
+        readAll(dstate);
+        const State drive = dstate.state();
+        std::vector<std::map<std::string, Facts>> disks;
+        std::vector<std::set<std::string>> online;
+        for (auto &dp : devs) {
+            disks.push_back(scanVisible(*dp));
+            online.push_back(oracleOnline(*dp, drive, disks.back()));
+        }
+        for (size_t i = 0; i < devs.size(); ++i)
+            for (size_t j = i + 1; j < devs.size(); ++j) {
+                const unsigned mask = (1u << i) | (1u << j);
+                std::map<std::string, Facts> fx = disks[i], fy = disks[j];
+                for (const std::string &p : online[j]) fx.erase(p);  // held here, kept online there
+                for (const std::string &p : online[i]) fy.erase(p);
+                for (auto it = fx.begin(); it != fx.end();) it = (it->second.dir && !disks[j].count(it->first) && anyUnder(online[j], it->first)) ? fx.erase(it) : std::next(it);
+                for (auto it = fy.begin(); it != fy.end();) it = (it->second.dir && !disks[i].count(it->first) && anyUnder(online[i], it->first)) ? fy.erase(it) : std::next(it);
+                samePair("same-online", Side{fx, devs[i]->root, &devs[i]->left, devs[i]->name}, Side{fy, devs[j]->root, &devs[j]->left, devs[j]->name}, mask, drive);
+                for (size_t a = 0; a < 2; ++a) {
+                    const size_t x = a ? j : i, y = a ? i : j;
+                    for (const std::string &p : online[y])
+                        if (!disks[x].count(p) && !online[x].count(p) && !isLeft(*devs[x], p))
+                            fail("same-online", p, devs[y]->name + " shows " + p + " online-only, and " + devs[x]->name + " shows nothing of it, on its disk or online-only", mask);
+                }
+            }
+    }
+    // state-online: what a computer holds on its disk, plus what it keeps online-only (Device::onlineList), is exactly what the drive says.
+    void checkStateOnline() {
+        ExecViewOn view;
+        Scope prof("checkStateOnline");
+        if (skipped("state")) return;
+        DriveState ds;
+        readAll(ds);
+        State s = ds.state();
+        for (auto &dp : devs) {
+            const Dev &d = *dp;
+            std::map<std::string, Facts> disk = scanVisible(d);
+            const Side side{disk, d.root, &d.left, d.name};
+            const std::set<std::string> online = oracleOnline(d, s, disk);
+            std::set<std::string> dirs;
+            for (const auto &kv : disk) {
+                if (side.left(kv.first)) continue;
+                if (kv.second.dir) { dirs.insert(kv.first); continue; }
+                auto f = s.files.find(kv.first);
+                if (f == s.files.end()) fail("state-online", kv.first, "the folders have this file; the drive state has not", 1u << d.idx);
+                if (f->second.size != kv.second.size) fail("state-online", kv.first, "size differs from the drive state", 1u << d.idx);
+                if (keyOfRecipe(f->second.recipe()) != keyOfBytes(readFile(d.root / kv.first)))
+                    fail("state-online", kv.first, "contents differ from the drive state", 1u << d.idx);
+                if (f->second.executable != kv.second.exec) fail("state-online", kv.first, "executable flag differs from the drive state", 1u << d.idx);
+            }
+            for (const auto &kv : s.files)
+                if (!side.left(kv.first) && !disk.count(kv.first) && !online.count(kv.first))
+                    fail("state-online", kv.first, "the drive state has this file; " + d.name + " has it neither on its disk nor online-only", 1u << d.idx);
+            for (const std::string &dname : s.folders)
+                if (!side.left(dname) && !dirs.count(dname) && !onlyLeftBelowInState(s, side, dname) && !anyUnder(online, dname))
+                    fail("state-online", dname, "the drive state has this folder; the folders have not", 1u << d.idx);
+            for (const std::string &dname : dirs)
+                if (!s.folders.count(dname) && !side.holdsLeft(dname)) fail("state-online", dname, "the folders have this folder; the drive state has not", 1u << d.idx);
+            // The program's own list is exactly the oracle's (a computer that is on and has the feature: onlineList is empty otherwise, and the oracle too).
+            const OnlineList got = d.dev->onlineList(std::string(), size_t(-1));
+            std::set<std::string> have;
+            for (const OnlineFile &f : got.files) have.insert(f.path);
+            uint64_t bytes = 0;
+            for (const std::string &p : online) bytes += s.files.at(p).size;
+            nOnlineChecked += online.size();
+            nOnlinePeak = std::max<uint64_t>(nOnlinePeak, online.size());
+            for (const std::string &p : online)
+                if (!have.count(p)) fail("state-online", p, "onlineList of " + d.name + " lacks a file the drive has and the computer keeps online-only", 1u << d.idx);
+            for (const std::string &p : have)
+                if (!online.count(p)) fail("state-online", p, "onlineList of " + d.name + " lists a file that is not online-only there (it is on its disk, or its folder is kept, or it is left out)", 1u << d.idx);
+            if (got.total != online.size() || got.totalBytes != bytes)
+                fail("state-online", "", "onlineList of " + d.name + " counts " + std::to_string(got.total) + " files and " + std::to_string(got.totalBytes) + " bytes; the oracle " + std::to_string(online.size()) + " and " + std::to_string(bytes), 1u << d.idx);
+        }
+        size_t copies = 0;
+        for (const auto &kv : s.files) copies += kv.second.conflictCopy;
+        maxCopies = std::max(maxCopies, copies);
+    }
+    // join (a computer that has chosen "every folder off"): a new computer with every folder off lists the same files as the drive, and holds none.
+    // (The old join check, which compares a new computer that keeps everything with the first computer, a computer that is never on, runs as always.)
+    fs::path plantJoinDir;
+    void checkJoinOnline() {
+        Scope prof("checkJoinOnline");
+        if (skipped("join")) return;
+        fs::path base = opt.dir / "join-online";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "folder");
+        SimStore store(mem);
+        Device::Options o;
+        o.displayName = "NewOff";
+        o.packTarget = 64 * 1024;
+        o.reserveBytes = 1 << 20;
+        o.crypto = crypto;
+        o.pool = makeDeferredPool(2);
+        o.checkpointEveryBatches = ~0ull;
+        o.folderChoice = true;
+        {
+            Device nd(store, base / "folder", base / "state", o);
+            nd.hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };
+            const Status ps = nd.setPolicy(FolderPolicy::chooseFolders({}));  // the setup question, answered before the first pull
+            if (!ps.ok()) fail("join-online", "", "a new computer cannot choose folders: " + ps.message);
+            auto g = nd.pull();
+            if (!g.ok()) fail("join-online", "", "a new computer with every folder off cannot pull: " + g.status.message);
+            plantJoinDir = base / "folder";
+            plantAt("join-online");
+            for (const auto &kv : scan(base / "folder"))
+                if (!kv.second.dir) fail("join-online", kv.first, "a new computer with every folder off holds a file of the drive");
+            DriveState dj;
+            readAll(dj);
+            const State s = dj.state();
+            const OnlineList l = nd.onlineList(std::string(), size_t(-1));
+            std::set<std::string> have;
+            uint64_t bytes = 0;
+            for (const OnlineFile &f : l.files) have.insert(f.path);
+            for (const auto &kv : s.files) {
+                bytes += kv.second.size;
+                if (!have.count(kv.first)) fail("join-online", kv.first, "a new computer with every folder off does not list a file of the drive");
+            }
+            for (const std::string &p : have)
+                if (!s.files.count(p)) fail("join-online", p, "a new computer with every folder off lists a file the drive has not");
+            if (l.total != s.files.size() || l.totalBytes != bytes) fail("join-online", "", "the new computer's list counts " + std::to_string(l.total) + " files; the drive has " + std::to_string(s.files.size()));
+            const uint64_t puts = store.puts;
+            auto p = nd.publish();
+            if (!p.ok()) fail("join-online", "", "a new computer with every folder off cannot publish: " + p.status.message);
+            if (store.puts != puts || p.value.batchesWritten != 0) fail("join-online", "", "a new computer that only pulled, with every folder off, had something to publish");
+        }
+        fs::remove_all(base, ec);
+        plantJoinDir.clear();
+    }
+    // quiet (the clause for online-only files): a sync with nothing to do changes no computer's online list and no byte of the reserved folder.
+    struct OnlineView {
+        std::map<std::string, std::set<std::string>> lists;  // computer name -> its online-only paths
+        std::map<std::string, Bytes> reserved;               // "computer/.jd-freed/name" -> bytes
+    };
+    OnlineView quietBefore;
+    OnlineView onlineView() {
+        OnlineView v;
+        if (!anyOn()) return v;
+        for (auto &dp : devs) {
+            if (!dp->dev) continue;
+            std::set<std::string> &l = v.lists[dp->name];
+            for (const OnlineFile &f : dp->dev->onlineList(std::string(), size_t(-1)).files) l.insert(f.path);
+            for (const auto &kv : scan(dp->root, ScanMode::All))
+                if (!kv.second.dir && under(kv.first, kReservedFolder)) v.reserved[dp->name + "/" + kv.first] = readFile(dp->root / kv.first);
+        }
+        return v;
+    }
+    void checkQuietOnline() {
+        if (skipped("quiet") || !anyOn()) return;
+        const OnlineView after = onlineView();
+        for (const auto &kv : quietBefore.lists) {
+            auto it = after.lists.find(kv.first);
+            if (it == after.lists.end() || it->second != kv.second)
+                fail("quiet-online", "", kv.first + " changed its list of online-only files in a round with nothing to do (" + std::to_string(kv.second.size()) + " before, " + std::to_string(it == after.lists.end() ? 0 : it->second.size()) + " after)");
+        }
+        if (quietBefore.reserved != after.reserved) fail("quiet-online", "", "a byte of a reserved folder changed in a round with nothing to do");
+    }
+    // temp (for a computer that is on): the reserved folder is allowed, with the index and spare names the design gives it; no other name that starts with ".jd-".
+    static bool reservedNameOk(const std::string &leaf) {
+        auto hex = [&](size_t at, size_t n) {
+            if (leaf.size() < at + n) return false;
+            for (size_t i = at; i < at + n; ++i)
+                if (!((leaf[i] >= '0' && leaf[i] <= '9') || (leaf[i] >= 'a' && leaf[i] <= 'f'))) return false;
+            return true;
+        };
+        if (leaf.compare(0, 6, "index.") == 0) return leaf.size() == 14 && hex(6, 8);
+        if (leaf.size() > 10 && leaf[0] == 's' && hex(1, 8) && leaf[9] == '-') {
+            size_t i = 10;
+            while (i < leaf.size() && leaf[i] >= '0' && leaf[i] <= '9') ++i;
+            return i > 10 && i < leaf.size() && leaf[i] == '.';
+        }
+        return false;
+    }
+    void checkTempOnline() {
+        Scope prof("checkTempOnline");
+        if (skipped("temp")) return;
+        for (auto &dp : devs)
+            for (const auto &kv : scan(dp->root, ScanMode::All)) {
+                const std::string &f = kv.first;
+                if (f == kReservedFolder || under(f, kReservedFolder)) {
+                    if (allOff({dp->name})) fail("temp-online", f, dp->name + " is off and holds the reserved folder", 1u << dp->idx);
+                    if (f == kReservedFolder) continue;
+                    if (parentOf(f) != kReservedFolder || kv.second.dir || !reservedNameOk(leafOf(f)))
+                        fail("temp-online", f, "a name that does not belong in the reserved folder is on " + dp->name, 1u << dp->idx);
+                    continue;
+                }
+                if (isTempName(f)) fail("temp-online", f, "a temporary file is left on " + dp->name, 1u << dp->idx);
+            }
+    }
+    // off-means-off (promise 22): see noteOffArrival. After every settle nothing the observer saw may be a file placed in an off folder without a record.
+    void checkOffMeansOff() {
+        Scope prof("checkOffMeansOff");
+        if (skipped("off-means-off") || offPending.empty()) return;
+        const OffArrival a = offPending.front();
+        offPending.clear();
+        fail("off-means-off", a.path, "off-means-off: " + devs[size_t(a.dev)]->name + " placed " + a.path + " in a folder it keeps off, though it had never held bytes at that name and it is not a copy of the person's own file", 1u << a.dev);
+    }
     // ---- online-only S4a: promise 21, off-is-today. A computer that has never been on (modes) holds nothing of the feature: no reserved folder,
     // no policy, unsure, or proved file in its state folder, a pin of 1, and every batch of its own is the writer's plain version (kJournalVersion) with no Free records. Reads only.
     std::map<DeviceId, uint64_t> offSeq;  // batches of each journal the check has already read
@@ -4920,13 +5275,16 @@ struct Sim {
         healFlips();
         plantArmed = final && !opt.plant.empty();
         const bool convergence = converge();  // false: a current file needs a piece that is lost for good
-        if (plantArmed && !convergence && (opt.plant == "same" || opt.plant == "state" || opt.plant == "join"))
+        if (plantArmed && !convergence && (opt.plant == "same" || opt.plant == "state" || opt.plant == "join" || opt.plant == "same-online" || opt.plant == "state-online" || opt.plant == "state-online-list" || opt.plant == "join-online"))
             plantWhy = "the final check does not run check " + opt.plant + " here (a current file needs a piece that is lost for good)";
         if (convergence) {
             plantAt("same");
-            checkSame();
+            plantAt("same-online");
+            if (anyOn()) checkSameOnline(); else checkSame();
             plantAt("state");
-            checkState();
+            plantAt("state-online");
+            plantAt("state-online-list");
+            if (anyOn()) checkStateOnline(); else checkState();
         }
         plantAt("journal");  // (every check that reads the journals names a damaged one "journal"; the first to read is checkHistory)
         plantAt("history");
@@ -4934,12 +5292,17 @@ struct Sim {
         plantAt("pieces");
         checkPieces();
         plantAt("temp");
-        checkTemp();
+        plantAt("temp-online");
+        if (anyOn()) checkTempOnline(); else checkTemp();
         plantAt("quiet");
+        quietBefore = onlineView();
+        plantAt("quiet-online");
         checkQuiet();
+        checkQuietOnline();
         if (convergence) {
             plantAt("join");
             checkJoin();
+            if (anyOn()) checkJoinOnline();
         }
         plantAt("secrecy");
         checkSecrecy(final);
@@ -4948,6 +5311,8 @@ struct Sim {
         plantAt("settings");
         for (const char *sub : {"settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule"}) plantAt(sub);
         checkSettings();
+        plantAt("off-means-off");
+        checkOffMeansOff();
         log(~0u, "-- checked");
     }
 
@@ -5103,7 +5468,8 @@ RunResult run(const Options &options) {
     gSimDropsStamp = options.noStamp;
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
-    if (o.plant.compare(0, 8, "settings") == 0) o.folderChoice = true;  // its target is a computer that has chosen folders
+    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off")
+        o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
     gDet.active = true;
@@ -5153,7 +5519,9 @@ RunResult run(const Options &options) {
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     if (o.folderChoice)  // (a run with the option off prints exactly what it always did)
         sum << std::dec << ", settings: " << sim.nPolicy << " policy steps (" << sim.nPolicyKilled << " stopped by a power cut, " << sim.nPolicyRefused << " refused with the option off), "
-            << sim.nPolicyRot << " policy files damaged, " << sim.nFeatureOff << " restarts with the option turned over";
+            << sim.nPolicyRot << " policy files damaged, " << sim.nFeatureOff << " restarts with the option turned over, online-only: " << sim.nSetFolderOff
+            << " folders turned off, " << sim.nOnlineChecked << " online-only files checked (at most " << sim.nOnlinePeak << " on one computer), " << sim.nOffArrivalsSeen
+            << " arrivals in off folders judged, " << sim.nRestoreOnlineHeld << " restore steps held";
     if (o.stateLoss) sum << std::dec << ", state-loss: " << sim.nStateLoss << " steps, notices answered " << sim.nNoticeDelete << " delete here / " << sim.nNoticeKeep << " keep (" << sim.nNoticeFiles << " files)";
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;
