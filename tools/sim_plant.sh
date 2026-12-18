@@ -30,7 +30,10 @@ if [ "$1" = "--run-one" ]; then
     # Writes $out/<check>.log (the last run), <check>.seed (the seed and mode of that run), <check>.notes (a line per run
     # where the plant had no target).
     check=$2; first=$3; steps=$4; limit=$5; mode=$6; tries=$7
-    out="$root/build/sim/plant-$first"
+    # restore-shadow needs a restore to a moment whose state holds a copy name made by the shadow rule: seed 29201 (plain, 3 computers) has one
+    [ "$check" = "restore-shadow" ] && { first=29201; mode="--plain"; }
+    out0=$3
+    out="$root/build/sim/plant-$out0"
     cap=""
     if command -v systemd-run >/dev/null 2>&1; then cap="systemd-run --user --scope -q -p MemoryMax=4G"; fi
     rm -f "$out/$check.notes"
