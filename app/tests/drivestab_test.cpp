@@ -325,6 +325,11 @@ private Q_SLOTS:
         v.figuresKnown = true;
         v.freeableBytes = 3ull << 30;
         v.heldBytes = 1ull << 20;
+        // S5: until the bucket passes the list check the figure does not promise anything can be freed now.
+        tab.setCleanup(v);
+        QVERIFY2(note->text().startsWith("Could be freed once this bucket passes the list check: "), qPrintable(note->text()));
+        QVERIFY(!note->text().contains("Can be freed now"));
+        v.listProven = true;
         tab.setCleanup(v);
         QVERIFY(check->isEnabled());
         QVERIFY(note->isVisibleTo(&tab));
@@ -338,6 +343,7 @@ private Q_SLOTS:
         p.refused = true;
         p.paused = true;
         p.why = int(jd::Why::DamagedBatch);
+        p.canRetire = true;
         p.computer = "Old Laptop";
         p.device = QByteArray(16, '\x07');
         p.since = QDateTime(QDate(2026, 12, 8), QTime(12, 0));
@@ -364,9 +370,36 @@ private Q_SLOTS:
         jd::CleanupView w = v;
         w.refused = true;
         w.why = int(jd::Why::NotStamped);
-        tab.setCleanup(w);
-        QVERIFY(note->text().contains("Cleanup is waiting until every computer has opened the drive"));
-        QVERIFY(!paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
+        w.computer = "Old Mac";
+        w.device = QByteArray(16, '\x09');
+        w.canRetire = true;
+        tab.setCleanup(w);   // S4: it names the computer and offers the same way out
+        QCOMPARE(paused->text(), QString("Cleanup is waiting: Old Mac has not opened the drive with a JeffDrive that knows about cleanup."));
+        QVERIFY(retire->isVisibleTo(&tab));
+        // S2: when the paused computer is this one, no button that cannot work: it says what to do instead.
+        jd::CleanupView me = p;
+        me.aboutThisComputer = true;
+        tab.setCleanup(me);
+        QVERIFY(paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
+        QVERIFY2(paused->text().contains("Disconnect this computer below and connect it again"), qPrintable(paused->text()));
+        // S3: a key this drive lacks may only mean this computer is behind: no way to mark the computer as gone.
+        jd::CleanupView key = p;
+        key.why = int(jd::Why::UnknownKey);
+        key.canRetire = false;
+        tab.setCleanup(key);
+        QVERIFY(paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
+        QVERIFY(paused->text().contains("Update JeffDrive on this computer"));
+        // Q3: a damaged roster entry says so in plain words (the engine's sentence).
+        jd::CleanupView ros = v;
+        ros.refused = true;
+        ros.why = int(jd::Why::RosterDamaged);
+        ros.reason = "A computer list entry is damaged: roster/00000007";
+        ros.figuresKnown = false;
+        tab.setCleanup(ros);
+        QCOMPARE(paused->text(), QString("A computer list entry is damaged: roster/00000007"));
+        QVERIFY(!retire->isVisibleTo(&tab));
+        w = v;
+        w.refused = true;
         w.why = int(jd::Why::ListNotProven);
         tab.setCleanup(w);
         QVERIFY(!note->text().contains("Cleanup is waiting"));

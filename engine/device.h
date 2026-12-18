@@ -436,6 +436,8 @@ public:
         bool refused = false;
         Refused refusal;
         size_t planPacks = 0;   // when not refused: the packs a plan would take
+        bool aboutThisComputer = false;   // the refusal names this computer (its own records), which cannot mark itself as gone
+        bool listProven = false;          // the list-after-write result that was passed in (the figures say "could be freed" until it is)
     };
     Result<CleanupReport> cleanupReport(bool listAfterWriteProven = false);
     // O4, "This computer is gone for good": writes retired/<id> for another computer, with the number of the last batch of its journal that

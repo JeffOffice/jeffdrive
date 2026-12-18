@@ -310,6 +310,7 @@ QString DrivesTab::waitingText(int why)
     case Why::TimeFarFromLocal:
     case Why::TimeBeforeModified:
     case Why::TimeBeforeIntent: return say("Cleanup is waiting because the clock of your storage service and this computer's clock do not agree.");
+    case Why::StampAhead: return say("Cleanup is waiting because your storage service's list of files looks out of date. Check again in a few minutes.");
     case Why::PolicyUnreadable:
     case Why::GcUnreadable:
     case Why::HoldUnreadable:
@@ -335,24 +336,38 @@ void DrivesTab::setCleanup(const CleanupView &view)
     }
     QStringList lines;
     if (view.figuresKnown) {
-        lines << say("Can be freed now: %1. Held by pieces still in use: %2.")
-                     .arg(QLocale().formattedDataSize(qint64(view.freeableBytes), 1), QLocale().formattedDataSize(qint64(view.heldBytes), 1));
+        const QString freed = QLocale().formattedDataSize(qint64(view.freeableBytes), 1);
+        const QString held = QLocale().formattedDataSize(qint64(view.heldBytes), 1);
+        // Until the bucket has passed the list check nothing can be freed at all, so the figure does not say it can.
+        lines << (view.listProven ? say("Can be freed now: %1. Held by pieces still in use: %2.").arg(freed, held)
+                                  : say("Could be freed once this bucket passes the list check: %1. Held by pieces still in use: %2.").arg(freed, held));
         lines << say("Nothing is removed yet.");
     }
-    if (view.refused && !view.paused) {
-        const QString w = waitingText(view.why);
-        if (!w.isEmpty()) lines << w;
+    QString about;   // the sentence about one computer (or the drive's list), with its way out
+    if (view.refused) {
+        const QString who = view.computer.isEmpty() ? say("A computer") : view.computer;
+        const Why why = static_cast<Why>(view.why);
+        if (view.aboutThisComputer && (view.paused || why == Why::NotStamped))
+            about = say("Cleanup is paused: this computer's own records on your drive cannot be used. Disconnect this computer below and connect it again; it joins as a new computer, and the old entry can then be marked as gone.");
+        else if (why == Why::UnknownKey)
+            about = say("Cleanup is paused: %1's records use a key this computer does not have yet. Update JeffDrive on this computer and check again.").arg(who);
+        else if (why == Why::NotStamped)
+            about = say("Cleanup is waiting: %1 has not opened the drive with a JeffDrive that knows about cleanup.").arg(who);
+        else if (why == Why::RosterDamaged)
+            about = view.reason;
+        else if (view.paused)
+            about = view.since.isValid() ? say("Cleanup is paused: %1's records cannot be read since %2.").arg(who, dayText(view.since))
+                                         : say("Cleanup is paused: %1's records cannot be read.").arg(who);
+        else {
+            const QString w = waitingText(view.why);
+            if (!w.isEmpty()) lines << w;
+        }
     }
     m_cleanupNote->setText(lines.join(QLatin1Char(' ')));
     m_cleanupNote->setVisible(!lines.isEmpty());
-    const bool paused = view.refused && view.paused;
-    if (paused) {
-        const QString who = view.computer.isEmpty() ? say("A computer") : view.computer;
-        m_cleanupPaused->setText(view.since.isValid() ? say("Cleanup is paused: %1's records cannot be read since %2.").arg(who, dayText(view.since))
-                                                      : say("Cleanup is paused: %1's records cannot be read.").arg(who));
-    }
-    m_cleanupPaused->setVisible(paused);
-    m_cleanupRetire->setVisible(paused && !view.device.isEmpty());
+    m_cleanupPaused->setText(about);
+    m_cleanupPaused->setVisible(!about.isEmpty());
+    m_cleanupRetire->setVisible(view.refused && view.canRetire && !view.aboutThisComputer && !view.device.isEmpty());
 }
 
 void DrivesTab::askToRetire()

@@ -2069,11 +2069,13 @@ Result<Device::CleanupReport> Device::cleanupReport(bool listAfterWriteProven) {
     o.listAfterWriteProven = listAfterWriteProven;
     auto in = gatherPlanInput(*store_, crypto(), o);
     if (!in.ok()) { r.status = in.status; return r; }
+    r.value.listProven = listAfterWriteProven;
     r.value.figures = dryRun(in.value);
     const PlanResult p = plan(in.value);
     if (const Refused *x = std::get_if<Refused>(&p)) {
         r.value.refused = true;
         r.value.refusal = *x;
+        r.value.aboutThisComputer = x->hasDevice && x->device == id_;
     } else {
         r.value.planPacks = std::get<Plan>(p).packs.size();
     }

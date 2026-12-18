@@ -46,6 +46,10 @@ struct CleanupView {
     QString computer;                 // the computer it is about (paused)
     QByteArray device;                // ... and its id, for "This computer is gone for good"
     QDateTime since;                  // from when its records cannot be read, when known
+    bool canRetire = false;           // "This computer is gone for good" may be offered for `device` (its records truly cannot be read, or it never stamped)
+    bool aboutThisComputer = false;   // `device` is this computer itself: it cannot mark itself as gone
+    bool listProven = false;          // the bucket passed the list check: only then are the figures "can be freed now"
+    QString reason;                   // the refusal in plain words, from the engine
 };
 
 class RetentionModel : public QObject {

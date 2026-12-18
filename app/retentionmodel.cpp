@@ -110,10 +110,14 @@ void RetentionModel::start(Op op, quint64 days, quint64 seenDays, const QByteArr
                         c.freeableBytes = rep.value.figures.freeableBytes;
                         c.heldBytes = rep.value.figures.heldBytes;
                         c.refused = rep.value.refused;
+                        c.listProven = rep.value.listProven;
+                        c.aboutThisComputer = rep.value.aboutThisComputer;
                         if (c.refused) {
                             const Refused &x = rep.value.refusal;
                             c.why = int(x.why);
                             c.paused = x.paused;
+                            c.canRetire = x.canRetire;
+                            c.reason = QString::fromStdString(x.reason);
                             c.computer = QString::fromStdString(x.computer);
                             if (x.hasDevice) c.device = QByteArray(reinterpret_cast<const char *>(x.device.data()), int(x.device.size()));
                             if (x.since != kNoTime) c.since = QDateTime::fromSecsSinceEpoch(x.since);
