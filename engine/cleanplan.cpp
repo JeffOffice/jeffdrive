@@ -173,17 +173,31 @@ bool deviceTrouble(const PlanDevice &d, Refused &r) {
         r.computer = nameOf(d);
         r.since = d.unreadableSince;
         r.reason = what;
+        r.canRetire = why == Why::DamagedBatch || why == Why::Gap;
         return true;
     };
     if (d.retired) {
         if (d.batches.size() > d.retired->lastGoodSequence)
             return about(Why::RetiredIsActive, "A computer that was marked as gone for good has written again, so cleanup waits.");
+        // O4 accepts the loss of records that were already unreadable when it was marked. Records that WERE readable then and are not now
+        // are a new loss: their heads are not known, so nothing is planned (not a pause the person can end: it is already marked).
+        if (d.batches.size() < d.retired->lastGoodSequence) {
+            about(Why::Unreadable, "Records of a computer that was marked as gone for good, which could be read then, cannot be read now, so cleanup waits.");
+            r.paused = true;
+            r.canRetire = false;
+            return true;
+        }
         return false;
     }
     if (d.unknownKey) return about(Why::UnknownKey, "The records of a computer use a key this drive does not have, so cleanup is paused.");
     if (d.damaged) return about(Why::DamagedBatch, "The records of a computer cannot be read, so cleanup is paused.");
     if (d.readError) return about(Why::Unreadable, "The records of a computer could not be read from the bucket, so cleanup waits.");
     if (d.highestKey > d.batches.size()) return about(Why::Gap, "The records of a computer have a gap, so cleanup is paused.");
+    if (d.stampSequence && *d.stampSequence > d.highestKey) {
+        about(Why::StampAhead, "A computer's own note says its records go further than the bucket's list shows, so cleanup waits.");
+        r.paused = false;
+        return true;
+    }
     return false;
 }
 
@@ -203,6 +217,8 @@ const char *whyName(Why w) {
     case Why::TimeBeforeModified: return "TimeBeforeModified";
     case Why::TimeBeforeIntent: return "TimeBeforeIntent";
     case Why::NotStamped: return "NotStamped";
+    case Why::StampAhead: return "StampAhead";
+    case Why::RosterDamaged: return "RosterDamaged";
     case Why::ListNotProven: return "ListNotProven";
     case Why::ModifiedMissing: return "ModifiedMissing";
     case Why::HoldUnreadable: return "HoldUnreadable";
@@ -247,6 +263,7 @@ PlanResult plan(const PlanInput &in) {
         case TimeRefusal::BeforeRemembered: return refuse(Why::TimeBeforeIntent, v.reason);
         }
     }
+    if (!in.damagedRoster.empty()) return refuse(Why::RosterDamaged, "A computer list entry is damaged: " + in.damagedRoster);
     if (!in.policiesReadable) return refuse(Why::PolicyUnreadable, "The drive's setting for how long to keep old versions cannot be read, so cleanup waits.");
     if (!in.gcReadable) return refuse(Why::GcUnreadable, "The cleanup notes in the bucket cannot be read, so cleanup waits.");
     if (!in.holdsReadable) return refuse(Why::HoldUnreadable, "A restore or export is in progress, so cleanup waits.");
@@ -254,8 +271,18 @@ PlanResult plan(const PlanInput &in) {
         Refused r;
         r.why = Why::NotStamped;
         for (const PlanDevice &d : in.devices)
-            if (!bytesStampOk(d)) r.devices.push_back(d.id);
+            if (!bytesStampOk(d)) {
+                r.devices.push_back(d.id);
+                r.deviceNames.push_back(nameOf(d));
+            }
         if (!r.devices.empty()) {
+            r.hasDevice = true;   // the first of them, for the words and for "gone for good" (the same way out as a paused drive)
+            size_t first = 0;   // another computer than this one, when there is one (this one cannot mark itself as gone)
+            for (size_t i = 0; i < r.devices.size(); ++i)
+                if (!(r.devices[i] == in.self)) { first = i; break; }
+            r.device = r.devices[first];
+            r.computer = r.deviceNames[first];
+            r.canRetire = true;
             r.reason = "A computer on this drive has not yet been seen to run a JeffDrive that knows about cleanup, so cleanup waits.";
             return r;
         }
@@ -285,7 +312,7 @@ PlanResult plan(const PlanInput &in) {
 
 Figures dryRun(const PlanInput &in) {
     Figures f;
-    if (!in.policiesReadable) return f;
+    if (!in.policiesReadable || !in.damagedRoster.empty()) return f;
     for (const PlanDevice &d : in.devices) {
         Refused r;
         if (deviceTrouble(d, r)) return f;
@@ -307,9 +334,10 @@ bool waitPassed(const IntentRecord &intent, int64_t serviceNow, int64_t localNow
     return (__int128)serviceNow - intent.serviceAt >= kCleanWaitSeconds && (__int128)localNow - intent.localAt >= kCleanWaitSeconds;
 }
 
-std::vector<std::string> deletableAfterWait(const IntentRecord &intent, const Plan &fresh, int64_t serviceNow, int64_t localNow) {
+std::vector<std::string> deletableAfterWait(const IntentRecord &intent, const Plan &fresh) {
     std::vector<std::string> out;
-    if (!waitPassed(intent, serviceNow, localNow)) return out;
+    if (!waitPassed(intent, fresh.serviceNow, fresh.localNow)) return out;
+    if (fresh.lastBatch != intent.lastBatch) return out;   // a journal grew (or shrank, or a computer came or went) since the intent
     if (fresh.effectiveDays > intent.effectiveDays) return out;   // the retention grew: the intent is void
     for (const PlanPackProof &want : intent.packs)
         for (const PlanPackProof &have : fresh.packs)

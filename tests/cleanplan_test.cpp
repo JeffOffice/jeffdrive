@@ -8,6 +8,7 @@
 #include <tuple>
 #include "check.h"
 #include "cleanplan.h"
+#include "journal.h"
 #include "pack.h"
 
 using namespace jd;
@@ -215,18 +216,23 @@ RefOut reference(const PlanInput &in) {
     if (!in.policiesReadable) out.reasons.insert(Why::PolicyUnreadable);
     if (!in.gcReadable) out.reasons.insert(Why::GcUnreadable);
     if (!in.holdsReadable) out.reasons.insert(Why::HoldUnreadable);
+    if (!in.damagedRoster.empty()) out.reasons.insert(Why::RosterDamaged);
     for (const PlanPack &p : in.packs) if (p.modified == kNoTime) out.reasons.insert(Why::ModifiedMissing);
     // ---- computers
-    bool structural = !in.policiesReadable;
+    bool structural = !in.policiesReadable || !in.damagedRoster.empty();
     for (const PlanDevice &d : in.devices) {
         const bool retired = d.retired.has_value();
         if (retired) {
             if (d.batches.size() > d.retired->lastGoodSequence) { out.reasons.insert(Why::RetiredIsActive); structural = true; }
+            // M1: records that could be read when it was retired and cannot now: their heads are unknown.
+            if (d.batches.size() < d.retired->lastGoodSequence) { out.reasons.insert(Why::Unreadable); structural = true; }
         } else {
             if (d.unknownKey) { out.reasons.insert(Why::UnknownKey); structural = true; }
             else if (d.damaged) { out.reasons.insert(Why::DamagedBatch); structural = true; }
             if (d.readError) { out.reasons.insert(Why::Unreadable); structural = true; }
             if (!d.damaged && !d.unknownKey && !d.readError && d.highestKey > d.batches.size()) { out.reasons.insert(Why::Gap); structural = true; }
+            // M2: its own stamp says its journal went further than the listing shows.
+            if (d.stampSequence.has_value() && *d.stampSequence > d.highestKey) { out.reasons.insert(Why::StampAhead); structural = true; }
             bool stamped;
             if (d.highestKey == 0) stamped = d.stampSequence.has_value();
             else stamped = d.newestReadable && (d.newestVersion >= 5 || (d.stampSequence.has_value() && *d.stampSequence >= d.highestKey));
@@ -328,6 +334,7 @@ PlanInput randomInput(Gen &g) {
     s.in.policiesReadable = !g.chance(2);
     s.in.gcReadable = !g.chance(2);
     s.in.holdsReadable = !g.chance(2);
+    if (g.chance(2)) s.in.damagedRoster = "roster/00000003";
     // policies
     const uint64_t options[] = {7, 30, 365, kForeverDays};
     std::set<int64_t> used;
@@ -488,7 +495,7 @@ TEST(cleanplan_property_plan_agrees_with_an_independent_reference_on_random_driv
     CHECK(nonEmpty > 150);
     CHECK(refusedCount > 800);
     for (Why w : {Why::DamagedBatch, Why::Gap, Why::UnknownKey, Why::Unreadable, Why::RetiredIsActive, Why::PolicyUnreadable, Why::GcUnreadable,
-                  Why::TimeMissing, Why::TimeFarFromLocal, Why::TimeBeforeModified, Why::TimeBeforeIntent, Why::NotStamped, Why::ListNotProven,
+                  Why::TimeMissing, Why::TimeFarFromLocal, Why::TimeBeforeModified, Why::TimeBeforeIntent, Why::NotStamped, Why::StampAhead, Why::RosterDamaged, Why::ListNotProven,
                   Why::ModifiedMissing, Why::HoldUnreadable, Why::OverTheCap}) {
         if (byReason[w] < 5) jdtest::fail(__FILE__, __LINE__, std::string("the random drives rarely or never reach ") + whyName(w));
     }
@@ -647,6 +654,111 @@ TEST(cleanplan_a_retired_computer_is_not_waited_for_and_waking_up_is_refused) {
     if (refused(woke)) CHECK(refusal(woke).why == Why::RetiredIsActive);
 }
 
+TEST(cleanplan_m1_a_retired_computer_whose_readable_records_shrank_is_refused_and_a_dead_pack_is_not_planned) {
+    // The review's case: computer 2 was retired while its batches 1 and 2 were readable (lastGood = 2). Later batch 2 cannot be read. Its
+    // head "g" used piece 5, in pack 0 (announced by computer 1), and no other live piece sits in pack 0: without batch 2 the pack looks dead.
+    Scene s;
+    s.padNewest();
+    s.put(1, "a", {1}, VersionId(), kNow - 10 * kDay, {0});
+    s.put(2, "z", {7}, VersionId(), kNow - 100 * kDay, {});
+    s.put(2, "g", {5}, VersionId(), kNow - 90 * kDay, {});
+    s.pack(0, {5}, kNow - 100 * kDay);
+    RetiredRecord rr;
+    rr.lastGoodSequence = 2;
+    rr.atSeconds = kNow - kDay;
+    s.dev(2).retired = rr;
+    PlanResult with = plan(s.in);
+    CHECK(!refused(with));
+    CHECK(keysOf(with).empty());   // piece 5 is the head of "g": pack 0 stays
+    // Batch 2 is gone (damaged now, or lost): its heads are not known, so nothing is planned.
+    Scene t = s;
+    t.dev(2).batches.pop_back();
+    t.dev(2).highestKey = 1;
+    PlanResult r = plan(t.in);
+    CHECK(refused(r));
+    if (!refused(r)) return;
+    CHECK(refusal(r).why == Why::Unreadable);
+    CHECK(refusal(r).paused);
+    CHECK(refusal(r).hasDevice && refusal(r).device == devOf(2));
+    CHECK(!refusal(r).canRetire);   // it is marked already
+    CHECK(!dryRun(t.in).known);
+    // A retired computer that could read fewer than lastGood even then does not exist: lastGood is what was read. Fewer readable than
+    // lastGood is the only way to get here.
+    t.dev(2).batches.clear();
+    t.dev(2).highestKey = 0;
+    CHECK(refused(plan(t.in)));
+}
+
+TEST(cleanplan_m2_a_stamp_beyond_the_listing_refuses_a_stale_list) {
+    Scene s;
+    s.padNewest();
+    VersionId a = s.put(1, "a", {1}, VersionId(), kNow - 300 * kDay, {0});
+    s.put(1, "a", {2}, a, kNow - 250 * kDay);
+    s.pack(0, {1}, kNow - 300 * kDay);
+    s.dev(1).stampSequence = 2;   // its stamp agrees with the listing
+    CHECK(!refused(plan(s.in)));
+    s.dev(1).stampSequence = 3;   // it wrote (and stamped) a third batch that the listing does not show
+    PlanResult r = plan(s.in);
+    CHECK(refused(r));
+    if (!refused(r)) return;
+    CHECK(refusal(r).why == Why::StampAhead);
+    CHECK(!refusal(r).paused);
+    CHECK(!refusal(r).canRetire);
+    CHECK(!dryRun(s.in).known);
+}
+
+TEST(cleanplan_only_records_that_cannot_be_read_or_an_old_build_may_be_marked_as_gone_and_a_damaged_roster_says_so) {
+    Scene s;
+    s.padNewest();
+    s.put(1, "a", {1}, VersionId(), kNow - 300 * kDay, {0});
+    s.pack(0, {1}, kNow - 300 * kDay);
+    // S3
+    Scene dm = s;
+    dm.dev(1).damaged = true;
+    dm.dev(1).highestKey = 2;
+    dm.dev(1).newestReadable = false;
+    CHECK(refusal(plan(dm.in)).canRetire);
+    Scene gap = s;
+    gap.dev(1).highestKey = 4;
+    CHECK(refusal(plan(gap.in)).why == Why::Gap && refusal(plan(gap.in)).canRetire);
+    Scene key = dm;
+    key.dev(1).unknownKey = true;
+    CHECK(refusal(plan(key.in)).why == Why::UnknownKey && !refusal(plan(key.in)).canRetire);   // this computer may only be behind
+    Scene err = s;
+    err.dev(1).readError = true;
+    CHECK(refusal(plan(err.in)).why == Why::Unreadable && !refusal(plan(err.in)).canRetire);   // a bucket that did not answer
+    // S4: NotStamped names the computers that are not stamped, with their names, and the same way out; another computer than this one first.
+    Scene ns = s;
+    ns.put(2, "z", {7}, VersionId(), kNow - 100 * kDay, {}, 3);   // an old build, named "computer 2"
+    PlanResult r = plan(ns.in);
+    CHECK(refused(r));
+    if (!refused(r)) return;
+    CHECK(refusal(r).why == Why::NotStamped);
+    CHECK(refusal(r).canRetire && refusal(r).hasDevice && refusal(r).device == devOf(2));
+    CHECK(refusal(r).computer == "computer 2");
+    CHECK_EQ(refusal(r).devices.size(), size_t(1));
+    CHECK_EQ(refusal(r).deviceNames.size(), size_t(1));
+    // a roster ghost with no batch and no stamp has no name: the start of its id
+    Scene ghost = s;
+    PlanDevice g;
+    g.id = devOf(5);
+    g.inRoster = true;
+    ghost.in.devices.push_back(g);
+    r = plan(ghost.in);
+    CHECK(refused(r) && refusal(r).why == Why::NotStamped && refusal(r).device == devOf(5));
+    CHECK(refusal(r).computer == toHex(devOf(5)).substr(0, 8));
+    // Q3
+    Scene ro = s;
+    ro.in.damagedRoster = "roster/00000007";
+    r = plan(ro.in);
+    CHECK(refused(r));
+    if (!refused(r)) return;
+    CHECK(refusal(r).why == Why::RosterDamaged);
+    CHECK(refusal(r).reason == "A computer list entry is damaged: roster/00000007");
+    CHECK(!refusal(r).canRetire);
+    CHECK(!dryRun(ro.in).known);
+}
+
 TEST(cleanplan_clocks_that_disagree_refuse) {
     Scene base;
     base.padNewest();
@@ -731,25 +843,38 @@ TEST(cleanplan_a_policy_changed_during_the_wait_voids_or_shortens_nothing_it_mus
     intent.localAt = kNow;
     intent.effectiveDays = planOf(first).effectiveDays;
     intent.packs = planOf(first).packs;
+    intent.lastBatch = planOf(first).lastBatch;
     // Eight days later nothing changed: the pack is deletable.
     Scene later = s;
     later.in.serviceNow = later.in.localNow = kNow + 8 * kDay;
     PlanResult fresh = plan(later.in);
     CHECK(!refused(fresh));
-    CHECK(deletableAfterWait(intent, planOf(fresh), kNow + 8 * kDay, kNow + 8 * kDay) == std::vector<std::string>({packKeyOf(0)}));
-    // Not before the wait is over.
-    CHECK(deletableAfterWait(intent, planOf(fresh), kNow + 6 * kDay, kNow + 6 * kDay).empty());
+    CHECK(deletableAfterWait(intent, planOf(fresh)) == std::vector<std::string>({packKeyOf(0)}));
+    // Not before the wait is over: a plan made on day 6 (S1: the clocks are the fresh plan's own, there is no clock to pass in) and the
+    // very plan the intent came from (made at the intent's own time) are both too early.
+    Scene early = s;
+    early.in.serviceNow = early.in.localNow = kNow + 6 * kDay;
+    CHECK(deletableAfterWait(intent, planOf(plan(early.in))).empty());
+    CHECK(deletableAfterWait(intent, planOf(first)).empty());
+    // A journal that grew since the intent (a computer wrote another batch, or a new one came): the intent is void.
+    Plan grew = planOf(fresh);
+    grew.lastBatch[devOf(1)] += 1;
+    CHECK(deletableAfterWait(intent, grew).empty());
+    Plan newcomer = planOf(fresh);
+    newcomer.lastBatch[devOf(9)] = 1;
+    CHECK(deletableAfterWait(intent, newcomer).empty());
     // On day 2 the person chose Forever: that takes effect at once, so the fresh plan is empty and so is the intersection.
     later.in.policies.push_back(Scene::policy(2, kForeverDays, kNow + 2 * kDay));
     fresh = plan(later.in);
     CHECK(!refused(fresh));
     CHECK(keysOf(fresh).empty());
-    CHECK(deletableAfterWait(intent, planOf(fresh), kNow + 8 * kDay, kNow + 8 * kDay).empty());
+    CHECK(deletableAfterWait(intent, planOf(fresh)).empty());
     // A longer retention in the fresh plan voids the intent even if the pack is still in it (365 days: the pack is 250 days old, kept; so
     // build the case where it would still be in the plan: a plan made under a longer retention that still holds the pack).
     Plan grown = planOf(first);
     grown.effectiveDays = 365;
-    CHECK(deletableAfterWait(intent, grown, kNow + 8 * kDay, kNow + 8 * kDay).empty());
+    grown.serviceNow = grown.localNow = kNow + 8 * kDay;
+    CHECK(deletableAfterWait(intent, grown).empty());
     // A shorter retention chosen during the wait takes effect 7 days after it was chosen, never before: 30 -> 7 chosen on day 1 leaves the
     // effective retention at 30 for 7 days.
     Scene shorter = s;
@@ -761,7 +886,8 @@ TEST(cleanplan_a_policy_changed_during_the_wait_voids_or_shortens_nothing_it_mus
     // The pack changed under the same name (a different LastModified): it is skipped.
     Plan moved = planOf(first);
     moved.packs[0].modified += 1;
-    CHECK(deletableAfterWait(intent, moved, kNow + 8 * kDay, kNow + 8 * kDay).empty());
+    moved.serviceNow = moved.localNow = kNow + 8 * kDay;
+    CHECK(deletableAfterWait(intent, moved).empty());
 }
 
 TEST(cleanplan_forever_and_new_packs_and_unannounced_packs_are_never_planned) {

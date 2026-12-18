@@ -250,6 +250,20 @@ TEST(cleanread_the_unproven_bucket_a_damaged_batch_and_an_old_build_each_refuse)
     }
 }
 
+TEST(cleanread_a_damaged_roster_entry_is_a_refusal_in_plain_words_not_a_failure_to_look) {
+    Healthy d;
+    CHECK(d.mem.put(rosterKey(7), Bytes{9, 9, 9}).ok());   // an entry that is no entry
+    auto in = d.gather();
+    CHECK(in.ok());   // the look succeeded: it is a finding
+    if (!in.ok()) return;
+    PlanResult r = plan(in.value);
+    CHECK(refused(r));
+    if (!refused(r)) return;
+    CHECK(std::get<Refused>(r).why == Why::RosterDamaged);
+    CHECK(std::get<Refused>(r).reason == "A computer list entry is damaged: " + rosterKey(7));
+    CHECK(!dryRun(in.value).known);
+}
+
 TEST(cleanread_the_service_clock_and_the_local_clock_are_both_asked) {
     Healthy d;
     d.mem.serviceClock = [] { return kNow + 8 * kDay; };   // the service's clock jumped forward

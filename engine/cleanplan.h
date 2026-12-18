@@ -105,6 +105,7 @@ struct PlanInput {
     bool serviceTimeKnown = false;
     int64_t serviceNow = 0;            // the service's time (its Date header)
     int64_t localNow = 0;              // this computer's own clock
+    std::string damagedRoster;         // the key of a roster entry that cannot be read ("" none): it may name any computer, so the plan refuses
     bool listAfterWriteProven = false; // R10: the bucket test showed list-after-write for this bucket
 };
 
@@ -121,6 +122,8 @@ enum class Why {
     TimeBeforeModified,
     TimeBeforeIntent,
     NotStamped,
+    StampAhead,          // a computer's stamp says its journal ended beyond what the listing shows (a stale or short listing)
+    RosterDamaged,       // a roster entry cannot be read (it may name a computer)
     ListNotProven,
     ModifiedMissing,     // a pack with no LastModified
     HoldUnreadable,      // a fresh hold: holds cannot be read yet
@@ -137,6 +140,10 @@ struct Refused {
     std::string computer;              // its name
     int64_t since = kNoTime;           // service time from which its records cannot be read, when known
     std::vector<DeviceId> devices;     // NotStamped: all of them
+    std::vector<std::string> deviceNames;   // ... and their names, in the same order (the name of a computer that never wrote a batch is its id's start)
+    // The person may mark the computer (device) as gone for good: only where its records truly cannot be read (a damaged batch, a gap) or an
+    // old build never stamped. Not for a key this drive lacks (this computer may only be behind), a slow bucket, or a clock.
+    bool canRetire = false;
 };
 
 struct PlanPackProof {
@@ -181,12 +188,14 @@ struct IntentRecord {
     int64_t localAt = 0;
     uint64_t effectiveDays = kForeverDays;
     std::vector<PlanPackProof> packs;
+    std::map<DeviceId, uint64_t> lastBatch;   // every computer's last batch number the plan read (Plan::lastBatch of the plan it came from)
 };
 // True only when BOTH clocks say D has passed since the intent (a clock that went back, or one that jumped forward alone, does not
 // shorten the wait).
 bool waitPassed(const IntentRecord &intent, int64_t serviceNow, int64_t localNow);
 // The packs a mover may take after the wait: those in the intent AND in a fresh plan made under no longer a retention than the intent
-// (a retention that grew voids the intent), with the same LastModified, once the wait has passed. Empty otherwise.
-std::vector<std::string> deletableAfterWait(const IntentRecord &intent, const Plan &fresh, int64_t serviceNow, int64_t localNow);
+// (a retention that grew voids the intent), with the same LastModified, once the wait has passed on the clocks the FRESH plan was made
+// with (never a clock the caller passes), and only when every computer's journal still ends where the intent saw it. Empty otherwise.
+std::vector<std::string> deletableAfterWait(const IntentRecord &intent, const Plan &fresh);
 
 }  // namespace jd

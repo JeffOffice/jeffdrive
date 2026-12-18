@@ -146,7 +146,7 @@ Result<SideRecords> readSideRecords(ObjectStore &store, const DriveCrypto *crypt
         if (!got.ok()) { r.status = got.status.code == Status::NotFound ? Status::error(Status::Unavailable, "a roster entry vanished") : got.status; return r; }
         auto d = got.value.size() > kMaxRosterObjectBytes ? Result<DeviceId>{Status::error(Status::Corrupt, "too long"), {}}
                                                            : decodeRosterEntry(got.value, n, crypto);
-        if (!d.ok()) { r.status = Status::error(Status::Corrupt, "the roster entry " + k + " cannot be read"); return r; }
+        if (!d.ok()) { r.status = Status::error(Status::Corrupt, k); return r; }
         r.value.roster.insert(d.value);
     }
     keys.clear();

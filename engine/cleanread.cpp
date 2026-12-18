@@ -56,6 +56,11 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
     auto journals = reader.devices();
     if (!journals.ok()) { r.status = journals.status; return r; }
     auto side = readSideRecords(store, crypto);
+    if (!side.ok() && side.status.code == Status::Corrupt && side.status.message.compare(0, 7, "roster/") == 0) {   // (its message is the entry's key)
+        // A roster entry that cannot be read: not a failure to look but a finding, and the plan refuses with it (docs/format.md).
+        in.damagedRoster = side.status.message;
+        side = Result<SideRecords>();
+    }
     if (!side.ok()) { r.status = side.status; return r; }
     std::set<DeviceId> all(journals.value.begin(), journals.value.end());
     all.insert(side.value.roster.begin(), side.value.roster.end());
