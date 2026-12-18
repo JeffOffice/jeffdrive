@@ -6,6 +6,7 @@
 #include "drivekey.h"
 #include "driveconfig.h"
 
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QtGlobal>
 
@@ -27,6 +28,60 @@ bool needsThePerson(ProblemKind k)
            k == ProblemKind::NameNotAllowedHere || k == ProblemKind::FolderMissing || k == ProblemKind::FolderEmpty || k == ProblemKind::DriveTooNew || k == ProblemKind::Other || k == ProblemKind::FileNoPermission ||
            k == ProblemKind::BucketGone || k == ProblemKind::StorageFull;
 }
+
+// The person's answer, carried out on the runner's own thread between passes (the one thread that may call the device's answers).
+class RunnerChoices : public ComebackBackend {
+public:
+    explicit RunnerChoices(SyncRunner *runner) : m_runner(runner) {}
+    ChoiceAnswer deleteHere(const QStringList &paths) override
+    {
+        Device::ChoiceResult res;
+        const bool ran = run([&](Device &d) { res = d.deleteHere(toStd(paths)); }, paths);
+        ChoiceAnswer a = ran ? answerOf(res) : notRun(paths);
+        return a;
+    }
+    ChoiceAnswer keepAsCopies(const QStringList &paths) override
+    {
+        size_t taken = 0;
+        // (the copies are journaled by the publish that follows; if it cannot be done now, the next walk does it)
+        const bool ran = run([&](Device &d) {
+            taken = d.keepAsCopies(toStd(paths));
+            d.publish();
+        }, paths);
+        if (!ran) return notRun(paths);
+        ChoiceAnswer a;
+        a.done = paths.mid(0, int(std::min<size_t>(taken, size_t(paths.size()))));
+        return a;
+    }
+
+private:
+    static std::vector<std::string> toStd(const QStringList &paths)
+    {
+        std::vector<std::string> out;
+        for (const QString &p : paths) out.push_back(p.toStdString());
+        return out;
+    }
+    static ChoiceAnswer answerOf(const Device::ChoiceResult &res)
+    {
+        ChoiceAnswer a;
+        for (const std::string &p : res.done) a.done << QString::fromStdString(p);
+        for (const auto &f : res.failed) a.failed.push_back({QString::fromStdString(f.first), QString::fromStdString(f.second)});
+        return a;
+    }
+    static ChoiceAnswer notRun(const QStringList &paths)
+    {
+        ChoiceAnswer a;
+        a.ran = false;
+        for (const QString &p : paths)
+            a.failed.push_back({p, QCoreApplication::translate("jd::RunnerBridge", "JeffDrive is not syncing right now. Try again in a moment.")});
+        return a;
+    }
+    bool run(const std::function<void(Device &)> &task, const QStringList &)
+    {
+        return m_runner->runTask(task) == TaskResult::Done;
+    }
+    SyncRunner *m_runner;
+};
 
 } // namespace
 
@@ -57,12 +112,14 @@ SyncStatus RunnerBridge::toStatus(const RunnerStatus &st, qint64 runnerNowMs, co
 }
 
 RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *parent)
-    : QObject(parent), m_controller(controller), m_folder(setup.folder)
+    : QObject(parent), m_controller(controller), m_folder(setup.folder), m_comeback(nullptr)
 {
     m_store = std::move(setup.store);
     m_clock = setup.runner.clock ? setup.runner.clock : realRunnerClock();
     setup.device.displayName = setup.computerName.toStdString();
     auto device = std::make_unique<Device>(*m_store, pathOf(setup.folder), pathOf(setup.stateFolder), setup.device);
+    // Delete Here moves a file to the system's Trash; without this function the engine leaves every file and says so.
+    device->trashFunction = setup.trash ? std::move(setup.trash) : std::function<bool(const std::filesystem::path &)>(moveFileToTrash);
     RunnerOptions opt = std::move(setup.runner);
     opt.folder = pathOf(setup.folder);
     opt.stateFolder = pathOf(setup.stateFolder);
@@ -72,6 +129,26 @@ RunnerBridge::RunnerBridge(SyncController *controller, Setup setup, QObject *par
         QMetaObject::invokeMethod(this, [this, st] { offer(st); }, Qt::QueuedConnection);
     };
     m_runner = std::make_unique<SyncRunner>(std::move(device), std::move(opt));
+
+    // The engine tells the files that wait and the files held back on the runner's thread; the model lives on this one.
+    m_choiceBackend = std::make_unique<RunnerChoices>(m_runner.get());
+    m_comeback.setBackend(m_choiceBackend.get());
+    auto listOf = [](const std::vector<std::string> &paths) {
+        QStringList out;
+        for (const std::string &p : paths) out << QString::fromStdString(p);
+        return out;
+    };
+    m_runner->device().observer.awaitingChoice = [this, listOf](const std::vector<std::string> &paths) {
+        QMetaObject::invokeMethod(this, [this, list = listOf(paths)] { m_comeback.setAwaiting(list); }, Qt::QueuedConnection);
+    };
+    m_runner->device().observer.notBackedUp = [this, listOf](const std::vector<std::string> &paths, const std::string &reason) {
+        QMetaObject::invokeMethod(this, [this, list = listOf(paths), why = QString::fromStdString(reason)] { m_comeback.setNotBackedUp(list, why); }, Qt::QueuedConnection);
+    };
+    connect(&m_comeback, &ComebackModel::issuesChanged, this, [this] {   // (the cards change now, not at the next status)
+        if (m_quit) return;
+        m_coalescer.clear();
+        deliver(m_runner->status());
+    });
 
     m_elapsed.start();
     m_flush.setSingleShot(true);
@@ -220,6 +297,7 @@ void RunnerBridge::apply(const RunnerStatus &st)
     if (m_marks) m_marks->poke();
     SyncStatus status = m_tracker.update(st, m_clock->nowMs(), m_controller->now());
     status.exporting = m_exporting && status.restoring;
+    for (Issue &i : m_comeback.issues()) status.issues.push_back(std::move(i));   // (files that wait for a choice, are held back, or stayed)
     if (status != m_controller->status()) m_controller->setStatus(status);
     if (!fresh.isEmpty()) Q_EMIT conflictCopiesKept(fresh);
 }

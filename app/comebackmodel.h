@@ -50,6 +50,7 @@ public:
     // `backend` is not owned and must outlive the model (null: an answer says the drive is not running).
     explicit ComebackModel(ComebackBackend *backend = nullptr, QObject *parent = nullptr);
     ~ComebackModel() override;   // waits for an answer under way
+    void setBackend(ComebackBackend *backend) { m_backend = backend; }
 
     // The engine's list of waiting files, as of its last walk (empty: none wait). The notice is asked for (noticeWanted) when a file that was
     // not waiting before is on it; the same files again, or fewer, ask for nothing.

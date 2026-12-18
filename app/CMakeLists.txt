@@ -131,6 +131,7 @@ add_executable(jeffdriveapptests
   tests/conflictnotice_test.cpp
   tests/comebackmodel_test.cpp
   tests/comebacknotice_test.cpp
+  tests/comebackwiring_test.cpp
   tests/settingspage_test.cpp
   tests/drivestab_test.cpp
   tests/aboutpage_test.cpp

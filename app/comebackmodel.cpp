@@ -103,9 +103,9 @@ void ComebackModel::answer(bool keep)
     ComebackBackend *backend = m_backend;
     m_thread = std::thread([this, backend, paths, keep] {
         ChoiceAnswer a = keep ? backend->keepAsCopies(paths) : backend->deleteHere(paths);
-        QMetaObject::invokeMethod(this, [this, a = std::move(a)] {
+        QMetaObject::invokeMethod(this, [this, keep, a = std::move(a)] {
             m_busy = false;
-            m_failures = a.failed;
+            m_failures = keep ? QList<ChoiceFailure>() : a.failed;   // (the card says "could not be deleted": nothing is said of a keep that did not happen, the files still wait)
             Q_EMIT issuesChanged();
             Q_EMIT answered(a);
         }, Qt::QueuedConnection);
