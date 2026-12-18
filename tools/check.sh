@@ -9,6 +9,17 @@ dir="$root/build/check-$$"
 log="$dir/test.log"
 rm -rf "$dir"
 mkdir -p "$dir" || exit 1
+
+# The simulator's old checks may not be weakened (tools/check_old_checks.sh). It reads git history, so an export
+# without .git skips it and says so.
+if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    if ! sh "$root/tools/check_old_checks.sh"; then
+        echo "check: OLD CHECKS CHANGED after $(( $(date +%s) - start )) s"
+        exit 1
+    fi
+else
+    echo "check: not a git checkout, so the old-check guard was skipped"
+fi
 cap=""
 if command -v systemd-run >/dev/null 2>&1; then cap="systemd-run --user --scope -q -p MemoryMax=16G"; fi
 launcher=""
