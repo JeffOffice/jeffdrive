@@ -827,7 +827,7 @@ struct Sim {
 
     // counters, for the summary
     uint64_t nUser = 0, nSync = 0, nOffline = 0, nConn = 0, nConnFired = 0, nPower = 0, nPowerFired = 0, nWaits = 0,
-             nKeeps = 0, nChecks = 0, nSkipped = 0, nHolds = 0, nHeldPublishes = 0, nClicks = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreLost = 0, nConvergeLost = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
+             nKeeps = 0, nChecks = 0, nSkipped = 0, nHolds = 0, nHeldPublishes = 0, nClicks = 0, nFailedPulls = 0, nLedgerChecked = 0, nLedgerGone = 0, nRestore = 0, nRestoreLost = 0, nRestoreShadow = 0, nConvergeLost = 0, nRestoreKilled = 0, nRestoreReached = 0, nRestoreStopped = 0, nRestoreFinished = 0, nRestoreVerified = 0, nRestoreAside = 0, nRestoreAsideFiles = 0, nNewerMoved = 0, nNewerKept = 0, nNewerChecked = 0, nLeaveOut = 0, nLeaveOutRefused = 0,
              nR3b = 0, nR3c = 0, nR3d = 0, nR3e = 0;  // how often each case of the Leave Out rules was really exercised (see leaveOutStep)
     size_t maxCopies = 0;
     // What the roster must achieve: after a computer has published (a step the fault model left alone, its
@@ -1455,7 +1455,8 @@ struct Sim {
     void restoreStepWatched(Dev &d) {
         restoreWatch = &d;
         const uint64_t lostBefore = nConvergeLost;
-        restoreStep(d);
+        if (shadowPossible()) restoreStepShadow(d);
+        else restoreStep(d);
         if (nConvergeLost != lostBefore) ++nRestoreLost;  // a current file needs a piece lost for good: the folders cannot be expected to agree, so no restore can be verified
         if (restoreWatch) restoreWatchEnd();
     }
@@ -2494,6 +2495,448 @@ struct Sim {
         checkSame();
         checkTemp();
     }
+    void restoreStepShadow(Dev &d) {
+        Scope prof("restoreStep");
+        shadowStepActive = false;
+        if (skipped("restore")) return;
+        ++nRestore;
+        healFlips();  // a bit flipped in a journal batch stays in the bucket until a check: verify() would rightly see a checkpoint ahead of the journals
+        if (!converge()) return;
+        if (!d.dev) makeDevice(d);
+        const VersionKeys before = versionKeys();
+        DriveState ds;
+        readAll(ds);
+        {
+            // The computer must know what the journals say before it is asked to look back.
+            if (!d.dev->open().ok()) return;
+            State truthState = ds.state();
+            if (!(d.dev->knownDriveState() == truthState)) return;  // this computer is not (yet) seeing every journal: it cannot be asked to look back
+        }
+        std::vector<std::string> paths;
+        ds.forEachPathTail([&](const PathTail &t) { if (t.hasPut) paths.push_back(*t.path); });
+        if (paths.empty()) return;
+        std::sort(paths.begin(), paths.end());
+        History h(*d.dev);
+        HistoryOptions ho;
+        ho.retentionMs = 0;
+        h.setOptions(ho);
+        const uint64_t kind = rnd(4);
+        const int interrupt = chance(55) ? int(1 + rnd(3)) : 0;  // 1 killed at a point, 2 connection lost, 3 cancelled after a file
+        // A restore of the drive to a moment takes out, about half the time, the files that did not exist then (engine/history.h).
+        const bool removeNewer = kind == 2 && chance(50);
+        static const char *const kPoints[7] = {"fetched", "staged", "aside", "kept", "placed", "removing", "removed"};
+        const std::string point = kPoints[rnd(removeNewer ? 7 : 5)];
+        std::string target0 = pick(paths);
+        if (kind == 1) {
+            auto page = h.deleted("", DeletedCursor(), 40);
+            if (!page.ok() || page.value.items.empty()) return;
+            target0 = pick(page.value.items).path;
+        }
+        std::vector<VersionRef> refs = ds.versionRefs(target0);
+        std::vector<VersionRef> puts;
+        for (const VersionRef &v : refs) if (v.kind == Change::Put) puts.push_back(v);
+        if (puts.empty()) return;
+        // A deleted file comes back as its last version; any version otherwise.
+        const VersionRef ver = kind == 1 ? puts.back() : pick(puts);
+        std::string saveAs;
+        std::map<std::string, std::string> expect;   // path -> key every computer must hold afterward
+        std::map<std::string, std::pair<std::string, std::string>> derived;   // name -> (the path it is a copy of, key); names in `expect` that the moment's state only rendered, from a file shadowed by another's folder entries
+        std::string keptBytesKey, kept;
+        std::string plan;
+        int64_t moment = 0;
+        std::set<std::string> newerBefore;
+        std::map<std::string, std::string> newerSafe;     // removeNewer: path -> key of its bytes, for each newer file whose bytes are in the drive
+        std::map<std::string, std::string> headAtPlan;
+        std::set<std::string> editedKeys;                 // removeNewer: keys of those edits
+        std::map<std::string, std::string> newerUnsafe;   // removeNewer: path -> key of the unpublished bytes the person put there since
+        if (kind == 3) {
+            saveAs = join(parentOf(target0), "Copy of " + leafOf(target0));
+        }
+        if (kind != 2 && (isLeft(d, target0) || (!saveAs.empty() && isLeft(d, saveAs)))) {
+            // A name on this computer's list is refused, whatever else is asked: nothing is put on the disk, and nothing changes.
+            const std::string at = saveAs.empty() ? target0 : saveAs;
+            const FileFacts f0 = fileFacts(d.root / at);
+            const Bytes b0 = f0.kind == FileFacts::File ? readFile(d.root / at) : Bytes();
+            RestoreOutcome refused;
+            if (kind == 0 || kind == 3) refused = h.restoreVersion(target0, ver.version, saveAs);
+            else refused = h.restoreDeleted(target0, std::string());
+            if (refused.result != RestoreResult::LeftOut)
+                fail("restore", at, d.name + " restored a name that is on its Leave Out list (result " + std::to_string(int(refused.result)) + ")", 1u << d.idx);
+            const FileFacts f1 = fileFacts(d.root / at);
+            if (f1.kind != f0.kind || (f0.kind == FileFacts::File && (f1.size != f0.size || readFile(d.root / at) != b0)))
+                fail("restore", at, d.name + " changed a file on its Leave Out list while refusing to restore it", 1u << d.idx);
+            ++nLeaveOutRefused;
+            return;
+        }
+        std::map<std::string, Bytes> beforeDisk;  // d's own files before, to see "whole, old or new" afterward
+        for (const auto &kv : scan(d.root))
+            if (!kv.second.dir && !isTempName(kv.first)) beforeDisk[kv.first] = readFile(d.root / kv.first);
+        // An unpublished edit of the very file, now and then.
+        const bool editFirst = kind != 2 && chance(30) && fileFacts(d.root / (saveAs.empty() ? target0 : saveAs)).kind == FileFacts::File;
+        Bytes mine;
+        if (editFirst) {
+            mine = someContent();
+            const std::string at = saveAs.empty() ? target0 : saveAs;
+            if (!writeUser(d, at, mine, false)) return;
+            keptBytesKey = keyOfBytes(mine);
+        }
+        const std::string wrote = saveAs.empty() ? target0 : saveAs;
+        // The call.
+        RestoreOutcome outcome;
+        FolderRestore many;
+        bool killed = false;
+        int filesDone = 0;
+        if (kind == 2) {
+            // The plan first, as a person would see it; the files that are newer must stay.
+            moment = kClockBase + int64_t(rnd(uint64_t(step) + 1)) * 1000;
+            auto plan2 = h.diffAsOf(moment, "", true, [&](const DiffItem &i) { if (i.kind == DiffItem::Newer) newerBefore.insert(i.path); return true; });
+            if (!plan2.ok()) fail("restore", "", "the plan could not be made: " + plan2.status.message);
+            if (removeNewer) {
+                std::set<std::string> pendingElsewhere;
+                // A path whose versions are in a conflict has a head and a loser kept as a copy: taking the head out lets the loser be the file.
+                std::set<std::string> conflicted;
+                for (const auto &kv : ds.state().files)
+                    if (!kv.second.conflictOf.empty()) conflicted.insert(kv.second.conflictOf);
+                for (auto &dp : devs)
+                    if (dp.get() != &d)
+                        for (const auto &kv : dp->ledger) pendingElsewhere.insert(kv.first);
+                // Now and then the person has changed one newer file since the last sync (its bytes are in no version).
+                std::vector<std::string> cands;
+                for (const std::string &n : newerBefore)
+                    if (fileFacts(d.root / n).kind == FileFacts::File && !isTempName(n) && !isCopyName(n)) cands.push_back(n);
+                for (int i = 0; i < 2 && !cands.empty() && chance(40); ++i) {
+                    const size_t at = size_t(rnd(cands.size()));
+                    const std::string n = cands[at];
+                    cands.erase(cands.begin() + long(at));
+                    const Bytes edit = someContent();
+                    if (writeUser(d, n, edit, false)) { newerUnsafe[n] = keyOfBytes(edit); editedKeys.insert(newerUnsafe[n]); }
+                }
+                // Safe when the bytes on this computer (an edit too: it may happen to equal an old version) are bytes some version of the path already has.
+                for (const std::string &n : newerBefore) {
+                    if (isTempName(n) || isCopyName(n)) continue;
+                    newerUnsafe.erase(n);
+                    if (conflicted.count(n)) continue;
+                    if (pendingElsewhere.count(n)) continue;   // another computer holds an unpublished change there: it may bring the file back
+                    bool plain = true;
+                    for (size_t at = n.find('/'); at != std::string::npos; at = n.find('/', at + 1))
+                        if (fileFacts(d.root / n.substr(0, at)).kind != FileFacts::Folder) plain = false;
+                    if (!plain || fileFacts(d.root / n).kind != FileFacts::File) continue;
+                    const std::string key = keyOfBytes(readFile(d.root / n));
+                    bool inHistory = false;
+                    for (const VersionRef &v : ds.versionRefs(n))
+                        if (v.kind == Change::Put && keyOfRecipe(v.change().recipe) == key) inHistory = true;
+                    { const State st = ds.state(); auto h = st.files.find(n); headAtPlan[n] = h == st.files.end() ? std::string("none") : keyOfRecipe(h->second.recipe()); }
+                    if (inHistory) newerSafe[n] = key;
+                    else newerUnsafe[n] = key;
+                }
+            }
+        }
+        const int64_t keep = moment;
+        if (removeNewer) restoredSinceSettle.push_back(moment);
+        auto first = [&]() {
+            const bool interrupted = interrupt != 0;
+            RestoreControl rc;
+            rc.onFile = [&](const RestoreOutcome &) { ++filesDone; };
+            if (interrupted && interrupt == 3) rc.cancelled = [&]() { return filesDone >= 1; };
+            if (interrupted && interrupt == 1) h.killAt = [&](const std::string &where, const std::string &) { return where == point; };
+            if (interrupted && interrupt == 2) d.store->arm(1 + int(rnd(6)), chance(40), 0);
+            if (kind == 0 || kind == 3) outcome = h.restoreVersion(target0, ver.version, saveAs, rc);
+            else if (kind == 1) outcome = h.restoreDeleted(target0, std::string(), rc);
+            else {
+                ApplyOptions ao;
+                ao.removeNewer = removeNewer;
+                many = h.applyAsOf(keep, "", ao, rc);
+            }
+            d.store->disarm();
+            h.killAt = nullptr;
+            killed = outcome.result == RestoreResult::Killed;
+        };
+        logDev(d, std::string("restores ") + (kind == 0 ? "a version of " : kind == 1 ? "the deleted " : kind == 3 ? "a copy of a version of " : "the drive to a moment, ") + target0 +
+                       (interrupt ? " (interrupted, kind " + std::to_string(interrupt) + (interrupt == 1 ? " at " + point : std::string()) + ")" : "") + (removeNewer ? ", newer files move" : ""));
+        ++nRestoreReached;
+        first();
+        const bool stopped = killed || (kind == 2 ? many.cancelled || !many.status.ok() : outcome.result == RestoreResult::Failed || outcome.result == RestoreResult::Cancelled);
+        if (killed) ++nRestoreKilled;
+        if (stopped) ++nRestoreStopped;
+        if (stopped) {
+            // The program starts again on the same folders; whatever is on the disk is whole.
+            d.dev.reset();
+            makeDevice(d);
+            d.checkKnown = true;
+            d.dev->open();
+            // The name of a file that was there is never empty, at whatever point the program stopped.
+            if (editFirst && fileFacts(d.root / wrote).kind != FileFacts::File)
+                fail("restore", wrote, "the name of an existing file was empty after a stopped restore (point " + point + ", interrupt " + std::to_string(interrupt) + ")");
+            std::set<std::string> okKeys;
+            for (const auto &kv : beforeDisk) okKeys.insert(keyOfBytes(kv.second));
+            if (editFirst) okKeys.insert(keyOfBytes(mine));  // the unpublished bytes: in place, or moved to the name that keeps them
+            okKeys.insert(keyOfRecipe(ver.change().recipe));
+            for (const std::string &k : editedKeys) okKeys.insert(k);   // the person's edit of a newer file, made after the plan
+            if (kind == 2) {
+                const State then = ds.stateAsOf(moment);
+                for (const auto &kv : then.files) okKeys.insert(keyOfRecipe(kv.second.recipe()));
+            }
+            for (const auto &kv : scan(d.root)) {
+                if (kv.second.dir) continue;
+                if (isTempName(kv.first)) fail("restore", kv.first, "a temporary file is left after a stopped restore, and the program started again");
+                if (!okKeys.count(keyOfBytes(readFile(d.root / kv.first))) && !(kv.first == wrote && beforeDisk.count(kv.first)))
+                    fail("restore", kv.first, "a file is neither an old version nor a restored one after a stopped restore");
+            }
+            History again(*d.dev);
+            again.setOptions(ho);
+            RestoreControl rc;
+            if (kind == 0 || kind == 3) outcome = again.restoreVersion(target0, ver.version, saveAs, rc);
+            else if (kind == 1) outcome = again.restoreDeleted(target0, std::string(), rc);
+            else {
+                ApplyOptions ao;
+                ao.removeNewer = removeNewer;
+                many = again.applyAsOf(keep, "", ao, rc);
+            }
+        }
+        ++nRestoreFinished;
+        if (kind == 2 && !many.status.ok()) fail("restore", "", "applying the plan failed: " + many.status.message);
+        if (kind == 2 && many.leftOut != 0 && d.left.empty()) fail("restore", "", d.name + " counted left-out files with an empty Leave Out list", 1u << d.idx);
+        const bool placedOne = kind != 2 && (outcome.result == RestoreResult::Restored || outcome.result == RestoreResult::AlreadyThere);
+        if (editFirst) {
+            // However often it was stopped and tried again, the unpublished bytes were kept once, never twice.
+            int copies = 0;
+            for (const auto &kv : scan(d.root))
+                if (!kv.second.dir && kv.first != wrote && !beforeDisk.count(kv.first) && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey &&
+                    (kv.first.find(" (changed on ") != std::string::npos || kv.first.find(" (kept copy ") != std::string::npos))
+                    ++copies;
+            if (copies > 1) fail("restore", wrote, "the unpublished bytes were kept " + std::to_string(copies) + " times (point " + point + ", interrupt " + std::to_string(interrupt) + ")");
+        }
+        if (kind != 2 && !placedOne && outcome.result != RestoreResult::MissingPiece && outcome.result != RestoreResult::InTheWay &&
+            outcome.result != RestoreResult::NameNotAllowed && outcome.result != RestoreResult::OutsideFolder)
+            fail("restore", target0, "a restore that nothing stopped did not finish: result " + std::to_string(int(outcome.result)) + " " + outcome.detail);
+        if (kind != 2 && outcome.result == RestoreResult::MissingPiece && !rotEver && !lostBy(ver))
+            fail("restore", target0, "a version said a piece is missing, and no step lost one: " + outcome.detail);
+        if (placedOne) {
+            expect[wrote] = keyOfRecipe(ver.change().recipe);
+            if (!outcome.keptAs.empty()) {
+                kept = outcome.keptAs;
+                if (!editFirst) fail("restore", wrote, "bytes were kept as a copy, but nothing unpublished was there");
+                ledgerMove(d, wrote, kept);
+            } else if (editFirst && keyOfBytes(mine) != expect[wrote]) {
+                // A stopped restore may already have moved the edit to its kept name: the second call finds the file placed
+                // and says nothing of it. The bytes must then be on the disk under another name, and every computer must get them.
+                if (stopped)
+                    for (const auto &kv : scan(d.root))
+                        if (kept.empty() && !kv.second.dir && kv.first != wrote && !beforeDisk.count(kv.first) && !isTempName(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) kept = kv.first;
+                if (!kept.empty()) ledgerMove(d, wrote, kept);
+                else ledgerErase(d, wrote);
+                if (kept.empty() && !inJournals(wrote, keptBytesKey)) {
+                    std::string where = "nowhere on disk";
+                    for (const auto &kv : scan(d.root))
+                        if (!kv.second.dir && !beforeDisk.count(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keptBytesKey) where = kv.first;
+                    fail("restore", wrote, "an unpublished edit was overwritten and is in no version (interrupt " + std::to_string(interrupt) + " at " + point + ", stopped " + std::to_string(stopped) + ", result " + std::to_string(int(outcome.result)) + "; the bytes are " + where + ")");
+                }
+            }
+        }
+        if (kind == 2) {
+            const State then = ds.stateAsOf(moment);
+            for (const auto &kv : then.files) {
+                const FileFacts f = fileFacts(d.root / kv.first);
+                if (f.kind == FileFacts::File && !isTempName(kv.first) && !isLeft(d, kv.first)) {
+                    expect[kv.first] = keyOfRecipe(kv.second.recipe());
+                    const std::string origin = shadowOrigin(then, kv.first);
+                    if (!origin.empty()) { derived[kv.first] = {origin, expect[kv.first]}; shadowStepActive = true; }
+                }
+            }
+            if (!removeNewer)
+                for (const std::string &n : newerBefore)
+                    if (beforeDisk.count(n) && fileFacts(d.root / n).kind == FileFacts::Missing) fail("restore", n, "a file that is newer than the moment was removed by a restore to a moment");
+            if (removeNewer) {
+                // What was safe in the drive has left this folder; what was not is still here with its bytes.
+                nNewerMoved += many.movedToDeleted;
+                nNewerKept += many.newerKept;
+                // The engine says which it kept (a file this computer has no record of syncing stays: taking it out would journal nothing).
+                for (const RestoreOutcome &o : many.failures)
+                    if (o.result == RestoreResult::NewerKept && newerSafe.count(o.path)) {
+                        newerUnsafe[o.path] = newerSafe[o.path];
+                        newerSafe.erase(o.path);
+                    }
+                for (const auto &kv : newerSafe) {
+                    // Taken out: Missing, or a folder the moment has there (the restore itself made it where the file stood).
+                    const FileFacts now = fileFacts(d.root / kv.first);
+                    if (now.kind != FileFacts::Missing && !(now.kind == FileFacts::Folder && then.folders.count(kv.first)))
+                        fail("restore", kv.first, "a newer file whose bytes are in the drive was not taken out by a restore to a moment (moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", interrupt " + std::to_string(interrupt) + ")");
+                }
+                for (const auto &kv : newerUnsafe) {
+                    const FileFacts f = fileFacts(d.root / kv.first);
+                    if (f.kind != FileFacts::File || keyOfBytes(readFile(d.root / kv.first)) != kv.second)
+                        fail("restore", kv.first, "a newer file with bytes that are in no version was removed or changed by a restore to a moment (now " + std::to_string(int(f.kind)) + " " + (f.kind == FileFacts::File ? keyOfBytes(readFile(d.root / kv.first)).substr(0, 20) : std::string()) + ", was " + kv.second.substr(0, 20) + ", moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", stopped " + std::to_string(stopped) + ")");
+                }
+            }
+            // Only what really came back is expected everywhere; a path that a folder or a link blocked is left out.
+            for (auto it = expect.begin(); it != expect.end();)
+                it = (fileFacts(d.root / it->first).kind == FileFacts::File && keyOfBytes(readFile(d.root / it->first)) == it->second) ? std::next(it) : expect.erase(it);
+        }
+        // A rotted piece may still be in the bucket until a check heals it: a computer may then be unable to rebuild a
+        // file, for a reason that has nothing to do with the restore. The history check below does not depend on that.
+        // A piece the sim has destroyed for good (in `lost`) stays rotted forever and is not a reason to skip: only a restore of what
+        // needed it is set aside; damage that a check can still repair blocks full verification as before.
+        const bool repairable = !rotAllLost(rotted, lost);
+        const bool converged = lightConverge();
+        const bool needsLost = converged && kind != 2 && lostBy(ver);
+        if (converged && kind == 2 && !lost.empty()) {
+            // A whole day: a file that needed a lost piece is set aside, every other file is checked.
+            const State then = ds.stateAsOf(moment);
+            for (const auto &kv : then.files)
+                for (const RecipePiece &p : kv.second.recipe().pieces)
+                    if (lost.count(p.fp)) { if (expect.erase(kv.first)) ++nRestoreAsideFiles; break; }
+        }
+        const bool sound = converged && !repairable && !needsLost;
+        if (!sound) {
+            const VersionKeys later = versionKeys();
+            for (const auto &v : before)
+                if (!later.count(v)) fail("restore", v.first, "a version that existed before a restore is missing afterward");
+            if (!repairable && (needsLost || !converged)) ++nRestoreAside;
+            return;
+        }  // a file of the drive needs a piece lost for good: the folders may differ for that reason
+        if (!derived.empty()) settleDerived(derived, expect);
+        for (const auto &e : expect) {
+            for (auto &dp : devs) {
+                if (isLeft(*dp, e.first)) continue;   // that computer leaves the name out: it neither got the restored file nor lost its own
+                const FileFacts f = fileFacts(dp->root / e.first);
+                if (f.kind == FileFacts::Folder && folderHoldsLeftOutFile(diskFiles(dp->root), dp->left, e.first)) continue;   // a folder that holds the computer's own left-out files stays, and the drive's file waits
+                if (f.kind != FileFacts::File) {
+                    std::string hist;
+                    {
+                        DriveState dbg;
+                        readAll(dbg);
+                        for (const HistoryEntry &he : dbg.history(e.first))
+                            hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
+                        const State st = dbg.state();
+                        hist += "\n    state has it: " + std::to_string(st.files.count(e.first)) + ", folder: " + std::to_string(st.folders.count(e.first));
+                    }  // a later conflict or folder swap during the settle may have moved it
+                    fail("restore", e.first, dp->name + " has no file where a restore put one (restored on " + d.name + ", result " + std::to_string(int(outcome.result)) + ", interrupt " + std::to_string(interrupt) + ", edited first " + std::to_string(editFirst) + ", on the restoring computer: " + std::to_string(int(fileFacts(d.root / e.first).kind)) + ")" + hist, 1u << dp->idx);
+                }
+                if (keyOfBytes(readFile(dp->root / e.first)) != e.second) {
+                    std::string hist;
+                    DriveState dbg;
+                    readAll(dbg);
+                    for (const HistoryEntry &he : dbg.history(e.first))
+                        hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
+                    fail("restore", e.first, dp->name + " does not hold exactly the restored bytes after a full sync (wanted " + e.second.substr(0, 20) + ", has " +
+                                                 keyOfBytes(readFile(dp->root / e.first)).substr(0, 20) + ", restored on " + d.name + ", result " + std::to_string(int(outcome.result)) + ", interrupt " + std::to_string(interrupt) + ")" + hist, 1u << dp->idx);
+                }
+            }
+        }
+        if (kind == 2 && removeNewer) {
+            // After a full sync every computer lacks each file that was taken out, lists it as deleted, and has its bytes. A path with more
+            // than one live version is never taken out (it is kept), so a path that was taken out must not come back as a file at all.
+            std::set<std::string> cameBack;
+            {
+                DriveState later;
+                readAll(later);
+                const State st = later.state();
+                for (const auto &kv : newerSafe) {
+                    auto h = st.files.find(kv.first);
+                    if (h == st.files.end()) {
+                        if (st.folders.count(kv.first)) cameBack.insert(kv.first);   // the name is a folder now: it is not listed as a deleted file
+                        continue;
+                    }
+                    std::string hist;
+                    for (const HistoryEntry &he : later.history(kv.first))
+                        hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
+                    fail("restore", kv.first, "a file that a restore to a moment moved to Deleted Files is a file of the drive again after a full sync (moved " + std::to_string(many.movedToDeleted) + ", kept " + std::to_string(many.newerKept) + ", stopped " + std::to_string(stopped) + ", on " + d.name + " now: " + std::to_string(int(fileFacts(d.root / kv.first).kind)) + ")" + hist);
+                }
+            }
+            for (const auto &kv : newerSafe) {
+                if (cameBack.count(kv.first)) continue;
+                if (!inJournals(kv.first, kv.second)) fail("restore", kv.first, "the bytes of a file taken out by a restore to a moment are in no version");
+                for (auto &dp : devs) {
+                    if (isLeft(*dp, kv.first)) continue;   // it leaves the name out: its own file there is not touched
+                    ++nNewerChecked;
+                    if (fileFacts(dp->root / kv.first).kind == FileFacts::File)
+                    {
+                        std::string hist;
+                        DriveState dbg;
+                        readAll(dbg);
+                        for (const HistoryEntry &he : dbg.history(kv.first))
+                            hist += std::string("\n    ") + (he.kind == Change::Put ? "put " : he.kind == Change::Delete ? "delete " : "folder ") + he.deviceName + " clock " + std::to_string(he.lamport) + " " + keyOfRecipe(he.recipe).substr(0, 20);
+                        fail("restore", kv.first, dp->name + " still has a file that a restore to a moment took out, after a full sync (" + dp->name + " has " + keyOfBytes(readFile(dp->root / kv.first)).substr(0, 20) + ", it held " + kv.second.substr(0, 20) + ", moved " + std::to_string(many.movedToDeleted) + ", stopped " + std::to_string(stopped) + ", the head at the plan " + headAtPlan[kv.first].substr(0, 20) + ", the drive's head " + (dbg.state().files.count(kv.first) ? keyOfRecipe(dbg.state().files.at(kv.first).recipe()).substr(0, 20) : std::string("none")) + ")" + hist, 1u << dp->idx);
+                    }
+                }
+            }
+            if (!newerSafe.empty()) {
+                for (auto &dp : devs) {
+                    if (!dp->dev) continue;
+                    History hd(*dp->dev);
+                    std::set<std::string> listed;
+                    DeletedCursor cur;
+                    for (;;) {
+                        auto page = hd.deleted("", cur, 500);
+                        if (!page.ok()) break;
+                        for (const DeletedFile &x : page.value.items) listed.insert(x.path);
+                        if (!page.value.more) break;
+                        cur = page.value.next;
+                    }
+                    for (const auto &kv : newerSafe)
+                        if (!cameBack.count(kv.first) && !listed.count(kv.first)) fail("restore", kv.first, dp->name + " does not list a file that a restore to a moment took out as deleted", 1u << dp->idx);
+                }
+            }
+        }
+        if (!kept.empty()) {
+            for (auto &dp : devs) {
+                if (isLeft(*dp, kept)) continue;
+                if (fileFacts(dp->root / kept).kind != FileFacts::File || keyOfBytes(readFile(dp->root / kept)) != keptBytesKey)
+                    fail("restore", kept, dp->name + " lost the unpublished bytes that a restore kept as a copy", 1u << dp->idx);
+            }
+        }
+        const VersionKeys after = versionKeys();
+        for (const auto &v : before)
+            if (!after.count(v)) fail("restore", v.first, "a version that existed before a restore is missing afterward");
+        ++nRestoreVerified;  // every computer was looked at, after a full sync that ended with verify
+        checkSame();
+        checkTemp();
+    }
+    // ---- restores to a moment, when the moment's state may hold a copy name that only the shadow rule made
+    // The state shows a file that other entries shadow (a file where another computer's entries have a folder) under a conflict-copy
+    // name derived from those entries (engine/drivestate.cpp). It is no file the restore owns: once the restore, or what the settle
+    // publishes after it, removes the entries that caused the shadow, the file has its own name back and the copy name is gone.
+    // restoreStepShadow is restoreStep with that one difference (see settleDerived); the old body is not edited. The dispatcher uses
+    // it once a file and an entry under it have both been published, the only way a state can hold such a name.
+    // The path `name` is a copy of in `s`, if the shadow rule made `name`: a copy whose original has entries under it.
+    static std::string shadowOrigin(const State &s, const std::string &name) {
+        auto it = s.files.find(name);
+        if (it == s.files.end() || !it->second.conflictCopy || it->second.conflictOf.empty()) return std::string();
+        const std::string under = it->second.conflictOf + "/";
+        auto sub = s.files.lower_bound(under);
+        if (sub == s.files.end() || sub->first.compare(0, under.size(), under) != 0) return std::string();
+        return it->second.conflictOf;
+    }
+    bool shadowStepActive = false;   // restoreStepShadow found a copy name of the shadow rule in the moment's state (for the plant)
+    bool shadowPossible() const {
+        std::set<std::string> all;
+        for (const auto &v : published) all.insert(v.first);
+        for (const auto &dp : devs)
+            for (const auto &kv : dp->ledger) all.insert(kv.first);
+        for (const std::string &p : all)
+            for (size_t at = p.find('/'); at != std::string::npos; at = p.find('/', at + 1))
+                if (all.count(p.substr(0, at))) return true;
+        return false;
+    }
+    // After the settle: a derived copy name is expected on every computer only while the drive still holds it. When it is gone, its
+    // bytes must be under the file's own name (every computer must hold that), or in a version of that path; anything else is a loss.
+    void settleDerived(const std::map<std::string, std::pair<std::string, std::string>> &derived, std::map<std::string, std::string> &expect) {
+        DriveState later;
+        readAll(later);
+        const State st = later.state();
+        bool dropped = false;
+        for (const auto &kv : derived) {
+            if (st.files.count(kv.first)) continue;   // still a name of the drive: every computer must hold it, as before
+            const std::string &origin = kv.second.first, &key = kv.second.second;
+            auto at = st.files.find(origin);
+            if (at != st.files.end() && keyOfRecipe(at->second.recipe()) == key) expect[origin] = key;
+            else if (!inJournals(origin, key)) fail("restore", kv.first, "a copy name of the moment is gone after the settle, and its bytes are in no version of " + origin);
+            expect.erase(kv.first);
+            dropped = true;
+        }
+        if (dropped) ++nRestoreShadow;
+    }
+
     // A step lost a piece of this version for good (rot with no other copy).
     bool lostBy(const VersionRef &v) {
         for (const RecipePiece &p : v.change().recipe.pieces)
@@ -3689,7 +4132,7 @@ struct Sim {
         log(~0u, "-- the restore step did not reach its comparison: the planted removal is undone");
     }
     void plantRestoreStart(Dev &d) {
-        if (opt.plant != "restore" || plantFired) return;
+        if ((opt.plant != "restore" && opt.plant != "restore-shadow") || plantFired) return;
         plantRestoreDev = &d;
         plantRestoreSeq = plantTop(d);
     }
@@ -3699,8 +4142,10 @@ struct Sim {
         auto got = reader.readAfter(d.dev ? d.dev->id() : d.id, plantRestoreSeq);
         if (!got.ok()) return;
         // The file the step restores is named in its log line ("... restores a version of PATH (...)"); a whole-day restore names none.
+        const bool shadowPlant = opt.plant == "restore-shadow";   // a restore to a moment that has a shadow copy name: one restored file is taken away
+        if (shadowPlant && !shadowStepActive) return;
         std::string said;
-        for (auto it = lines.rbegin(); it != lines.rend() && said.empty(); ++it)
+        for (auto it = lines.rbegin(); !shadowPlant && it != lines.rend() && said.empty(); ++it)
             if (it->text.compare(0, d.name.size() + 9, d.name + " restores") == 0) said = it->text;
         for (const Batch &b : got.value)
             for (const Change &c : b.changes) {
@@ -3711,14 +4156,17 @@ struct Sim {
                 undoMtime = fileFacts(undoFile).mtimeMs;
                 undoExec = fileFacts(undoFile).executable;
                 if (undoBytes.empty()) continue;
-                Bytes flipped = undoBytes;
-                flipped[0] ^= 1;
-                {
+                if (shadowPlant) {
+                    std::error_code ec;
+                    fs::remove(undoFile, ec);
+                } else {
+                    Bytes flipped = undoBytes;
+                    flipped[0] ^= 1;
                     std::ofstream o(undoFile, std::ios::binary | std::ios::trunc);
                     o.write(reinterpret_cast<const char *>(flipped.data()), std::streamsize(flipped.size()));
                 }
                 plantFired = true;
-                log(~0u, "-- planted for restore: one byte of " + c.path + " flipped on " + d.name);
+                log(~0u, shadowPlant ? "-- planted for restore-shadow: " + c.path + " taken away on " + d.name : "-- planted for restore: one byte of " + c.path + " flipped on " + d.name);
                 return;
             }
     }
@@ -4615,7 +5063,7 @@ RunResult run(const Options &options) {
         << " keeps, " << sim.nLedgerChecked << " unpublished versions watched (" << sim.nLedgerGone << " replaced after being saved), max " << sim.maxCopies << " conflict copies, faults fired: " << sim.nConnFired << "/" << sim.nConn
         << " connection, " << sim.nPowerFired << "/" << sim.nPower << " power, " << sim.nSkipped << " skipped publishes, faults of the review: " << sim.nUnknown << " unknown, " << sim.nListing
         << " listing, " << sim.nQuiet << " quiet-edit, " << sim.nRot << " rot (" << sim.lost.size() << " lost), " << sim.nJunk << " junk, " << sim.nMoved << " moved, " << sim.nPlain
-        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreLost << " blocked by a piece lost for good, " << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer, " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
+        << " plain-plant, " << sim.nFlipJournal << "+" << sim.nFlipPack << " flip (journal+pack index), " << sim.nCacheRot << " cache-rot, " << sim.nCkptRot << " checkpoint-rot, " << sim.nRoster << " roster, " << sim.nLeaveOut << " leave-out changes (R3b=" << sim.nR3b << " R3c=" << sim.nR3c << " R3d=" << sim.nR3d << " R3e=" << sim.nR3e << "; " << sim.nLeaveOutRefused << " restores refused), " << sim.nRestore << " restore steps (" << sim.nRestoreLost << " blocked by a piece lost for good, " << sim.nRestoreReached << " reached the call, " << sim.nRestoreStopped << " stopped by a kill, a lost connection, or a cancel (" << sim.nRestoreKilled << " kills), " << sim.nRestoreFinished << " finished, " << sim.nRestoreVerified << " verified on every computer" << (sim.nRestoreShadow ? " (" + std::to_string(sim.nRestoreShadow) + " with a shadow copy name that left the drive)" : std::string()) << ", " << sim.nRestoreAside << " set aside for a lost piece (+" << sim.nRestoreAsideFiles << " files of a day); " << sim.nNewerMoved << " newer files moved, " << sim.nNewerKept << " kept, " << sim.nNewerChecked << " absences checked), " << sim.nJoinFromCkpt << " joins from a checkpoint of " << (3 * sim.nRejoin) << " (" << sim.nJoinCkptRejected << " checkpoints refused, " << sim.nCkptSeen << " seen), " << sim.nSecrecy
         << " secrecy checks, vanishes explained r1..r7 " << sim.nVanish[1] << "/" << sim.nVanish[2] << "/" << sim.nVanish[3] << "/" << sim.nVanish[4] << "/" << sim.nVanish[5] << "/" << sim.nVanish[6] << "/" << sim.nVanish[7] << ", " << sim.nPoll << " polls (" << sim.nPollNew << " found news, " << sim.nRosterOwed << " roster checks), hash " << std::hex << (sim.traceHash & 0xffffffffULL) << ", bucket " << (sim.bucketHash() & 0xffffffffULL);
     if (o.folderChoice)  // (a run with the option off prints exactly what it always did)
         sum << std::dec << ", settings: " << sim.nPolicy << " policy steps (" << sim.nPolicyKilled << " stopped by a power cut, " << sim.nPolicyRefused << " refused with the option off), "
@@ -4634,7 +5082,7 @@ RunResult run(const Options &options) {
     if (!o.plant.empty()) {
         if (sim.plantFired) res.plantNote = "applied";
         else if (!res.ok) res.plantNote = "not reached (the run failed in another check first)";
-        else res.plantNote = "no target (" + (sim.plantWhy.empty() ? std::string(o.plant == "restore" ? "no restore step reached its comparison" : "the final check was not reached") : sim.plantWhy) + ")";
+        else res.plantNote = "no target (" + (sim.plantWhy.empty() ? std::string(o.plant == "restore" || o.plant == "restore-shadow" ? "no restore step reached its comparison" : "the final check was not reached") : sim.plantWhy) + ")";
     }
     res.names = sim.leaves;
     res.names.insert(res.names.end(), sim.folderNames.begin(), sim.folderNames.end());

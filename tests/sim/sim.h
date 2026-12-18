@@ -65,7 +65,7 @@ struct Options {
     // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
     // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
     // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
-    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, no-lost-delete, no-stale-put, off-is-today, settings (this one turns folderChoice on: a lowered pin), and its other parts settings-order, settings-policy-lost, settings-policy-silent, settings-rule (all fail in check settings).
+    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, restore-shadow (a restore to a moment whose state holds a copy name made by the shadow rule: a restored file is taken away), no-lost-delete, no-stale-put, off-is-today, settings (this one turns folderChoice on: a lowered pin), and its other parts settings-order, settings-policy-lost, settings-policy-silent, settings-rule (all fail in check settings).
     std::string plant;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps

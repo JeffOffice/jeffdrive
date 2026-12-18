@@ -23,7 +23,7 @@
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule"
+plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
@@ -40,7 +40,7 @@ if [ "$1" = "--run-one" ]; then
         t=$((t + 1))
         for extra in "" "--restore-heavy"; do
             # the restore plant also tries the same seed with the restore step made about 30 times as frequent
-            [ -n "$extra" ] && [ "$check" != "restore" ] && continue
+            [ -n "$extra" ] && [ "$check" != "restore" ] && [ "$check" != "restore-shadow" ] && continue
             rm -rf "$out/$check.dir"
             $cap timeout -k 10 "$limit" "$root/build/sim-bin/drivesim" --seed "$s" --steps "$steps" --devices $((2 + s % 4)) \
                 $mode $extra --plant "$check" --dir "$out/$check.dir" 2>&1 | tail -c 100000 >"$out/$check.log"
@@ -99,6 +99,7 @@ for c in $plants; do
     got=$(echo "$head" | sed -n 's/.* check=\([^ ]*\).*/\1/p')
     # the parts of check 17 all fail in check "settings", each with its own words
     want=$c; needle=""
+    [ "$c" = restore-shadow ] && want=restore
     case "$c" in
         settings-order) want=settings; needle="policy-lost-safe" ;;
         settings-policy-lost) want=settings; needle="says it has lost its policy" ;;
