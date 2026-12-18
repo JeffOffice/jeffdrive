@@ -414,6 +414,7 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
     int needYou = 0;
     for (const ProblemRow &r : v.problems) needYou += r.needsYou;
     v.headline = forHeadline(st, needYou).headline(locale);
+    QString choiceLine;   // the tray's line while files wait for the person's choice
     qint64 waiting = 0;   // files that are not sent (or fetched) yet: in use, or not readable
     for (const ProblemRow &r : v.problems)
         if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::FileLockedIncoming || r.kind == IssueKind::CouldNotRead || r.kind == IssueKind::NameClash || r.kind == IssueKind::AwaitingChoice || r.kind == IssueKind::HeldUnsure) waiting += r.count;
@@ -422,9 +423,16 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
         v.headline = waiting == 1 ? QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 file").arg(num)
                                   : QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 files").arg(num);
         v.mark = TrayMark::None;
+        // Files that wait for the person's choice are a question, and the window may be hidden to the tray: the icon and its line say so.
+        for (const ProblemRow &r : v.problems)
+            if (r.kind == IssueKind::AwaitingChoice) {
+                v.mark = TrayMark::Exclamation;
+                choiceLine = r.sentence;
+                break;
+            }
     }
     // The tray says what the page says: the headline, and for a drive that is syncing, the line under it too.
-    v.trayLine = st.setUp && st.state == State::UpToDate && waiting == 0 ? st.sentence(locale) : v.headline;
+    v.trayLine = st.setUp && st.state == State::UpToDate && waiting == 0 ? st.sentence(locale) : choiceLine.isEmpty() ? v.headline : choiceLine;
 
     v.setUpVisible = !st.setUp;
     v.openFolderVisible = st.setUp;

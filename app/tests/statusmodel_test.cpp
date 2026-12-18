@@ -807,6 +807,24 @@ private Q_SLOTS:
         QCOMPARE(row({failed("a.txt", true, true, 2), failed("b.txt", true, true, 2)}).sentence, QString("2 files could not be kept as copies."));
         QCOMPARE(row({failed("a.txt", true, false, 1)}).sentence, QString("1 file could not be deleted here."));
     }
+    void filesThatWaitForTheChoiceRaiseTheTrayMarkAndSayWhatTheyWaitFor()
+    {
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::AwaitingChoice, "a.txt", 2), issue(IssueKind::AwaitingChoice, "b.txt", 2)};
+        StatusView v = view(s);
+        QCOMPARE(v.mark, TrayMark::Exclamation);   // (the window may be hidden to the tray: the icon is what the person sees)
+        QCOMPARE(v.trayLine, QString("2 files are waiting for your choice."));
+        s.issues = {issue(IssueKind::AwaitingChoice, "a.txt", 1)};
+        QCOMPARE(view(s).trayLine, QString("1 file is waiting for your choice."));
+        QCOMPARE(view(s).headline, QString("Up to date, except 1 file"));
+        // a file held by another program is not asked of the person: the quiet icon stays
+        s.issues = {issue(IssueKind::FileLocked, "a.db")};
+        QCOMPARE(view(s).mark, TrayMark::None);
+        // a drive that is syncing keeps its own mark and line
+        s = make(S::Syncing);
+        s.issues = {issue(IssueKind::AwaitingChoice, "a.txt", 1)};
+        QCOMPARE(view(s).mark, TrayMark::Arrows);
+    }
     void aFileTheEngineCannotReadForNoReasonItKnowsIsCouldNotRead()
     {
         jd::RunnerStatus st;
