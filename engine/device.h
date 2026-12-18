@@ -535,6 +535,7 @@ public:
     // "Delete Here": each waiting file is moved to the system's Trash or Recycle Bin by `trashFunction` (never deleted for good), if it
     // is still the bytes that were found (else it is the person's new file: left alone and decided again by the next walk). Nothing is
     // journaled: the drive deleted these already. A file that cannot be moved stays, and still waits.
+    // A request to stop (requestPause) ends it between files: the paths after that are in neither list, and still wait.
     ChoiceResult deleteHere(const std::vector<std::string> &paths);
     // "Keep as Copies": each waiting file is made a kept copy ("name (kept copy N).ext") and journaled there by the next publish(), by
     // the rule that already makes kept copies (Observer::kept names each one). Returns how many paths were taken; call publish() after.

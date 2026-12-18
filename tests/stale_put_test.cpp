@@ -1367,6 +1367,53 @@ TEST(comeback_c1_delete_here_leaves_the_file_when_it_cannot_be_moved_to_the_tras
     CHECK_EQ(putsIn(l.g.p.w.mem), putsIn(l.g.p.w.mem));
 }
 
+// A stop asked for while many files are being moved ends the batch between files: the one being handled is finished (trashed whole), the
+// rest are not touched, are not reported as failed, and still wait.
+TEST(comeback_c1_delete_here_stops_between_files_when_a_stop_is_asked_for) {
+    World w("comeback_c1_stop");
+    Node b(w.base, "B", w.mem);
+    Node a(w.base, "A", w.mem);
+    const int n = 8;
+    writeFile(b.root / "other.txt", randomBytes(6, 500));  // (a folder left empty would be held, not deleted)
+    std::vector<std::string> names;
+    for (int i = 0; i < n; ++i) {
+        names.push_back("f" + std::to_string(i) + ".txt");
+        writeFile(b.root / names.back(), randomBytes(10 + i, 1000 + i));
+    }
+    b.sync();
+    a.sync();
+    for (const std::string &name : names) fs::remove(b.root / name);
+    b.sync();
+    for (int i = 0; i < n; ++i) erasePacksOf(w.mem, names[size_t(i)], uint64_t(1000 + i));
+    fs::remove(a.state / "snapshot");
+    a.restart();
+    std::vector<std::vector<std::string>> told;
+    a.dev->observer.awaitingChoice = [&](const std::vector<std::string> &paths) { told.push_back(paths); };
+    CHECK(a.dev->publish().ok());
+    CHECK_EQ(a.dev->awaitingChoicePaths().size(), size_t(n));
+    int trashed = 0, checked = 0;
+    const fs::path trash = w.base / "trash";
+    auto move = trashInto(trash);
+    a.dev->trashFunction = [&](const fs::path &f) { ++trashed; return move(f); };
+    a.dev->hooks.afterDeleteHereCheck = [&](const std::string &) {
+        if (++checked == 3) a.dev->requestPause();  // the person quits while the third file is being handled
+    };
+    auto res = a.dev->deleteHere(names);
+    CHECK_EQ(trashed, 3);  // the third is finished, the fourth is never looked at
+    CHECK(res.done == std::vector<std::string>(names.begin(), names.begin() + 3));
+    CHECK(res.failed.empty());
+    for (int i = 0; i < n; ++i) CHECK_EQ(fs::exists(a.root / names[size_t(i)]), i >= 3);
+    CHECK_EQ(filesOf(trash).size(), size_t(3));
+    CHECK(a.dev->awaitingChoicePaths() == std::vector<std::string>(names.begin() + 3, names.end()));
+    CHECK(!told.empty() && told.back() == std::vector<std::string>(names.begin() + 3, names.end()));
+    // The runner clears the request after the task; the rest then go on as before.
+    a.dev->clearPause();
+    res = a.dev->deleteHere(std::vector<std::string>(names.begin() + 3, names.end()));
+    CHECK_EQ(res.done.size(), size_t(n - 3));
+    CHECK(res.failed.empty());
+    CHECK(a.dev->awaitingChoicePaths().empty());
+}
+
 // A file the person changed since it was found is theirs: never trashed; the next walk puts it like any new file.
 TEST(comeback_c1_delete_here_never_trashes_a_file_changed_since_it_was_found) {
     GoneForGood l("comeback_c1_changed");

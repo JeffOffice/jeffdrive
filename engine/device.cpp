@@ -1275,6 +1275,9 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
     ChoiceResult out;
     bool changed = false;
     for (const std::string &path : paths) {
+        // A stop (quit, another drive) ends the batch between files: each file below is looked at and moved whole or not at all; the
+        // rest are neither done nor failed, so they still wait and are offered again.
+        if (pause_.load()) break;
         auto at = awaiting_.find(path);
         if (at == awaiting_.end()) {  // answered already, or never found: the person is told, not left to guess
             out.failed.push_back({path, "Nothing is waiting for an answer about this file any more, so nothing was done."});
