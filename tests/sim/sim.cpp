@@ -1289,8 +1289,9 @@ struct Sim {
     // pieceOwners: every path of the drive that a put (of any version) names a piece in, kept from the journal objects the computers put.
     // A path is held back on `d` when its folder is off by the policy the person gave and it is none of: a copy the program makes of the person's own
     // file, a file the person wrote there, a file that already arrived there (it had bytes: it stays current), and (no feature yet) a hydrated file.
-    // A piece is off-only when it has owners and every one is held back. A read of a pack is a violation if (a) it is not the whole pack and it takes in
-    // a piece that is off-only, or (b) it is the whole pack, some piece is off-only, and the pieces with an owner that is not held back are under half of it.
+    // A piece is off-only when it has owners and every one is held back. A read of a pack is a violation if (a) it is not the whole pack, it takes in
+    // a piece that is off-only, and the pieces with an owner that is not held back are under half of the bytes it answered (a stretch of nearby ranges
+    // merged is incidental when at least half of it is wanted, as a whole pack is), or (b) it is the whole pack, some piece is off-only, and the pieces with an owner that is not held back are under half of it.
     std::map<Fingerprint, std::set<std::string>> pieceOwners;
     std::map<std::string, std::vector<PackEntry>> packEntries;  // packs never change; the index of one, read once
     struct OffRead { int dev; std::string pack, why; };
@@ -1335,6 +1336,7 @@ struct Sim {
             if (st == 1 && !offOnly) { offOnly = true; which = toHex(e.fp).substr(0, 12) + " (of " + *pieceOwners[e.fp].begin() + ")"; }
         }
         if (!offOnly) return std::string();
+        if (!whole && wanted * 2 >= got) return std::string();  // a stretch (nearby ranges merged) of which allowed or on-folder paths want at least half: the off-only pieces in it are incidental
         if (!whole) return "read piece " + which + " of pack " + pack.substr(6, 12) + " (bytes " + std::to_string(off) + " to " + std::to_string(off + got) + "), which belongs only to files of folders it keeps off (the read takes in " + std::to_string(nIn) + " pieces: " + std::to_string(nWanted) + " wanted, " + std::to_string(nOff) + " off-only)";
         if (wanted * 2 < size)
             return "read the whole of pack " + pack.substr(6, 12) + " (" + std::to_string(size) + " bytes), of which files of folders it keeps on want only " + std::to_string(wanted) + " bytes, and piece " + which + " belongs only to files of folders it keeps off";
