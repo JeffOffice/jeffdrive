@@ -351,9 +351,15 @@ enum class ScanMode { All, SkipReserved };
 // What a computer's files say of the executable flag, when its system keeps none: the drive's own flag stands for its files (so that a flag
 // the system cannot hold is no difference). Set while a run is on (null: every computer's disk says what it says).
 std::function<std::function<bool(const std::string &, bool)>(const fs::path &)> gExecView;
+bool gExecViewOn = false;  // only the check of each disk against the drive reads the view
+struct ExecViewOn {
+    bool prev = gExecViewOn;
+    ExecViewOn() { gExecViewOn = true; }
+    ~ExecViewOn() { gExecViewOn = prev; }
+};
 std::map<std::string, Facts> scan(const fs::path &root, ScanMode mode = ScanMode::All) {
     std::map<std::string, Facts> out;
-    const std::function<bool(const std::string &, bool)> view = gExecView ? gExecView(root) : nullptr;
+    const std::function<bool(const std::string &, bool)> view = gExecView && gExecViewOn ? gExecView(root) : nullptr;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
         if (mode == ScanMode::SkipReserved && it.depth() == 0 && it->path().filename() == kReservedFolder) {
@@ -3941,6 +3947,12 @@ struct Sim {
                g.value.foldersMade + g.value.foldersRemoved;
     }
 
+    bool flagsEqualized = false;  // samePair is running on the copy whose flags were made equal
+    bool noExecAt(const fs::path &root) const {
+        for (const auto &dp : devs)
+            if (dp->root == root && dp->noExec) return true;
+        return false;
+    }
     // One computer's disk and the Leave Out list that goes with it (null: it leaves nothing out).
     struct Side {
         const std::map<std::string, Facts> &disk;
@@ -3986,6 +3998,19 @@ struct Sim {
     // Two computers hold the same files, except for the names either leaves out (a name on a computer's list is its own business:
     // neither is held to what the other has there), and except that a folder stays where it holds left-out files.
     void samePair(const char *check, const Side &x, const Side &y, unsigned mask, const State &drive) {
+        if (!flagsEqualized && (noExecAt(x.root) || noExecAt(y.root))) {
+            // A computer whose system keeps no executable flag says nothing of it: the flags of the pair are not compared (every other
+            // difference is, as always). Their disks are compared again with the flag taken from the other side.
+            std::map<std::string, Facts> dx = x.disk, dy = y.disk;
+            for (auto &kv : dx) {
+                auto o = dy.find(kv.first);
+                if (o != dy.end() && !kv.second.dir && !o->second.dir) o->second.exec = kv.second.exec;
+            }
+            flagsEqualized = true;
+            samePair(check, Side{dx, x.root, x.list, x.name}, Side{dy, y.root, y.list, y.name}, mask, drive);
+            flagsEqualized = false;
+            return;
+        }
         std::set<std::string> names;
         for (const auto &kv : x.disk) names.insert(kv.first);
         for (const auto &kv : y.disk) names.insert(kv.first);
@@ -4026,6 +4051,7 @@ struct Sim {
     }
     // Each computer holds the drive's state, except for the names it leaves out.
     void checkState() {
+        ExecViewOn view;
         Scope prof("checkState");
         if (skipped("state")) return;
         DriveState ds;
