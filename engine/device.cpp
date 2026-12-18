@@ -2717,6 +2717,25 @@ Status Device::verifyInner(VerifySummary &sum) {
                 if (!index_.isBad(p.fp, l.packKey)) byPack[l.packKey].push_back({p.fp, l.offset, l.length});
         }
     for (const auto &pk : byPack) {  // one whole pack in memory at a time
+        // Online-only: a pack of which the files here want under half is read piece by piece, not whole (the rest of it may be pieces of files
+        // held back, which nothing here asks for).
+        uint64_t wantedBytes = 0;
+        for (const Want &w : pk.second) wantedBytes += w.length;
+        const uint64_t packSize = index_.packSizeEstimate(pk.first);
+        if (oo() && packSize != 0 && wantedBytes * kWholePackShare < packSize) {
+            ++sum.packsRead;
+            for (const Want &w : pk.second) {
+                auto one = store_->getRange(pk.first, w.offset, w.length);
+                if (!one.ok() && one.status.code != Status::NotFound && one.status.code != Status::Corrupt) return one.status;
+                ++sum.piecesChecked;
+                Bytes scratch;
+                const uint8_t *plain = nullptr;
+                size_t plainSize = 0;
+                const bool good = one.ok() && one.value.size() == w.length && openPiece(crypto(), one.value.data(), w.length, w.fp, scratch, &plain, &plainSize).ok();
+                if (!good && index_.markBad(w.fp, pk.first)) ++sum.piecesBad;
+            }
+            continue;
+        }
         auto got = readWholePack(*store_, pk.first);
         ++sum.packsRead;
         if (!got.ok() && got.status.code != Status::NotFound && got.status.code != Status::Corrupt) return got.status;
@@ -4461,7 +4480,7 @@ Status Device::pullInner(PullSummary &sum) {
         probe.connectionsChanged = hooks.connectionsChanged;
         fstore.setProbe(probe);
     }
-    const FileStore::RestoreOptions streamOptions = fetchSettings();
+    FileStore::RestoreOptions streamOptions = fetchSettings();
     bool indexRefreshed = false;
     bool retriedAfterFailure = false;
     struct Pending {
@@ -4690,11 +4709,16 @@ Status Device::pullInner(PullSummary &sum) {
     // by the sizes of the versions this pull restores against the sizes of all their versions, as before.
     const uint64_t estimateMax = options_.batchEstimateMaxPieces ? options_.batchEstimateMaxPieces : kBatchEstimateMaxPieces;
     std::map<const Batch *, uint64_t> wantedVersionBytes;
+    bool anyHeldBack = false;
     for (const auto &kv : drive.files) {
         auto have = snap_.files.find(kv.first);
-        if (heldBack(kv.first, kv.second, have != snap_.files.end())) continue;
+        if (heldBack(kv.first, kv.second, have != snap_.files.end())) {
+            anyHeldBack = true;
+            continue;
+        }
         if (have == snap_.files.end() || have->second.version != kv.second.version) wantedVersionBytes[kv.second.batch.get()] += kv.second.recipe().size;
     }
+    streamOptions.wantedOnly = anyHeldBack;  // (the same predicate: a request takes in the bytes of held-back files only where most of it is wanted)
     std::map<const Batch *, bool> wholeBatch;
     auto wholeLikely = [&](const Batch *b) {
         if (!batchBytesKnown) {
@@ -4746,7 +4770,10 @@ Status Device::pullInner(PullSummary &sum) {
                 for (const Fingerprint &n : b->packs) packOwner[packKeyOfName(n)] = b.get();
         }
         auto it = packOwner.find(key);
-        return it != packOwner.end() && wholeLikely(it->second);
+        // Online-only: the estimate is of a batch's plain bytes, not of what its pack holds (a piece an earlier pack of this computer stored is not
+        // stored again, a batch may announce several packs), so with a file held back no pack is fetched whole on it: its index (a small read)
+        // says which pieces it holds, and the plan reads those, whole only when at least half the pack is wanted.
+        return it != packOwner.end() && !anyHeldBack && wholeLikely(it->second);
     };
     for (const auto &kv : drive.files) {
         if (pause_.load()) {  // between files: what is finished is in place, and the group below is run

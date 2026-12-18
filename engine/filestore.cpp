@@ -775,9 +775,12 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         auto it = pieces.begin();
         while (it != pieces.end()) {
             auto last = it;
-            uint64_t start = it->first.first, end = start + it->first.second;
+            uint64_t start = it->first.first, end = start + it->first.second, taken = it->first.second;
             for (auto nx = std::next(it); nx != pieces.end() && nx->first.first <= end + kRangeGap; ++nx) {
-                end = std::max<uint64_t>(end, nx->first.first + nx->first.second);
+                const uint64_t nend = std::max<uint64_t>(end, nx->first.first + nx->first.second);
+                if (opt.wantedOnly && (taken + nx->first.second) * kWholePackShare < nend - start) break;
+                end = nend;
+                taken += nx->first.second;
                 last = nx;
             }
             fetches.push_back({&key, &pieces, false, it, last, start, end, false, 0, {}});
@@ -785,7 +788,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         }
         // So many ranges that the bytes between them cost less than the requests: the whole pack, once.
         const uint64_t ranges = fetches.size() - first;
-        if (size != 0 && ranges > 1 && size - std::min(size, total) <= ranges * kRangeWorth) {
+        if (!opt.wantedOnly && size != 0 && ranges > 1 && size - std::min(size, total) <= ranges * kRangeWorth) {
             fetches.erase(fetches.begin() + std::ptrdiff_t(first), fetches.end());
             oneStretch(key, pieces);
         }

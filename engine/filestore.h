@@ -173,6 +173,10 @@ public:
         size_t busy = 0;
         size_t maxOpen = kMaxOpenFiles;
         size_t groupSize = 200;
+        // Online-only: the pull holds back files whose pieces may share a pack with the wanted ones. A request then takes in the bytes of
+        // other pieces only where at least half of it is wanted: ranges are merged only while that holds, and many ranges are not
+        // swapped for the whole pack (a pack at least half wanted is still one request).
+        bool wantedOnly = false;
     };
     // Called on the calling thread with the jobs (numbers in the vector given) that are finished: every piece
     // verified and written, the file closed and made durable if big. The caller may sync, move them into place,

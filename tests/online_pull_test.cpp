@@ -8,6 +8,7 @@
 #include "check.h"
 #include "device.h"
 #include "memstore.h"
+#include "pack.h"
 #include "platform.h"
 
 using namespace jd;
@@ -79,6 +80,8 @@ std::set<std::string> paths(const OnlineList &l) {
 const Bytes kSmall = randomBytes(1, 20000);
 const Bytes kBig = randomBytes(2, 300000);
 const Bytes kOther = randomBytes(3, 5000);
+const Bytes kHuge = randomBytes(4, 1100000);
+const Bytes kWork = randomBytes(5, 2200000);
 
 }  // namespace
 
@@ -288,4 +291,102 @@ TEST(online_pull_the_computers_own_conflict_copy_is_brought_though_its_folder_is
     a.sync();
     b.sync();
     CHECK(!fs::exists(b.root / "Photos" / "y.bin"));
+}
+
+namespace {
+
+// Passes every request on and notes what the packs were asked for: (pack, first byte, bytes answered).
+class PackReadLog : public ObjectStore {
+public:
+    explicit PackReadLog(ObjectStore &inner) : inner_(inner) {}
+    struct Read {
+        std::string key;
+        uint64_t offset, got;
+    };
+    std::vector<Read> reads;
+    Status put(const std::string &k, const Bytes &d) override { return inner_.put(k, d); }
+    Status putIfAbsent(const std::string &k, const Bytes &d) override { return inner_.putIfAbsent(k, d); }
+    Result<Bytes> get(const std::string &k) override {
+        auto r = inner_.get(k);
+        note(k, 0, r.value.size());
+        return r;
+    }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override {
+        auto r = inner_.getRange(k, o, l);
+        note(k, o, r.value.size());
+        return r;
+    }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override {
+        auto r = inner_.getTail(k, l);
+        note(k, r.value.objectSize - r.value.bytes.size(), r.value.bytes.size());
+        return r;
+    }
+    Result<bool> exists(const std::string &k) override { return inner_.exists(k); }
+    Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { return inner_.list(p, a, n); }
+    Result<std::vector<ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override { return inner_.listTimed(p, a, n); }
+    Status copy(const std::string &f, const std::string &t) override { return inner_.copy(f, t); }
+    Result<std::vector<std::string>> listFolders(const std::string &p, size_t n) override { return inner_.listFolders(p, n); }
+    Status remove(const std::string &k) override { return inner_.remove(k); }
+    Result<int64_t> serviceTime() override { return inner_.serviceTime(); }
+
+private:
+    void note(const std::string &k, uint64_t o, uint64_t got) {
+        std::lock_guard<std::mutex> lock(m_);
+        if (k.compare(0, 6, kPackPrefix) == 0) reads.push_back({k, o, got});
+    }
+    std::mutex m_;
+    ObjectStore &inner_;
+};
+
+}  // namespace
+
+TEST(online_pull_no_read_takes_in_a_piece_of_a_pack_that_holds_only_off_files) {
+    // The off file's bytes alone, stored by another drive: its pieces' fingerprints (the same bytes make the same pieces).
+    std::set<Fingerprint> offFps;
+    {
+        fs::path base = freshDir("online_pull_packs_probe");
+        MemStore probe;
+        Node p(base, "P", probe);
+        writeFile(p.root / "Photos" / "p.bin", kHuge);
+        p.sync();
+        for (const auto &kv : probe.objects)
+            if (kv.first.compare(0, 6, kPackPrefix) == 0) {
+                auto idx = readPackIndex(probe, kv.first);
+                CHECK(idx.ok());
+                for (const PackEntry &e : idx.value) offFps.insert(e.fp);
+            }
+    }
+    CHECK(!offFps.empty());
+    fs::path base = freshDir("online_pull_packs");
+    MemStore mem;
+    Node a(base, "A", mem);
+    writeFile(a.root / "Photos" / "p.bin", kHuge);
+    writeFile(a.root / "Work" / "w.bin", kWork);  // one batch of two or more packs; most of its bytes are wanted by a computer that keeps Work
+    a.sync();
+    size_t offOnly = 0;
+    std::map<std::string, std::vector<PackEntry>> entries;
+    for (const auto &kv : mem.objects) {
+        if (kv.first.compare(0, 6, kPackPrefix) != 0) continue;
+        auto idx = readPackIndex(mem, kv.first);
+        CHECK(idx.ok());
+        bool only = true;
+        for (const PackEntry &e : idx.value) only = only && offFps.count(e.fp);
+        offOnly += only;
+        if (only) entries[kv.first] = idx.value;
+    }
+    CHECK(offOnly >= 1);  // (the test's own setup: a pack with nothing a computer that keeps Work wants)
+    PackReadLog log(mem);
+    Node b(base, "B", log, true);
+    CHECK(b.dev->setPolicy(FolderPolicy::chooseFolders({"Work"})).ok());
+    b.sync();
+    CHECK(readFile(b.root / "Work" / "w.bin") == kWork);
+    CHECK(!fs::exists(b.root / "Photos"));
+    size_t overlapping = 0;
+    for (const PackReadLog::Read &r : log.reads) {
+        auto it = entries.find(r.key);
+        if (it == entries.end()) continue;
+        for (const PackEntry &e : it->second)
+            if (e.offset < r.offset + r.got && r.offset < e.offset + e.length) { ++overlapping; break; }
+    }
+    CHECK_EQ(overlapping, size_t(0));
 }
