@@ -1374,7 +1374,11 @@ struct Sim {
         (void)len;
         if (pack.compare(0, 6, kPackPrefix) != 0) return;
         ++nOffReadsJudged;
-        const std::string why = offReadWhy(d, pack, off, got);
+        std::string why = offReadWhy(d, pack, off, got);
+        if (!why.empty()) {  // a file this computer has a record of stays current (D5): the newest version at every name that ever arrived here is wanted
+            for (const auto &kv : arrived[d.idx]) noteArrivedPieces(d, kv.first);
+            why = offReadWhy(d, pack, off, got);
+        }
         if (!why.empty() && offReadPending.size() < 8) offReadPending.push_back({d.idx, pack, why});
     }
     void watchForStalePuts(Dev &d) {

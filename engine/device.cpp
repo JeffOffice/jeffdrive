@@ -4709,7 +4709,10 @@ Status Device::pullInner(PullSummary &sum) {
     // by the sizes of the versions this pull restores against the sizes of all their versions, as before.
     const uint64_t estimateMax = options_.batchEstimateMaxPieces ? options_.batchEstimateMaxPieces : kBatchEstimateMaxPieces;
     std::map<const Batch *, uint64_t> wantedVersionBytes;
-    bool anyHeldBack = false;
+    // (also when the policy turns any folder off, though no file is held back just now: a pack may hold pieces of an older version of a file there)
+    bool anyHeldBack = online && (policyLost_ || policy_.defaultRule == FolderRule::Off);
+    if (online && !anyHeldBack)
+        for (const auto &r : policy_.byFolder) anyHeldBack = anyHeldBack || r.second == FolderRule::Off;
     for (const auto &kv : drive.files) {
         auto have = snap_.files.find(kv.first);
         if (heldBack(kv.first, kv.second, have != snap_.files.end())) {
