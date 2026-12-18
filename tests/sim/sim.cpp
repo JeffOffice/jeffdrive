@@ -357,6 +357,8 @@ struct ExecViewOn {
     ExecViewOn() { gExecViewOn = true; }
     ~ExecViewOn() { gExecViewOn = prev; }
 };
+// The folder of the folder form of an aside name (".jd-<id8>-<n>.jdqd"): the engine's own, its folder is listed but not what is in it.
+bool isAsideFolderName(const std::string &name) { return name.size() > 5 && name.compare(0, 4, ".jd-") == 0 && name.compare(name.size() - 5, 5, ".jdqd") == 0; }
 std::map<std::string, Facts> scan(const fs::path &root, ScanMode mode = ScanMode::All) {
     std::map<std::string, Facts> out;
     const std::function<bool(const std::string &, bool)> view = gExecView && gExecViewOn ? gExecView(root) : nullptr;
@@ -368,8 +370,10 @@ std::map<std::string, Facts> scan(const fs::path &root, ScanMode mode = ScanMode
         }
         FileFacts f = fileFacts(it->path());
         std::string rel = fs::relative(it->path(), root).generic_string();
-        if (f.kind == FileFacts::Folder) out[rel].dir = true;
-        else if (f.kind == FileFacts::File) out[rel] = {false, f.size, f.mtimeMs, view ? view(rel, f.executable) : f.executable};
+        if (f.kind == FileFacts::Folder) {
+            out[rel].dir = true;
+            if (isAsideFolderName(it->path().filename().u8string())) it.disable_recursion_pending();  // what is in it is the engine's, not a user file
+        } else if (f.kind == FileFacts::File) out[rel] = {false, f.size, f.mtimeMs, view ? view(rel, f.executable) : f.executable};
     }
     return out;
 }
@@ -379,9 +383,13 @@ std::vector<std::string> diskFiles(const fs::path &root) {
     return out;
 }
 
-bool isTempName(const std::string &rel) {
-    size_t slash = rel.rfind('/');
-    return rel.compare(slash == std::string::npos ? 0 : slash + 1, 4, ".jd-") == 0;
+bool isTempName(const std::string &rel) {  // any component: the file in an aside folder is as temporary as the folder
+    for (size_t at = 0;;) {
+        if (rel.compare(at, 4, ".jd-") == 0) return true;
+        const size_t slash = rel.find('/', at);
+        if (slash == std::string::npos) return false;
+        at = slash + 1;
+    }
 }
 bool isCopyName(const std::string &rel) { return rel.find(" (changed on ") != std::string::npos; }
 bool under(const std::string &path, const std::string &dir) {
