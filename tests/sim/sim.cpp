@@ -2496,6 +2496,7 @@ struct Sim {
         checkTemp();
     }
     void restoreStepShadow(Dev &d) {
+        NoFlag flag(d);
         Scope prof("restoreStep");
         // shadow-exemption begin
         shadowStepActive = false;
