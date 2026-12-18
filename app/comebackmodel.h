@@ -75,6 +75,7 @@ public:
 
 Q_SIGNALS:
     void noticeWanted();
+    void busyChanged();           // an answer began or ended (busy())
     void awaitingChanged();       // the list of waiting files changed (an empty list: the notice is over)
     void issuesChanged();         // what Status shows changed
     void answered(const jd::ChoiceAnswer &answer);

@@ -99,12 +99,14 @@ void ComebackModel::answer(bool keep)
     }
     if (m_thread.joinable()) m_thread.join();
     m_busy = true;
+    Q_EMIT busyChanged();
     const QStringList paths = m_awaiting;
     ComebackBackend *backend = m_backend;
     m_thread = std::thread([this, backend, paths, keep] {
         ChoiceAnswer a = keep ? backend->keepAsCopies(paths) : backend->deleteHere(paths);
         QMetaObject::invokeMethod(this, [this, keep, a = std::move(a)] {
             m_busy = false;
+            Q_EMIT busyChanged();
             m_failures = keep ? QList<ChoiceFailure>() : a.failed;   // (the card says "could not be deleted": nothing is said of a keep that did not happen, the files still wait)
             Q_EMIT issuesChanged();
             Q_EMIT answered(a);

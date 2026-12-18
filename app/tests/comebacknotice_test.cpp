@@ -8,6 +8,11 @@
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QTest>
+#include <QWidget>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 using jd::ComebackNotice;
 
@@ -17,6 +22,22 @@ public:
     jd::ChoiceAnswer deleteHere(const QStringList &p) override { calls << "delete:" + p.join("|"); return {p, {}, true}; }
     jd::ChoiceAnswer keepAsCopies(const QStringList &p) override { calls << "keep:" + p.join("|"); return {p, {}, true}; }
     QStringList calls;
+};
+// An engine that takes its time: held until the test lets it go.
+class Held : public jd::ComebackBackend {
+public:
+    jd::ChoiceAnswer deleteHere(const QStringList &p) override { return wait(p); }
+    jd::ChoiceAnswer keepAsCopies(const QStringList &p) override { return wait(p); }
+    void release() { go = true; }
+    std::atomic<bool> started{false}, go{false};
+
+private:
+    jd::ChoiceAnswer wait(const QStringList &p)
+    {
+        started = true;
+        while (!go) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return {p, {}, true};
+    }
 };
 const QLocale en(QLocale::English, QLocale::UnitedStates);
 
@@ -36,14 +57,14 @@ private Q_SLOTS:
         ComebackNotice n;
         n.setPaths(names(3));
         QCOMPARE(n.findChild<QLabel *>("comebackText")->text(),
-                 QString("Some files on this computer were deleted from the drive earlier. This computer had lost track of the folder, so it still has copies. Delete them here too, or keep them as copies in the drive?"));
+                 QString("Some files on this computer were deleted from the drive earlier. This computer had lost track of the folder, so it still has copies. Delete them here too, or keep them as copies in the drive? Delete Here moves them to the Trash."));
         QCOMPARE(n.findChild<QPushButton *>("comebackDelete")->text(), QString("Delete Here"));
         QCOMPARE(n.findChild<QPushButton *>("comebackKeep")->text(), QString("Keep as Copies"));
         QVERIFY(!n.windowTitle().isEmpty());
         QCOMPARE(n.findChild<QLabel *>("comebackFiles")->textFormat(), Qt::PlainText);   // (names come from the drive: never markup)
         n.setPaths(names(1));
         QCOMPARE(n.findChild<QLabel *>("comebackText")->text(),
-                 QString("A file on this computer was deleted from the drive earlier. This computer had lost track of the folder, so it still has a copy. Delete it here too, or keep it as a copy in the drive?"));
+                 QString("A file on this computer was deleted from the drive earlier. This computer had lost track of the folder, so it still has a copy. Delete it here too, or keep it as a copy in the drive? Delete Here moves it to the Trash."));
     }
     void everyFileIsListedUpToTheFirstFewThenAndNMore()
     {
@@ -126,6 +147,71 @@ private Q_SLOTS:
         QCOMPARE(n->paths(), names(3));
         m.setAwaiting({});
         QVERIFY(!n->isVisible());
+    }
+    void whileAnAnswerIsRunningTheNoticeSaysSoAndTheButtonsAreOff()
+    {
+        Recorder b;
+        jd::ComebackModel m(&b);
+        jd::ComebackNoticeHost host(&m);
+        ComebackNotice *n = host.notice();
+        auto *del = n->findChild<QPushButton *>("comebackDelete");
+        auto *keep = n->findChild<QPushButton *>("comebackKeep");
+        m.setAwaiting(names(2));
+        QVERIFY(del->isEnabled() && keep->isEnabled());
+        QLabel *busy = n->findChild<QLabel *>("comebackBusy");
+        QVERIFY(busy);
+        QVERIFY(busy->isHidden());
+        // an answer that runs for a while (the model is busy until the backend returns)
+        Held h;
+        m.setBackend(&h);
+        QTest::mouseClick(del, Qt::LeftButton);
+        QTRY_VERIFY(h.started);
+        QVERIFY(m.busy());
+        QVERIFY(!n->isVisible());
+        m.reopen();   // the Status card's button, while the answer is under way
+        QVERIFY(n->isVisible());
+        QVERIFY(!del->isEnabled() && !keep->isEnabled());
+        QVERIFY(!busy->isHidden());
+        QCOMPARE(busy->text(), QString::fromUtf8("Working on your last answer\u2026"));
+        QTest::mouseClick(keep, Qt::LeftButton);   // (nothing: it is off, and the notice stays)
+        QVERIFY(n->isVisible());
+        h.release();
+        QTRY_VERIFY(!m.busy());
+        m.setAwaiting(names(2));   // (the files still wait: the notice is asked for again, now free)
+        QTRY_VERIFY(del->isEnabled() && keep->isEnabled());
+        QVERIFY(busy->isHidden());
+    }
+    void aHiddenMainWindowStillGetsTheNoticeAsAWindowOfItsOwn()
+    {
+        Recorder b;
+        jd::ComebackModel m(&b);
+        QWidget main;   // (hidden to the tray)
+        jd::ComebackNoticeHost host(&m, &main);
+        m.setAwaiting(names(2));
+        ComebackNotice *n = host.notice();
+        QVERIFY(n->isVisible());
+        QVERIFY(n->parentWidget() == nullptr);   // (a window with a hidden parent is hidden with it on some systems)
+        m.setAwaiting({});
+        QVERIFY(!n->isVisible());
+        main.show();
+        m.setAwaiting(names(1));
+        QVERIFY(n->isVisible());
+        QCOMPARE(n->parentWidget(), &main);   // (shown over its window while that is up)
+        m.setAwaiting({});
+    }
+    void theNoticeHostSurvivesItsWindowGoingFirst()
+    {
+        Recorder b;
+        jd::ComebackModel m(&b);
+        auto *window = new QWidget;
+        auto *host = new jd::ComebackNoticeHost(&m, window);
+        delete window;   // (the notice went with it)
+        QVERIFY(!host->notice());
+        m.setAwaiting(names(2));   // none of these may reach a notice that is gone
+        m.setAwaiting(names(3));
+        m.reopen();
+        m.setAwaiting({});
+        delete host;
     }
     void aChoiceInTheNoticeIsOneAnswerForEveryFileNotJustTheOnesShown()
     {

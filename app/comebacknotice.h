@@ -8,6 +8,7 @@
 #include <QStringList>
 
 class QLabel;
+class QWidget;
 class QPushButton;
 
 namespace jd {
@@ -21,6 +22,8 @@ public:
     // The files that wait (all of them; the list is cut for the screen here).
     void setPaths(const QStringList &paths);
     QStringList paths() const { return m_paths; }
+    // An answer is under way: the choices are off, and the notice says so (a click then would be dropped).
+    void setBusy(bool busy);
 
     static constexpr int kShown = 5;   // files named before "and N more"
     static QString title(int count);
@@ -37,7 +40,7 @@ public Q_SLOTS:
 
 private:
     QStringList m_paths;
-    QLabel *m_text, *m_files;
+    QLabel *m_text, *m_files, *m_busy;
     QPushButton *m_delete, *m_keep;
 };
 
@@ -46,7 +49,8 @@ private:
 class ComebackNoticeHost : public QObject {
     Q_OBJECT
 public:
-    // `model` is not owned and must outlive the host.
+    // `model` is not owned and must outlive the host. `parent`: the main window; the notice is shown over it while it is up, and as a window
+    // of its own while it is hidden (to the tray), so it is never hidden with it.
     ComebackNoticeHost(ComebackModel *model, QWidget *parent = nullptr);
     ~ComebackNoticeHost() override;
     ComebackNotice *notice() { return m_notice.data(); }
@@ -54,6 +58,7 @@ public:
 private:
     ComebackModel *m_model;
     QPointer<ComebackNotice> m_notice;
+    QPointer<QWidget> m_parent;
 };
 
 } // namespace jd
