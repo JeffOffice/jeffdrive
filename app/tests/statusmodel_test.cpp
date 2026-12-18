@@ -737,6 +737,59 @@ private Q_SLOTS:
         s.issues = list;
         QCOMPARE(view(s).headline, QString("Everything is up to date"));
     }
+    void filesWaitingForTheChoiceAreOneCardThatReopensTheNotice()
+    {
+        std::vector<Issue> list;
+        for (int i = 1; i <= 5; ++i) list.push_back(issue(IssueKind::AwaitingChoice, QString("Letters/Letter %1.docx").arg(i), 5));
+        auto rows = StatusModel::problemRows(list, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("5 files are waiting for your choice."));
+        QCOMPARE(rows[0].advice, QString("They were deleted from the drive earlier, and this computer still has copies. Nothing has been sent to the drive for them."));
+        QCOMPARE(rows[0].file, QString("Letters/Letter 1.docx\nLetters/Letter 2.docx\nLetters/Letter 3.docx\nand 2 more"));
+        QVERIFY(!rows[0].needsYou);   // (a note: the folder is not in trouble)
+        QCOMPARE(rows[0].actions.size(), size_t(1));
+        QCOMPARE(rows[0].actions[0].action, jd::RowAction::Choose);
+        QCOMPARE(rows[0].actions[0].label, QString("Choose…"));
+        rows = StatusModel::problemRows({issue(IssueKind::AwaitingChoice, "a.txt", 1)}, folder, en);
+        QCOMPARE(rows[0].sentence, QString("1 file is waiting for your choice."));
+        QCOMPARE(rows[0].advice, QString("It was deleted from the drive earlier, and this computer still has a copy. Nothing has been sent to the drive for it."));
+        // the drive is not "everything up to date" while they wait
+        SyncStatus s = make(S::UpToDate);
+        s.issues = list;
+        QCOMPARE(view(s).headline, QString("Up to date, except 5 files"));
+    }
+    void filesHeldBackAreSaidWithTheReason()
+    {
+        const QString why = "The drive could not be asked whether these files were deleted.";
+        std::vector<Issue> list = {issue(IssueKind::HeldUnsure, "a.txt", 2, why), issue(IssueKind::HeldUnsure, "b.txt", 2, why)};
+        auto rows = StatusModel::problemRows(list, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("Some files are not backed up yet."));
+        QCOMPARE(rows[0].advice, why);
+        QCOMPARE(rows[0].file, QString("a.txt\nb.txt"));
+        QVERIFY(!rows[0].needsYou);
+        QCOMPARE(rows[0].actions[0].action, jd::RowAction::TryAgain);
+        SyncStatus s = make(S::UpToDate);
+        s.issues = list;
+        QCOMPARE(view(s).headline, QString("Up to date, except 2 files"));
+    }
+    void aFileThatCouldNotBeMovedToTheTrashIsNamedWithItsSentenceAndCanBeDismissed()
+    {
+        const QString why = "The Trash would not take it.";
+        auto rows = StatusModel::problemRows({issue(IssueKind::ChoiceFailed, "a.txt", 2, why), issue(IssueKind::ChoiceFailed, "b.txt", 2, "It is on a disk with no Trash.")}, folder, en);
+        QCOMPARE(rows.size(), size_t(1));
+        QCOMPARE(rows[0].sentence, QString("2 files could not be deleted here."));
+        QCOMPARE(rows[0].advice, QString("They are still on this computer and still wait for your choice."));
+        QCOMPARE(rows[0].file, QString("a.txt: The Trash would not take it.\nb.txt: It is on a disk with no Trash."));
+        QCOMPARE(rows[0].actions.back().action, jd::RowAction::DismissChoiceProblem);
+        rows = StatusModel::problemRows({issue(IssueKind::ChoiceFailed, "a.txt", 1, why)}, folder, en);
+        QCOMPARE(rows[0].sentence, QString("1 file could not be deleted here."));
+        QCOMPARE(rows[0].advice, QString("It is still on this computer and still waits for your choice."));
+        // it is not a second count of the files that wait
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::AwaitingChoice, "a.txt", 1), issue(IssueKind::ChoiceFailed, "a.txt", 1, why)};
+        QCOMPARE(view(s).headline, QString("Up to date, except 1 file"));
+    }
     void aFileTheEngineCannotReadForNoReasonItKnowsIsCouldNotRead()
     {
         jd::RunnerStatus st;

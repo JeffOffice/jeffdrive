@@ -45,6 +45,8 @@ ActionButton button(RowAction a)
     case RowAction::TryAgain: b.label = QCoreApplication::translate("jd::StatusModel", "Try Again"); break;
     case RowAction::EnterKeys: b.label = QCoreApplication::translate("jd::StatusModel", "Enter the Keys Again…"); break;
     case RowAction::DeleteAll: b.label = QCoreApplication::translate("jd::StatusModel", "Delete All"); break;
+    case RowAction::Dismiss: case RowAction::DismissChoiceProblem: b.label = QCoreApplication::translate("jd::StatusModel", "Dismiss"); break;
+    case RowAction::Choose: b.label = QCoreApplication::translate("jd::StatusModel", "Choose…"); break;
     case RowAction::None: break;
     }
     return b;
@@ -151,6 +153,9 @@ ProblemRow rowFor(IssueKind kind, qint64 n, const QLocale &locale)
         break;   // (one file: the caller says its sentence, which names both files)
     case IssueKind::ConflictKept:
     case IssueKind::KeptCopy:
+    case IssueKind::AwaitingChoice:
+    case IssueKind::HeldUnsure:
+    case IssueKind::ChoiceFailed:
         break;   // (told by the caller: it names the files)
     }
     return r;
@@ -231,7 +236,7 @@ QString StatusModel::busyLabel() { return QCoreApplication::translate("jd::Statu
 
 bool StatusModel::needsThePerson(IssueKind kind)
 {
-    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::FileLockedIncoming && kind != IssueKind::ConflictKept && kind != IssueKind::KeptCopy && kind != IssueKind::NameClash;
+    return kind != IssueKind::TooManyFiles && kind != IssueKind::FileInUse && kind != IssueKind::FileLocked && kind != IssueKind::FileLockedIncoming && kind != IssueKind::ConflictKept && kind != IssueKind::KeptCopy && kind != IssueKind::AwaitingChoice && kind != IssueKind::HeldUnsure && kind != IssueKind::ChoiceFailed && kind != IssueKind::NameClash;
 }
 
 QString StatusModel::whenText(const QDateTime &at, const QDateTime &now, const QLocale &locale)
@@ -250,7 +255,7 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         bool restoreStopped = false;   // FolderEmpty: the hold began right after a restore that was stopped (the issue's otherPath says so)
     };
     std::map<int, Group> groups;   // by kind, in the order the enum lists them: what needs the person first
-    std::vector<Issue> conflicts, clashes, kept;
+    std::vector<Issue> conflicts, clashes, kept, awaiting, held, choiceFailed;
     for (const Issue &i : issues) {
         if (i.kind == IssueKind::NameClash) {
             if (std::find(clashes.begin(), clashes.end(), i) == clashes.end()) clashes.push_back(i);
@@ -258,6 +263,11 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
         }
         if (i.kind == IssueKind::KeptCopy) {
             if (std::find(kept.begin(), kept.end(), i) == kept.end()) kept.push_back(i);
+            continue;
+        }
+        if (i.kind == IssueKind::AwaitingChoice || i.kind == IssueKind::HeldUnsure || i.kind == IssueKind::ChoiceFailed) {
+            std::vector<Issue> &into = i.kind == IssueKind::AwaitingChoice ? awaiting : i.kind == IssueKind::HeldUnsure ? held : choiceFailed;
+            if (std::find(into.begin(), into.end(), i) == into.end()) into.push_back(i);
             continue;
         }
         if (i.kind == IssueKind::ConflictKept) {
@@ -316,6 +326,52 @@ std::vector<ProblemRow> StatusModel::problemRows(const std::vector<Issue> &issue
                      ActionButton{RowAction::Dismiss, QCoreApplication::translate("jd::StatusModel", "Dismiss")}};
         rows.push_back(std::move(r));
     }
+    // Files this computer holds that the drive deleted earlier (they wait for the person), files held back because the drive could not be
+    // asked, and files that could not be moved to the Trash: notes, one card each, the first few named.
+    {
+        constexpr int kShown = 3;
+        auto named = [&](const std::vector<Issue> &list, qint64 n, bool withReason) {
+            QStringList lines;
+            for (size_t k = 0; k < list.size() && k < size_t(kShown); ++k)
+                lines << (withReason ? QCoreApplication::translate("jd::StatusModel", "%1: %2").arg(list[k].path, list[k].otherPath) : list[k].path);
+            QString out = lines.join(QLatin1Char('\n'));
+            if (n > lines.size()) out += QLatin1Char('\n') + QCoreApplication::translate("jd::StatusModel", "and %1 more").arg(locale.toString(n - lines.size()));
+            return out;
+        };
+        auto countOf = [](const std::vector<Issue> &list) { return std::max<qint64>(qint64(list.size()), list.front().count); };
+        if (!awaiting.empty()) {
+            const qint64 n = countOf(awaiting);
+            ProblemRow r = rowFor(IssueKind::AwaitingChoice, n, locale);
+            r.sentence = n == 1 ? QCoreApplication::translate("jd::StatusModel", "1 file is waiting for your choice.")
+                                : QCoreApplication::translate("jd::StatusModel", "%1 files are waiting for your choice.").arg(locale.toString(n));
+            r.advice = n == 1 ? QCoreApplication::translate("jd::StatusModel", "It was deleted from the drive earlier, and this computer still has a copy. Nothing has been sent to the drive for it.")
+                              : QCoreApplication::translate("jd::StatusModel", "They were deleted from the drive earlier, and this computer still has copies. Nothing has been sent to the drive for them.");
+            r.file = named(awaiting, n, false);
+            r.actions = {button(RowAction::Choose)};
+            rows.push_back(std::move(r));
+        }
+        if (!choiceFailed.empty()) {
+            const qint64 n = countOf(choiceFailed);
+            ProblemRow r = rowFor(IssueKind::ChoiceFailed, n, locale);
+            r.sentence = n == 1 ? QCoreApplication::translate("jd::StatusModel", "1 file could not be deleted here.")
+                                : QCoreApplication::translate("jd::StatusModel", "%1 files could not be deleted here.").arg(locale.toString(n));
+            r.advice = n == 1 ? QCoreApplication::translate("jd::StatusModel", "It is still on this computer and still waits for your choice.")
+                              : QCoreApplication::translate("jd::StatusModel", "They are still on this computer and still wait for your choice.");
+            r.file = named(choiceFailed, n, true);
+            if (!folder.isEmpty()) r.target = folder + QLatin1Char('/') + choiceFailed.front().path;
+            r.actions = {ActionButton{RowAction::OpenFolder, QCoreApplication::translate("jd::StatusModel", "Show in Folder")}, button(RowAction::DismissChoiceProblem)};
+            rows.push_back(std::move(r));
+        }
+        if (!held.empty()) {
+            const qint64 n = countOf(held);
+            ProblemRow r = rowFor(IssueKind::HeldUnsure, n, locale);
+            r.sentence = QCoreApplication::translate("jd::StatusModel", "Some files are not backed up yet.");
+            r.advice = held.front().otherPath;
+            r.file = named(held, n, false);
+            r.actions = {button(RowAction::TryAgain)};
+            rows.push_back(std::move(r));
+        }
+    }
     if (conflicts.size() > 3) {   // (a card each up to three: more are one card with a count)
         ProblemRow r = rowFor(IssueKind::ConflictKept, qint64(conflicts.size()), locale);
         r.sentence = QCoreApplication::translate("jd::StatusModel", "Both versions of %1 files were kept.").arg(locale.toString(qint64(conflicts.size())));
@@ -348,7 +404,7 @@ StatusView StatusModel::view(const SyncStatus &st, const QDateTime &now, const Q
     v.headline = forHeadline(st, needYou).headline(locale);
     qint64 waiting = 0;   // files that are not sent (or fetched) yet: in use, or not readable
     for (const ProblemRow &r : v.problems)
-        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::FileLockedIncoming || r.kind == IssueKind::CouldNotRead || r.kind == IssueKind::NameClash) waiting += r.count;
+        if (r.kind == IssueKind::FileInUse || r.kind == IssueKind::FileLocked || r.kind == IssueKind::FileLockedIncoming || r.kind == IssueKind::CouldNotRead || r.kind == IssueKind::NameClash || r.kind == IssueKind::AwaitingChoice || r.kind == IssueKind::HeldUnsure) waiting += r.count;
     if (st.setUp && st.state == State::UpToDate && waiting > 0) {   // (it is not "everything" while a file waits)
         const QString num = locale.toString(waiting);
         v.headline = waiting == 1 ? QCoreApplication::translate("jd::StatusModel", "Up to date, except %1 file").arg(num)

@@ -43,6 +43,9 @@ Q_SIGNALS:
     void deleteAllRequested(qint64 shown);
     // Dismiss on the kept-copies card.
     void dismissKeptCopiesRequested();
+    // Choose… on the card for files that wait for the person's choice, and Dismiss on the card for the ones that could not be moved.
+    void choiceRequested();
+    void dismissChoiceProblemRequested();
 
 protected:
     void changeEvent(QEvent *e) override;

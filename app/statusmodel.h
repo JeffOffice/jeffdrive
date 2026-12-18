@@ -13,7 +13,7 @@
 
 namespace jd {
 
-enum class RowAction { None, OpenFolder, TryAgain, EnterKeys, DeleteAll, Dismiss };
+enum class RowAction { None, OpenFolder, TryAgain, EnterKeys, DeleteAll, Dismiss, Choose, DismissChoiceProblem };
 
 struct ActionButton {
     RowAction action = RowAction::None;

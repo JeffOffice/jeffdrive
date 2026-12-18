@@ -452,6 +452,8 @@ void StatusPage::act(RowAction action, const ProblemRow &row)
     case RowAction::TryAgain: requestRetry(); break;
     case RowAction::EnterKeys: Q_EMIT reenterKeysRequested(); break;
     case RowAction::Dismiss: Q_EMIT dismissKeptCopiesRequested(); break;
+    case RowAction::Choose: Q_EMIT choiceRequested(); break;
+    case RowAction::DismissChoiceProblem: Q_EMIT dismissChoiceProblemRequested(); break;
     case RowAction::DeleteAll: Q_EMIT deleteAllRequested(row.count); break;
     case RowAction::OpenFolder:
         // (the model decides: one file shows that file's folder, many or none the drive's)

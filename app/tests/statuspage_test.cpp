@@ -159,6 +159,31 @@ private Q_SLOTS:
         QTest::mouseClick(cardList[0]->findChild<QPushButton *>("problemAction1"), Qt::LeftButton);
         QCOMPARE(spy.count(), 1);
     }
+    void theWaitingCardsButtonsAskForTheNoticeAndDismissTheFailures()
+    {
+        SyncController c(fixedNow);
+        c.setFolder(kFolder);
+        StatusPage page(&c);
+        page.resize(900, 700);
+        page.show();
+        SyncStatus s = make(S::UpToDate);
+        s.issues = {issue(IssueKind::AwaitingChoice, "a.txt", 1), issue(IssueKind::ChoiceFailed, "a.txt", 1, "The Trash would not take it.")};
+        c.setStatus(s);
+        const auto cardList = page.findChildren<QWidget *>("problemCard");
+        QCOMPARE(cardList.size(), 2);
+        QSignalSpy choose(&page, &StatusPage::choiceRequested), dismiss(&page, &StatusPage::dismissChoiceProblemRequested);
+        QCOMPARE(cardList[0]->findChild<QLabel *>("problemSentence")->text(), QString("1 file is waiting for your choice."));
+        QTest::mouseClick(cardList[0]->findChild<QPushButton *>("problemAction0"), Qt::LeftButton);
+        QCOMPARE(choose.count(), 1);
+        QCOMPARE(dismiss.count(), 0);
+        QCOMPARE(cardList[1]->findChild<QLabel *>("problemFile")->text(), QString("a.txt: The Trash would not take it."));
+        QPushButton *d = nullptr;
+        for (QPushButton *b : cardList[1]->findChildren<QPushButton *>()) if (b->text() == "Dismiss") d = b;
+        QVERIFY(d);
+        QTest::mouseClick(d, Qt::LeftButton);
+        QCOMPARE(dismiss.count(), 1);
+        QCOMPARE(choose.count(), 1);
+    }
     void aNameClashCardShowsBothNamesAsPlainTextAndGoesWithTheClash()
     {
         SyncController c(fixedNow);
