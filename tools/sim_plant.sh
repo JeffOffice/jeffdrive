@@ -113,6 +113,7 @@ for c in $plants; do
         settings-rule) want=settings; needle="works by another rule" ;;
         settings) needle="pin-one-way" ;;
         state-online-list) want=state-online; needle="onlineList" ;;
+        off-fetch) want=off-means-off; needle="belongs only to files of folders it keeps off" ;;
     esac
     msg=$(grep -A1 -m1 '^FAILED' "$log" 2>/dev/null | sed -n 2p | sed 's/^ *//' | cut -c1-200)
     case "$note" in

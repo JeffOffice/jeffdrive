@@ -4290,7 +4290,8 @@ struct Sim {
             // and puts nothing on its disk, so the placement half cannot see it.
             for (auto &dp : devs) {
                 if (!did.empty()) break;
-                if (!dp->onCapable || !dp->policySet) continue;
+                if (!dp->onCapable || !dp->folderChoice || !dp->policySet) continue;  // (a run with the option off is not judged)
+                for (const auto &ar : arrived[dp->idx]) noteArrivedPieces(*dp, ar.first);  // (what the check will know of this computer's records)
                 for (const auto &kv : mem.objects) {
                     if (kv.first.compare(0, 6, kPackPrefix) != 0) continue;
                     const std::vector<PackEntry> *es = entriesOf(kv.first);
