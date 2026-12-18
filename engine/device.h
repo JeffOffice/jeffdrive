@@ -32,11 +32,6 @@
 
 namespace jd {
 
-// A test switch, for the random simulation only (tests/sim, --no-stamp): when off, no Device writes its stamp object at open, whatever its
-// Options say, so a run can be compared with one from a build that has no stamp. On by default; nothing in the engine or the program turns it off.
-void setStampAtOpen(bool on);
-bool stampAtOpen();
-
 class History;
 class ExportRun;
 

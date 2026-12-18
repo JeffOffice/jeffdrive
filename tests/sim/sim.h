@@ -30,7 +30,7 @@ struct Options {
     // writes (it models a power cut by destroying the Device), so they are
     // off unless this is set.
     bool durable = false;
-    // Leaves out the stamp object every computer writes at open (engine/device.h, setStampAtOpen): the run is then comparable, hash for hash,
+    // Leaves out the stamp object every computer writes at open (the sim's store swallows the put): the run is then comparable, hash for hash,
     // with one from a build that has no stamp.
     bool noStamp = false;
     // Folder-by-file swaps: with this on, a name is sometimes a file, sometimes

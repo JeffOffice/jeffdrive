@@ -94,6 +94,11 @@ struct PowerCut {};
 // One computer's view of the shared bucket. It can make one request fail
 // (not carried out, or carried out with the answer lost) or cut the power
 // right after one.
+// --no-stamp: the sim's store answers a put of a stamp object ("stamp/<id>", engine/protocol.h) with success and keeps nothing, counts nothing,
+// and draws no fault, so a run is comparable hash for hash with one from a build that has no stamp. It lives here, in the sim's own store,
+// so that the engine and the app carry no test switch (the old checks build their own Device options but all go through this store).
+static bool gSimDropsStamp = false;
+
 class SimStore : public ObjectStore {
 public:
     explicit SimStore(ObjectStore &inner) : inner_(inner) {}
@@ -115,6 +120,7 @@ public:
     std::function<void(const std::string &, const Bytes &)> onPut;
 
     Status put(const std::string &k, const Bytes &d) override {
+        if (gSimDropsStamp && k.compare(0, 6, "stamp/") == 0) return Status::good();
         int a = before();
         ++puts;
         if (a == 1) return bad<Status>();
@@ -4398,8 +4404,7 @@ RunResult run(const Options &options) {
     }
     const bool durable = durableCalls();
     setDurableCalls(options.durable);
-    const bool stamping = stampAtOpen();
-    setStampAtOpen(!options.noStamp);
+    gSimDropsStamp = options.noStamp;
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
     if (o.plant.compare(0, 8, "settings") == 0) o.folderChoice = true;  // its target is a computer that has chosen folders
@@ -4458,7 +4463,7 @@ RunResult run(const Options &options) {
     gDet.active = false;
     gCrypto = nullptr;
     setDurableCalls(durable);
-    setStampAtOpen(stamping);
+    gSimDropsStamp = false;
     return res;
 }
 
