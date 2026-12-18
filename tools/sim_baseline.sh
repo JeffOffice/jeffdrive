@@ -5,6 +5,7 @@
 #
 # Usage: tools/sim_baseline.sh record FILE    write the lines to FILE
 #        tools/sim_baseline.sh compare FILE   run again; print only the lines that differ; exit 1 if any
+# JD_BL_EXTRA="--no-stamp" adds that option to every drivesim run (a branch with the stamp object, compared with a build without it).
 # Same limits as tools/sim.sh: 8 seeds at once, 4G of memory each, 1200 s per seed (3600 s restore-heavy),
 # computers = 2 + seed mod 4. Restore-heavy seeds are slow; the whole run takes tens of minutes.
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,7 +21,7 @@ if [ "$1" = "--run-one" ]; then
     dir="$root/build/sim-baseline/run-$mode-$seed"
     rm -rf "$dir"
     $cap timeout -k 10 "$limit" "$root/build/sim-bin/drivesim" --seed "$seed" --steps "$steps" \
-        --devices $((2 + seed % 4)) --dir "$dir" $flag --print-hash >"$out/$mode-$seed.raw" 2>&1
+        --devices $((2 + seed % 4)) --dir "$dir" $flag $JD_BL_EXTRA --print-hash >"$out/$mode-$seed.raw" 2>&1
     code=$?
     sum=$(grep -m1 '^seed [0-9]*' "$out/$mode-$seed.raw" | tail -n 1)
     st=$(grep '^state ' "$out/$mode-$seed.raw" | tail -n 1)
@@ -50,7 +51,7 @@ $cap ninja -C "$bin" -j8 drivesim >"$bin/build.log" 2>&1 || { tail -n 20 "$bin/b
 
 out=$(mktemp -d "$root/build/sim-baseline/out.XXXXXX") || exit 1
 start=$(date +%s)
-export JD_BL_STEPS="$steps" JD_BL_OUT="$out"
+export JD_BL_STEPS="$steps" JD_BL_OUT="$out" JD_BL_EXTRA="${JD_BL_EXTRA:-}"
 # restore-heavy first: the slowest seeds start early
 for mode in restore-heavy encrypted plain; do
     seq 1 "$seeds" | while read -r k; do echo "$mode $k"; done

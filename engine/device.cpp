@@ -1935,8 +1935,12 @@ Status Device::open() {
 // R5a: a computer is stamped by its newest batch being version 5, and an idle one has no batch to write (an empty batch is refused). So an
 // open on which the newest own batch is not version 5 leaves a stamp object saying the journal ended where it does now; a write that
 // fails (a key that may not write there, no network) is not an error, the next open tries again.
+static bool gStampAtOpen = true;
+void setStampAtOpen(bool on) { gStampAtOpen = on; }
+bool stampAtOpen() { return gStampAtOpen; }
+
 void Device::writeStampAtOpen() {
-    if (!options_.writeStamp) return;
+    if (!options_.writeStamp || !gStampAtOpen) return;
     uint64_t end = std::max(snap_.lastSequence, readSeq_[id_]);
     uint32_t version = 0;
     uint64_t newest = 0;

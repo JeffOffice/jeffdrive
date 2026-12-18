@@ -4398,6 +4398,8 @@ RunResult run(const Options &options) {
     }
     const bool durable = durableCalls();
     setDurableCalls(options.durable);
+    const bool stamping = stampAtOpen();
+    setStampAtOpen(!options.noStamp);
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
     if (o.plant.compare(0, 8, "settings") == 0) o.folderChoice = true;  // its target is a computer that has chosen folders
@@ -4456,6 +4458,7 @@ RunResult run(const Options &options) {
     gDet.active = false;
     gCrypto = nullptr;
     setDurableCalls(durable);
+    setStampAtOpen(stamping);
     return res;
 }
 
