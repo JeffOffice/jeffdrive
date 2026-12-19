@@ -389,6 +389,7 @@ struct MakeOptions {
     std::function<void()> badNameStep;
     std::function<bool()> maySyncNow;
     std::vector<std::string> leaveOut;   // the Leave Out list the device starts with
+    bool folderChoice = false;           // Device::Options::folderChoice
     bool upgradeKeys = false;            // Device::Options::upgradeKeyObject
     int64_t heldReadMs = 0;              // Device::Options::heldReadMs (the device's clock is the real one, the runner's the manual one)
     std::function<void()> afterWatcherStart;   // the real or scanning watcher (not the hand-fed one): run right after the watcher's first look, before the first sync
@@ -405,6 +406,7 @@ std::unique_ptr<Computer> makeComputer(const std::string &name, MemStore &bucket
     dopt.displayName = name;
     if (mo.packTarget) dopt.packTarget = mo.packTarget;
     dopt.leaveOut = mo.leaveOut;
+    dopt.folderChoice = mo.folderChoice;
     dopt.heldReadMs = mo.heldReadMs;
     dopt.upgradeKeyObject = mo.upgradeKeys;
     auto device = std::make_unique<Device>(*c->mode, c->folder, c->state, dopt);
@@ -508,6 +510,31 @@ TEST(runner_first_sync_publishes_the_folder_and_ends_up_to_date) {
     for (const RunnerStatus &r : a->log.all) syncing = syncing || r.state == RunState::Syncing;
     CHECK(syncing);
     a->runner->stop();
+}
+
+// An online-only file is brought by a request to the runner, as a pass of its own thread.
+TEST(runner_hydrate_brings_an_online_only_file_and_says_what_it_did) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_hydrate");
+    writeFile(a->folder / "Work" / "plan.txt", body(1, 3000));
+    writeFile(a->folder / "Photos" / "big.bin", body(2, 9000));
+    CHECK(startAndSettle(*a));
+    MakeOptions mo;
+    mo.folderChoice = true;
+    auto b = makeComputer("Beta", bucket, "runner_hydrate", mo);
+    CHECK(b->device->setPolicy(FolderPolicy::chooseFolders({"Work"})).ok());
+    CHECK(startAndSettle(*b));
+    CHECK(fs::exists(b->folder / "Work" / "plan.txt"));
+    CHECK(!fs::exists(b->folder / "Photos" / "big.bin"));
+    b->runner->hydrate({"Photos/big.bin"});
+    untilTrue([&] { return b->runner->status().hydratePasses >= 1; });
+    const RunnerStatus s = b->st();
+    CHECK_EQ(s.hydratePasses, uint64_t(1));
+    CHECK_EQ(s.hydrated, uint64_t(1));
+    CHECK(s.hydrateRefused.empty());
+    CHECK(fs::exists(b->folder / "Photos" / "big.bin"));
+    a->runner->stop();
+    b->runner->stop();
 }
 
 // The file manager marks: the runner says which paths are not in sync, and says so only after the first full scan.
