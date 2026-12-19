@@ -1206,7 +1206,11 @@ struct Sim {
         d.dev->hooks.beforeRename = [hit](const std::string &) { if (hit("beforeRename")) throw PowerCut(); };
         d.dev->hooks.stopAfterBatch = [hit](size_t) { return hit("stopAfterBatch"); };
         d.dev->hooks.stopBeforeSnapshot = [hit]() { return hit("stopBeforeSnapshot"); };
-        d.dev->hooks.afterDiskChange = [hit](const std::string &) { return hit("afterDiskChange"); };
+        d.dev->hooks.afterDiskChange = [this, hit, dp](const std::string &path) {
+            if (!hit("afterDiskChange")) return false;
+            noteArrivalCut(*dp, path);
+            return true;
+        };
         d.dev->hooks.stopAfterGroupRestored = [hit]() { return hit("stopAfterGroupRestored"); };
         d.dev->hooks.stopAfterGroupDurable = [hit]() { return hit("stopAfterGroupDurable"); };
         d.dev->hooks.breakListing = [dp](const std::string &, size_t listed) {
@@ -1363,6 +1367,15 @@ struct Sim {
         const auto f = truthStateCache.files.find(path);
         if (f == truthStateCache.files.end()) return;
         for (const RecipePiece &rp : f->second.recipe().pieces) arrivedPieces[d.idx].insert(rp.fp);
+    }
+    // A pull placed a file and the power was cut before observer.applied: the program wrote the placing record first, so after it starts again the
+    // computer has a record of the file (resident, kept current). The arrival counts as if the observer had been told (promise 22: arrivals survive a power cut).
+    void noteArrivalCut(Dev &d, const std::string &path) {
+        std::error_code ec;
+        if (!fs::is_regular_file(d.root / path, ec) || ec) return;  // a removal or a folder: nothing arrived
+        noteArrivedPieces(d, path);
+        arrived[d.idx][path] = nextTick(d);
+        ownArrival[d.idx].erase(path);
     }
     int pieceState(const Dev &d, const Fingerprint &fp) {  // 0: no known owner, 1: off-only, 2: an owner that is not held back wants it
         const auto ap = arrivedPieces.find(d.idx);
