@@ -5,7 +5,7 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--retention [--pretend-delete]] [--state-loss]
+#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--retention [--pretend-delete [--no-writer-stub]]] [--state-loss]
 #                     [--no-fault NAME]... | --replay-check [--steps N] [--first N]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
@@ -18,7 +18,9 @@
 #              policy, damage the policy file, or start its program again with the option off. Checks: settings (pin, policy), off-is-today. Without it every computer is off.
 #   --retention  the retention-cleanup model (docs: tests/sim/sim.h Options::retention): the service's clock and the computers' clocks, jumps of days, a policy that changes, a
 #              cleaner step that calls plan() and records what it would remove, and the check no-lost-piece at every settle
-#   --pretend-delete  (with --retention) the cleaner really removes what plan() chose; a test of the checks, expected to lose pieces until the writer's half exists
+#   --pretend-delete  (with --retention) the cleaner really removes what plan() chose; a test of the checks; the run set FAILS if no pack was removed over the whole set (half of the seeds run free of the faults that make plan() refuse the drive)
+#   --no-writer-stub  (with --pretend-delete) leave out the stand-in for the writer's half (slice D): after a removal the computers' pack indexes are no longer cleared, so a put
+#              that reuses a piece of a removed pack loses it, and no-lost-piece finds that (expected to fail until D is built)
 #   --state-loss  the fault step state-loss (a computer loses its snapshot and state, its files stay) and a computer with no executable flag; the promise no-comeback judges them (off by default: the default mix draws nothing for it)
 #   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, leave-out
 #              (the changes of a computer's Leave Out list, in the default mix at about 6 steps in 1000), and on
@@ -60,6 +62,9 @@ if [ "$1" = "--run-one" ]; then
     if [ "$code" -eq 0 ]; then
         # The Leave Out cases this seed exercised, for the totals line.
         grep -o 'R3b=[0-9]* R3c=[0-9]* R3d=[0-9]* R3e=[0-9]*' "$out/$seed.log" | tail -n 1 >"$out/$seed.r3"
+        # (the retention runs) the packs the pretend cleaner removed, and how many removals were judged, for the totals line
+        grep -o '[0-9]* packs pretend-removed' "$out/$seed.log" | tail -n 1 | grep -o '^[0-9]*' >"$out/$seed.del"
+        grep -o 'settles and [0-9]* removals' "$out/$seed.log" | tail -n 1 | grep -o '[0-9]* removals' | grep -o '^[0-9]*' >"$out/$seed.judged"
         rm -rf "$out/$seed" "$out/$seed.log"
         echo "ok" >"$out/$seed.result"
     else
@@ -84,7 +89,8 @@ while [ $# -gt 0 ]; do
         --restore-heavy) crypt="$crypt --restore-heavy"; heavy=1; shift ;;
         --folder-choice) fchoice="--folder-choice"; shift ;;
         --retention) crypt="$crypt --retention"; shift ;;
-        --pretend-delete) crypt="$crypt --pretend-delete"; shift ;;
+        --pretend-delete) crypt="$crypt --pretend-delete"; pretend=1; shift ;;
+        --no-writer-stub) crypt="$crypt --no-writer-stub"; shift ;;
         --state-loss) loss=" --state-loss"; shift ;;
         --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
         --replay-check) replay=1; shift ;;
@@ -93,6 +99,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ "$jobs" -gt 8 ] && jobs=8
+case "$crypt" in
+    *--pretend-delete*) case "$crypt" in *--retention*) ;; *) echo "sim.sh: --pretend-delete needs --retention" >&2; exit 2 ;; esac ;;
+esac
 [ -n "$heavy" ] && [ -z "$limitgiven" ] && limit=3600
 [ -n "$kindswaps" ] && swaps="--no-kind-swaps"
 
@@ -131,7 +140,7 @@ if [ -n "$replay" ]; then
     [ "$same" -eq 4 ]
     exit $?
 fi
-rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3
+rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3 "$root"/build/sim/*.del "$root"/build/sim/*.judged
 export JD_SIM_ARGS="$crypt$loss $nofault $fchoice"
 export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
 seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
@@ -144,11 +153,21 @@ done
 done_count=$(ls "$root"/build/sim/*.result 2>/dev/null | wc -l)
 secs=$(( $(date +%s) - start ))
 r3=$(cat "$root"/build/sim/*.r3 2>/dev/null | sed 's/R3[bcde]=//g' | awk '{b+=$1; c+=$2; d+=$3; e+=$4; n++} END {if (n) printf "Leave Out cases exercised: R3b=%d R3c=%d R3d=%d R3e=%d over %d seeds\n", b, c, d, e, n}')
-rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3
+removed=$(cat "$root"/build/sim/*.del 2>/dev/null | awk '{n+=$1} END {print n+0}')
+judged=$(cat "$root"/build/sim/*.judged 2>/dev/null | awk '{n+=$1} END {print n+0}')
+rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3 "$root"/build/sim/*.del "$root"/build/sim/*.judged
 if [ "$done_count" -lt "$seeds" ]; then
     echo "sim: only $done_count of $seeds seeds reported"
     failed=$((failed + seeds - done_count))
 fi
 [ -z "$r3" ] || echo "$r3"
+if [ -n "$pretend" ]; then
+    echo "pretend-delete: $removed packs removed over the set ($judged removals judged by no-lost-piece)"
+    # F2 3: a gate that deletes nothing proves nothing.
+    if [ "$failed" -eq 0 ] && [ "$removed" -eq 0 ]; then
+        echo "sim: GATE FAILED: --pretend-delete removed 0 packs over the set, so no-lost-piece judged no removal"
+        failed=1
+    fi
+fi
 echo "$seeds seeds, $failed failed, $((seeds * steps)) steps, $secs seconds"
 [ "$failed" -eq 0 ]
