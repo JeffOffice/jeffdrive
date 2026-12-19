@@ -1431,6 +1431,19 @@ struct Sim {
         }
         const auto f = truthStateCache.files.find(path);
         if (f != truthStateCache.files.end()) arrivedKeys[d.idx].insert(keyOfRecipe(f->second.recipe()));
+        if (f != truthStateCache.files.end() && isCopyName(path)) {
+            // A copy name several puts derive (one writer, one path, the same day): the state holds only the newest, and this computer may be
+            // placing an older one (seed 8034). Every such put's pieces count as arrived here. Pieces only: arrivedKeys (no-stale-put's
+            // stranded exemption) keeps to what the state shows.
+            for (const PutNote &pn : putNotes) {
+                std::string name;
+                for (int k = 1; k <= 12; ++k)
+                    if (conflictNameFor(pn.path, pn.deviceName, pn.timeMs, k, name) && name == path) {
+                        for (const Fingerprint &fp : pn.pieces) arrivedPieces[d.idx].insert(fp);
+                        break;
+                    }
+            }
+        }
         if (f == truthStateCache.files.end()) {
             // Not in the state now (a conflict copy the drive has since settled, under a name this computer derived): the journals' puts name it.
             // A put of the path `q`, written by a computer called `n` at time `t`, is the copy `path` when conflictNameFor(q, n, t, k) says so.
