@@ -40,7 +40,7 @@ struct Options {
     // names and folder names are disjoint.
     bool kindSwaps = true;
     // Names of checks to leave out (for a seed that waits for a rule decision):
-    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete, no-stale-put, no-comeback (off-is-today and settings are not left out by name; skipping same, state, temp, quiet, or join skips their online arms too).
+    // settle, same, state, history, pieces, temp, quiet, join, pull-keeps, no-lost-delete, no-stale-put, no-comeback, no-lost-piece (off-is-today and settings are not left out by name; skipping same, state, temp, quiet, or join skips their online arms too).
     std::set<std::string> skip;
     // Whether the drive is encrypted. Auto: the seed decides (about half are). Every computer of
     // a seed shares one key made from the seed. Encrypted seeds also run the faults moved,
@@ -62,10 +62,19 @@ struct Options {
     // asked the setup question before its first pull, and some of its steps set its folder policy, damage the policy file, or start its
     // program again with the option off. Off: every computer is off and nothing of this exists, so a run is what it was before.
     bool folderChoice = false;
+    // Retention cleanup (docs/design retention, R11; slice F): the simulator models time. A service clock (LastModified of every object, and the
+    // Date header, which can differ from it and jump), a clock of each computer (one up to a year off), jumps of days, a policy that changes
+    // mid-run, a computer off past the wait, and a cleaner step that gathers and calls plan() and only RECORDS what it would remove. The check
+    // no-lost-piece runs at every settle (see checkNoLostPiece in sim.cpp). Off: none of this exists, no draw is taken, and a run is what it was.
+    bool retention = false;
+    // Only with retention: the cleaner really removes the packs a plan chose (after its wait, from fresh reads), and at the hooks of a computer's
+    // publish another computer's cleaner may take its next step. A test of the checks and of the writer's half, never of the engine's own mover
+    // (none exists): until the writer's half is built a run with this on is expected to lose pieces.
+    bool pretendDelete = false;
     // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
     // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
     // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
-    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, restore-shadow (a restore to a moment whose state holds a copy name made by the shadow rule: a restored file is taken away), restore-hold (a restore killed while it removed the folder's only file, then refused as "folder is empty": the plant puts the file back, so the refusal is false and must fail), no-lost-delete, no-stale-put, off-is-today, settings (this one turns folderChoice on: a lowered pin), and its other parts settings-order, settings-policy-lost, settings-policy-silent, settings-rule (all fail in check settings), and for online-only files (each turns folderChoice on): same-online, state-online, state-online-list (a file put on the disk of a computer that keeps it online-only), join-online, quiet-online, temp-online, off-means-off, off-fetch (a piece of a file in an off folder read from storage and not placed: only the request-log half of off-means-off sees it).
+    // Names: vanish, journal, same, state, history, pieces, temp, quiet, join, secrecy (encrypted drives only), restore, restore-shadow (a restore to a moment whose state holds a copy name made by the shadow rule: a restored file is taken away), restore-hold (a restore killed while it removed the folder's only file, then refused as "folder is empty": the plant puts the file back, so the refusal is false and must fail), no-lost-delete, no-stale-put, no-lost-piece-head (with retention: the pack of a head's only copy of a piece is removed from the bucket), no-lost-piece-version (the pack that is the only copy of pieces that only a version inside its retention needs), no-lost-piece-plan (not a fault: on the quiet drive of the final check the cleaner is taken through its steps with the clock moved on, and what plan() chose is removed; the check must still pass, and a failure is a finding about plan()), off-is-today, settings (this one turns folderChoice on: a lowered pin), and its other parts settings-order, settings-policy-lost, settings-policy-silent, settings-rule (all fail in check settings), and for online-only files (each turns folderChoice on): same-online, state-online, state-online-list (a file put on the disk of a computer that keeps it online-only), join-online, quiet-online, temp-online, off-means-off, off-fetch (a piece of a file in an off folder read from storage and not placed: only the request-log half of off-means-off sees it).
     std::string plant;
     // Names of fault steps to leave out (all are on by default; each is rare):
     //   unknown    the system will not say what a path is, for a few network steps

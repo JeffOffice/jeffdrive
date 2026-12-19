@@ -17,6 +17,8 @@
 #include <tuple>
 #include <thread>
 #include "checkpoint.h"
+#include "cleanplan.h"
+#include "cleanread.h"
 #include "cutter.h"
 #include "device.h"
 #include "drivestate.h"
@@ -122,6 +124,19 @@ public:
     // The request log of reads (off-means-off): called after every range read that answered, with the key, the offset and length asked, and the bytes answered.
     // It only reads; it never changes a request, a count, or a result.
     std::function<void(const std::string &, uint64_t, uint64_t, uint64_t)> onRead;
+    // Retention runs: the store passes on the service's LastModified and Date (the default of an ObjectStore answers with no times and the
+    // computer's own clock, which is what every other run keeps).
+    bool passTimes = false;
+    Result<std::vector<ListedObject>> listTimed(const std::string &p, const std::string &s, size_t n) override {
+        if (!passTimes) return ObjectStore::listTimed(p, s, n);
+        int a = before();
+        if (a == 1) return bad<Result<std::vector<ListedObject>>>();
+        auto r = inner_.listTimed(p, s, n);
+        if (a == 2) return bad<Result<std::vector<ListedObject>>>();
+        after();
+        return r;
+    }
+    Result<int64_t> serviceTime() override { return passTimes ? inner_.serviceTime() : ObjectStore::serviceTime(); }
 
     Status put(const std::string &k, const Bytes &d) override {
         if (gSimDropsStamp && k.compare(0, 6, "stamp/") == 0) {
@@ -861,6 +876,15 @@ struct Dev {
     bool indexDeleted = false;     // the index file was removed (delete-index): the case 8.1 cannot cover
     uint64_t spareN = 0;           // spare names made so far
     uint64_t newIds = 0;           // new identities given (lose-state)
+    // Retention runs (Options::retention). `clockSkew`: this computer's own clock is the service's true time plus this (seconds; one computer of
+    // a run is up to a year off). `cleaner`: the steps of its cleanup, which a power cut does not undo (the intent is in the bucket in the real
+    // thing): phase 0 idle; 1 intent written, waiting; 2 wait passed, re-plan; 3 removing the packs of `todo` one at a time.
+    int64_t clockSkew = 0;
+    struct Cleaner {
+        int phase = 0;
+        IntentRecord intent;
+        std::vector<std::string> todo;
+    } cleaner;
 };
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
@@ -1229,7 +1253,10 @@ struct Sim {
             }
             return false;
         };
-        d.dev->hooks.afterStore = [hit](const std::string &) { if (hit("afterStore")) throw PowerCut(); };
+        d.dev->hooks.afterStore = [this, hit](const std::string &) {
+            if (hit("afterStore")) throw PowerCut();
+            if (opt.retention && opt.pretendDelete) interleaveCleaner();  // (another computer's cleaner may take a step while this one publishes)
+        };
         d.dev->hooks.beforeRename = [hit](const std::string &) { if (hit("beforeRename")) throw PowerCut(); };
         d.dev->hooks.stopAfterBatch = [hit](size_t) { return hit("stopAfterBatch"); };
         d.dev->hooks.stopBeforeSnapshot = [hit]() { return hit("stopBeforeSnapshot"); };
@@ -4499,6 +4526,7 @@ struct Sim {
         for (auto &dp : devs) if (!dp->down) up.push_back(dp.get());
         if (up.empty()) return;
         Dev &d = *up[size_t(rnd(up.size()))];
+        if (opt.retention && retentionStep(d)) return;  // (no draw at all without the option)
         if (opt.folderChoice && d.onCapable && onStep(d)) return;  // (no draw at all on a computer that is off)
         if (anyFaultOn()) {
             // Each fault is rare: out of 1000 steps about 8, 8, 12, 4, 2, 25 (cache-rot), 12 (checkpoint-rot), and on an encrypted drive 3, 3, and 6.
@@ -4690,6 +4718,8 @@ struct Sim {
                 o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
                 did = "one byte of " + f + " flipped on " + devs[0]->name;
             }
+        } else if (what == "no-lost-piece-head" || what == "no-lost-piece-version" || what == "no-lost-piece-plan") {
+            did = plantNoLostPiece(what);
         } else if (what == "same-online") {
             // A file that two computers both hold (neither leaves it out): one byte of it is flipped on the first.
             for (size_t i = 0; i < devs.size() && did.empty(); ++i)
@@ -5110,6 +5140,7 @@ struct Sim {
         checkNoLostDelete();
         checkNoComeback();
         checkNoStalePut();
+        checkNoLostPiece();
     }
     // Every Delete with a base journaled since the previous check is in userDeleted of the computer that journaled it.
     void checkNoLostDelete() {
@@ -5990,7 +6021,489 @@ struct Sim {
         checkOffMeansOff();
         plantAt("off-fetch");
         checkOffFetches();
+        plantAt("no-lost-piece-head");
+        plantAt("no-lost-piece-version");
+        plantAt("no-lost-piece-plan");
+        checkNoLostPiece();
         log(~0u, "-- checked");
+    }
+
+    // ---- retention (Options::retention; amendments R1 to R4 and R11). Everything here is skipped, with no draw, unless the option is given.
+    // The service's TRUE time is svcNow(): one second a step plus the jumps of days. Every object's LastModified is it. The service's Date
+    // header is svcDate(): the true time plus dateSkew, which stays within minutes, except in an episode (a Date hours or days off, forward
+    // or back, for a few steps). Each computer's own clock is the true time plus its clockSkew; one computer of a run is months off.
+    // The oracle of no-lost-piece reads the true time and the bucket, never engine/cleanplan.cpp.
+    static constexpr int64_t kSvcBase = kClockBase / 1000;
+    int64_t svcJump = 0, dateSkew = 0;
+    int dateEpisodeLeft = 0;
+    int badClock = -1;
+    struct PolicyAt { int64_t when; uint64_t days; };
+    std::vector<PolicyAt> policyLog;  // every setting the drive was given, with the LastModified of its object (none yet: Forever)
+    std::set<std::string> policySeen;
+    bool inInterleave = false;
+    // counters
+    uint64_t nJumps = 0, nEpisodes = 0, nPolicySet = 0, nOfflineLong = 0, nCleanSteps = 0, nCleanPlans = 0, nCleanPlanPacks = 0, nCleanBytes = 0, nCleanVoid = 0,
+             nCleanDeleted = 0, nCleanSkipped = 0, nInterleaved = 0, nNlpSettles = 0, nNlpHeadPieces = 0, nNlpVersionPieces = 0, nNlpHoldPieces = 0, nNlpUnann = 0;
+    std::map<std::string, uint64_t> nCleanRefused;
+    std::set<std::pair<std::string, Fingerprint>> nlpGood;  // (pack, piece) read back whole once
+    struct SimHold {  // a restore or export hold (R8): the sim keeps its own until the engine writes them
+        std::vector<VersionId> versions;
+        int64_t renewedAt = 0;
+    };
+    std::vector<SimHold> simHolds;
+    int64_t svcNow() const { return kSvcBase + int64_t(step) + svcJump; }
+    int64_t svcDate() const { return svcNow() + dateSkew; }
+    int64_t localNow(const Dev &d) const { return svcNow() + d.clockSkew; }
+
+    void retentionInit() {
+        mem.modifiedClock = [this]() { return svcNow(); };
+        mem.serviceClock = [this]() { return svcDate(); };
+        badClock = int(rnd(devs.size()));
+        for (auto &dp : devs) {
+            dp->store->passTimes = true;
+            dp->clockSkew = dp->idx == badClock ? (chance(50) ? 1 : -1) * int64_t(30 + rnd(337)) * 86400 : int64_t(rnd(1801)) - 900;
+        }
+        // The first setting (the drive's setup writes one): 30 days, as a new drive has.
+        auto w = writePolicy(mem, cr(), devs[0]->id, kNewDriveRetentionDays, true);
+        if (w.ok()) noteNewPolicies(kNewDriveRetentionDays);
+        log(~0u, "retention: the clock of " + devs[size_t(badClock)]->name + " is " + std::to_string(devs[size_t(badClock)]->clockSkew / 86400) + " days off");
+    }
+    // The settings that are new in the bucket since the last look, each with the LastModified of its object (what the oracle orders by).
+    void noteNewPolicies(uint64_t days) {
+        for (const auto &kv : mem.objects) {
+            if (kv.first.compare(0, 7, "policy/") != 0 || !policySeen.insert(kv.first).second) continue;
+            const auto m = mem.modified.find(kv.first);
+            policyLog.push_back({m == mem.modified.end() ? svcNow() : m->second, days});
+        }
+    }
+    // The setting the oracle holds in force at time t: the newest by LastModified (a tie: the longer), Forever before the first.
+    uint64_t oracleInForce(int64_t t) const {
+        const PolicyAt *best = nullptr;
+        for (const PolicyAt &p : policyLog)
+            if (p.when <= t && (!best || p.when > best->when || (p.when == best->when && p.days > best->days))) best = &p;
+        return best ? best->days : kForeverDays;
+    }
+    // R3: the longest setting in force at any moment of the last 7 days.
+    uint64_t oracleEffective() const {
+        const int64_t now = svcNow(), from = now - int64_t(7) * 86400;
+        uint64_t most = oracleInForce(from);
+        for (const PolicyAt &p : policyLog)
+            if (p.when > from && p.when <= now) most = std::max(most, oracleInForce(p.when));
+        return most;
+    }
+
+    // One step of the retention kinds (about 8 in 100): time passes, the Date header goes wrong, the policy changes, a computer is off past the wait,
+    // or a cleaner takes a step. True when the step was one of them.
+    bool retentionStep(Dev &d) {
+        if (dateEpisodeLeft > 0 && --dateEpisodeLeft == 0) dateSkew = int64_t(rnd(1201)) - 600;
+        const uint64_t f = rnd(1000);
+        if (f < 20) {  // time passes
+            static const int64_t secs[] = {3600, 86400, 3 * 86400, 8 * 86400, 20 * 86400, 40 * 86400, 100 * 86400, 400 * 86400};
+            static const uint64_t wt[] = {8, 8, 5, 4, 3, 2, 1, 1};
+            uint64_t r = rnd(32);
+            size_t k = 0;
+            while (r >= wt[k]) r -= wt[k++];
+            if (svcJump < int64_t(40) * 365 * 86400) svcJump += secs[k];
+            ++nJumps;
+            log(~0u, "the clock of the service jumps " + std::to_string(secs[k] / 3600) + " hours");
+        } else if (f < 30) {  // the clocks go wrong
+            ++nEpisodes;
+            const uint64_t k = rnd(5);
+            if (k == 0) { dateSkew = int64_t(rnd(1201)) - 600; dateEpisodeLeft = 0; }
+            else if (k == 1) { dateSkew = 7200 + int64_t(rnd(3 * 86400)); dateEpisodeLeft = 5 + int(rnd(40)); }
+            else if (k == 2) { dateSkew = -(7200 + int64_t(rnd(86400))); dateEpisodeLeft = 5 + int(rnd(40)); }
+            else if (k == 3) devs[size_t(badClock)]->clockSkew = (chance(50) ? 1 : -1) * int64_t(rnd(366)) * 86400;
+            else d.clockSkew = int64_t(rnd(1801)) - 900;
+            logDev(d, "clocks: the Date header is " + std::to_string(dateSkew) + " s off, the clock of " + devs[size_t(badClock)]->name + " " + std::to_string(devs[size_t(badClock)]->clockSkew / 86400) + " days");
+        } else if (f < 38) {
+            retentionPolicyStep(d);
+        } else if (f < 41) {  // a computer off past the wait (and often past 90 days), its user still working
+            if (d.offline) return true;
+            d.offline = true;
+            d.offlineLeft = 20 + int(rnd(80));
+            svcJump += int64_t(8 + rnd(113)) * 86400;
+            ++nOfflineLong;
+            logDev(d, "goes offline for " + std::to_string(d.offlineLeft) + " steps, and the service's clock moves on by weeks");
+        } else if (f < 81) {
+            if (!d.offline) cleanerStep(d);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    void retentionPolicyStep(Dev &d) {
+        if (d.down || d.offline) return;
+        if (!d.dev) makeDevice(d);
+        d.store->arm(0, false, 0);
+        auto now = d.dev->retention();
+        if (!now.ok()) { logDev(d, "retention: cannot read the setting: " + now.status.message); return; }
+        static const uint64_t choices[] = {7, 30, 365, kForeverDays};
+        const uint64_t days = choices[rnd(4)];
+        Status s = d.dev->setRetention(days, now.value.chosenDays);
+        noteNewPolicies(days);
+        if (s.ok()) ++nPolicySet;
+        logDev(d, "retention: keep for " + (days == kForeverDays ? std::string("ever") : std::to_string(days) + " days") + (s.ok() ? "" : " (not written: " + s.message + ")"));
+    }
+
+    // ---- the cleaner: R4 as steps of a computer, each of which other computers' steps can come between. Until the engine has its mover it only
+    // calls plan() and records what it would remove; with Options::pretendDelete it takes the protocol through and removes the packs.
+    bool cleanerPlan(Dev &d, PlanResult &out) {
+        GatherOptions go;
+        go.self = d.id;
+        go.localNow = localNow(d);
+        go.listAfterWriteProven = true;
+        auto in = gatherPlanInput(mem, cr(), go);
+        if (!in.ok()) { ++nCleanRefused["(gather failed)"]; return false; }
+        out = plan(in.value);
+        return true;
+    }
+    void cleanerStep(Dev &d) {
+        ++nCleanSteps;
+        Dev::Cleaner &c = d.cleaner;
+        if (c.phase == 0) {
+            PlanResult r;
+            if (!cleanerPlan(d, r)) return;
+            if (const Refused *ref = std::get_if<Refused>(&r)) {
+                ++nCleanRefused[whyName(ref->why)];
+                return;
+            }
+            const Plan &p = std::get<Plan>(r);
+            ++nCleanPlans;
+            nCleanPlanPacks += p.packs.size();
+            nCleanBytes += p.freeBytes;
+            if (!opt.pretendDelete || p.packs.empty()) return;
+            c.intent = IntentRecord();
+            c.intent.serviceAt = p.serviceNow;
+            c.intent.localAt = p.localNow;
+            c.intent.effectiveDays = p.effectiveDays;
+            c.intent.packs = p.packs;
+            c.intent.lastBatch = p.lastBatch;
+            c.phase = 1;
+            logDev(d, "cleaner: intent for " + std::to_string(p.packs.size()) + " packs");
+        } else if (c.phase == 1) {
+            if (waitPassed(c.intent, svcDate(), localNow(d))) c.phase = 2;
+        } else if (c.phase == 2) {
+            PlanResult r;
+            if (!cleanerPlan(d, r)) return;
+            c.phase = 0;
+            if (const Refused *ref = std::get_if<Refused>(&r)) {
+                ++nCleanRefused[whyName(ref->why)];
+                return;
+            }
+            c.todo = deletableAfterWait(c.intent, std::get<Plan>(r));
+            if (c.todo.empty()) { ++nCleanVoid; return; }
+            c.phase = 3;
+            logDev(d, "cleaner: removing " + std::to_string(c.todo.size()) + " packs");
+        } else {
+            const std::string key = c.todo.back();
+            c.todo.pop_back();
+            if (c.todo.empty()) c.phase = 0;
+            // What the mover re-asserts of each pack (R2): it is there, with the LastModified the plan saw, and no computer's journal ends
+            // anywhere but where the plan read it.
+            const auto at = mem.modified.find(key);
+            bool ok = mem.objects.count(key) && at != mem.modified.end();
+            for (const PlanPackProof &pp : c.intent.packs)
+                if (pp.key == key && (!ok || pp.modified != at->second)) ok = false;
+            JournalReader reader(mem, cr());
+            for (const auto &kv : c.intent.lastBatch)
+                if (ok && reader.highestSequence(kv.first).value != kv.second) ok = false;
+            if (!ok) { ++nCleanSkipped; return; }
+            removePack(key);
+            ++nCleanDeleted;
+            logDev(d, "cleaner: removed " + key.substr(0, 18));
+        }
+    }
+    void removePack(const std::string &key) {
+        mem.objects.erase(key);
+        mem.modified.erase(key);
+        for (auto it = nlpGood.begin(); it != nlpGood.end();) it = it->first == key ? nlpGood.erase(it) : std::next(it);
+    }
+    // At a hook of a computer's publish another computer's cleaner (or its own, as a thread of the program would) may take its next step.
+    void interleaveCleaner() {
+        if (inInterleave || !chance(10)) return;
+        std::vector<Dev *> c;
+        for (auto &dp : devs)
+            if (!dp->down && !dp->offline && dp->cleaner.phase >= 1) c.push_back(dp.get());
+        if (c.empty()) return;
+        inInterleave = true;
+        ++nInterleaved;
+        cleanerStep(*pick(c));
+        inInterleave = false;
+    }
+
+    // ---- the promise no-lost-piece (R11). At every settle every piece that something still needs is readable from packs/ (trash/ does not count):
+    //   (1) a head of any path (visible, conflict copy, kept copy, hidden, dropped), whatever its age;
+    //   (2) a version that is live under R1: not every version that replaced it is old, old being longer ago than the effective retention plus
+    //       7 days, the age taken from the service's LastModified of the replacing journal object (true time: what the pretend clocks say
+    //       decides nothing). With a retention of Forever, every version. An hour less is asked of the oracle, the tolerance the plan allows of
+    //       the service's Date against a computer's clock (R2), so a Date that is only an hour fast does not make a removal a loss;
+    //   (3) a version a fresh hold (R8: renewed within 24 hours) names;
+    //   (4) a pack that a computer has uploaded and not announced yet (its state file `unannounced`): an unpublished put's pieces.
+    // The unpublished puts of the people's files (the ledgers) are published by a settle, so they are heads by then; what a put reuses and does not
+    // yet journal is the writer's half, which no settle can see before it is journaled. A piece that rot or a flip made unreadable (rotted, lost)
+    // belongs to the old checks and is not judged here.
+    struct NlpWhy {
+        int rank = 9;        // 0 head, 1 version in retention, 2 hold
+        std::string path;
+        std::string where;   // "batch N of journal xxxxxxxx"
+        std::string age;     // for a version: how long ago its newest replacement was written
+    };
+    struct NlpVer {
+        const Change *c = nullptr;
+        uint64_t lamport = 0;
+        DeviceId dev{};
+        uint64_t seq = 0;
+        uint32_t idx = 0;
+        int64_t lm = kNoTime;
+        bool replaced = false, young = false;
+        int64_t newestReplacerAge = -1;
+    };
+    static bool nlpBefore(const NlpVer &a, const NlpVer &b) {
+        return std::tie(a.lamport, a.dev, a.seq, a.idx) < std::tie(b.lamport, b.dev, b.seq, b.idx);
+    }
+    // The live pieces with the strongest reason each. `batches` keeps the journals alive (the versions point into them).
+    std::map<Fingerprint, NlpWhy> nlpLiveSet(std::vector<Batch> &batches) {
+        JournalReader reader(truth, cr());
+        auto ds0 = reader.devices();
+        if (!ds0.ok()) fail("no-lost-piece", "", "cannot list journals");
+        for (const DeviceId &id : ds0.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) fail("no-lost-piece", "", "damaged journal: " + got.status.message);
+            for (Batch &b : got.value) batches.push_back(std::move(b));
+        }
+        const uint64_t eff = oracleEffective();
+        const int64_t now = svcNow();
+        std::vector<NlpVer> vers;
+        std::map<VersionId, size_t> byId;
+        for (const Batch &b : batches) {
+            const auto m = mem.modified.find(journalKey(b.device, b.sequence));
+            for (size_t i = 0; i < b.changes.size(); ++i) {
+                if (b.changes[i].kind == Change::Folder) continue;
+                NlpVer v;
+                v.c = &b.changes[i];
+                v.lamport = b.lamport;
+                v.dev = b.device;
+                v.seq = b.sequence;
+                v.idx = uint32_t(i);
+                v.lm = m == mem.modified.end() ? kNoTime : m->second;
+                byId[VersionId{b.device, b.sequence, uint32_t(i)}] = vers.size();
+                vers.push_back(v);
+            }
+        }
+        // Young: the replacement is not clearly older than the horizon. No LastModified known: young.
+        auto young = [&](const NlpVer &o) {
+            if (eff == kForeverDays || o.lm == kNoTime) return true;
+            const __int128 horizon = (__int128)eff * 86400 + int64_t(7) * 86400 - 3600;
+            return (__int128)(now - o.lm) < horizon;
+        };
+        for (const NlpVer &o : vers) {
+            auto refer = [&](const VersionId &target, bool samePath) {
+                auto it = byId.find(target);
+                if (it == byId.end()) return;
+                NlpVer &t = vers[it->second];
+                if (!nlpBefore(t, o)) return;
+                if (samePath && t.c->path != o.c->path) return;
+                t.replaced = true;
+                if (young(o)) {
+                    t.young = true;
+                    if (o.lm != kNoTime) t.newestReplacerAge = t.newestReplacerAge < 0 ? now - o.lm : std::min<int64_t>(t.newestReplacerAge, now - o.lm);
+                }
+            };
+            if (!o.c->base.none()) refer(o.c->base, false);
+            for (const VersionId &r : o.c->replaces) refer(r, true);
+        }
+        std::map<Fingerprint, NlpWhy> live;
+        auto note = [&](const Fingerprint &fp, int rank, const NlpVer &v) {
+            auto it = live.find(fp);
+            if (it != live.end() && it->second.rank <= rank) return;
+            NlpWhy w;
+            w.rank = rank;
+            w.path = v.c->path;
+            w.where = "batch " + std::to_string(v.seq) + " of journal " + toHex(v.dev).substr(0, 8);
+            if (rank == 1) w.age = v.newestReplacerAge < 0 ? "unknown" : std::to_string(v.newestReplacerAge / 86400) + " days";
+            live[fp] = w;
+        };
+        for (const NlpVer &v : vers) {
+            if (v.c->kind != Change::Put) continue;
+            if (!v.replaced) { for (const RecipePiece &p : v.c->recipe.pieces) note(p.fp, 0, v); }
+            else if (v.young) { for (const RecipePiece &p : v.c->recipe.pieces) note(p.fp, 1, v); }
+        }
+        for (const SimHold &h : simHolds) {
+            if (now - h.renewedAt > int64_t(24) * 3600) continue;
+            for (const VersionId &id : h.versions) {
+                auto it = byId.find(id);
+                if (it != byId.end() && vers[it->second].c->kind == Change::Put)
+                    for (const RecipePiece &p : vers[it->second].c->recipe.pieces) note(p.fp, 2, vers[it->second]);
+            }
+        }
+        return live;
+    }
+    // The packs this computer has uploaded and not announced (its state file, engine/device.cpp "unannounced": 8 magic, u64 count, 32 bytes each).
+    std::vector<std::string> unannouncedOf(const Dev &d) {
+        std::vector<std::string> out;
+        std::ifstream in(d.state / "unannounced", std::ios::binary);
+        const Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (raw.size() < 16 + 32) return out;
+        uint64_t n = 0;
+        for (int i = 0; i < 8; ++i) n |= uint64_t(raw[8 + size_t(i)]) << (8 * i);
+        if (n > (raw.size() - 16 - 32) / 32) return out;
+        for (uint64_t i = 0; i < n; ++i) {
+            Fingerprint name;
+            std::memcpy(name.data(), &raw[16 + size_t(i) * 32], 32);
+            out.push_back(packKeyOfName(name));
+        }
+        return out;
+    }
+    void checkNoLostPiece() {
+        if (!opt.retention || skipped("no-lost-piece")) return;
+        Scope prof("checkNoLostPiece");
+        ++nNlpSettles;
+        std::vector<Batch> batches;
+        const std::map<Fingerprint, NlpWhy> live = nlpLiveSet(batches);
+        PieceIndex index;
+        std::vector<std::string> damaged;
+        if (!index.rebuild(mem, &damaged, cr()).ok()) fail("no-lost-piece", "", "cannot read the packs");
+        std::set<Fingerprint> exempt;
+        for (const auto &r : rotted) exempt.insert(r.second);
+        for (const Fingerprint &f : lost) exempt.insert(f);
+        const NlpWhy *worst = nullptr;
+        Fingerprint worstFp{};
+        for (const auto &kv : live) {
+            if (exempt.count(kv.first)) continue;
+            bool readable = false;
+            for (const PieceLocation &w : index.locations(kv.first)) {
+                if (nlpGood.count({w.packKey, kv.first})) { readable = true; break; }
+                if (readPiece(mem, w, kv.first, cr()).ok()) { nlpGood.insert({w.packKey, kv.first}); readable = true; break; }
+            }
+            if (!readable && (!worst || kv.second.rank < worst->rank)) { worst = &kv.second; worstFp = kv.first; }
+        }
+        for (const auto &kv : live) (kv.second.rank == 0 ? nNlpHeadPieces : kv.second.rank == 1 ? nNlpVersionPieces : nNlpHoldPieces) += 1;
+        if (worst) {
+            const std::string name = toHex(worstFp).substr(0, 12);
+            if (worst->rank == 0)
+                fail("no-lost-piece", worst->path, "no-lost-piece: the piece " + name + " of " + worst->path + " is named by a head of that path (" + worst->where + ") and is readable from no pack of the bucket");
+            if (worst->rank == 1)
+                fail("no-lost-piece", worst->path, "no-lost-piece: the piece " + name + " of an old version of " + worst->path + " (" + worst->where + ") is named by a version still in retention (its newest replacement is " + worst->age + " old; the drive keeps " + (oracleEffective() == kForeverDays ? std::string("for ever") : std::to_string(oracleEffective()) + " days and 7 more") + ") and is readable from no pack of the bucket");
+            fail("no-lost-piece", worst->path, "no-lost-piece: the piece " + name + " of " + worst->path + " is named by a fresh hold and is readable from no pack of the bucket");
+        }
+        for (auto &dp : devs)
+            for (const std::string &pk : unannouncedOf(*dp)) {
+                ++nNlpUnann;
+                if (!mem.objects.count(pk))
+                    fail("no-lost-piece", "", "no-lost-piece: " + dp->name + " has uploaded the pack " + pk.substr(6, 12) + " and not announced it, and it is not in the bucket (an unpublished put's pieces)", 1u << dp->idx);
+            }
+    }
+
+    // The packs of the bucket with their pieces (key order). A pack whose index cannot be read is left out.
+    std::vector<std::pair<std::string, std::vector<PackEntry>>> packsWithPieces() {
+        std::vector<std::pair<std::string, std::vector<PackEntry>>> out;
+        for (const auto &kv : mem.objects) {
+            if (kv.first.compare(0, 6, kPackPrefix) != 0) continue;
+            auto idx = readPackIndex(mem, kv.first, cr());
+            if (idx.ok()) out.push_back({kv.first, std::move(idx.value)});
+        }
+        return out;
+    }
+    // The three plants of the promise. Returns what was done ("" and plantWhy set when there is no target).
+    std::string plantNoLostPiece(const std::string &what) {
+        if (what == "no-lost-piece-plan") return plantPlanDelete();
+        std::vector<Batch> batches;
+        const std::map<Fingerprint, NlpWhy> live = nlpLiveSet(batches);
+        std::set<Fingerprint> exempt;
+        for (const auto &r : rotted) exempt.insert(r.second);
+        for (const Fingerprint &f : lost) exempt.insert(f);
+        const auto packs = packsWithPieces();
+        std::map<Fingerprint, int> copies;
+        for (const auto &p : packs)
+            for (const PackEntry &e : p.second) ++copies[e.fp];
+        const int want = what == "no-lost-piece-head" ? 0 : 1;
+        for (const auto &p : packs) {
+            bool hit = false, other = false;
+            for (const PackEntry &e : p.second) {
+                const auto l = live.find(e.fp);
+                if (l == live.end()) continue;
+                if (exempt.count(e.fp) || copies[e.fp] != 1) { other = other || l->second.rank != want; continue; }
+                if (l->second.rank == want) hit = true;
+                else other = true;
+            }
+            // For a version the pack must hold nothing stronger (a head), or the head would be the loss named.
+            if (!hit || (want == 1 && other)) continue;
+            removePack(p.first);
+            return "the pack " + p.first.substr(6, 12) + ", the only copy of " + (want == 0 ? "a head's" : "an old version's") + " piece, removed from the bucket";
+        }
+        plantWhy = want == 0 ? "no pack holds the only copy of a head's piece" : "no pack holds only pieces that only a version in retention needs";
+        return std::string();
+    }
+    // Plant (c): not a fault. On the quiet drive, the cleaner of a computer with a right clock is taken through R4 with the service's clock
+    // moved to the first moment at which plan() chooses a pack, then over the wait, and the packs the fresh plan and the intent both name are
+    // removed. no-lost-piece must still hold.
+    std::string plantPlanDelete() {
+        Dev *c = nullptr;
+        for (auto &dp : devs)
+            if (dp->idx != badClock && !c) c = dp.get();
+        dateSkew = 0;
+        dateEpisodeLeft = 0;
+        const int64_t horizon = int64_t(oracleEffective() == kForeverDays ? 0 : oracleEffective()) * 86400 + int64_t(7) * 86400;
+        std::vector<int64_t> tries = {0, 3600, 86400, 2 * 86400, 4 * 86400, 8 * 86400, 16 * 86400, 32 * 86400, 64 * 86400, 128 * 86400, 256 * 86400, 512 * 86400};
+        std::set<int64_t> fromJournals;
+        for (const auto &kv : mem.modified)
+            if (kv.first.compare(0, 8, "journal/") == 0 && kv.second + horizon + 1 > svcNow()) fromJournals.insert(kv.second + horizon + 1 - svcNow());
+        int taken = 0;
+        for (int64_t dj : fromJournals) { if (++taken > 24) break; tries.push_back(dj); }
+        std::sort(tries.begin(), tries.end());
+        std::string last = "no moment gave a plan with a pack";
+        const int64_t base = svcJump;
+        for (int64_t dj : tries) {
+            // Probe the moment, and the moment after the wait, without moving the clock for good: the first at which both plans choose a pack
+            // that stands (a plan refused as too large at the first moment of a burst of old packs is no moment to take).
+            svcJump = base + dj;
+            PlanResult r;
+            const bool ok = cleanerPlan(*c, r);
+            const Plan *p = ok ? std::get_if<Plan>(&r) : nullptr;
+            if (!p || p->packs.empty()) {
+                if (ok) { if (const Refused *ref = std::get_if<Refused>(&r)) last = std::string("plan refused: ") + whyName(ref->why); else last = "plan chose no pack"; }
+                if (ok && std::holds_alternative<Refused>(r) && std::get<Refused>(r).why != Why::OverTheCap && dj == 0) break;  // not a matter of time
+                continue;
+            }
+            IntentRecord in;
+            in.serviceAt = p->serviceNow;
+            in.localAt = p->localNow;
+            in.effectiveDays = p->effectiveDays;
+            in.packs = p->packs;
+            in.lastBatch = p->lastBatch;
+            // The wait D, on every clock at once. On a drive that has aged this much the plan after it is often refused as too large (more
+            // is old than one sweep may take): then what is removed is what the first plan chose, with no wait (nobody writes on a quiet drive).
+            std::vector<std::string> go;
+            std::string how = "after the wait";
+            svcJump = base + dj + kCleanWaitSeconds + 3600;
+            PlanResult r2;
+            const bool ok2 = cleanerPlan(*c, r2);
+            const Plan *p2 = ok2 ? std::get_if<Plan>(&r2) : nullptr;
+            if (p2) go = deletableAfterWait(in, *p2);
+            if (go.empty()) {
+                how = std::string("with no wait (the plan after it ") + (!ok2 ? "failed to gather" : p2 ? "held none of them" : std::string("was refused: ") + whyName(std::get<Refused>(r2).why)) + ")";
+                svcJump = base + dj;
+                for (const PlanPackProof &pp : p->packs) go.push_back(pp.key);
+            }
+            uint64_t bytes = 0;
+            for (const std::string &k : go) { const auto o = mem.objects.find(k); if (o != mem.objects.end()) bytes += o->second.size(); removePack(k); }
+            return "plan() chose " + std::to_string(p->packs.size()) + " packs after moving the service's clock " + std::to_string(dj / 86400) + " days on; " + std::to_string(go.size()) + " (" + std::to_string(bytes) + " bytes) were removed " + how;
+        }
+        svcJump = base;
+        plantWhy = last;
+        return std::string();
+    }
+    std::string retentionSummary() const {
+        std::ostringstream o;
+        o << ", retention: " << nJumps << " jumps of the service's clock, " << nEpisodes << " clock episodes, " << nPolicySet << " settings written, " << nOfflineLong
+          << " computers off past the wait, cleaner " << nCleanSteps << " steps (" << nCleanPlans << " plans choosing " << nCleanPlanPacks << " packs, " << nCleanBytes << " bytes; refused:";
+        if (nCleanRefused.empty()) o << " never";
+        for (const auto &kv : nCleanRefused) o << " " << kv.first << " " << kv.second;
+        o << "), " << nCleanDeleted << " packs pretend-removed (" << nCleanVoid << " intents voided, " << nCleanSkipped << " skipped, " << nInterleaved << " steps at a hook), no-lost-piece judged "
+          << nNlpSettles << " settles (" << nNlpHeadPieces << " head pieces, " << nNlpVersionPieces << " version pieces, " << nNlpHoldPieces << " hold pieces, " << nNlpUnann << " unannounced packs)";
+        return o.str();
     }
 
     // A hash of every object of the bucket: the same seed must leave the same bytes.
@@ -6046,6 +6559,7 @@ struct Sim {
 
     void run(RunResult &res) {
         setup();
+        if (opt.retention) retentionInit();
         // The system refuses to describe the paths a computer has listed, while its program runs.
         setFactsFault([this](const fs::path &p) {
             if (!inDevice || !current || current->refused.empty()) return false;
@@ -6152,6 +6666,7 @@ RunResult run(const Options &options) {
     gSimDropsStamp = options.noStamp;
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
+    if (o.plant.compare(0, 13, "no-lost-piece") == 0) o.retention = true;  // their target is a drive that has a retention
     if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
@@ -6209,6 +6724,7 @@ RunResult run(const Options &options) {
             << sim.nFreeCut << " cut short), " << sim.nLoseLast << " last batches lost, " << sim.nPrefeature << " state folders put back to before the feature, "
             << sim.nDeleteIndex << " index files removed, " << sim.nLoseState << " state folders lost, " << sim.nLoseSnapshot << " snapshots lost, "
             << sim.nFreedChecked << " freed files checked";
+    if (o.retention) sum << sim.retentionSummary();
     if (o.stateLoss) sum << std::dec << ", state-loss: " << sim.nStateLoss << " steps, notices answered " << sim.nNoticeDelete << " delete here / " << sim.nNoticeKeep << " keep (" << sim.nNoticeFiles << " files)";
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;

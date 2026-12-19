@@ -5,7 +5,7 @@
 # non-zero if any seed failed or timed out, or if the build failed.
 #
 # Usage: tools/sim.sh [--seeds N] [--steps N] [--first N] [--jobs N]
-#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--state-loss]
+#                     [--timeout SECONDS] [--no-kind-swaps] [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--retention [--pretend-delete]] [--state-loss]
 #                     [--no-fault NAME]... | --replay-check [--steps N] [--first N]
 #   --seeds    how many seeds (default 200)
 #   --steps    steps per seed (default 5000; 200 x 5000 = 1,000,000)
@@ -16,6 +16,9 @@
 #   --restore-heavy  the restore step is about 30 times as frequent (a dedicated run; the default mix is unchanged)
 #   --folder-choice  every second computer (the 2nd, 4th) may choose folders (online-only files): it is asked the setup question first, and some steps set its
 #              policy, damage the policy file, or start its program again with the option off. Checks: settings (pin, policy), off-is-today. Without it every computer is off.
+#   --retention  the retention-cleanup model (docs: tests/sim/sim.h Options::retention): the service's clock and the computers' clocks, jumps of days, a policy that changes, a
+#              cleaner step that calls plan() and records what it would remove, and the check no-lost-piece at every settle
+#   --pretend-delete  (with --retention) the cleaner really removes what plan() chose; a test of the checks, expected to lose pieces until the writer's half exists
 #   --state-loss  the fault step state-loss (a computer loses its snapshot and state, its files stay) and a computer with no executable flag; the promise no-comeback judges them (off by default: the default mix draws nothing for it)
 #   --no-fault NAME  leave a fault kind out (unknown, listing, quiet-edit, rot, junk, cache-rot, checkpoint-rot, roster, leave-out
 #              (the changes of a computer's Leave Out list, in the default mix at about 6 steps in 1000), and on
@@ -80,6 +83,8 @@ while [ $# -gt 0 ]; do
         --plain) crypt="--plain"; shift ;;
         --restore-heavy) crypt="$crypt --restore-heavy"; heavy=1; shift ;;
         --folder-choice) fchoice="--folder-choice"; shift ;;
+        --retention) crypt="$crypt --retention"; shift ;;
+        --pretend-delete) crypt="$crypt --pretend-delete"; shift ;;
         --state-loss) loss=" --state-loss"; shift ;;
         --no-fault) nofault="$nofault --no-fault $2"; shift 2 ;;
         --replay-check) replay=1; shift ;;

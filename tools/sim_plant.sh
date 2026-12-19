@@ -11,6 +11,8 @@
 #   plant <check>: FAILED AS IT MUST (<the check's message>) [seed S]
 #   plant <check>: NOT CAUGHT (<failed in <other check>: <message> | the plant applied and the run passed | not reached ...>) [seed S]
 #   plant <check>: NO TARGET on any of seeds S..S+9
+# (no-lost-piece-head and no-lost-piece-version run with the retention mode, which a plant of theirs turns on; the third plant of that check, no-lost-piece-plan, is not
+# a fault and must PASS, so it is not here: tools/sim_plan_delete.sh)
 # then "sim_plant: OK" or "sim_plant: FAILED"; exits 1 unless every plant applied on some seed and was caught by its own check.
 #
 # Usage: tools/sim_plant.sh [--seed N] [--steps N] [--jobs N] [--timeout SECONDS] [--plain] [--tries N]
@@ -23,7 +25,7 @@
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back"
+plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back no-lost-piece-head no-lost-piece-version"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
@@ -116,6 +118,8 @@ for c in $plants; do
         records-lost) want=records-lost-or-rewound; needle="journaled a Delete of it" ;;
         records-lost-back) want=records-lost-or-rewound; needle="is on its disk again" ;;
         off-fetch) want=off-means-off; needle="belongs only to files of folders it keeps off" ;;
+        no-lost-piece-head) want=no-lost-piece; needle="is named by a head of that path" ;;
+        no-lost-piece-version) want=no-lost-piece; needle="named by a version still in retention" ;;
     esac
     msg=$(grep -A1 -m1 '^FAILED' "$log" 2>/dev/null | sed -n 2p | sed 's/^ *//' | cut -c1-200)
     case "$note" in

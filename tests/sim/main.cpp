@@ -3,7 +3,7 @@
 // and exits with 1. Usage:
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
-//            [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--no-stamp] [--state-loss] [--print-hash] [--print-exempt]
+//            [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--no-stamp] [--state-loss] [--print-hash] [--print-exempt] [--retention [--pretend-delete]]
 //            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete|no-stale-put|off-is-today|settings|same-online|state-online|state-online-list|join-online|quiet-online|temp-online|off-means-off|off-fetch|records-lost|records-lost-back]
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +35,8 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--folder-choice")) o.folderChoice = true;
         else if (!std::strcmp(argv[i], "--state-loss")) o.stateLoss = true;
         else if (!std::strcmp(argv[i], "--print-hash")) o.printHash = true;
+        else if (!std::strcmp(argv[i], "--retention")) o.retention = true;
+        else if (!std::strcmp(argv[i], "--pretend-delete")) o.pretendDelete = true;
         else if (!std::strcmp(argv[i], "--print-exempt")) o.printExempt = true;
         else if (!std::strcmp(argv[i], "--trace")) o.trace = true;
         else if (!std::strcmp(argv[i], "--durable")) o.durable = true;
@@ -48,7 +50,7 @@ int main(int argc, char **argv) {
     }
     if (!o.plant.empty()) {
         bool known = false;
-        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "restore-shadow", "restore-hold", "no-lost-delete", "no-stale-put", "off-is-today", "settings", "settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule", "same-online", "state-online", "state-online-list", "join-online", "quiet-online", "temp-online", "off-means-off", "off-fetch", "records-lost", "records-lost-back"}) known = known || o.plant == n;
+        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "restore-shadow", "restore-hold", "no-lost-delete", "no-lost-piece-head", "no-lost-piece-version", "no-lost-piece-plan", "no-stale-put", "off-is-today", "settings", "settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule", "same-online", "state-online", "state-online-list", "join-online", "quiet-online", "temp-online", "off-means-off", "off-fetch", "records-lost", "records-lost-back"}) known = known || o.plant == n;
         if (!known) {
             std::fprintf(stderr, "drivesim: unknown plant %s\n", o.plant.c_str());
             return 2;
