@@ -220,15 +220,25 @@ TEST(index_reconcile_reads_the_index_of_a_retired_id) {
         const std::string hex = toHex(old) + "\n";
         std::ofstream o(a.state / "retired", std::ios::binary | std::ios::trunc);
         o << hex;
-        fs::remove(a.state / "device");
+    }
+    DeviceId fresh = old;  // the new identity is written (as retireIdentity does), not minted by open(): U2 would drop the snapshot and the entry with it
+    fresh[0] ^= 0x5a;
+    {
+        std::ofstream o(a.state / "device", std::ios::binary | std::ios::trunc);
+        o << "JDDEVICE 1\n" << toHex(fresh) << "\nA\n";
     }
     a.restart();
     CHECK(a.dev->open().ok());
-    CHECK(a.dev->id() != old);
+    CHECK(a.dev->id() == fresh);
     CHECK(a.dev->oo());
     CHECK(!DeviceIndexAccess::hasEntry(*a.dev, "x.txt"));
+    CHECK(DeviceIndexAccess::hasEntry(*a.dev, "y.txt"));
+    CHECK_EQ(DeviceIndexAccess::queued(*a.dev), size_t(1));
     CHECK(a.dev->publish().ok());
     CHECK_EQ(ownDeletes(mem, a.dev->id()), size_t(0));
+    // (the new id's first batch carries the sequence after the old snapshot's, so it is read by its highest sequence, not from 1)
+    CHECK(JournalReader(mem).highestSequence(a.dev->id()).value > 0);
+    CHECK_EQ(DeviceIndexAccess::queued(*a.dev), size_t(0));
     CHECK(driveHas(mem, "x.txt"));
 }
 
