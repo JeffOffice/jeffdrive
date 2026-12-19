@@ -3690,6 +3690,19 @@ struct Sim {
     }
     // Check 5, records-lost-or-rewound: after any of those steps, each path a computer freed and that no person has touched since is still a file of
     // the drive, is not back on that disk by the program's own act, and is listed online-only by the program when its folder is off.
+    // Has this computer read every batch of every journal in the bucket? A computer that lost its cache cannot read a batch that a flip or a rot damaged
+    // after it had read it (and so nothing after it in that journal): the drive it sees is smaller than the drive the simulator reads from `truth`, and
+    // what it lists as online-only can only come from the drive it sees. (Junk and forged journals are not the program's to read.)
+    bool readsWholeDrive(const Dev &d) {
+        JournalReader reader(truth, cr());
+        for (const DeviceId &x : reader.devices().value) {
+            if (junkIds.count(x)) continue;
+            uint64_t known = 0;
+            if (!d.dev->knownSequence(x, known)) known = 0;
+            if (known < reader.highestSequence(x).value) return false;
+        }
+        return true;
+    }
     void checkRecordsLost(Dev *only = nullptr) {
         Scope prof("checkRecordsLost");
         if (skipped("records-lost-or-rewound")) return;
@@ -3726,9 +3739,10 @@ struct Sim {
                     it = log->second.erase(it);
                     continue;
                 }
-                if (d.dev && !d.down && d.onCapable && d.policySet && !d.policyRotted && !isLeft(d, P) && onRuleOff(d, P) && drive.files.count(P)) {
+                if (d.dev && !d.down && d.onCapable && d.policySet && !d.policyRotted && !isLeft(d, P) && onRuleOff(d, P) && drive.files.count(P) && readsWholeDrive(d)) {
                     bool listed = false;
-                    for (const OnlineFile &f : d.dev->onlineList(std::string(), size_t(-1)).files) listed = listed || f.path == P;
+                    const OnlineList got = d.dev->onlineList(std::string(), size_t(-1));  // (a local: a range-for over a member of the returned value would read freed memory)
+                    for (const OnlineFile &f : got.files) listed = listed || f.path == P;
                     if (!listed) fail("records-lost-or-rewound", P, "records-lost-or-rewound: " + P + " was freed on " + d.name + " and its folder is off, but the program does not list it as online-only", 1u << d.idx);
                 }
                 ++it;
