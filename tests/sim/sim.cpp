@@ -539,6 +539,19 @@ void notePlanned(std::vector<std::string> &excused, const LeaveOutList &left, co
     excused.push_back(path);
 }
 
+// A path a plan step took away on a computer, held until that computer publishes (a path is judged by the Leave Out list the
+// computer has when it publishes, which is the list the program reads then, not the one it had when the person took the path away).
+struct PlannedAway {
+    std::string path;
+    bool renamed = false;  // renamed or moved (else deleted)
+};
+
+// The computer publishes (or the settle looks): each held path now counts as a deletion or a move the drive can hear of, or not, by `left` now.
+void resolvePlanned(std::vector<PlannedAway> &held, std::vector<std::string> &gone, std::vector<std::string> &renamed, const LeaveOutList &left) {
+    for (const PlannedAway &a : held) notePlanned(a.renamed ? renamed : gone, left, a.path);
+    held.clear();
+}
+
 // `disk` are the paths on a computer's disk. True when at least one of them, at any depth under the folder `path`, is a name `left`
 // (that computer's Leave Out list) leaves out. Such a folder stays on that disk, and the drive's file at the same name waits
 // (docs/design.md). A folder of files the computer syncs, and a name with nothing under it, are not this.
@@ -721,6 +734,14 @@ const char *vanishSelfCheck() {
         notePlanned(gone, left, "d/file.dat");
         notePlanned(gone, left, "d/file.bin");
         if (gone != std::vector<std::string>{"d/file.bin"}) return "a plan step's removal of a left-out name is counted as a deletion the drive could hear of";
+        // the list is the one the computer has when it publishes, not the one it had when the person took the path away
+        std::vector<PlannedAway> held = {{"d/a", false}, {"d/b", true}};
+        std::vector<std::string> g2, r2;
+        resolvePlanned(held, g2, r2, LeaveOutList({"d"}));
+        if (!g2.empty() || !r2.empty() || !held.empty()) return "a path left out when the computer publishes is counted as a removal the drive could hear of";
+        held = {{"d/a", false}, {"d/b", true}};
+        resolvePlanned(held, g2, r2, LeaveOutList());
+        if (g2 != std::vector<std::string>{"d/a"} || r2 != std::vector<std::string>{"d/b"}) return "a path no longer left out when the computer publishes is not counted as a removal the drive could hear of";
     }
     return nullptr;
 }
@@ -785,6 +806,7 @@ struct Dev {
     int cutCount = 0;
     bool hookFired = false, diskFail = false;
     std::map<std::string, Entry> ledger;  // unpublished user versions, by path
+    std::vector<PlannedAway> plannedAway;  // paths a plan step took away since this computer last published (judged at its next publish)
     LeaveOutList left;                    // this computer's Leave Out list now (also in opts.leaveOut, for a program that starts again)
     // Faults of the system under this computer's program.
     std::map<std::string, int> refused;  // paths the system will not describe, with network steps left
@@ -1716,8 +1738,9 @@ struct Sim {
     }
 
     // ---- the ledger: what the user made that is not published yet
+    void resolveAway(Dev &d) { resolvePlanned(d.plannedAway, goneSinceSettle, renamedSinceSettle, d.left); }
     void ledgerErase(Dev &d, const std::string &path) {
-        notePlanned(goneSinceSettle, d.left, path);  // a plan step took this path (and all under it) away
+        d.plannedAway.push_back({path, false});  // a plan step took this path (and all under it) away; judged at this computer's next publish
         d.ledger.erase(path);
         for (auto it = d.ledger.begin(); it != d.ledger.end();) it = under(it->first, path) ? d.ledger.erase(it) : std::next(it);
     }
@@ -1727,7 +1750,7 @@ struct Sim {
     }
     // The tree at `from` moved to `to`: its ledger entries move with it.
     void ledgerMove(Dev &d, const std::string &from, const std::string &to) {
-        notePlanned(renamedSinceSettle, d.left, from);  // a plan step renamed or moved this path (and all under it)
+        d.plannedAway.push_back({from, true});  // a plan step renamed or moved this path (and all under it); judged at the next publish
         ledgerErase(d, to);
         std::map<std::string, Entry> moved;
         for (auto it = d.ledger.begin(); it != d.ledger.end();) {
@@ -2158,6 +2181,7 @@ struct Sim {
                 if (top.ok()) seqBefore = top.value;
             }
             InDevice scope(*this, d);
+            resolveAway(d);
             auto p = d.dev->publish();
             if (p.ok()) {
                 // A computer whose own journal was damaged takes a new id: its new journal starts at 1.
@@ -3352,6 +3376,7 @@ struct Sim {
                 d.cutCount = 1;
                 d.store->arm(0, false, 0);
                 try {
+                    resolveAway(d);
                     (void)d.dev->publish();
                 } catch (const PowerCut &) {
                     lost = true;
@@ -5048,6 +5073,7 @@ struct Sim {
     // deleted it, renamed or moved it (or a folder above it), restored the drive to a moment before it existed, or a delete
     // journaled since names the then-shown put as its base or among its replaces. Conflict copies are not in the list.
     void checkVanish() {
+        for (auto &dp : devs) resolveAway(*dp);  // a computer that has not published since: judged by its list now
         Scope prof("checkVanish");
         if (skipped("vanish")) return;
         DriveState ds;
@@ -5152,6 +5178,7 @@ struct Sim {
         if (!d.dev) makeDevice(*&d);
         d.store->arm(0, false, 0);
         NoFlag flag(d);
+        resolveAway(d);
         auto p = d.dev->publish();
         if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
         if (p.value.held && d.emptiedWhileOff) {
