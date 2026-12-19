@@ -3380,6 +3380,15 @@ struct Sim {
             std::ofstream o(f, std::ios::binary | std::ios::trunc);
             o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
         }
+        {  // (flips of one byte can cancel: a file the program still reads is not damaged, so one more bit goes; no random draw, so a replay is exact)
+            FolderPolicy tp;
+            Bytes nb = readFile(f);
+            if (FolderPolicy::decode(nb, tp)) {
+                if (nb.empty()) nb.push_back(0); else nb[0] ^= 1;
+                std::ofstream o(f, std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char *>(nb.data()), std::streamsize(nb.size()));
+            }
+        }
         d.policyRotted = true;
         ++nPolicyRot;
         logDev(d, "stops, and its folder policy file is damaged or removed");
