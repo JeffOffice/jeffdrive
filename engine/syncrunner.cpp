@@ -321,6 +321,14 @@ void SyncRunner::deleteAll(uint64_t shown) {
     clock_->kick(*watcher_);
 }
 
+void SyncRunner::hydrate(const std::vector<std::string> &paths) {
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        hydrateWant_.insert(paths.begin(), paths.end());
+    }
+    clock_->kick(*watcher_);
+}
+
 void SyncRunner::networkBack() {
     {
         std::lock_guard<std::mutex> lock(m_);
@@ -1054,16 +1062,46 @@ void SyncRunner::heldLook(int64_t now) {
     fullSync(now);
 }
 
-void SyncRunner::doPull(int64_t now) {
-    if (emptyHeld_ || emptyBeforePull()) return;
+bool SyncRunner::hydrateAsked() {
+    std::lock_guard<std::mutex> lock(m_);
+    return !hydrateWant_.empty();
+}
+
+std::vector<std::string> SyncRunner::takeHydrate() {
+    std::lock_guard<std::mutex> lock(m_);
+    std::vector<std::string> out(hydrateWant_.begin(), hydrateWant_.end());
+    hydrateWant_.clear();
+    return out;
+}
+
+void SyncRunner::doPull(int64_t now, const std::vector<std::string> *hydrate) {
+    if (emptyHeld_ || emptyBeforePull()) {
+        if (hydrate) {  // asked while the folder is held: nothing is brought, and the person is told why
+            std::lock_guard<std::mutex> lock(m_);
+            ++st_.hydratePasses;
+            st_.hydrated = 0;
+            st_.hydrateRefused = "the folder is empty where files are recorded; nothing is brought until the person answers";
+        }
+        return;
+    }
     if (!beginPass(false, 0, 0)) {
+        if (hydrate) {
+            std::lock_guard<std::mutex> lock(m_);
+            hydrateWant_.insert(hydrate->begin(), hydrate->end());  // not run: asked again at the next start or resume
+        }
         fullScan_ = true;  // what made it due is not forgotten: the next start or resume does everything in order
         return;
     }
     ownWrites_.clear();
-    Result<PullSummary> r = device_->pull();
+    Result<PullSummary> r = hydrate ? device_->hydrate(*hydrate) : device_->pull();
     endPass();
     bump(&RunnerStatus::pullPasses);
+    if (hydrate && r.ok()) {
+        std::lock_guard<std::mutex> lock(m_);
+        ++st_.hydratePasses;
+        st_.hydrated = r.value.hydrated;
+        st_.hydrateRefused = r.value.refused;
+    }
     // What the pull wrote is in the watcher's queue now: take it in, and drop the echo.
     serviceWatcher(clock_->nowMs());
     absorb(watcher_->take(), clock_->nowMs());
@@ -1322,6 +1360,12 @@ void SyncRunner::loop() {
                 std::lock_guard<std::mutex> lock(m_);
                 click = deleteAllNow_;
             }
+            if (hydrateAsked()) {
+                const std::vector<std::string> want = takeHydrate();
+                guarded([&] { doPull(now, &want); });  // (refused, with the reason in the status)
+                emit();
+                continue;
+            }
             if (now >= nextHeldLookMs_ || retryNow || recheck || click) {
                 if (retryNow || recheck || click) heldStepMs_ = 0;  // asked by the person or the network: the waits start over
                 guarded([&] { heldLook(now); });
@@ -1350,6 +1394,10 @@ void SyncRunner::loop() {
                 acted = true;
             } else if (publishDue(now, next)) {
                 guarded([&] { doPublish(now); });
+                acted = true;
+            } else if (hydrateAsked()) {
+                const std::vector<std::string> want = takeHydrate();
+                guarded([&] { doPull(now, &want); });
                 acted = true;
             } else if (sched_.pollDue(now)) {
                 guarded([&] { doPoll(now); });

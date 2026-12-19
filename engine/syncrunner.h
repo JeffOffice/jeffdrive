@@ -101,6 +101,9 @@ struct RunnerStatus {
     int64_t retryAtMs = 0;      // when the next try is made after a failure (0: none)
     // Counters, for tests and the log.
     uint64_t publishPasses = 0, pullPasses = 0, pollPasses = 0;
+    // The last hydrate request (SyncRunner::hydrate) that ran: how many of its files were put in place, and why it did nothing (empty: it ran).
+    uint64_t hydratePasses = 0, hydrated = 0;
+    std::string hydrateRefused;
     // Moves up whenever what the drive's history lists may have changed (the device's driveGeneration()); a pass that
     // reads nothing new does not move it, and a restart does not reset it.
     uint64_t driveGeneration = 0;
@@ -188,6 +191,10 @@ public:
     // The person chose Delete All on the FolderEmpty notice that showed `shown` files. Acts only while that notice stands with that number
     // (a click on a notice that is gone does nothing). Any thread.
     void deleteAll(uint64_t shown);
+    // Asks for the online-only files `paths` to be brought here (Device::hydrate), as a pass of the runner's own thread: after a publish or
+    // pull that is running, never during one. Asks again for the same path are one. The outcome is in status() (hydratePasses, hydrated,
+    // hydrateRefused: while the folder is held, or with the feature off, nothing is brought and the reason is there). Any thread.
+    void hydrate(const std::vector<std::string> &paths);
     // The network came back (a hint from the app): try again at once after a failure.
     void networkBack();
     // Asks "may I sync now?" again now.
@@ -242,7 +249,9 @@ private:
     void fullSync(int64_t now);
     void doPublish(int64_t now);
     void doPoll(int64_t now);
-    void doPull(int64_t now);
+    bool hydrateAsked();
+    std::vector<std::string> takeHydrate();
+    void doPull(int64_t now, const std::vector<std::string> *hydrate = nullptr);  // hydrate: Device::hydrate of those paths instead of pull()
     void failed(const Status &st, int64_t now);
     void succeeded(bool keepBackoff = false);
     void publishOk(const PublishSummary &s);
@@ -340,6 +349,7 @@ private:
     bool emptyHeld_ = false;         // runner thread only: the last publish said the folder is empty where files are recorded
     int64_t heldStepMs_ = 0;         // the wait before the next held look; 0: start over at emptyLookMs (runner thread only)
     int64_t nextHeldLookMs_ = 0;     // runner thread only
+    std::set<std::string> hydrateWant_;  // under m_: paths asked for by hydrate() and not yet run
     bool deleteAllNow_ = false;      // under m_: Delete All was chosen (shown: deleteAllShown_), on the notice of the hold deleteAllHold_
     uint64_t deleteAllShown_ = 0;
     uint64_t deleteAllHold_ = 0;
