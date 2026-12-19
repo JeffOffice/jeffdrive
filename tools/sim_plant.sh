@@ -23,7 +23,7 @@
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch"
+plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries

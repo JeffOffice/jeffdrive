@@ -4,7 +4,7 @@
 //   drivesim [--seed N] [--steps N] [--devices 2..5] [--check-every N]
 //            [--dir PATH] [--trace] [--durable] [--no-kind-swaps] [--skip CHECK]... [--no-fault unknown|listing|quiet-edit|rot|junk|moved|plain-plant|flip|cache-rot|checkpoint-rot|roster|leave-out]...
 //            [--encrypted | --plain] [--restore-heavy] [--folder-choice] [--no-stamp] [--state-loss] [--print-hash] [--print-exempt]
-//            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete|no-stale-put|off-is-today|settings|same-online|state-online|state-online-list|join-online|quiet-online|temp-online|off-means-off|off-fetch]
+//            [--plant vanish|journal|same|state|history|pieces|temp|quiet|join|secrecy|restore|no-lost-delete|no-stale-put|off-is-today|settings|same-online|state-online|state-online-list|join-online|quiet-online|temp-online|off-means-off|off-fetch|records-lost|records-lost-back]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     }
     if (!o.plant.empty()) {
         bool known = false;
-        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "restore-shadow", "restore-hold", "no-lost-delete", "no-stale-put", "off-is-today", "settings", "settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule", "same-online", "state-online", "state-online-list", "join-online", "quiet-online", "temp-online", "off-means-off", "off-fetch"}) known = known || o.plant == n;
+        for (const char *n : {"vanish", "journal", "same", "state", "history", "pieces", "temp", "quiet", "join", "secrecy", "restore", "restore-shadow", "restore-hold", "no-lost-delete", "no-stale-put", "off-is-today", "settings", "settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule", "same-online", "state-online", "state-online-list", "join-online", "quiet-online", "temp-online", "off-means-off", "off-fetch", "records-lost", "records-lost-back"}) known = known || o.plant == n;
         if (!known) {
             std::fprintf(stderr, "drivesim: unknown plant %s\n", o.plant.c_str());
             return 2;

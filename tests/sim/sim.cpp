@@ -21,6 +21,7 @@
 #include "device.h"
 #include "drivestate.h"
 #include "fingerprint.h"
+#include "freedindex.h"
 #include "history.h"
 #include "journal.h"
 #include "leaveout.h"
@@ -804,6 +805,13 @@ struct Dev {
     bool policyRotted = false;     // the policy file was damaged or removed and no setPolicy has written it since
     bool appliedBeforePolicy = false;  // a pull applied a file before the first setPolicy had written the policy (the setup question's order)
     int pinSeen = 0;               // the highest pin version the simulator has read from this computer's state folder
+    // The steps of the index reconcile (online-only S4d). The engine has no freeing yet (S6): `freeStep` does what its freeing will do, from outside.
+    uint64_t lastFreeSeq = 0;      // the sequence of this computer's own newest batch, if the simulator wrote it and it holds only Free records (else 0)
+    DeviceId freeId{};             // the identity that batch was written under
+    bool lostFreeBatch = false;    // a batch of Free records was taken from the bucket (lose-last-batch)
+    bool indexDeleted = false;     // the index file was removed (delete-index): the case 8.1 cannot cover
+    uint64_t spareN = 0;           // spare names made so far
+    uint64_t newIds = 0;           // new identities given (lose-state)
 };
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
@@ -979,6 +987,7 @@ struct Sim {
         for (const auto &dp : devs) {
             const Dev &d = *dp;
             if (!d.onCapable) continue;
+            if (d.online) return true;  // (it has freed files, or holds the reserved folder: whatever its policy says now)
             if (!d.policySet) { if (d.folderChoice) return true; continue; }  // (it is asked the setup question when its program first starts)
             if (d.policyRotted || d.policy.defaultRule == Rule::Off) return true;
             for (const auto &kv : d.policy.byFolder)
@@ -1154,6 +1163,13 @@ struct Sim {
         // request comes out where the program stands. A started program has an empty pool.
         d.opts = optionsFor(d, OptionsRole::Start);
         modes[d.name].folderChoice = d.folderChoice;
+        if (d.onCapable && d.folderChoice && !d.policySet && !prefeatureTaken.count(d.idx)) {
+            // The state folder as it stands before the feature is ever used here: what a backup taken then would hold (restore-prefeature-state).
+            prefeatureTaken.insert(d.idx);
+            std::error_code bec;
+            fs::remove_all(opt.dir / d.name / "prefeature", bec);
+            fs::copy(d.state, opt.dir / d.name / "prefeature", fs::copy_options::recursive, bec);
+        }
         d.dev.reset(new Device(*d.store, d.root, d.state, d.opts));
         Dev *dp = &d;
         watchForStalePuts(d);
@@ -3400,12 +3416,323 @@ struct Sim {
         logDev(d, "turns the folder " + f + " off");
         watchPin(d);
     }
+
+    // ---- online-only S4d: the index reconcile (design 8.1), U2, and the sweep writer. The engine has no freeing yet (S6), so `freeStep` does from
+    // the outside what S6's freeing will do, in the same order: the plan line, the Free batch, the move to a spare name, the move's line. The
+    // steps that follow lose what a computer needs to remember it (the last batch, the snapshot, the whole state folder, a state folder from before
+    // the feature, the index file), and check 5 (records-lost-or-rewound) judges what the engine does with the freed files afterwards.
+    // Nothing here runs, and no random number is drawn for it, on a computer that is off.
+    struct FreedRec { uint64_t tick; std::string key; uint64_t step; };
+    std::map<int, std::map<std::string, FreedRec>> freedLog;  // computer index -> freed path -> when (its tick) and the bytes' key
+    std::set<int> prefeatureTaken;
+    uint64_t nFree = 0, nFreeCut = 0, nLoseLast = 0, nPrefeature = 0, nDeleteIndex = 0, nLoseState = 0, nLoseSnapshot = 0, nFreedChecked = 0, nPinRaised = 0;
+    std::set<int> pinMustRise;  // computers whose state folder was put back to before the feature: the next start must raise the pin again
+    static void copyDir(const fs::path &from, const fs::path &to) {
+        std::error_code ec;
+        fs::remove_all(to, ec);
+        fs::copy(from, to, fs::copy_options::recursive, ec);
+    }
+    bool freeAllowed(const Dev &d) const { return !d.down && !d.offline && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted; }
+    // The program starts again and syncs; then the freed files of this computer are judged at once (the policy may change before the next check).
+    void afterLoss(Dev &d) {
+        net(d, 's', Fault::None);
+        if (d.down || d.offline) return;
+        syncClean(d);
+        syncClean(d);
+        checkRecordsLost(&d);
+    }
+    void freeStep(Dev &d) {
+        if (!freeAllowed(d)) return;
+        if (!d.dev) makeDevice(d);
+        syncClean(d);  // what its records say is what its disk holds
+        if (!d.ledger.empty() || d.down) return;
+        DriveState ds;
+        readAll(ds);
+        const State drive = ds.state();
+        const std::map<std::string, Facts> disk = scanVisible(d);
+        std::vector<std::string> cands;
+        for (const auto &kv : disk) {
+            const std::string &p = kv.first;
+            if (kv.second.dir || isTempName(p) || isLeft(d, p) || isProgramCopyName(p) || !onRuleOff(d, p) || pathFault(p) != PathFault::None) continue;
+            const auto f = drive.files.find(p);
+            if (f == drive.files.end() || f->second.conflictCopy) continue;
+            const std::string par = parentOf(p);
+            size_t sibs = 0;
+            for (const auto &o : disk)
+                if (!o.second.dir && parentOf(o.first) == par) ++sibs;
+            if (!par.empty() && sibs < 2) continue;  // (the folder would be left empty: the freeing removes empty folders, which this stand-in does not do)
+            if (keyOfBytes(readFile(d.root / p)) != keyOfRecipe(f->second.recipe())) continue;
+            cands.push_back(p);
+        }
+        if (cands.empty()) return;
+        const std::string path = pick(cands);
+        const uint64_t stage = rnd(8);  // 0: stops after the plan line; 1: after the Free batch; 2: after the move, before its line; else all of it
+        const FileEntry &head = drive.files.at(path);
+        const std::string key = keyOfRecipe(head.recipe());
+        const DeviceId eid = d.dev->id();
+        const std::string id8 = toHex(eid).substr(0, 8);
+        d.dev.reset();
+        d.checkKnown = true;
+        copyDir(d.state, opt.dir / d.name / "prefree");  // (the state folder as a backup taken just before would hold it)
+        d.store->arm(0, false, 0);
+        d.online = true;
+        modes[d.name].everOn = true;
+        ++nFree;
+        std::string leaf = leafOf(path);
+        if (leaf.size() > 110) leaf.resize(110);
+        const std::string spare = "s" + id8 + "-" + std::to_string(++d.spareN) + "." + leaf;
+        const int64_t at = kClockBase + int64_t(step) * 1000;
+        SpareLine f;
+        f.kind = 'F';
+        f.atMs = at;
+        f.path = path;
+        f.version = head.version;
+        f.spare = spare;
+        f.recipeKey = std::string(64 - 16, '0') + [&] { char b[17]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)(step * 7919 + d.spareN)); return std::string(b); }();
+        if (Status st = appendFreedIndex(d.root, eid, {f}); !st.ok()) fail("records-lost-or-rewound", path, "the simulator could not write the index: " + st.message, 1u << d.idx);
+        if (stage == 0) {  // afterIndexWrite: a line for a file that stays
+            ++nFreeCut;
+            logDev(d, "stops after the plan line for " + path + " (afterIndexWrite)");
+            afterLoss(d);
+            return;
+        }
+        uint64_t seq = 0;
+        {
+            JournalReader reader(truth, cr());
+            uint64_t lamport = 0;
+            auto devsList = reader.devices();
+            for (const DeviceId &id : devsList.value) {
+                if (junkIds.count(id)) continue;
+                auto got = reader.readAfter(id, 0);
+                for (const Batch &b : got.value) lamport = std::max(lamport, b.lamport);
+            }
+            const uint64_t top = reader.highestSequence(eid).value;
+            JournalWriter w(*d.store, eid, d.name, top + 1, lamport, cr());
+            auto r = w.append({}, at, {}, {FreeRecord{path}});
+            if (!r.ok()) fail("records-lost-or-rewound", path, "the simulator could not write the Free batch: " + r.status.message, 1u << d.idx);
+            seq = r.value.sequence;
+        }
+        d.lastFreeSeq = seq;
+        d.freeId = eid;
+        if (stage == 1) {  // the batch is in the bucket and the file has not moved
+            ++nFreeCut;
+            logDev(d, "stops after the Free batch for " + path + ", before the move");
+            afterLoss(d);
+            return;
+        }
+        std::error_code ec;
+        fs::create_directories(d.root / kReservedFolder, ec);
+        const FileFacts before = fileFacts(d.root / path);
+        fs::rename(d.root / path, d.root / kReservedFolder / spare, ec);
+        if (ec) fail("records-lost-or-rewound", path, "the simulator could not move the file to a spare: " + ec.message(), 1u << d.idx);
+        freedLog[d.idx][path] = {nextTick(d), key, step};
+        if (stage == 2) {  // afterIndexWrite is the plan line; this is the crash between the move and its line
+            ++nFreeCut;
+            logDev(d, "frees " + path + " and stops before the move's line");
+        } else {
+            const FileFacts sf = fileFacts(d.root / kReservedFolder / spare);
+            SpareLine m;
+            m.kind = 'M';
+            m.atMs = at;
+            m.path = path;
+            m.spare = spare;
+            m.size = sf.size;
+            m.mtimeMs = sf.mtimeMs;
+            m.changeNs = sf.changeNs;
+            m.inode = sf.inode;
+            m.recipeKey = f.recipeKey;
+            (void)before;
+            if (Status st = appendFreedIndex(d.root, eid, {m}); !st.ok()) fail("records-lost-or-rewound", path, "the simulator could not write the index: " + st.message, 1u << d.idx);
+            logDev(d, "frees " + path);
+        }
+        if (stage >= 3 && chance(50)) { afterLoss(d); loseLastBatchStep(d, true); return; }
+        afterLoss(d);
+    }
+    // The newest own batch of this computer is the one the simulator wrote for a Free (so a lost batch is the LAST one, design 8.1).
+    bool lastIsFreeBatch(Dev &d, uint64_t &seq) {
+        if (d.lastFreeSeq == 0) return false;
+        JournalReader reader(truth, cr());
+        if (reader.highestSequence(d.freeId).value != d.lastFreeSeq) return false;
+        seq = d.lastFreeSeq;
+        return mem.objects.count(journalKey(d.freeId, seq)) != 0;
+    }
+    static uint64_t snapshotLastSequence(const fs::path &state) {
+        const Bytes b = readFile(state / "snapshot");
+        if (b.size() < 16) return 0;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(b[8 + size_t(i)]) << (8 * i);
+        return v;
+    }
+    void loseLastBatchStep(Dev &d, bool fresh = false) {
+        uint64_t seq = 0;
+        if (!freeAllowed(d) || d.indexDeleted || !lastIsFreeBatch(d, seq)) return;
+        const DeviceId id = d.freeId;
+        if (d.dev && !(d.dev->id() == id)) return;
+        d.dev.reset();
+        d.checkKnown = true;
+        mem.objects.erase(journalKey(id, seq));
+        ++truthEpoch;
+        auto lower = [&](std::map<DeviceId, uint64_t> &m) { auto it = m.find(id); if (it != m.end() && it->second >= seq) it->second = seq - 1; };
+        lower(lostDeleteSeq);
+        lower(vanishSeq);
+        lower(offSeq);
+        d.lostFreeBatch = true;
+        d.lastFreeSeq = 0;
+        ++nLoseLast;
+        const uint64_t how = rnd(fresh ? 5 : 4);  // 4: the state folder of just before the free is put back (a stale snapshot that lists the file)
+        std::error_code ec;
+        std::string what = "the cache still holds it";
+        if (how == 4) {
+            const fs::path backup = opt.dir / d.name / "prefree";
+            if (readFile(backup / "device") == readFile(d.state / "device")) {
+                fs::remove_all(d.state, ec);
+                copyDir(backup, d.state);
+                what = "and its state folder from just before the free is put back";
+                d.stateLost = true;
+            }
+        }
+        if (how == 1 || how == 3) { fs::remove_all(d.state / "cache", ec); what = "and its cache is removed"; }
+        if (how == 2 || how == 3 || snapshotLastSequence(d.state) >= seq) { fs::remove(d.state / "snapshot", ec); d.stateLost = true; what += (how == 2 || how == 3 ? ", its snapshot too" : ", and its snapshot (which had seen it) goes"); }
+        logDev(d, "loses its last batch (a Free) from the bucket (" + what + ")");
+        afterLoss(d);
+    }
+    void resetPolicyMirror(Dev &d) {
+        d.policySet = false;
+        d.policyRotted = false;
+        d.policy = Policy();
+        d.pinSeen = 0;  // the pin file went back with the state folder: no longer "seen"
+    }
+    // A state folder backed up before the feature was ever used here is put back (pin 1, no policy, no snapshot): only the index says the feature was used.
+    void restorePrefeatureStep(Dev &d) {
+        if (!freeAllowed(d) || d.indexDeleted || !prefeatureTaken.count(d.idx)) return;
+        const fs::path backup = opt.dir / d.name / "prefeature";
+        if (fileFacts(freedIndexPath(d.root, d.dev ? d.dev->id() : d.id)).kind != FileFacts::File) return;  // nothing was ever freed here
+        if (readFile(backup / "device") != readFile(d.state / "device")) return;  // (another identity since: its old file must not come back)
+        d.dev.reset();
+        d.checkKnown = true;
+        std::error_code ec;
+        fs::remove_all(d.state, ec);
+        copyDir(backup, d.state);
+        resetPolicyMirror(d);
+        d.stateLost = true;
+        pinMustRise.insert(d.idx);
+        ++nPrefeature;
+        logDev(d, "stops, and its state folder from before the feature was used is put back");
+        afterLoss(d);
+    }
+    void deleteIndexStep(Dev &d) {
+        if (!freeAllowed(d) || d.lostFreeBatch) return;
+        const DeviceId eid = d.dev ? d.dev->id() : d.id;
+        if (fileFacts(freedIndexPath(d.root, eid)).kind != FileFacts::File) return;
+        d.dev.reset();
+        d.checkKnown = true;
+        std::error_code ec;
+        fs::remove(freedIndexPath(d.root, eid), ec);
+        d.indexDeleted = true;
+        ++nDeleteIndex;
+        logDev(d, "stops, and its index file in the reserved folder is removed");
+        afterLoss(d);
+    }
+    // The whole state folder is lost: a new identity (chosen here, so that a replay is exact), no records. The files stay.
+    void loseStateStep(Dev &d) {
+        if (!freeAllowed(d) || freedLog[d.idx].empty()) return;
+        if (!d.dev) makeDevice(d);
+        syncClean(d);
+        if (!d.ledger.empty() || d.down) return;
+        d.dev.reset();
+        d.checkKnown = true;
+        std::error_code ec;
+        fs::remove_all(d.state, ec);
+        fs::create_directories(d.state, ec);
+        DeviceId nid{};
+        std::mt19937_64 ig(opt.seed * 104729 + uint64_t(d.idx) * 31 + (++d.newIds) * 1000003);
+        for (auto &b : nid) b = uint8_t(ig() >> 16);
+        d.id = nid;
+        const std::string text = "JDDEVICE 1\n" + toHex(nid) + "\n" + d.name + "\n";
+        std::ofstream(d.state / "device", std::ios::binary) << text;
+        if (crypto) {
+            DeviceId drive;
+            for (size_t k = 0; k < drive.size(); ++k) drive[k] = crypto->driveId()[k];
+            std::ofstream(d.state / "pin", std::ios::binary) << "JDPIN 1\nencrypted " << toHex(drive) << "\n";
+        }
+        resetPolicyMirror(d);
+        d.stateLost = true;
+        d.lastFreeSeq = 0;
+        ++nLoseState;
+        logDev(d, "loses its whole state folder and starts under a new identity; its files stay");
+        afterLoss(d);
+    }
+    void loseSnapshotStep(Dev &d) {
+        if (!freeAllowed(d) || freedLog[d.idx].empty()) return;
+        ++nLoseSnapshot;
+        stateLossStep(d);
+    }
+    // Check 5, records-lost-or-rewound: after any of those steps, each path a computer freed and that no person has touched since is still a file of
+    // the drive, is not back on that disk by the program's own act, and is listed online-only by the program when its folder is off.
+    void checkRecordsLost(Dev *only = nullptr) {
+        Scope prof("checkRecordsLost");
+        if (skipped("records-lost-or-rewound")) return;
+        bool any = false;
+        for (const auto &kv : freedLog) any = any || !kv.second.empty();
+        if (!any && pinMustRise.empty()) return;
+        DriveState ds;
+        readAll(ds);
+        const State drive = ds.state();
+        for (auto &dp : devs) {
+            Dev &d = *dp;
+            if (only && only != &d) continue;
+            auto log = freedLog.find(d.idx);
+            if (log == freedLog.end()) continue;
+            for (auto it = log->second.begin(); it != log->second.end();) {
+                const std::string P = it->first;
+                const FreedRec rec = it->second;
+                bool touched = false;  // a person wrote it on this computer since
+                const auto uw = userWrote[d.idx].find(P);
+                if (uw != userWrote[d.idx].end())
+                    for (const Wrote &w : uw->second) touched = touched || w.tick > rec.tick;
+                const auto ar = arrived[d.idx].find(P);
+                const bool arrivedSince = ar != arrived[d.idx].end() && ar->second > rec.tick;
+                if (touched || arrivedSince) { it = log->second.erase(it); continue; }  // (a person's act, or the program's own download by a rule: not freed now)
+                ++nFreedChecked;
+                if (fileFacts(d.root / P).kind == FileFacts::File)
+                    fail("records-lost-or-rewound", P, "records-lost-or-rewound: " + P + " was freed on " + d.name + " and is on its disk again, though no person and no pull put it there", 1u << d.idx);
+                if (!drive.files.count(P)) {
+                    // Gone from the drive. A Delete from another computer is a person's (check 1 judges every Delete); one of this computer's own is the
+                    // lost Free (it has no file at that name to have deleted: the program journaled it from a record that forgot the Free).
+                    const std::vector<HistoryEntry> h = ds.history(P);
+                    if (!h.empty() && h.back().kind == Change::Delete && h.back().deviceName == d.name)
+                        fail("records-lost-or-rewound", P, "records-lost-or-rewound: " + P + " was freed on " + d.name + " and no person deleted it, but " + d.name + " journaled a Delete of it", 1u << d.idx);
+                    it = log->second.erase(it);
+                    continue;
+                }
+                if (d.dev && !d.down && d.onCapable && d.policySet && !d.policyRotted && !isLeft(d, P) && onRuleOff(d, P) && drive.files.count(P)) {
+                    bool listed = false;
+                    for (const OnlineFile &f : d.dev->onlineList(std::string(), size_t(-1)).files) listed = listed || f.path == P;
+                    if (!listed) fail("records-lost-or-rewound", P, "records-lost-or-rewound: " + P + " was freed on " + d.name + " and its folder is off, but the program does not list it as online-only", 1u << d.idx);
+                }
+                ++it;
+            }
+        }
+        for (auto pit = pinMustRise.begin(); pit != pinMustRise.end();) {
+            Dev &d = *devs[size_t(*pit)];
+            if ((only && only != &d) || !d.dev || d.down) { ++pit; continue; }
+            pit = pinMustRise.erase(pit);
+            if (pinVersionOnDisk(d) != 2) fail("records-lost-or-rewound", "", "records-lost-or-rewound: the state folder of " + d.name + " was put back to before the feature, and its pin was not raised again though its index says the feature was used", 1u << d.idx);
+            ++nPinRaised;
+        }
+    }
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
         else if (r < 14) policyRotStep(d);
         else if (r < 18) featureOffRestartStep(d);
         else if (r < 24) setFolderOffStep(d);
+        else if (r < 54) freeStep(d);
+        else if (r < 64) loseLastBatchStep(d);
+        else if (r < 72) restorePrefeatureStep(d);
+        else if (r < 77) deleteIndexStep(d);
+        else if (r < 83) loseStateStep(d);
+        else if (r < 91) loseSnapshotStep(d);
         else return false;
         return true;
     }
@@ -4392,6 +4719,49 @@ struct Sim {
                     if (!did.empty()) break;
                 }
             }
+        } else if (what == "records-lost" || what == "records-lost-back") {
+            // A path a computer freed (and nobody touched since). records-lost: a Delete of it is journaled, as a program that forgot the Free would
+            // (the drive loses the file). records-lost-back: the file's bytes are put on that disk with no act of a person or a pull.
+            DriveState ds;
+            readAll(ds);
+            const State drive = ds.state();
+            for (auto &dp : devs) {
+                if (!did.empty()) break;
+                for (const auto &fk : freedLog[dp->idx]) {
+                    const std::string &P = fk.first;
+                    const auto f = drive.files.find(P);
+                    if ( f == drive.files.end() || fileFacts(dp->root / P).kind != FileFacts::Missing) continue;
+                    if (what == "records-lost") {
+                        JournalReader reader(truth, cr());
+                        const DeviceId id = dp->dev ? dp->dev->id() : dp->id;
+                        uint64_t lamport = 0;
+                        for (const DeviceId &x : reader.devices().value)
+                            for (const Batch &b : reader.readAfter(x, 0).value) lamport = std::max(lamport, b.lamport);
+                        JournalWriter w(mem, id, dp->name, reader.highestSequence(id).value + 1, lamport, cr());
+                        Change c;
+                        c.kind = Change::Delete;
+                        c.path = P;
+                        c.base = f->second.version;
+                        if (!w.append({c}, kClockBase + int64_t(step) * 1000).ok()) continue;
+                        ++truthEpoch;
+                        did = "a Delete of the freed file " + P + " journaled for " + dp->name;
+                    } else {
+                        bool copied = false;
+                        for (auto &ep : devs) {
+                            if (ep.get() == dp.get() || fileFacts(ep->root / P).kind != FileFacts::File) continue;
+                            fs::create_directories((dp->root / P).parent_path());
+                            std::error_code cec;
+                            fs::copy_file(ep->root / P, dp->root / P, fs::copy_options::overwrite_existing, cec);
+                            copied = !cec;
+                            if (copied) break;
+                        }
+                        if (!copied) continue;
+                        did = "the freed file " + P + " put back on the disk of " + dp->name + " with no act of a person or a pull";
+                    }
+                    break;
+                }
+            }
+            if (did.empty()) plantWhy = "no freed file that nobody touched is on the drive and absent from its computer" + std::string(what == "records-lost-back" ? ", and held by another computer" : "");
         } else if (what == "off-is-today") {
             // A computer that is off grows the reserved folder with a file in it (the first computer, which is off in this run).
             for (auto &dp : devs) {
@@ -5446,6 +5816,9 @@ struct Sim {
         plantAt("settings");
         for (const char *sub : {"settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule"}) plantAt(sub);
         checkSettings();
+        plantAt("records-lost");
+        plantAt("records-lost-back");
+        checkRecordsLost();
         plantAt("off-means-off");
         checkOffMeansOff();
         plantAt("off-fetch");
@@ -5605,7 +5978,7 @@ RunResult run(const Options &options) {
     gSimDropsStamp = options.noStamp;
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
-    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch")
+    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
@@ -5658,7 +6031,10 @@ RunResult run(const Options &options) {
         sum << std::dec << ", settings: " << sim.nPolicy << " policy steps (" << sim.nPolicyKilled << " stopped by a power cut, " << sim.nPolicyRefused << " refused with the option off), "
             << sim.nPolicyRot << " policy files damaged, " << sim.nFeatureOff << " restarts with the option turned over, online-only: " << sim.nSetFolderOff
             << " folders turned off, " << sim.nOnlineChecked << " online-only files checked (at most " << sim.nOnlinePeak << " on one computer), " << sim.nOffArrivalsSeen
-            << " arrivals in off folders judged, " << sim.nRestoreOnlineHeld << " restore steps held";
+            << " arrivals in off folders judged, " << sim.nRestoreOnlineHeld << " restore steps held, index reconcile: " << sim.nFree << " frees ("
+            << sim.nFreeCut << " cut short), " << sim.nLoseLast << " last batches lost, " << sim.nPrefeature << " state folders put back to before the feature, "
+            << sim.nDeleteIndex << " index files removed, " << sim.nLoseState << " state folders lost, " << sim.nLoseSnapshot << " snapshots lost, "
+            << sim.nFreedChecked << " freed files checked";
     if (o.stateLoss) sum << std::dec << ", state-loss: " << sim.nStateLoss << " steps, notices answered " << sim.nNoticeDelete << " delete here / " << sim.nNoticeKeep << " keep (" << sim.nNoticeFiles << " files)";
     res.summary = sum.str();
     res.exemptPuts = sim.nExemptPuts;
