@@ -113,6 +113,8 @@ for c in $plants; do
         settings-rule) want=settings; needle="works by another rule" ;;
         settings) needle="pin-one-way" ;;
         state-online-list) want=state-online; needle="onlineList" ;;
+        records-lost) want=records-lost-or-rewound; needle="journaled a Delete of it" ;;
+        records-lost-back) want=records-lost-or-rewound; needle="is on its disk again" ;;
         off-fetch) want=off-means-off; needle="belongs only to files of folders it keeps off" ;;
     esac
     msg=$(grep -A1 -m1 '^FAILED' "$log" 2>/dev/null | sed -n 2p | sed 's/^ *//' | cut -c1-200)
