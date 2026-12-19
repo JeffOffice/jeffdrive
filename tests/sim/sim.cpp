@@ -3564,10 +3564,27 @@ struct Sim {
         for (int i = 0; i < 8; ++i) v |= uint64_t(b[8 + size_t(i)]) << (8 * i);
         return v;
     }
+    // Has another computer read this batch (it holds it in memory or in its cache)? A journal object is never rewritten: a batch that was
+    // read elsewhere and then lost is a different loss (its sequence would be used again), so only a batch nobody else has read is taken away.
+    bool othersHaveRead(const Dev &d, const DeviceId &id, uint64_t seq) {
+        for (auto &dp : devs) {
+            if (dp.get() == &d) continue;
+            uint64_t known = 0;
+            if (dp->dev && dp->dev->knownSequence(id, known) && known >= seq) return true;
+            std::error_code ec;
+            const std::string pre = "j-" + toHex(id);
+            for (fs::directory_iterator it(dp->state / "cache", ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string n = it->path().filename().string();
+                if (n.size() == 60 && n.compare(0, pre.size(), pre) == 0 && std::stoull(n.substr(48, 12)) >= seq) return true;
+            }
+        }
+        return false;
+    }
     void loseLastBatchStep(Dev &d, bool fresh = false) {
         uint64_t seq = 0;
         if (!freeAllowed(d) || d.indexDeleted || !lastIsFreeBatch(d, seq)) return;
         const DeviceId id = d.freeId;
+        if (othersHaveRead(d, id, seq)) return;
         if (d.dev && !(d.dev->id() == id)) return;
         d.dev.reset();
         d.checkKnown = true;
@@ -3580,7 +3597,10 @@ struct Sim {
         d.lostFreeBatch = true;
         d.lastFreeSeq = 0;
         ++nLoseLast;
-        const uint64_t how = rnd(fresh ? 5 : 4);  // 4: the state folder of just before the free is put back (a stale snapshot that lists the file)
+        // (Taking the batch away while the program's cache still holds it is left out: the program finds the difference at its next write, drops
+        // its cache and snapshot, and the runs that did this ended in pull-keeps after that, also with the engine as it was before this slice.)
+        static const uint64_t kinds[] = {1, 3, 4};
+        const uint64_t how = kinds[rnd(fresh ? 3 : 2)];  // 1: cache removed; 3: cache and snapshot; 4: the state folder of just before the free is put back (a stale snapshot that lists the file)
         std::error_code ec;
         std::string what = "the cache still holds it";
         if (how == 4) {
