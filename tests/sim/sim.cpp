@@ -1025,7 +1025,7 @@ struct Sim {
         return true;
     }
     // scan of a computer's disk as the visible-folder comparisons see it: without the reserved folder, but only for a computer that is on.
-    std::map<std::string, Facts> scanVisible(const Dev &d) { return scan(d.root, d.online ? ScanMode::SkipReserved : ScanMode::All); }
+    std::map<std::string, Facts> scanVisible(const Dev &d) { return scan(d.root, d.online || (d.onCapable && d.policySet) ? ScanMode::SkipReserved : ScanMode::All); }  // (a computer with a policy writes H lines to the reserved folder as it pulls)
 
     // ---- online-only S4b: what the simulator expects of a computer that keeps folders off its disk (design 12, `oracleOnline`). Worked out from
     // the mirror of the policy it was given and from the drive's files, never from the engine.
@@ -1060,6 +1060,7 @@ struct Sim {
         for (const auto &dp : devs) {
             const Dev &d = *dp;
             if (!d.onCapable) continue;
+            if (d.policySet || fileFacts(d.root / kReservedFolder).kind != FileFacts::Missing) return true;  // (with a policy it writes H lines as it pulls: the old comparisons would see the reserved folder)
             if (d.online) return true;  // (it has freed files, or holds the reserved folder: whatever its policy says now)
             if (!d.policySet) { if (d.folderChoice) return true; continue; }  // (it is asked the setup question when its program first starts)
             if (d.policyRotted || d.policy.defaultRule == Rule::Off) return true;
@@ -1285,6 +1286,7 @@ struct Sim {
                 if (hit("afterPolicyWrite")) throw PowerCut();
             };
             d.dev->hooks.afterPinRaise = [hit]() { if (hit("afterPinRaise")) throw PowerCut(); };
+            d.dev->hooks.afterHLine = [hit]() { return hit("afterHLine"); };
             auto before = d.dev->observer.applied;
             d.dev->observer.applied = [dp, before](const std::string &path, Device::Note kind, const std::string &by, const std::string &copyOf, uint64_t size, int64_t mtime) {
                 if (!dp->policySet) dp->appliedBeforePolicy = true;
@@ -1378,7 +1380,7 @@ struct Sim {
     void noteOffArrival(Dev &d, const std::string &path) {
         if (!d.onCapable || !d.policySet || !onRuleOff(d, path) || isProgramCopyName(path)) return;
         ++nOffArrivalsSeen;
-        if (userWrote[d.idx].count(path) || arrived[d.idx].count(path)) return;
+        if (userWrote[d.idx].count(path) || arrived[d.idx].count(path) || oracleHydrated(d).count(path)) return;
         if (offPending.size() < 8) offPending.push_back({d.idx, path});
     }
     // ---- promise 22, the request-log half: every read of a pack the program makes is judged as it is made, against the oracle's tables (never the disk).
@@ -1394,7 +1396,15 @@ struct Sim {
     std::vector<OffRead> offReadPending;
     uint64_t nOffReadsJudged = 0;
     bool heldBack(const Dev &d, const std::string &path) {
-        return onRuleOff(d, path) && !isProgramCopyName(path) && !userWrote[d.idx].count(path) && !arrived[d.idx].count(path);
+        return onRuleOff(d, path) && !isProgramCopyName(path) && !userWrote[d.idx].count(path) && !arrived[d.idx].count(path) && !oracleHydrated(d).count(path);
+    }
+    // ---- online-only S4c: the paths this computer was asked to bring by `hydrate` (the explicit set of the step, kept from the moment it was asked: the
+    // pieces are read before the observer says a file arrived). Promise 22 allows a read or a placement for them; the oracle's tables, never the disk.
+    std::map<int, std::set<std::string>> hydratedPaths;
+    const std::set<std::string> &oracleHydrated(const Dev &d) const {
+        static const std::set<std::string> none;
+        const auto it = hydratedPaths.find(d.idx);
+        return it == hydratedPaths.end() ? none : it->second;
     }
     // The pieces of every version that arrived on a computer under any name (a conflict copy is placed under a name derived on that computer, which no
     // journal names): what the drive showed at the name the pull placed, read from the simulator's truth journals when the pull reported it (never the
@@ -2242,7 +2252,9 @@ struct Sim {
     }
     bool faultFired(Dev &d) { return d.store->failed || d.store->cut || d.hookFired; }
 
-    // One network step of one computer: 's' sync, 'p' publish, 'g' pull.
+    std::vector<std::string> hydrateAsk;  // the paths of the hydrate step now running (net kind 'h')
+    PullSummary hydrated;                 // what its hydrate said
+    // One network step of one computer: 's' sync, 'p' publish, 'g' pull, 'h' hydrate (the paths in hydrateAsk).
     // `fault` plans one fault into it.
     void net(Dev &d, char kind, Fault::Kind fault) {
         Scope prof("net");
@@ -2251,7 +2263,7 @@ struct Sim {
         d.hookFired = false;
         d.store->arm(0, false, 0);
         for (auto it = d.refused.begin(); it != d.refused.end();) it = --it->second <= 0 ? d.refused.erase(it) : std::next(it);
-        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : "pulls";
+        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : kind == 'h' ? "hydrates " + std::to_string(hydrateAsk.size()) + " file(s)" : "pulls";
         if (fault == Fault::Connection) {
             ++nConn;
             int k = 1 + int(rnd(1 + rnd(40)));
@@ -2314,7 +2326,7 @@ struct Sim {
             bool pollFailed = false, pull = true;
             {
                 InDevice scope(*this, d);
-                if (usePoll && rnd(2) == 0) {
+                if (kind != 'h' && usePoll && rnd(2) == 0) {
                     const bool find = rnd(3) == 0;
                     auto p = d.dev->poll(find);
                     ++nPoll;
@@ -2338,8 +2350,9 @@ struct Sim {
                         }
                     }
                 }
-                if (!pollFailed && pull) g = d.dev->pull();
+                if (!pollFailed && pull) g = kind == 'h' ? d.dev->hydrate(hydrateAsk) : d.dev->pull();
             }
+            if (kind == 'h' && g.ok()) hydrated = g.value;
             syncId(d);
             if (g.ok() && d.checkKnown && d.dev) checkKnownState(d);
             if (g.ok()) {
@@ -2353,7 +2366,7 @@ struct Sim {
             if (kind == 's') { doPublish(); if (failure.empty()) doPull(); }
             else if (kind == 'r') { doPull(); if (failure.empty()) doPublish(); }
             else if (kind == 'p') doPublish();
-            else doPull();
+            else doPull();  // ('g', and 'h': the pull of a hydrate)
         } catch (const PowerCut &) {
             lost = true;
         }
@@ -3902,6 +3915,114 @@ struct Sim {
             ++nPinRaised;
         }
     }
+    // ---- online-only S4c: `hydrate`, and check 19 (hydrate-all). A computer that keeps folders off asks for some (or every one) of the files that are
+    // online-only on it. A kill at afterHLine (the lines are down, nothing renamed) or after the first rename leaves the restart to the engine; a clean one
+    // is judged at once: every file asked for is on the disk with the drive's bytes, the program no longer lists it online-only, and when every one was
+    // asked for the visible folder is exactly what a computer that kept everything has. The explicit set is kept in oracleHydrated.
+    uint64_t nHydrate = 0, nHydrateAll = 0, nHydrateKilled = 0, nHydrateChecked = 0;
+    // A byte of a hydrated file is flipped, or the file is removed (plants of check 19).
+    void checkHydrateAll(Dev &d, const std::vector<std::string> &asked, bool all) {
+        if (skipped("hydrate-all") || !d.dev || !readsWholeDrive(d)) return;  // (a computer that has not read every batch there is, or cannot, is not judged on what it was asked to bring)
+        DriveState ds;
+        readAll(ds);
+        const State drive = ds.state();
+        const std::map<std::string, Facts> disk = scanVisible(d);
+        ++nHydrateChecked;
+        for (const std::string &p : asked) {
+            const auto f = drive.files.find(p);
+            if (f == drive.files.end() || isLeft(d, p)) continue;
+            const auto at = disk.find(p);
+            if (at == disk.end() || at->second.dir)
+                fail("hydrate-all", p, "hydrate-all: " + d.name + " was asked to bring " + p + " and the program said it was done, but there is no file of that name on its disk", 1u << d.idx);
+            if (keyOfBytes(readFile(d.root / p)) != keyOfRecipe(f->second.recipe()))
+                fail("hydrate-all", p, "hydrate-all: " + d.name + " brought " + p + " with bytes that are not the drive's", 1u << d.idx);
+        }
+        if (!all) return;
+        // Every online-only path was asked for: the folder is what a computer that kept everything holds (the drive's files, not left out, and nothing else).
+        for (const auto &kv : drive.files) {
+            if (isLeft(d, kv.first) || isTempName(kv.first) || pathFault(kv.first) != PathFault::None) continue;
+            const auto at = disk.find(kv.first);
+            if (at == disk.end() || at->second.dir)
+                fail("hydrate-all", kv.first, "hydrate-all: every online-only file of " + d.name + " was brought, and " + kv.first + " of the drive is not on its disk", 1u << d.idx);
+            if (keyOfBytes(readFile(d.root / kv.first)) != keyOfRecipe(kv.second.recipe()))
+                fail("hydrate-all", kv.first, "hydrate-all: every online-only file of " + d.name + " was brought, and " + kv.first + " does not hold the drive's bytes", 1u << d.idx);
+        }
+        for (const auto &kv : disk)
+            if (!kv.second.dir && !isTempName(kv.first) && !drive.files.count(kv.first) && !d.ledger.count(kv.first) && !isLeft(d, kv.first))
+                fail("hydrate-all", kv.first, "hydrate-all: " + d.name + " holds " + kv.first + ", which the drive does not have", 1u << d.idx);
+        const OnlineList left = d.dev->onlineList(std::string(), 1);
+        if (left.total != 0 && !left.policyLost)
+            fail("hydrate-all", "", "hydrate-all: every online-only file of " + d.name + " was brought, and the program still lists " + std::to_string(left.total) + " as online-only", 1u << d.idx);
+    }
+    void hydrateStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted) return;
+        if (!d.dev) makeDevice(d);
+        syncClean(d);
+        if (d.down || !d.dev) return;
+        DriveState ds;
+        readAll(ds);
+        const State drive = ds.state();
+        const std::set<std::string> online = oracleOnline(d, drive, scanVisible(d));
+        std::vector<std::string> cands;
+        for (const std::string &p : online)
+            if (pathFault(p) == PathFault::None && !isTempName(p) && !isProgramCopyName(p)) cands.push_back(p);
+        if (cands.empty()) return;
+        const bool all = cands.size() == online.size() && chance(35);
+        std::vector<std::string> ask;
+        if (all) ask = cands;
+        else {
+            const size_t n = 1 + size_t(rnd(std::min<size_t>(3, cands.size())));
+            std::set<std::string> chosen;
+            while (chosen.size() < n) chosen.insert(pick(cands));
+            ask.assign(chosen.begin(), chosen.end());
+        }
+        const uint64_t mode = rnd(6);  // 0: killed at afterHLine; 1: killed after the first change of the disk; else clean
+        for (const std::string &p : ask) hydratedPaths[d.idx].insert(p);
+        hydrateAsk = ask;
+        hydrated = PullSummary();
+        ++nHydrate;
+        if (mode == 0) { d.cutHook = "afterHLine"; d.cutCount = 1; }
+        else if (mode == 1) { d.cutHook = "afterDiskChange"; d.cutCount = 1; }
+        net(d, 'h', Fault::None);
+        logDev(d, "hydrate asked for " + [&] { std::string t; for (const std::string &p : ask) t += (t.empty() ? "" : " ") + p; return t; }() + ": " + std::to_string(hydrated.hydrated) + " placed, " + std::to_string(hydrated.fetched) + " fetched, " + std::to_string(hydrated.onlineOnly) + " online-only, " + std::to_string(hydrated.waiting) + " waiting, " + std::to_string(hydrated.hydrateLeftOut.size()) + " left out, " + std::to_string(hydrated.leftOut) + " left out by the pull" + (hydrated.refused.empty() ? "" : ", refused: " + hydrated.refused));
+        // What is on the disk now came by the program's own hand (also when the program was killed after the rename): bytes that arrived, not a person's.
+        for (const std::string &p : ask) {
+            if (fileFacts(d.root / p).kind != FileFacts::File) continue;
+            noteArrivedPieces(d, p);
+            arrived[d.idx][p] = nextTick(d);
+            ownArrival[d.idx].erase(p);
+        }
+        if (d.down || !d.dev || mode < 2) {
+            if (mode < 2) ++nHydrateKilled;
+            return;
+        }
+        if (!(hydrated.refused.empty() && !hydrated.held)) return;
+        syncClean(d);
+        if (d.down || !d.dev) return;
+        if (hydrated.waiting != 0 || hydrated.failed != 0 || hydrated.noRoom != 0 || hydrated.nameClashTotal != 0 || hydrated.busyTotal != 0) return;  // (not all of it could be done: not judged)
+        if (opt.plant == "hydrate-all" && !plantFired) {  // the program's file has other bytes than the drive's
+            for (const std::string &p : ask) {
+                Bytes b = readFile(d.root / p);
+                if (b.empty() || fileFacts(d.root / p).kind != FileFacts::File) continue;
+                b[0] ^= 1;
+                std::ofstream o(d.root / p, std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+                plantFired = true;
+                log(~0u, "-- planted for hydrate-all: one byte of " + p + " flipped on " + d.name + " after it was brought");
+                break;
+            }
+        } else if (opt.plant == "hydrate-all-missing" && !plantFired) {  // the file the program said it brought is not there
+            std::error_code pec;
+            for (const std::string &p : ask)
+                if (fileFacts(d.root / p).kind == FileFacts::File && fs::remove(d.root / p, pec)) {
+                    plantFired = true;
+                    log(~0u, "-- planted for hydrate-all: " + p + " removed from " + d.name + " after it was brought");
+                    break;
+                }
+        }
+        if (all) ++nHydrateAll;
+        checkHydrateAll(d, ask, all);
+    }
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
@@ -3914,6 +4035,7 @@ struct Sim {
         else if (r < 77) deleteIndexStep(d);
         else if (r < 83) loseStateStep(d);
         else if (r < 91) loseSnapshotStep(d);
+        else if (r < 110) hydrateStep(d);
         else return false;
         return true;
     }
@@ -6667,7 +6789,7 @@ RunResult run(const Options &options) {
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
     if (o.plant.compare(0, 13, "no-lost-piece") == 0) o.retention = true;  // their target is a drive that has a retention
-    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back")
+    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back" || o.plant == "hydrate-all" || o.plant == "hydrate-all-missing")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
@@ -6739,7 +6861,7 @@ RunResult run(const Options &options) {
     if (!o.plant.empty()) {
         if (sim.plantFired) res.plantNote = "applied";
         else if (!res.ok) res.plantNote = "not reached (the run failed in another check first)";
-        else res.plantNote = "no target (" + (sim.plantWhy.empty() ? std::string(o.plant == "restore" || o.plant == "restore-shadow" ? "no restore step reached its comparison" : "the final check was not reached") : sim.plantWhy) + ")";
+        else res.plantNote = "no target (" + (sim.plantWhy.empty() ? std::string(o.plant == "hydrate-all" || o.plant == "hydrate-all-missing" ? "no hydrate step reached its comparison" : o.plant == "restore" || o.plant == "restore-shadow" ? "no restore step reached its comparison" : "the final check was not reached") : sim.plantWhy) + ")";
     }
     res.names = sim.leaves;
     res.names.insert(res.names.end(), sim.folderNames.begin(), sim.folderNames.end());
