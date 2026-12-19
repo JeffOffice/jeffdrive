@@ -2280,6 +2280,7 @@ Status Device::open() {
         return open();  // as the new id: nothing of its own to be damaged
     }
     if (Status st = applyPlacing(); !st.ok()) return st;
+    if (Status st = reconcileHydrated(); !st.ok()) return st;
     if (unannouncedDirty_) saveUnannounced();
     savePackIndex();
     writeStampAtOpen();
@@ -2332,6 +2333,60 @@ Status Device::reconcileIndex() {
             dirty_ = true;
         }
     }
+    return Status::good();
+}
+
+Status Device::reconcileHydrated() {
+    if (!oo()) return Status::good();
+    std::vector<DeviceId> ids{id_};
+    for (const std::string &r : retiredIds()) {
+        DeviceId d;
+        if (deviceFromHex(r, d) && d != id_) ids.push_back(d);
+    }
+    struct Settled { DeviceId id; std::vector<SpareLine> lines; };
+    std::vector<Settled> settled;
+    bool changed = false;
+    for (const DeviceId &d : ids) {
+        const FreedIndexRead idx = readFreedIndex(freedIndexPath(folder_, d));
+        if (!idx.readable) continue;
+        std::map<std::string, const SpareLine *> newest;  // the newest line that names the path as a path of the drive
+        for (const SpareLine &l : idx.lines)
+            if (l.kind != 'R') newest[l.path] = &l;
+        Settled st;
+        st.id = d;
+        for (const auto &kv : newest) {
+            const SpareLine &l = *kv.second;
+            if (l.kind != 'H') continue;  // (a live H line: nothing later says what became of it)
+            SpareLine c;
+            c.kind = 'C';
+            c.atMs = clockMs();
+            c.path = l.path;
+            st.lines.push_back(c);
+            if (snap_.files.count(l.path)) continue;
+            const FileFacts f = fileFacts(folder_ / fs::u8path(l.path));
+            if (f.kind != FileFacts::File || f.size != l.size || f.mtimeMs != l.mtimeMs) continue;  // not placed (or a person's own file): the scan decides
+            for (const HistoryEntry &h : drive_->history(l.path)) {
+                if (!(h.version == l.version) || h.kind != Change::Put || h.recipe.size != l.size) continue;
+                Entry e;
+                e.mtimeMs = f.mtimeMs;
+                e.executable = hasExecutableFlag() ? f.executable : h.executable;
+                e.version = h.version;
+                e.recipe = h.recipe;
+                e.recordedAtMs = 0;   // never trusted: the file is read again and compared
+                e.unverified = true;  // made from a record, not from a look
+                snap_.files[l.path] = std::move(e);
+                changed = true;
+                break;
+            }
+        }
+        if (!st.lines.empty()) settled.push_back(std::move(st));
+    }
+    if (changed) {
+        dirty_ = true;
+        if (Status s = saveSnapshot(); !s.ok()) return s;  // (the lines stay live: the next open does it again)
+        dirty_ = false;
+    }
+    for (const Settled &st : settled) (void)appendFreedIndex(folder_, st.id, st.lines);
     return Status::good();
 }
 
@@ -2899,6 +2954,7 @@ Result<PullSummary> Device::pull() {
         heldNow = emptyNow(files);
         r.value.held = heldNow;
         r.value.heldFiles = files;
+        if (heldNow) r.value.refused = "the folder is empty where files are recorded; nothing is pulled until the person answers";
     }
     // After a poll that found something, the journals were just read: pull applies that, without asking again.
     const bool polled = heldNow ? false : pollFound_;
@@ -2918,6 +2974,32 @@ Result<PullSummary> Device::pull() {
     progress_.phase = 0;
     progress_.setCurrentFile(std::string());
     r.status = st;
+    return r;
+}
+
+Result<PullSummary> Device::hydrate(const std::vector<std::string> &paths) {
+    Result<PullSummary> r;
+    if (!opened_) {
+        if (Status st = open(); !st.ok()) {
+            r.status = st;
+            return r;
+        }
+    }
+    if (!oo()) {
+        r.status = Status::good();
+        r.value.refused = "online-only files are not in use on this computer";
+        return r;
+    }
+    const std::shared_ptr<const LeaveOutList> left = leaveOut();
+    hydrateWant_.clear();
+    for (const std::string &p : paths) {
+        if (!left->empty() && left->matchesPath(p)) r.value.hydrateLeftOut.push_back(p);
+        else hydrateWant_.insert(p);
+    }
+    std::vector<std::string> leftOutAsked = std::move(r.value.hydrateLeftOut);
+    r = pull();
+    hydrateWant_.clear();
+    r.value.hydrateLeftOut = std::move(leftOutAsked);
     return r;
 }
 
@@ -4187,6 +4269,7 @@ Status Device::pullInner(PullSummary &sum) {
     OffFolders offFolders(policy_, policyLost_);
     auto heldBack = [&](const std::string &path, const FileEntry &fe, bool hasRecord) {
         if (!online || hasRecord) return false;
+        if (!hydrateWant_.empty() && hydrateWant_.count(path)) return false;  // asked for by hydrate(): today's download
         if (policyLost_) return true;
         if (!offFolders.off(path)) return false;
         return !(fe.conflictCopy && fe.version.device == id_);
@@ -4627,6 +4710,33 @@ Status Device::pullInner(PullSummary &sum) {
         // between the rename and the snapshot leaves the next start knowing what this pull placed. A write that fails stops
         // the group before it renames anything, like a failed sync.
         if (!synced.empty()) {
+            // With oo(): the same facts go into the index of the reserved folder (the data folder: a rewind of the state folder cannot rewind
+            // it), flushed before the first rename, so that a path a person freed and this pull brings back is never taken for a freed one
+            // (the start-up reconcile skips a path whose newest line is H), and a file placed with no snapshot behind it is found again.
+            if (online) {
+                std::vector<SpareLine> hl;
+                for (const Pending &w : synced) {
+                    const FileFacts tf = fileFacts(w.tmp);
+                    SpareLine l;
+                    l.kind = 'H';
+                    l.atMs = clockMs();
+                    l.path = w.path;
+                    l.version = w.fe->version;
+                    l.size = tf.size;
+                    l.mtimeMs = tf.mtimeMs;
+                    hl.push_back(std::move(l));
+                }
+                if (Status hs = appendFreedIndex(folder_, id_, hl); !hs.ok()) {
+                    for (const Pending &w : synced) fs::remove(w.tmp, ec);
+                    groupStatus = hs;
+                    return true;
+                }
+                if (hooks.afterHLine && hooks.afterHLine()) {
+                    groupStatus = kStopped;
+                    groupKilled = true;
+                    return true;
+                }
+            }
             const size_t before = placing_.size();
             for (const Pending &w : synced) {
                 const FileFacts tf = fileFacts(w.tmp);
@@ -4650,6 +4760,7 @@ Status Device::pullInner(PullSummary &sum) {
         const double saved0 = sum.times.save;
         std::set<fs::path> parentsToSync;
         size_t renamed = 0;
+        std::set<std::string> placedHere;
         for (const Pending &w : synced) {
             const std::string &path = w.path;
             const FileEntry &fe = *w.fe;
@@ -4755,6 +4866,8 @@ Status Device::pullInner(PullSummary &sum) {
             snap_.files[path] = std::move(e);
             doubtSettled(path);
             ++sum.fetched;
+            if (!hydrateWant_.empty() && hydrateWant_.count(path)) ++sum.hydrated;
+            placedHere.insert(path);
             ++progress_.filesDone;
             progress_.bytesDone += fe.recipe().size;
             inPlace.insert(path);
@@ -4765,6 +4878,20 @@ Status Device::pullInner(PullSummary &sum) {
             ++renamed;
         }
         placingOpen_ = false;  // every entry of the group is made: the next save covers the record
+        // A path of the group that took no name (it waited, a name clashed, a program held it): its H line says "placed no more". (Best effort:
+        // an H line left alone is judged by its facts at the next start.)
+        if (online && placedHere.size() < synced.size()) {
+            std::vector<SpareLine> cl;
+            for (const Pending &w : synced)
+                if (!placedHere.count(w.path)) {
+                    SpareLine l;
+                    l.kind = 'C';
+                    l.atMs = clockMs();
+                    l.path = w.path;
+                    cl.push_back(std::move(l));
+                }
+            (void)appendFreedIndex(folder_, id_, cl);
+        }
         // The renames are made durable before the snapshot may say they happened.
         for (const fs::path &d : parentsToSync) syncFolder(d);
         for (size_t i = 0; i < renamed; ++i)

@@ -138,6 +138,11 @@ struct PullSummary {
     // The same, when the computer has lost its folder policy (Device::policyLost): every file it has no record of waits, and nothing is
     // downloaded, until the person answers the question again.
     uint64_t policyHeld = 0;
+    // Why nothing was pulled (empty when the pull ran): the folder is held, or hydrate() was asked on a computer where online-only files are not in use.
+    std::string refused;
+    // hydrate(): the files of the asked set that were put in place, and the asked names that are on the Leave Out list (not brought).
+    uint64_t hydrated = 0;
+    std::vector<std::string> hydrateLeftOut;
     // Drive files that cannot be put here because a folder of that name holds only files on the Leave Out list (the first 100).
     std::vector<std::string> blockedByLeftOut;
     uint64_t foldersKept = 0;  // folders another computer deleted that stay here because they hold files on the Leave Out list
@@ -350,6 +355,8 @@ public:
         std::function<bool()> stopAfterGroupRestored;
         // pull(): the group is durable, nothing renamed yet. true: stop here, as if killed.
         std::function<bool()> stopAfterGroupDurable;
+        // pull(), with oo(): the group's H lines are in the index (flushed), nothing renamed yet, and the placement record is not written. true: stop here, as if killed.
+        std::function<bool()> afterHLine;
         // pull(): true makes the group's durable step fail (the disk refused).
         std::function<bool()> failGroupSync;
         // pull(): replaces the system's answer about the room on the folder's disk.
@@ -404,6 +411,12 @@ public:
     // cannot be moved aside), is also left as it is, untouched and whole: the move is waited for a moment (kBusyTries), and
     // what is still held is listed in `busy` for the caller to pull again later (the runner does, on a backoff).
     Result<PullSummary> pull();
+    // Brings the online-only files in `paths` (drive paths) here, as a pull does the rest: the pull's own steps (name look, pieces, the placement
+    // written first, H lines first with oo()), and a file placed has a record, so it stays current like any resident file. Names on the Leave
+    // Out list are not brought (listed in the summary's hydrateLeftOut); a path that is not an online-only file of the drive is ignored. Runs a
+    // whole pull, so what else is new on the drive comes too. Refused, with the reason in the summary's `refused` and nothing written, while the
+    // folder is held, and when oo() is false. Call it from the thread that runs the passes.
+    Result<PullSummary> hydrate(const std::vector<std::string> &paths);
     // publish(), then pull().
     Result<SyncSummary> sync();
     // The cheap "anything new?": one small request for the next batch of each
@@ -631,6 +644,7 @@ private:
     friend struct DeviceStaleAccess;  // tests: the snapshot's entries and their unverified flag
     friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
+    friend struct DeviceHydrateAccess;  // tests: the snapshot's entries
     friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
@@ -905,6 +919,11 @@ private:
     mutable bool placingOpen_ = false;  // a group has written its record and not yet made its entries: a save does not cover it
     Status writePlacing();
     Status applyPlacing();
+    // Design 9, the H half: a live H line of the reserved folder's index (own and retired ids) whose path has no entry and holds a file with the line's
+    // facts (size, mtimeMs), and whose version V the drive's history knows, gets its entry at V (unverified), so that a rewound state folder (no
+    // `placing`) loses no placed file to the scan; a line whose file lacks the facts is dropped. Every line it looked at then gets a C line. Only with oo().
+    Status reconcileHydrated();
+    std::set<std::string> hydrateWant_;  // the explicit set of hydrate() while its pull runs
     bool snapshotLost_ = false;  // loadSnapshot found no usable snapshot
     bool held_ = false;          // see held()
     uint64_t holdId_ = 0;        // which hold: random, new for each (state/hold)
