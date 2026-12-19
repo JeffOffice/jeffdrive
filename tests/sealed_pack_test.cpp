@@ -664,3 +664,30 @@ TEST(sealed_the_index_length_checks_each_refuse_their_own_case) {
     CHECK_EQ(wrongSize.code, Status::Corrupt);
     CHECK(wrongSize.message.find("index size") != std::string::npos);
 }
+
+// The size guess used to choose between one whole-pack read and piece ranges must be exact for both kinds of drive: a sealed pack's index
+// carries kSealOverhead more bytes (seed 8023: a guess 48 bytes short read a pack whole with just under half of it wanted).
+TEST(sealed_pack_size_estimate_is_the_object_size) {
+    fs::path dir = freshDir("sealed-size");
+    writeFile(dir / "a", randomBytes(7, 5000));
+    writeFile(dir / "b", randomBytes(8, 3000));
+    for (int sealed = 0; sealed < 2; ++sealed) {
+        Drive d;
+        MemStore bucket;
+        PieceIndex idx;
+        FileStore f(bucket, idx, kPackTarget, sealed ? &d.dc : nullptr);
+        CHECK(f.storeFile(dir / "a").ok() && f.storeFile(dir / "b").ok() && f.flush().ok());
+        const auto keys = packKeys(bucket);
+        CHECK(!keys.empty());
+        for (const std::string &k : keys) {
+            auto obj = bucket.get(k);
+            CHECK(obj.ok());
+            CHECK_EQ(idx.packSizeEstimate(k, sealed != 0), uint64_t(obj.value.size()));
+            // and the same from an index rebuilt from the bucket alone
+            PieceIndex fresh;
+            CHECK(fresh.rebuild(bucket, nullptr, sealed ? &d.dc : nullptr).ok());
+            CHECK_EQ(fresh.packSizeEstimate(k, sealed != 0), uint64_t(obj.value.size()));
+        }
+    }
+    fs::remove_all(dir);
+}

@@ -86,11 +86,11 @@ void PieceIndex::add(const Fingerprint &f, const std::string &packKey, uint64_t 
     ++pf.entries;
 }
 
-uint64_t PieceIndex::packSizeEstimate(const std::string &packKey) const {
+uint64_t PieceIndex::packSizeEstimate(const std::string &packKey, bool sealed) const {
     auto id = packIds_.find(packKey);
     if (id == packIds_.end()) return 0;
     const PackFacts &pf = packFacts_[id->second];
-    return pf.dataEnd + pf.entries * kPackEntrySize + kPackTrailerSize;
+    return pf.dataEnd + pf.entries * kPackEntrySize + (sealed ? kSealOverhead : 0) + kPackTrailerSize;
 }
 
 void PieceIndex::clear() {

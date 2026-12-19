@@ -2802,7 +2802,7 @@ Status Device::verifyInner(VerifySummary &sum) {
         // held back, which nothing here asks for).
         uint64_t wantedBytes = 0;
         for (const Want &w : pk.second) wantedBytes += w.length;
-        const uint64_t packSize = index_.packSizeEstimate(pk.first);
+        const uint64_t packSize = index_.packSizeEstimate(pk.first, crypto() != nullptr);
         if (oo() && packSize != 0 && wantedBytes * kWholePackShare < packSize) {
             ++sum.packsRead;
             for (const Want &w : pk.second) {

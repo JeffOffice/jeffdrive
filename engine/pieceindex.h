@@ -66,7 +66,9 @@ public:
     // About how big a pack object is, from the pieces recorded for it (the end
     // of the furthest piece plus its index and trailer). Only a guess for
     // choosing between one whole-pack request and several ranges; 0 if unknown.
-    uint64_t packSizeEstimate(const std::string &packKey) const;
+    // `sealed`: the drive is encrypted, so the pack's index is sealed and is
+    // kSealOverhead bytes longer (a drive never mixes the two kinds).
+    uint64_t packSizeEstimate(const std::string &packKey, bool sealed) const;
     // Forgets every location (not the bad list).
     void clear();
 

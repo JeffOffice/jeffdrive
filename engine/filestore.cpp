@@ -765,7 +765,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         auto &pieces = pk.second;
         uint64_t total = 0;
         for (auto &pw : pieces) total += pw.first.second;
-        const uint64_t size = index_.packSizeEstimate(key);
+        const uint64_t size = index_.packSizeEstimate(key, crypto_ != nullptr);
         if (size != 0 && total * kWholePackShare >= size) {
             oneStretch(key, pieces);
             continue;
@@ -816,7 +816,7 @@ std::vector<Status> FileStore::restoreManyPass(const std::vector<RestoreJob> &jo
         for (Fetch &f : fetches) {
             uint64_t n = f.end - f.start;
             if (f.discover || f.whole) {
-                n = f.discover ? 0 : index_.packSizeEstimate(*f.key);
+                n = f.discover ? 0 : index_.packSizeEstimate(*f.key, crypto_ != nullptr);
                 if (n == 0) {
                     f.unknownSize = anyUnknown = true;
                     n = uint64_t(packTarget_) + kMaxPiece + kUnreadPackIndexAllowance;
