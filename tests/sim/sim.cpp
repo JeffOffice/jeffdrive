@@ -300,6 +300,33 @@ bool hiddenPastExempts(const std::vector<Batch> &all, const std::set<std::string
     return pointedHidden;
 }
 
+// The third exemption of no-stale-put (owner ruling, Dec 19; a computer that lost its records put bytes that had arrived on its own disk, and the
+// drive's history of the name is unreadable, so it could not have been told the put was stale). Judged here on the history alone, with the same
+// `all` and `flipped` as above: true only when (a) no readable batch (the batch the put is judged in left out) has a change at `path`, and (b) at
+// least one batch that has a change at `path` is unreadable now. Any readable record of the name keeps the old judgment. The caller adds the other
+// two conditions (the put has base none; its key is one that arrived on that computer's disk).
+bool unreadableHistoryExempt(const std::vector<Batch> &all, const std::set<std::string> &flipped, const std::string &path, const DeviceId &exceptDevice,
+                             uint64_t exceptSequence) {
+    std::map<DeviceId, uint64_t> firstFlipped;
+    for (const Batch &b : all)
+        if (flipped.count(journalKey(b.device, b.sequence))) {
+            auto it = firstFlipped.find(b.device);
+            if (it == firstFlipped.end() || b.sequence < it->second) firstFlipped[b.device] = b.sequence;
+        }
+    bool unreadableMentions = false;
+    for (const Batch &b : all) {
+        if (b.device == exceptDevice && b.sequence == exceptSequence) continue;
+        const auto it = firstFlipped.find(b.device);
+        const bool readable = it == firstFlipped.end() || b.sequence < it->second;
+        for (const Change &c : b.changes) {
+            if (c.path != path) continue;
+            if (readable) return false;
+            unreadableMentions = true;
+        }
+    }
+    return unreadableMentions;
+}
+
 // What a computer's own earlier put leaves at a path: where it sits in the bucket and the arrival tick that stood before it.
 struct OwnArrival {
     DeviceId device;
@@ -1346,6 +1373,7 @@ struct Sim {
     // journal names): what the drive showed at the name the pull placed, read from the simulator's truth journals when the pull reported it (never the
     // disk). A computer has a record of such a file, so its pieces are wanted there whatever folder the paths that own them are in.
     std::map<int, std::set<Fingerprint>> arrivedPieces;
+    std::map<int, std::set<std::string>> arrivedKeys;  // the content keys of the files a pull put on a computer's disk (by what the drive showed then)
     uint64_t truthEpoch = 0;       // counts the journal objects computers put; the cached state below is of that many
     uint64_t truthStateEpoch = ~uint64_t(0);
     State truthStateCache;
@@ -1365,6 +1393,7 @@ struct Sim {
             truthStateEpoch = truthEpoch;
         }
         const auto f = truthStateCache.files.find(path);
+        if (f != truthStateCache.files.end()) arrivedKeys[d.idx].insert(keyOfRecipe(f->second.recipe()));
         if (f == truthStateCache.files.end()) {
             // Not in the state now (a conflict copy the drive has since settled, under a name this computer derived): the journals' puts name it.
             // A put of the path `q`, written by a computer called `n` at time `t`, is the copy `path` when conflictNameFor(q, n, t, k) says so.
@@ -1374,6 +1403,7 @@ struct Sim {
                 for (int k = 1; k <= 12; ++k)
                     if (conflictNameFor(pn.path, pn.deviceName, pn.timeMs, k, name) && name == path) {
                         for (const Fingerprint &fp : pn.pieces) arrivedPieces[d.idx].insert(fp);
+                        arrivedKeys[d.idx].insert(pn.key);
                         break;
                     }
             }
@@ -1382,7 +1412,7 @@ struct Sim {
         for (const RecipePiece &rp : f->second.recipe().pieces) arrivedPieces[d.idx].insert(rp.fp);
     }
     // Every put the journals of this run hold, as it was put: its path, the writer's name and time, and its pieces (kept for noteArrivedPieces).
-    struct PutNote { std::string path, deviceName; int64_t timeMs; std::vector<Fingerprint> pieces; };
+    struct PutNote { std::string path, deviceName; int64_t timeMs; std::vector<Fingerprint> pieces; std::string key; };
     std::vector<PutNote> putNotes;
     // A pull placed a file and the power was cut before observer.applied: the program wrote the placing record first, so after it starts again the
     // computer has a record of the file (resident, kept current). The arrival counts as if the observer had been told (promise 22: arrivals survive a power cut).
@@ -1537,6 +1567,26 @@ struct Sim {
         for (const auto &kv : truth.over) flipped.insert(kv.first);
         return hiddenPastExempts(all, flipped, path, exceptDevice, exceptSequence, drive.version);
     }
+    // The third exemption of clause (iii), from the bucket as the simulator knows it (see unreadableHistoryExempt).
+    bool strandedExempt(const Dev &d, const Change &c, const std::string &key, const DeviceId &device, uint64_t sequence) {
+        if (!c.base.none()) return false;
+        const auto ak = arrivedKeys.find(d.idx);
+        if (ak == arrivedKeys.end() || !ak->second.count(key)) return false;
+        std::vector<Batch> all;
+        JournalReader reader(truth, cr());
+        auto ids = reader.devices();
+        if (!ids.ok()) return false;
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) return false;
+            for (Batch &b : got.value) all.push_back(std::move(b));
+        }
+        std::set<std::string> flipped;
+        for (const auto &kv : truth.over) flipped.insert(kv.first);
+        return unreadableHistoryExempt(all, flipped, c.path, device, sequence);
+    }
+    uint64_t nExemptStranded = 0;  // puts that clause (iii) let pass because strandedExempt was true
     uint64_t nExemptHidden = 0;  // puts that clause (iii) let pass because hiddenExempt was true
     uint64_t nExemptUnreadableOwn = 0;  // puts that clause (iii) let pass only because the arrival at the path was the computer's own put in an unreadable batch
     std::map<int, std::map<std::string, OwnArrival>> ownArrival;  // computer index -> path -> where the last arrival there came from, when it was its own put
@@ -1571,7 +1621,7 @@ struct Sim {
             if (c.kind != Change::Put) continue;
             for (const RecipePiece &rp : c.recipe.pieces) pieceOwners[rp.fp].insert(c.path);
             {
-                PutNote pn{c.path, b.deviceName, b.timeMs, {}};
+                PutNote pn{c.path, b.deviceName, b.timeMs, {}, keyOfRecipe(c.recipe)};
                 for (const RecipePiece &rp : c.recipe.pieces) pn.pieces.push_back(rp.fp);
                 putNotes.push_back(std::move(pn));
             }
@@ -1603,6 +1653,7 @@ struct Sim {
                     const DriveAtPath drive = driveAtPath(c.path, b.device, b.sequence);  // the drive as it stood before this batch
                     if (repeatsDriveFile(drive, k, c.executable)) ++nExemptPuts;
                     else if (hiddenExempt(c.path, b.device, b.sequence, drive)) ++nExemptHidden;
+                    else if (strandedExempt(d, c, k, b.device, b.sequence)) ++nExemptStranded;
                     else {
                         // last resort: the arrival at the path was this computer's own put in an unreadable record, so it does not count
                         bool freshIgnoringOwn = false;
@@ -6058,6 +6109,13 @@ std::string selfTestHiddenExemption() {
     if (effectiveArrival(flipped, all, nullptr, 9) != 9) why += "ignored a pull's arrival although journals are damaged; ";
     if (effectiveArrival(flipped, all, &beforeFlip, 9) != 9) why += "ignored an own put in the readable part of a damaged journal; ";
     if (effectiveArrival(flipped, all, &noEarlier, 9) != 0) why += "did not fall back to no earlier arrival; ";
+    // the third exemption (a put whose name has no readable record): a readable newer record of the name keeps the old judgment
+    if (unreadableHistoryExempt(all, flipped, "f", DeviceId{}, 0)) why += "stranded exemption fired although a readable record (journal b, batch 1) mentions f, as a newer version would; ";
+    if (unreadableHistoryExempt(all, flipped, "h", DeviceId{}, 0)) why += "stranded exemption fired although a readable record mentions h; ";
+    if (!unreadableHistoryExempt(all, flipped, "g", b, 2)) why += "stranded exemption did not fire for g, mentioned only in an unreadable batch; ";
+    if (unreadableHistoryExempt(all, flipped, "zz", DeviceId{}, 0)) why += "stranded exemption fired for a name no batch mentions; ";
+    if (unreadableHistoryExempt(all, std::set<std::string>(), "g", DeviceId{}, 0)) why += "stranded exemption fired with no batch flipped; ";
+    if (unreadableHistoryExempt(all, flipped, "k", b, 3)) why += "stranded exemption counted the judged batch as an unreadable mention; ";
     return why;
 }
 
