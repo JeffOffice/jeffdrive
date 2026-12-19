@@ -42,6 +42,8 @@ public:
     // packs (two computers raced, or a pack was written again after the first
     // one rotted), and a reader may use any location whose bytes verify.
     std::vector<PieceLocation> locations(const Fingerprint &f) const;
+    // Every piece this index places in the pack `packKey` (bad or not), by a scan of the whole index: for the rare pack a cleaner named.
+    std::vector<Fingerprint> piecesInPack(const std::string &packKey) const;
     // Records a location. A second location of a piece is kept, not dropped:
     // the first one may be a lie or may rot. `justWritten`: this very program
     // has just put the pack with these bytes, so the location is good again

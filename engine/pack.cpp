@@ -277,7 +277,11 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
         return r;
     }
     r.value = pieceFingerprint(crypto_, data, size);
-    if (index_.contains(r.value) || pending_.count(r.value) || flyingPieces_.count(r.value)) return r;
+    const bool indexed = index_.contains(r.value);
+    if (indexed || pending_.count(r.value) || flyingPieces_.count(r.value)) {
+        if (indexed && recordReuse_) reused_.insert(r.value);
+        return r;
+    }
     if (data_.empty()) data_.reserve(target_ + kMaxPiece + kSealOverhead);
     PackEntry e;
     e.fp = r.value;
@@ -295,6 +299,12 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
     if (entries_.size() == 1) noteHeld();  // a new pack has begun
     if (data_.size() >= target_ || entries_.size() >= kPackMaxEntries) r.status = seal();
     return r;
+}
+
+std::vector<Fingerprint> PackWriter::takeReused() {
+    std::vector<Fingerprint> out(reused_.begin(), reused_.end());
+    reused_.clear();
+    return out;
 }
 
 Status PackWriter::flush() {

@@ -1,4 +1,5 @@
 #include "device.h"
+#include "gcguard.h"
 #include "freedindex.h"
 #include "roster.h"
 #include <algorithm>
@@ -334,6 +335,7 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
 const char kSegMagic[8] = {'J', 'D', 'J', 'C', 'A', 'C', 0x01, '\n'};
 const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
 const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
+const char kGcPendMagic[8] = {'J', 'D', 'G', 'C', 'P', 'N', 0x01, '\n'};
 constexpr int kMaxSegments = 16;  // more files than this for one computer are joined into one
 
 Bytes withChecksum(Bytes body) {
@@ -1505,6 +1507,118 @@ Status Device::saveUnannounced() {
     return writeAtomic(state_ / "unannounced", withChecksum(std::move(o)));
 }
 
+// ---- the cleanup guard (gcguard.h; design 2 "the writer's half", amendments R6)
+
+// state/gc-pending: a flag (a policy shorter than Forever has been seen), then the packs a put reused pieces from. Written only when
+// the flag is set, so a drive without a retention policy gets no file.
+void Device::loadGcPending() {
+    gcPending_.clear();
+    gcSeen_ = false;
+    Bytes raw;
+    if (!readWhole(state_ / "gc-pending", raw)) return;
+    if (!checksumOk(raw) || std::memcmp(raw.data(), kGcPendMagic, 8) != 0) return;
+    In in{raw, 8};
+    const uint64_t seen = in.u64();
+    const uint64_t n = in.u64();
+    if (in.bad || n > (raw.size() - 8 - 16 - 32) / 32) return;
+    gcSeen_ = seen != 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        Fingerprint name;
+        std::memcpy(name.data(), &raw[in.at], 32);
+        in.at += 32;
+        gcPending_.insert(packKeyOfName(name));
+    }
+}
+
+Status Device::saveGcPending() {
+    Bytes o(kGcPendMagic, kGcPendMagic + 8);
+    put64(o, gcSeen_ ? 1 : 0);
+    put64(o, gcPending_.size());
+    for (const std::string &k : gcPending_) {
+        Fingerprint name;
+        if (!packNameOfKey(k, name)) name = Fingerprint{};
+        o.insert(o.end(), name.begin(), name.end());
+    }
+    std::error_code ec;
+    fs::create_directories(state_, ec);
+    return writeAtomic(state_ / "gc-pending", withChecksum(std::move(o)));
+}
+
+void Device::noteRetention(const RetentionState &s) {
+    if (gcSeen_ || (s.chosenDays == kForeverDays && s.effectiveDays == kForeverDays)) return;
+    gcSeen_ = true;
+    (void)saveGcPending();
+}
+
+// The before-check. Pieces a put found in the index are reused: their packs are recorded (durably, before any batch names the pieces),
+// and then each is asked of gcBlocked(). A pack that is blocked has all its pieces marked bad, so the next walk stores them again and the
+// batch that announces the new pack is the one that goes out; this walk writes nothing (`hit`). A pack this computer wrote that no batch
+// announces yet is its own copy and is never recorded. Without a policy seen, nothing here makes a request.
+Status Device::guardReused(FileStore &fstore, bool journals, bool &hit) {
+    hit = false;
+    const std::vector<Fingerprint> reused = fstore.takeReused();
+    if (!gcSeen_ || !journals) return Status::good();
+    bool added = false;
+    for (const Fingerprint &fp : reused) {
+        bool mine = false;
+        std::vector<std::string> keys;
+        for (const PieceLocation &loc : index_.locations(fp)) {
+            if (index_.isBad(fp, loc.packKey)) continue;
+            Fingerprint name;
+            if (!packNameOfKey(loc.packKey, name)) continue;
+            if (std::find(unannounced_.begin(), unannounced_.end(), name) != unannounced_.end()) mine = true;
+            else keys.push_back(loc.packKey);
+        }
+        if (mine) continue;
+        for (const std::string &k : keys) added = gcPending_.insert(k).second || added;
+    }
+    if (added)
+        if (Status s = saveGcPending(); !s.ok()) return s;
+    return runGcGuard(hit);
+}
+
+Status Device::runGcGuard(bool &hit) {
+    hit = false;
+    if (!gcSeen_ || gcPending_.empty()) return Status::good();
+    GcGuard guard(*store_, crypto());
+    std::vector<std::string> blocked;
+    for (const std::string &k : gcPending_) {
+        Result<bool> b = guard.gcBlocked(k);
+        if (!b.ok()) return b.status;
+        if (b.value) blocked.push_back(k);
+    }
+    if (blocked.empty()) return Status::good();
+    for (const std::string &k : blocked) {
+        for (const Fingerprint &fp : index_.piecesInPack(k)) index_.markBad(fp, k);
+        gcPending_.erase(k);
+    }
+    if (index_.badChanged()) saveBadList();
+    hit = true;
+    return saveGcPending();
+}
+
+// open(): each own unannounced pack is asked for (never announced without that): one that is gone drops its name and its pieces are
+// marked bad, so the next walk stores them again; one the index has not read yet is read now, so nothing is stored twice.
+Status Device::checkUnannounced() {
+    for (size_t i = 0; i < unannounced_.size();) {
+        const std::string key = packKeyOfName(unannounced_[i]);
+        Result<bool> there = store_->exists(key);
+        if (!there.ok()) return there.status;
+        if (!there.value) {
+            for (const Fingerprint &fp : index_.piecesInPack(key)) index_.markBad(fp, key);
+            unannounced_.erase(unannounced_.begin() + std::ptrdiff_t(i));
+            unannouncedDirty_ = true;
+            continue;
+        }
+        if (!index_.hasPack(key))
+            if (Status st = index_.addPack(*store_, key, crypto()); !st.ok()) return st;
+        ++i;
+    }
+    if (index_.badChanged()) saveBadList();
+    if (unannouncedDirty_) saveUnannounced();
+    return Status::good();
+}
+
 // A batch of this computer's own that names packs: they are announced now.
 void Device::forgetAnnounced(const Batch &b) {
     for (const Fingerprint &n : b.packs) {
@@ -2116,6 +2230,7 @@ Status Device::open() {
         loadBadList();
         loadPackIndex();
         loadUnannounced();
+        loadGcPending();
         pieceIndexLoaded_ = true;
     }
     if (!checkpointTimeLoaded_) loadCheckpointTime();
@@ -2179,9 +2294,9 @@ Status Device::open() {
     }
     // Packs of this computer's own that no batch announced, and the index file does not know (it was lost, or
     // the program was stopped before it was saved): read now, so that nothing is stored twice.
-    for (const Fingerprint &n : unannounced_)
-        if (!index_.hasPack(packKeyOfName(n)))
-            if (Status st = index_.addPack(*store_, packKeyOfName(n), crypto()); !st.ok()) return st;
+    if (Status st = checkUnannounced(); !st.ok()) return st;
+    if (bool hit = false; !gcPending_.empty())  // a stop between a put's reuse and its batch: the guard is run before the first publish
+        if (Status st = runGcGuard(hit); !st.ok()) return st;
     // Temporary files of a pull that was stopped, and files it had moved aside.
     {
         std::vector<fs::path> leftovers, aside, emptyFolders;
@@ -2535,6 +2650,7 @@ Result<RetentionState> Device::retention() {
     // A policy that cannot be read does not fail the call: the state says so (Forever is in effect, nothing is shortened) and a
     // change of the setting is still possible.
     r.value = retentionState(set.value.entries, now.value, set.value.unreadable);
+    noteRetention(r.value);
     return r;
 }
 
@@ -2887,6 +3003,7 @@ Status Device::verifyInner(VerifySummary &sum) {
     }
     // A file with a piece that has no good copy left is read again and stored again.
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
+    fstore.recordReuse(gcSeen_);
     for (const auto &kv : snap_.files) {
         bool missing = false;
         for (const RecipePiece &p : kv.second.recipe.pieces) missing = missing || !index_.contains(p.fp);
@@ -2902,7 +3019,9 @@ Status Device::verifyInner(VerifySummary &sum) {
         if (!sameRecipe(stored.value, kv.second.recipe)) { ++sum.unrepaired; continue; }  // changed while it was read
         ++sum.filesRestored;
     }
-    return fstore.flush();
+    if (Status s = fstore.flush(); !s.ok()) return s;
+    bool hit = false;
+    return guardReused(fstore, true, hit);   // (a hit marks the pieces bad: the next pass stores them again)
 }
 
 // The bad list lives in the state folder: what is wrong is in the bucket, so a
@@ -3347,6 +3466,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // rules that differ between systems (letter case, Unicode forms of a name).
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
     if (options_.packAhead > 0) fstore.setPackAhead(size_t(options_.packAhead));
+    fstore.recordReuse(gcSeen_);
     // The names this computer leaves out are not looked at: not uploaded, and not noticed when they go. What the snapshot
     // knew of them is dropped, so nothing about them can look like a delete; the drive keeps its copy.
     const std::shared_ptr<const LeaveOutList> left = this->leaveOut();
@@ -3611,7 +3731,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         // Nothing is journaled: the next call looks at the folder again. What was cut so far is
         // sent first, so a pack that is full or half full is never sent twice.
         sum.paused = true;
-        const Status flushed = fstore.flush();
+        Status flushed = fstore.flush();
+        if (flushed.ok()) {
+            bool hit = false;
+            flushed = guardReused(fstore, true, hit);   // (nothing is journaled here: a hit marks the pieces bad, the next walk stores them)
+        }
         sum.peakPacksHeld = fstore.peakPacksHeld();
         return flushed;
     }
@@ -4089,6 +4213,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     sum.peakPacksHeld = fstore.peakPacksHeld();
     sum.packSlotWait = fstore.slotWaitSeconds();
     sum.packFlushWait = fstore.flushWaitSeconds();
+    // The before-check (R6): the packs the reused pieces came from are written down, then looked at; a hit writes no batch.
+    {
+        bool hit = false;
+        if (Status s = guardReused(fstore, !units.empty(), hit); !s.ok()) return s;
+        if (hit) {
+            ++sum.skipped;
+            return Status::good();
+        }
+    }
     if (hooks.stopAfterPacks && hooks.stopAfterPacks()) {
         killed_ = true;
         return io("stopped after the packs (test)");
@@ -4179,6 +4312,10 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         }
         if (hooks.stopAfterBatch && hooks.stopAfterBatch(size_t(sum.batchesWritten)))
             return io("stopped after a batch (test)");
+    }
+    if (!gcPending_.empty()) {   // every batch of this walk is on the bucket
+        gcPending_.clear();
+        (void)saveGcPending();
     }
     if (hooks.stopBeforeSnapshot && hooks.stopBeforeSnapshot()) return io("stopped before the snapshot (test)");
     // A computer that started with no snapshot gets one now (empty or not): otherwise the next start finds none again, writes the

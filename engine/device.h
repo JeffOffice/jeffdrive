@@ -821,6 +821,14 @@ private:
     void loadUnannounced();
     Status saveUnannounced();
     void forgetAnnounced(const Batch &b);
+    // Cleanup guard, the writer's half (gcguard.h): the packs a put reused pieces from, kept in state/gc-pending until the batch is on the
+    // bucket. Nothing is read, listed, or written unless gcSeen_: a policy shorter than Forever has been seen by this computer.
+    void loadGcPending();
+    Status saveGcPending();
+    void noteRetention(const RetentionState &s);
+    Status guardReused(FileStore &fstore, bool journals, bool &hit);
+    Status runGcGuard(bool &hit);
+    Status checkUnannounced();
     void loadPackIndex();
     void savePackIndex();
     // Announced packs not read yet. `readPendingPack`: two requests; a missing or damaged pack is noted, not fatal.
@@ -981,6 +989,8 @@ private:
     uint64_t cacheDamaged_ = 0;
     std::vector<std::pair<std::string, VersionId>> keepCandidates_;
     std::vector<Fingerprint> unannounced_;
+    std::set<std::string> gcPending_;  // pack keys
+    bool gcSeen_ = false;
     std::vector<std::string> pendingPacks_;
     std::set<std::string> pendingSet_;
     PollSchedule schedule_{0};

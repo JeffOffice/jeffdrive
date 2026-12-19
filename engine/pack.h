@@ -134,6 +134,10 @@ public:
     // How many packs per worker may be handed over and not yet taken in (2 unless set; at least 1).
     void setAhead(size_t perWorker) { ahead_ = std::max<size_t>(1, perWorker); }
     double flushWaitSeconds() const { return flushWait_; }
+    // The pieces `add` found already in the index (not in a pack this writer is building), since the last call, once each; recorded
+    // only after recordReuse(true), so a drive that does not guard against cleanup pays nothing.
+    void recordReuse(bool on) { recordReuse_ = on; }
+    std::vector<Fingerprint> takeReused();
     // Called with each pack's name once it is sealed and named, on whichever thread did it (for tests).
     std::function<void(const std::string &)> sealedProbe;
 
@@ -182,6 +186,8 @@ private:
     std::shared_ptr<Gate> gate_;
     size_t peak_ = 0;
     size_t ahead_ = 2;
+    bool recordReuse_ = false;
+    std::unordered_set<Fingerprint, FingerprintHash> reused_;
     double slotWait_ = 0, flushWait_ = 0;
 };
 

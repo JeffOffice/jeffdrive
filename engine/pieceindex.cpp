@@ -13,6 +13,18 @@ PieceLocation PieceIndex::locationOf(const Slot &s) const {
     return out;
 }
 
+std::vector<Fingerprint> PieceIndex::piecesInPack(const std::string &packKey) const {
+    std::vector<Fingerprint> out;
+    auto id = packIds_.find(packKey);
+    if (id == packIds_.end()) return out;
+    for (const auto &kv : pieces_)
+        if (kv.second.pack == id->second) out.push_back(kv.first);
+    for (const auto &kv : more_)
+        for (const Slot &s : kv.second)
+            if (s.pack == id->second) out.push_back(kv.first);
+    return out;
+}
+
 std::vector<PieceLocation> PieceIndex::locations(const Fingerprint &f) const {
     std::vector<PieceLocation> good, bad;
     auto it = pieces_.find(f);

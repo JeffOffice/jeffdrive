@@ -61,6 +61,9 @@ public:
     Result<Recipe> storeFile(const std::filesystem::path &path);
     // Puts the pack being built. Call after the last storeFile of a batch.
     Status flush() { return writer_.flush(); }
+    // Pieces a store found already in the index (see PackWriter::recordReuse).
+    void recordReuse(bool on) { writer_.recordReuse(on); }
+    std::vector<Fingerprint> takeReused() { return writer_.takeReused(); }
     size_t packsPut() const { return writer_.packsPut(); }
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
     // A pause is also wakened through `wake` (whoever sets the flag calls wake->notify() after it): the call that is
