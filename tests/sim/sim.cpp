@@ -884,6 +884,7 @@ struct Dev {
         int phase = 0;
         IntentRecord intent;
         std::vector<std::string> todo;
+        std::map<DeviceId, uint64_t> freshBatch;  // every computer's last batch of the plan that chose `todo` (the mover re-asserts against it)
     } cleaner;
 };
 
@@ -4244,7 +4245,7 @@ struct Sim {
         if (!found) at = rnd(tr.indexOffset);
         obj[size_t(at)] ^= uint8_t(1 + rnd(255));
         for (const PackEntry &e : idx.value)
-            if (at >= e.offset && at < e.offset + e.length) { rotted.insert({key, e.fp}); everRotted.insert({key, e.fp}); }
+            if (at >= e.offset && at < e.offset + e.length) { rotted.insert({key, e.fp}); everRotted.insert({key, e.fp}); nlpGood.erase({key, e.fp}); }
         rotEver = true;
         ++nRot;
         log(~0u, "a stored pack rots at byte " + std::to_string(at) + ": " + key.substr(6, 12));
@@ -4525,7 +4526,7 @@ struct Sim {
         const uint64_t at = tr.indexOffset + rnd(tr.indexBytes);
         obj[size_t(at)] ^= uint8_t(1u << rnd(8));
         if (readPackIndex(mem, key, cr()).ok()) fail("flip", key, "a pack index with a changed bit was accepted");
-        for (const PackEntry &e : idx.value) { rotted.insert({key, e.fp}); everRotted.insert({key, e.fp}); }
+        for (const PackEntry &e : idx.value) { rotted.insert({key, e.fp}); everRotted.insert({key, e.fp}); nlpGood.erase({key, e.fp}); }
         flippedPacks.insert(key);
         rotEver = true;
         ++nFlipPack;
@@ -4622,6 +4623,7 @@ struct Sim {
         PieceIndex index;
         if (!index.rebuild(mem, nullptr, cr()).ok()) fail("rot", "", "cannot read the packs");
         lost.clear();
+        for (const auto &r : removedLastCopy) lost.insert(r.first);  // (taken by the cleaner while nothing needed it; no-lost-piece judges those)
         for (auto it = rotted.begin(); it != rotted.end();) {
             bool readable = false;
             for (const PieceLocation &w : index.locations(it->second))
@@ -4853,7 +4855,7 @@ struct Sim {
                 o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
                 did = "one byte of " + f + " flipped on " + devs[0]->name;
             }
-        } else if (what == "no-lost-piece-head" || what == "no-lost-piece-version" || what == "no-lost-piece-plan") {
+        } else if (what == "no-lost-piece-head" || what == "no-lost-piece-version" || what == "no-lost-piece-jump" || what == "no-lost-piece-plan") {
             did = plantNoLostPiece(what);
         } else if (what == "same-online") {
             // A file that two computers both hold (neither leaves it out): one byte of it is flipped on the first.
@@ -6158,6 +6160,7 @@ struct Sim {
         checkOffFetches();
         plantAt("no-lost-piece-head");
         plantAt("no-lost-piece-version");
+        plantAt("no-lost-piece-jump");
         plantAt("no-lost-piece-plan");
         checkNoLostPiece();
         log(~0u, "-- checked");
@@ -6169,6 +6172,10 @@ struct Sim {
     // or back, for a few steps). Each computer's own clock is the true time plus its clockSkew; one computer of a run is months off.
     // The oracle of no-lost-piece reads the true time and the bucket, never engine/cleanplan.cpp.
     static constexpr int64_t kSvcBase = kClockBase / 1000;
+    // The one slack of the oracle. R2: plan() works from the service's Date and refuses only when it is more than 1 hour from the computer's own
+    // time, so a removal the engine may make is judged by a Date up to an hour fast; the oracle's horizon (retention + 7 days) is that much shorter.
+    // The retention itself is kept for 7 days more than the promise, so this is no loss of the promise.
+    static constexpr int64_t kPlanTimeTolerance = 3600;
     int64_t svcJump = 0, dateSkew = 0;
     int dateEpisodeLeft = 0;
     int badClock = -1;
@@ -6178,7 +6185,7 @@ struct Sim {
     bool inInterleave = false;
     // counters
     uint64_t nJumps = 0, nEpisodes = 0, nPolicySet = 0, nOfflineLong = 0, nCleanSteps = 0, nCleanPlans = 0, nCleanPlanPacks = 0, nCleanBytes = 0, nCleanVoid = 0,
-             nCleanDeleted = 0, nCleanSkipped = 0, nInterleaved = 0, nNlpSettles = 0, nNlpHeadPieces = 0, nNlpVersionPieces = 0, nNlpHoldPieces = 0, nNlpUnann = 0;
+             nCleanDeleted = 0, nCleanSkipped = 0, nInterleaved = 0, nNlpSettles = 0, nNlpHeadPieces = 0, nNlpVersionPieces = 0, nNlpHoldPieces = 0, nNlpUnann = 0, nNlpUnknown = 0, nNlpGrown = 0;
     std::map<std::string, uint64_t> nCleanRefused;
     std::set<std::pair<std::string, Fingerprint>> nlpGood;  // (pack, piece) read back whole once
     struct SimHold {  // a restore or export hold (R8): the sim keeps its own until the engine writes them
@@ -6186,11 +6193,30 @@ struct Sim {
         int64_t renewedAt = 0;
     };
     std::vector<SimHold> simHolds;
-    int64_t svcNow() const { return kSvcBase + int64_t(step) + svcJump; }
+    // F2 3: the clock of the service does not jump all the time. A jump is taken at most once in 100 to 300 steps, and of the jumps of 20 days or
+    // more (which make every old version old at once, so that plan() refuses the sweep as too large) a run takes few: the rest are 8 days. Else
+    // a run would never see a cleaner remove a pack. Returns the seconds the clock may move now (0: not now).
+    int64_t nextJumpAt = 0;
+    int bigJumpsLeft = 3;  // (a run that deletes: one, and a jump from 4 days up counts)
+    int64_t takeJump(int64_t secs) {
+        if (int64_t(step) < nextJumpAt || svcJump >= int64_t(40) * 365 * 86400) return 0;
+        nextJumpAt = int64_t(step) + 100 + int64_t(rnd(201));
+        if (secs >= (opt.pretendDelete ? int64_t(4) : int64_t(20)) * 86400) {
+            if (bigJumpsLeft <= 0) return opt.pretendDelete ? int64_t(3) * 86400 : int64_t(8) * 86400;
+            --bigJumpsLeft;
+        }
+        return secs;
+    }
+    // A run that deletes lets the service's clock run half an hour a step (5000 steps are about 100 days), so that the data ages bit by bit: with
+    // all of it written in the first minutes of the true clock, every jump would make all of it old at once and plan() would refuse the sweep as too
+    // large (R4: 20% of the drive) every time. Other runs: a second a step.
+    int64_t svcTick() const { return opt.pretendDelete ? 1800 : 1; }
+    int64_t svcNow() const { return kSvcBase + int64_t(step) * svcTick() + svcJump; }
     int64_t svcDate() const { return svcNow() + dateSkew; }
     int64_t localNow(const Dev &d) const { return svcNow() + d.clockSkew; }
 
     void retentionInit() {
+        if (opt.pretendDelete) bigJumpsLeft = 1;
         mem.modifiedClock = [this]() { return svcNow(); };
         mem.serviceClock = [this]() { return svcDate(); };
         badClock = int(rnd(devs.size()));
@@ -6230,7 +6256,7 @@ struct Sim {
     // One step of the retention kinds (about 8 in 100): time passes, the Date header goes wrong, the policy changes, a computer is off past the wait,
     // or a cleaner takes a step. True when the step was one of them.
     bool retentionStep(Dev &d) {
-        if (dateEpisodeLeft > 0 && --dateEpisodeLeft == 0) dateSkew = int64_t(rnd(1201)) - 600;
+        if (dateEpisodeLeft > 0 && --dateEpisodeLeft == 0) dateSkew = int64_t(rnd(601));
         const uint64_t f = rnd(1000);
         if (f < 20) {  // time passes
             static const int64_t secs[] = {3600, 86400, 3 * 86400, 8 * 86400, 20 * 86400, 40 * 86400, 100 * 86400, 400 * 86400};
@@ -6238,13 +6264,16 @@ struct Sim {
             uint64_t r = rnd(32);
             size_t k = 0;
             while (r >= wt[k]) r -= wt[k++];
-            if (svcJump < int64_t(40) * 365 * 86400) svcJump += secs[k];
-            ++nJumps;
-            log(~0u, "the clock of the service jumps " + std::to_string(secs[k] / 3600) + " hours");
+            const int64_t by = takeJump(secs[k]);
+            if (by > 0) {
+                svcJump += by;
+                ++nJumps;
+                log(~0u, "the clock of the service jumps " + std::to_string(by / 3600) + " hours");
+            }
         } else if (f < 30) {  // the clocks go wrong
             ++nEpisodes;
             const uint64_t k = rnd(5);
-            if (k == 0) { dateSkew = int64_t(rnd(1201)) - 600; dateEpisodeLeft = 0; }
+            if (k == 0) { dateSkew = int64_t(rnd(601)); dateEpisodeLeft = 0; }
             else if (k == 1) { dateSkew = 7200 + int64_t(rnd(3 * 86400)); dateEpisodeLeft = 5 + int(rnd(40)); }
             else if (k == 2) { dateSkew = -(7200 + int64_t(rnd(86400))); dateEpisodeLeft = 5 + int(rnd(40)); }
             else if (k == 3) devs[size_t(badClock)]->clockSkew = (chance(50) ? 1 : -1) * int64_t(rnd(366)) * 86400;
@@ -6256,7 +6285,7 @@ struct Sim {
             if (d.offline) return true;
             d.offline = true;
             d.offlineLeft = 20 + int(rnd(80));
-            svcJump += int64_t(8 + rnd(113)) * 86400;
+            svcJump += std::max<int64_t>(takeJump(int64_t(8 + rnd(113)) * 86400), 0);
             ++nOfflineLong;
             logDev(d, "goes offline for " + std::to_string(d.offlineLeft) + " steps, and the service's clock moves on by weeks");
         } else if (f < 81) {
@@ -6269,6 +6298,7 @@ struct Sim {
 
     void retentionPolicyStep(Dev &d) {
         if (d.down || d.offline) return;
+        if (opt.pretendDelete && (step < opt.steps * 6 / 10 || !chance(30))) return;  // (F2 3: a drive that deletes keeps its first setting while the data ages: a shorter one makes all of it old at once and plan() refuses the sweep as too large)
         if (!d.dev) makeDevice(d);
         d.store->arm(0, false, 0);
         auto now = d.dev->retention();
@@ -6291,9 +6321,16 @@ struct Sim {
         auto in = gatherPlanInput(mem, cr(), go);
         if (!in.ok()) { ++nCleanRefused["(gather failed)"]; return false; }
         out = plan(in.value);
+        if (const Refused *ref = std::get_if<Refused>(&out))
+            if (ref->why == Why::OverTheCap) { const Figures f = dryRun(in.value); logDev(d, "cleaner: refused as too large: " + std::to_string(f.freeableBytes) + " of " + std::to_string(f.totalPackBytes) + " bytes (" + std::to_string(f.freeablePacks) + " packs), effective retention " + std::to_string(f.effectiveDays) + " days, now +" + std::to_string((svcNow() - kSvcBase) / 86400) + " days"); }
         return true;
     }
     void cleanerStep(Dev &d) {
+        const uint64_t deletedBefore = nCleanDeleted;
+        cleanerStepInner(d);
+        if (writerStub() && nCleanDeleted != deletedBefore) forgetRemovedPacks();
+    }
+    void cleanerStepInner(Dev &d) {
         ++nCleanSteps;
         Dev::Cleaner &c = d.cleaner;
         if (c.phase == 0) {
@@ -6326,37 +6363,69 @@ struct Sim {
                 ++nCleanRefused[whyName(ref->why)];
                 return;
             }
-            c.todo = deletableAfterWait(c.intent, std::get<Plan>(r));
+            // R4 step 4 (this models slice E's intended rule, NOT today's engine rule deletableAfterWait, which voids the intent when any
+            // journal grew): the deletable set is the intersection of the intent's packs and the fresh plan, and the intent is void when the
+            // effective retention has grown (R3) or the wait has not passed on both clocks.
+            const Plan &fresh = std::get<Plan>(r);
+            if (waitPassed(c.intent, fresh.serviceNow, fresh.localNow) && fresh.effectiveDays <= c.intent.effectiveDays)
+                for (const PlanPackProof &want : c.intent.packs)
+                    for (const PlanPackProof &have : fresh.packs)
+                        if (have.key == want.key && have.modified == want.modified) { c.todo.push_back(want.key); break; }
             if (c.todo.empty()) { ++nCleanVoid; return; }
+            c.freshBatch = fresh.lastBatch;
             c.phase = 3;
             logDev(d, "cleaner: removing " + std::to_string(c.todo.size()) + " packs");
-        } else {
-            const std::string key = c.todo.back();
-            c.todo.pop_back();
-            if (c.todo.empty()) c.phase = 0;
-            // What the mover re-asserts of each pack (R2): it is there, with the LastModified the plan saw, and no computer's journal ends
-            // anywhere but where the plan read it.
-            const auto at = mem.modified.find(key);
-            bool ok = mem.objects.count(key) && at != mem.modified.end();
-            for (const PlanPackProof &pp : c.intent.packs)
-                if (pp.key == key && (!ok || pp.modified != at->second)) ok = false;
-            JournalReader reader(mem, cr());
-            for (const auto &kv : c.intent.lastBatch)
-                if (ok && reader.highestSequence(kv.first).value != kv.second) ok = false;
-            if (!ok) { ++nCleanSkipped; return; }
-            removePack(key);
-            ++nCleanDeleted;
-            logDev(d, "cleaner: removed " + key.substr(0, 18));
+        }
+        if (c.phase == 3) {
+            // The mover (R2): one pack after the other, each re-asserted just before it is removed. A power cut may stop it between two packs;
+            // the next step carries on (and re-asserts again).
+            while (!c.todo.empty()) {
+                const std::string key = c.todo.back();
+                c.todo.pop_back();
+                // It is there, with the LastModified the plan saw, and no computer's journal ends anywhere but where the fresh plan read it.
+                const auto at = mem.modified.find(key);
+                bool ok = mem.objects.count(key) && at != mem.modified.end();
+                for (const PlanPackProof &pp : c.intent.packs)
+                    if (pp.key == key && (!ok || pp.modified != at->second)) ok = false;
+                JournalReader reader(mem, cr());
+                for (const auto &kv : c.freshBatch)
+                    if (ok && reader.highestSequence(kv.first).value != kv.second) ok = false;
+                if (!ok) ++nCleanSkipped;
+                else {
+                    removePack(key);
+                    ++nCleanDeleted;
+                    logDev(d, "cleaner: removed " + key.substr(0, 18));
+                }
+                if (!c.todo.empty() && chance(6)) return;  // (a power cut between two packs)
+            }
+            c.phase = 0;
         }
     }
+    // The stand-in for the writer's half (R6, slice D), until D exists. A computer's piece index, in memory and in its cache folder, never forgets a
+    // pack that is gone from the bucket, so a put of the same bytes later reuses a piece of it and journals a batch that names a pack that is no more
+    // (a loss no plan() causes: the engine has no writer's half yet). The stand-in: after a removal every computer's program starts again with no
+    // cached pack index, so it reads the bucket's packs anew at its next step. It cannot reach a put that is in the middle of its steps, so under it
+    // the cleaner takes no step at a hook of a publish. Off with --no-writer-stub, which shows the loss.
+    bool writerStub() const { return opt.pretendDelete && !opt.noWriterStub; }
+    void forgetRemovedPacks() {
+        std::error_code ec;
+        for (auto &dp : devs) {
+            dp->dev.reset();
+            fs::remove(dp->state / "cache" / "packs", ec);
+            dp->checkKnown = true;
+        }
+    }
+    // The only way a pack leaves the bucket in the sim (the cleaner, and the plants). It is judged first, here, at the service's TRUE time of this
+    // moment and before any sync: a later jump of the clock, or a piece put into the bucket again from a disk, excuses nothing (R11, F2 1+2).
     void removePack(const std::string &key) {
+        judgeRemoval(key);
         mem.objects.erase(key);
         mem.modified.erase(key);
         for (auto it = nlpGood.begin(); it != nlpGood.end();) it = it->first == key ? nlpGood.erase(it) : std::next(it);
     }
     // At a hook of a computer's publish another computer's cleaner (or its own, as a thread of the program would) may take its next step.
     void interleaveCleaner() {
-        if (inInterleave || !chance(10)) return;
+        if (inInterleave || writerStub() || !chance(10)) return;
         std::vector<Dev *> c;
         for (auto &dp : devs)
             if (!dp->down && !dp->offline && dp->cleaner.phase >= 1) c.push_back(dp.get());
@@ -6398,14 +6467,21 @@ struct Sim {
         return std::tie(a.lamport, a.dev, a.seq, a.idx) < std::tie(b.lamport, b.dev, b.seq, b.idx);
     }
     // The live pieces with the strongest reason each. `batches` keeps the journals alive (the versions point into them).
-    std::map<Fingerprint, NlpWhy> nlpLiveSet(std::vector<Batch> &batches) {
+    // `unknown` is set when a batch of the truth cannot be read: the pieces it might name are then live (R11), and the caller must count every
+    // piece of the bucket as live. A journal folder of the junk step (random bytes made by the sim for a computer that does not exist) is
+    // proven to name nothing by how it was made, so it is skipped, unless it does read as batches, which are then counted.
+    std::map<Fingerprint, NlpWhy> nlpLiveSet(std::vector<Batch> &batches, bool *unknown = nullptr) {
         JournalReader reader(truth, cr());
         auto ds0 = reader.devices();
         if (!ds0.ok()) fail("no-lost-piece", "", "cannot list journals");
         for (const DeviceId &id : ds0.value) {
-            if (junkIds.count(id)) continue;
             auto got = reader.readAfter(id, 0);
-            if (!got.ok()) fail("no-lost-piece", "", "damaged journal: " + got.status.message);
+            if (!got.ok()) {
+                if (junkIds.count(id)) continue;
+                if (!unknown) fail("no-lost-piece", "", "damaged journal: " + got.status.message);
+                *unknown = true;
+                continue;
+            }
             for (Batch &b : got.value) batches.push_back(std::move(b));
         }
         const uint64_t eff = oracleEffective();
@@ -6430,7 +6506,7 @@ struct Sim {
         // Young: the replacement is not clearly older than the horizon. No LastModified known: young.
         auto young = [&](const NlpVer &o) {
             if (eff == kForeverDays || o.lm == kNoTime) return true;
-            const __int128 horizon = (__int128)eff * 86400 + int64_t(7) * 86400 - 3600;
+            const __int128 horizon = (__int128)eff * 86400 + int64_t(7) * 86400 - kPlanTimeTolerance;
             return (__int128)(now - o.lm) < horizon;
         };
         for (const NlpVer &o : vers) {
@@ -6449,6 +6525,13 @@ struct Sim {
             if (!o.c->base.none()) refer(o.c->base, false);
             for (const VersionId &r : o.c->replaces) refer(r, true);
         }
+        nlpNamedAt.clear();
+        for (const NlpVer &v : vers)
+            if (v.c->kind == Change::Put)
+                for (const RecipePiece &p : v.c->recipe.pieces) {
+                    int64_t &at = nlpNamedAt[p.fp];
+                    at = at == kNoTime || v.lm == kNoTime ? kNoTime : std::max(at, v.lm);
+                }
         std::map<Fingerprint, NlpWhy> live;
         auto note = [&](const Fingerprint &fp, int rank, const NlpVer &v) {
             auto it = live.find(fp);
@@ -6491,38 +6574,129 @@ struct Sim {
         }
         return out;
     }
+    // The words of a loss (one place, so that the check at a settle and the judgement at a removal say the same). `when`: "" at a settle, else
+    // what was being removed.
+    void failLost(const NlpWhy &w, const Fingerprint &fp, const std::string &when) {
+        const std::string name = toHex(fp).substr(0, 12);
+        std::string tail = when.empty() ? std::string(" and is readable from no pack of the bucket") : " and " + when;
+        if (when.empty()) {
+            const auto rf = removedFrom.find(fp);
+            const auto nm = nlpNamedAt.find(fp);
+            if (rf != removedFrom.end())
+                tail += "; the cleaner removed the pack " + rf->second.first + " that held it at " + std::to_string(rf->second.second - kSvcBase) + " s, and the newest journal object that puts it was written at " + (nm == nlpNamedAt.end() ? std::string("?") : std::to_string(nm->second - kSvcBase)) + " s";
+        }
+        if (w.rank == 0 && w.path.empty())
+            fail("no-lost-piece", "", "no-lost-piece: the piece " + name + " might be named by a batch that cannot be read (R11: it is live)" + tail);
+        if (w.rank == 0)
+            fail("no-lost-piece", w.path, "no-lost-piece: the piece " + name + " of " + w.path + " is named by a head of that path (" + w.where + ")" + tail);
+        if (w.rank == 1)
+            fail("no-lost-piece", w.path, "no-lost-piece: the piece " + name + " of an old version of " + w.path + " (" + w.where + ") is named by a version still in retention (its newest replacement is " + w.age + " old; the drive keeps " + (oracleEffective() == kForeverDays ? std::string("for ever") : std::to_string(oracleEffective()) + " days and 7 more") + ")" + tail);
+        fail("no-lost-piece", w.path, "no-lost-piece: the piece " + name + " of " + w.path + " is named by a fresh hold" + tail);
+    }
+    bool nlpReadable(const PieceLocation &w, const Fingerprint &fp) {
+        if (nlpGood.count({w.packKey, fp})) return true;
+        if (!readPiece(mem, w, fp, cr()).ok()) return false;
+        nlpGood.insert({w.packKey, fp});
+        return true;
+    }
+    // The pieces that, once the cleaner has taken their last readable copy while nothing needed them, are not excused by rot (see judgeRemoval).
+    std::map<Fingerprint, int64_t> removedLastCopy;  // piece -> true service time of that removal
+    std::map<Fingerprint, std::pair<std::string, int64_t>> removedFrom;  // every piece the cleaner took: its pack and the time
+    std::map<Fingerprint, int64_t> nlpNamedAt;       // (set by nlpLiveSet) piece -> LastModified of the newest journal object that puts it
+    uint64_t nRemovalJudged = 0, nRemovalPieces = 0;
+
+    // F2 1+2, 5, 6: the judgement at the moment a pack is removed, at svcNow() and from the bucket alone. For every piece of the pack that is live now
+    // (R1, R3 as the oracle holds them; with a batch that cannot be read, every piece) and has no other readable copy in packs/: a loss. A piece
+    // whose copy in this pack is not readable either was unreadable everywhere before the cleaner acted, and is not the cleaner's doing. A pack whose
+    // index cannot be read is not removable at all (R2: what it names is unknown, so it counts as live). A piece that nothing needs but whose last
+    // readable copy goes is remembered: rot elsewhere excuses it no longer (checkNoLostPiece).
+    void judgeRemoval(const std::string &key) {
+        if (!opt.retention || skipped("no-lost-piece") || !mem.objects.count(key) || key.compare(0, 6, kPackPrefix) != 0) return;
+        Scope prof("judgeRemoval");
+        ++nRemovalJudged;
+        const std::string when = "was in the pack " + key.substr(6, 12) + ", which was removed from the bucket at that moment (judged at the service's true time of the removal, " + std::to_string(svcNow() - kSvcBase) + " s after the start, before any sync)";
+        auto idx = readPackIndex(mem, key, cr());
+        if (!idx.ok())
+            fail("no-lost-piece", "", "no-lost-piece: the pack " + key.substr(6, 12) + " was removed from the bucket and its index cannot be read: what it names is unknown and counts as live (R2: such a pack is not removable)");
+        std::vector<Batch> batches;
+        bool unknown = false;
+        const std::map<Fingerprint, NlpWhy> live = nlpLiveSet(batches, &unknown);
+        PieceIndex index;
+        std::vector<std::string> damaged;
+        if (!index.rebuild(mem, &damaged, cr()).ok()) fail("no-lost-piece", "", "cannot read the packs");
+        NlpWhy unknownWhy;
+        unknownWhy.rank = 0;
+        for (const PackEntry &e : idx.value) {
+            ++nRemovalPieces;
+            removedFrom[e.fp] = {key.substr(6, 12), svcNow()};
+            const auto l = live.find(e.fp);
+            const NlpWhy *why = l != live.end() ? &l->second : unknown ? &unknownWhy : nullptr;
+            bool other = false, self = false;
+            for (const PieceLocation &w : index.locations(e.fp)) {
+                if (!nlpReadable(w, e.fp)) continue;
+                if (w.packKey == key) self = true;
+                else other = true;
+            }
+            if (other || !self) continue;
+            if (why) failLost(*why, e.fp, when);
+            removedLastCopy[e.fp] = svcNow();
+            lost.insert(e.fp);  // (the old checks allow it to be unreadable, as for a rotted piece nobody holds: nothing needed it when the cleaner took it)
+        }
+        for (auto it = removedLastCopy.begin(); it != removedLastCopy.end();) {  // (a piece put again since is readable, and rot may excuse it again)
+            bool back = false;
+            for (const PieceLocation &w : index.locations(it->first))
+                if (w.packKey != key && nlpReadable(w, it->first)) { back = true; break; }
+            it = back ? removedLastCopy.erase(it) : std::next(it);
+        }
+    }
     void checkNoLostPiece() {
         if (!opt.retention || skipped("no-lost-piece")) return;
         Scope prof("checkNoLostPiece");
         ++nNlpSettles;
         std::vector<Batch> batches;
-        const std::map<Fingerprint, NlpWhy> live = nlpLiveSet(batches);
+        bool unknown = false;
+        std::map<Fingerprint, NlpWhy> live = nlpLiveSet(batches, &unknown);
         PieceIndex index;
         std::vector<std::string> damaged;
         if (!index.rebuild(mem, &damaged, cr()).ok()) fail("no-lost-piece", "", "cannot read the packs");
+        if (unknown) {  // R11: what a batch that cannot be read might name is live; every piece of a pack whose index reads
+            ++nNlpUnknown;
+            NlpWhy any;
+            any.rank = 0;
+            for (const auto &p : packsWithPieces())
+                for (const PackEntry &e : p.second) live.emplace(e.fp, any);
+        }
+        // What rot or a flip made unreadable belongs to the old checks (checkRot) and is not judged here, with one limit: a piece whose last
+        // readable copy the cleaner took while nothing needed it is not excused by a rotted copy that happens to remain (F2 5).
         std::set<Fingerprint> exempt;
         for (const auto &r : rotted) exempt.insert(r.second);
         for (const Fingerprint &f : lost) exempt.insert(f);
+        for (const auto &f : removedLastCopy) exempt.erase(f.first);
         const NlpWhy *worst = nullptr;
         Fingerprint worstFp{};
         for (const auto &kv : live) {
             if (exempt.count(kv.first)) continue;
             bool readable = false;
-            for (const PieceLocation &w : index.locations(kv.first)) {
-                if (nlpGood.count({w.packKey, kv.first})) { readable = true; break; }
-                if (readPiece(mem, w, kv.first, cr()).ok()) { nlpGood.insert({w.packKey, kv.first}); readable = true; break; }
+            for (const PieceLocation &w : index.locations(kv.first))
+                if (nlpReadable(w, kv.first)) { readable = true; break; }
+            // A piece the cleaner took when nothing needed it, and that nothing but a longer retention (chosen since) needs now: no batch that puts it
+            // is newer than the removal. One a later batch puts is a loss (the writer's half: a put reused a piece that was on its way out).
+            const auto gone = removedLastCopy.find(kv.first);
+            const auto named = nlpNamedAt.find(kv.first);
+            if (!readable && gone != removedLastCopy.end() && named != nlpNamedAt.end() && named->second != kNoTime && named->second <= gone->second) {
+                ++nNlpGrown;
+                continue;
             }
             if (!readable && (!worst || kv.second.rank < worst->rank)) { worst = &kv.second; worstFp = kv.first; }
         }
-        for (const auto &kv : live) (kv.second.rank == 0 ? nNlpHeadPieces : kv.second.rank == 1 ? nNlpVersionPieces : nNlpHoldPieces) += 1;
-        if (worst) {
-            const std::string name = toHex(worstFp).substr(0, 12);
-            if (worst->rank == 0)
-                fail("no-lost-piece", worst->path, "no-lost-piece: the piece " + name + " of " + worst->path + " is named by a head of that path (" + worst->where + ") and is readable from no pack of the bucket");
-            if (worst->rank == 1)
-                fail("no-lost-piece", worst->path, "no-lost-piece: the piece " + name + " of an old version of " + worst->path + " (" + worst->where + ") is named by a version still in retention (its newest replacement is " + worst->age + " old; the drive keeps " + (oracleEffective() == kForeverDays ? std::string("for ever") : std::to_string(oracleEffective()) + " days and 7 more") + ") and is readable from no pack of the bucket");
-            fail("no-lost-piece", worst->path, "no-lost-piece: the piece " + name + " of " + worst->path + " is named by a fresh hold and is readable from no pack of the bucket");
+        for (auto it = removedLastCopy.begin(); it != removedLastCopy.end();) {
+            bool back = false;
+            for (const PieceLocation &w : index.locations(it->first))
+                if (nlpReadable(w, it->first)) { back = true; break; }
+            it = back ? removedLastCopy.erase(it) : std::next(it);
         }
+        for (const auto &kv : live) (kv.second.rank == 0 ? nNlpHeadPieces : kv.second.rank == 1 ? nNlpVersionPieces : nNlpHoldPieces) += 1;
+        if (worst) failLost(*worst, worstFp, "");
         for (auto &dp : devs)
             for (const std::string &pk : unannouncedOf(*dp)) {
                 ++nNlpUnann;
@@ -6553,7 +6727,7 @@ struct Sim {
         std::map<Fingerprint, int> copies;
         for (const auto &p : packs)
             for (const PackEntry &e : p.second) ++copies[e.fp];
-        const int want = what == "no-lost-piece-head" ? 0 : 1;
+        const int want = what == "no-lost-piece-head" ? 0 : 1;  // (the jump plant takes an old version, like the version plant)
         for (const auto &p : packs) {
             bool hit = false, other = false;
             for (const PackEntry &e : p.second) {
@@ -6565,8 +6739,11 @@ struct Sim {
             }
             // For a version the pack must hold nothing stronger (a head), or the head would be the loss named.
             if (!hit || (want == 1 && other)) continue;
+            plantFired = true;  // (the removal is judged, and fails, before this function returns)
             removePack(p.first);
-            return "the pack " + p.first.substr(6, 12) + ", the only copy of " + (want == 0 ? "a head's" : "an old version's") + " piece, removed from the bucket";
+            // (the judgement of the removal fails here; but a check made only at a settle would not see a loss that the clock then excuses)
+            if (what == "no-lost-piece-jump") svcJump += int64_t(3) * 365 * 86400;
+            return "the pack " + p.first.substr(6, 12) + ", the only copy of " + (want == 0 ? "a head's" : "an old version's") + " piece, removed from the bucket" + (what == "no-lost-piece-jump" ? ", and the service's clock jumped 3 years on" : "");
         }
         plantWhy = want == 0 ? "no pack holds the only copy of a head's piece" : "no pack holds only pieces that only a version in retention needs";
         return std::string();
@@ -6623,6 +6800,7 @@ struct Sim {
                 for (const PlanPackProof &pp : p->packs) go.push_back(pp.key);
             }
             uint64_t bytes = 0;
+            plantFired = true;
             for (const std::string &k : go) { const auto o = mem.objects.find(k); if (o != mem.objects.end()) bytes += o->second.size(); removePack(k); }
             return "plan() chose " + std::to_string(p->packs.size()) + " packs after moving the service's clock " + std::to_string(dj / 86400) + " days on; " + std::to_string(go.size()) + " (" + std::to_string(bytes) + " bytes) were removed " + how;
         }
@@ -6637,7 +6815,7 @@ struct Sim {
         if (nCleanRefused.empty()) o << " never";
         for (const auto &kv : nCleanRefused) o << " " << kv.first << " " << kv.second;
         o << "), " << nCleanDeleted << " packs pretend-removed (" << nCleanVoid << " intents voided, " << nCleanSkipped << " skipped, " << nInterleaved << " steps at a hook), no-lost-piece judged "
-          << nNlpSettles << " settles (" << nNlpHeadPieces << " head pieces, " << nNlpVersionPieces << " version pieces, " << nNlpHoldPieces << " hold pieces, " << nNlpUnann << " unannounced packs)";
+          << nNlpSettles << " settles and " << nRemovalJudged << " removals (" << nRemovalPieces << " pieces of removed packs, " << nNlpUnknown << " settles with a batch that cannot be read, " << nNlpGrown << " pieces needed only since a longer retention and taken earlier) (" << nNlpHeadPieces << " head pieces, " << nNlpVersionPieces << " version pieces, " << nNlpHoldPieces << " hold pieces, " << nNlpUnann << " unannounced packs)";
         return o.str();
     }
 
@@ -6802,6 +6980,10 @@ RunResult run(const Options &options) {
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
     if (o.plant.compare(0, 13, "no-lost-piece") == 0) o.retention = true;  // their target is a drive that has a retention
+    // F2 3: half of the seeds of a run that deletes are free of the faults that leave a damaged batch, a gap, or a damaged roster entry in the bucket
+    // for good (plan() refuses the whole drive for those and nothing is ever removed); the others keep every fault.
+    if (o.retention && o.pretendDelete && o.seed % 2 == 0)
+        for (const char *n : {"junk", "moved", "plain-plant", "flip", "roster"}) o.off.insert(n);
     if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back" || o.plant == "hydrate-all" || o.plant == "hydrate-all-missing")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);

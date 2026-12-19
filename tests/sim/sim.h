@@ -71,6 +71,9 @@ struct Options {
     // publish another computer's cleaner may take its next step. A test of the checks and of the writer's half, never of the engine's own mover
     // (none exists): until the writer's half is built a run with this on is expected to lose pieces.
     bool pretendDelete = false;
+    // With pretendDelete: leave out the stand-in for the writer's half (see writerStub in sim.cpp), so that a put which reuses a piece of a pack the
+    // cleaner has removed (the engine's piece index never forgets a pack) is found as the loss it is. Until slice D builds that half, such runs fail.
+    bool noWriterStub = false;
     // Planted fault (a test of the checks, not of the engine): one edit to a disk or to the bucket, after the last settle and
     // just before the named check of the final check (restore: inside the first restore step that gets as far as the comparison).
     // That check must then fail with its own message. Empty: nothing is planted and the run is what it was without the option.
