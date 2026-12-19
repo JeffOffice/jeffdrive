@@ -1365,9 +1365,25 @@ struct Sim {
             truthStateEpoch = truthEpoch;
         }
         const auto f = truthStateCache.files.find(path);
-        if (f == truthStateCache.files.end()) return;
+        if (f == truthStateCache.files.end()) {
+            // Not in the state now (a conflict copy the drive has since settled, under a name this computer derived): the journals' puts name it.
+            // A put of the path `q`, written by a computer called `n` at time `t`, is the copy `path` when conflictNameFor(q, n, t, k) says so.
+            if (!isCopyName(path)) return;
+            for (const PutNote &pn : putNotes) {
+                std::string name;
+                for (int k = 1; k <= 12; ++k)
+                    if (conflictNameFor(pn.path, pn.deviceName, pn.timeMs, k, name) && name == path) {
+                        for (const Fingerprint &fp : pn.pieces) arrivedPieces[d.idx].insert(fp);
+                        break;
+                    }
+            }
+            return;
+        }
         for (const RecipePiece &rp : f->second.recipe().pieces) arrivedPieces[d.idx].insert(rp.fp);
     }
+    // Every put the journals of this run hold, as it was put: its path, the writer's name and time, and its pieces (kept for noteArrivedPieces).
+    struct PutNote { std::string path, deviceName; int64_t timeMs; std::vector<Fingerprint> pieces; };
+    std::vector<PutNote> putNotes;
     // A pull placed a file and the power was cut before observer.applied: the program wrote the placing record first, so after it starts again the
     // computer has a record of the file (resident, kept current). The arrival counts as if the observer had been told (promise 22: arrivals survive a power cut).
     void noteArrivalCut(Dev &d, const std::string &path) {
@@ -1554,6 +1570,11 @@ struct Sim {
             const Change &c = b.changes[i];
             if (c.kind != Change::Put) continue;
             for (const RecipePiece &rp : c.recipe.pieces) pieceOwners[rp.fp].insert(c.path);
+            {
+                PutNote pn{c.path, b.deviceName, b.timeMs, {}};
+                for (const RecipePiece &rp : c.recipe.pieces) pn.pieces.push_back(rp.fp);
+                putNotes.push_back(std::move(pn));
+            }
             const VersionId v{b.device, b.sequence, uint32_t(i)};
             if (putInfo.count(v)) continue;  // the same batch put again
             const std::string k = keyOfRecipe(c.recipe);
