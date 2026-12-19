@@ -631,6 +631,7 @@ private:
     friend struct DeviceStaleAccess;  // tests: the snapshot's entries and their unverified flag
     friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
+    friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
@@ -703,6 +704,12 @@ private:
     // A batch just read from a journal: if it is a version 4 batch of this computer's id or of a retired one, the feature was used here.
     void noteFreed(const Batch &b);
     Status loadIdentity();
+    // Design 8.1: a Free the journal lost shows in the reserved folder's index (a path whose newest line says freed or removed, no file, an entry):
+    // the entry is erased (no Delete) and the path queued for flushSweepFree(). Only with oo().
+    Status reconcileIndex();
+    // Writes the queued paths as Free records in batches of this computer's own id (so a second rewind replays them), folds them, and saves
+    // the snapshot. Nothing is written while a hold is on, or when the queue is empty.
+    Status flushSweepFree();
     Status saveIdentity(const DeviceId &id);
     std::set<std::string> retiredIds() const;
     Status retireIdentity(const std::string &damagedKey);
@@ -849,6 +856,9 @@ private:
     std::string name_;
     std::atomic<int> pinVersion_{0};      // the first line of the pin file as checkPin() or raisePinTo() left it (0: not read)
     std::atomic<bool> ooSeen_{false};     // a batch with Free records of this computer's own id or a retired one was read
+    uint64_t l0_ = 0;                     // the sequence of this computer's own newest batch the snapshot had seen when it was loaded (0: none or lost)
+    bool identityMinted_ = false;         // the last loadIdentity() made a new id because state/device was missing
+    std::set<std::string> sweepFree_;     // paths whose entry the index reconcile erased, and no Free batch says so yet
     std::atomic<bool> ooSettle_{false};   // ooSeen_ was set and settleOo() has not run since
     mutable std::atomic<bool> ooLatched_{false};  // oo() was true once
     mutable std::atomic<bool> ooAbsent_{false};   // the last look at the files of oo() found none (cleared by open(), a new identity, a retired id)

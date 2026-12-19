@@ -756,6 +756,7 @@ OnlineList Device::onlineList(const std::string &folder, size_t limit) {
 
 Status Device::loadIdentity() {
     const fs::path file = state_ / "device";
+    identityMinted_ = false;
     Bytes raw;
     if (readWhole(file, raw)) {
         // "JDDEVICE 1\n<32 hex digits>\n<display name>\n"
@@ -775,6 +776,7 @@ Status Device::loadIdentity() {
     }
     if (!validDeviceName(options_.displayName)) return Status::error(Status::BadArgument, "bad device name");
     name_ = options_.displayName;
+    identityMinted_ = true;
     return saveIdentity(randomDeviceId());
 }
 
@@ -2100,6 +2102,15 @@ Status Device::open() {
     if (Status st = loadIdentity(); !st.ok()) return st;
     // F1 (design 4.2; after the identity, because one signal is the reserved folder's index of this computer's id): the pin follows oo().
     if (Status st = settleOo(); !st.ok()) return st;
+    // U2 (design 8): the feature was used here and the identity file is gone while the snapshot or the cache stand: they belong to a computer
+    // that no longer exists under this id, and nothing they say about the files is evidence. Dropped now: no entry, so no delete.
+    if (identityMinted_ && oo()) {
+        const bool had = fileFacts(state_ / "snapshot").kind != FileFacts::Missing || fileFacts(state_ / "cache").kind != FileFacts::Missing;
+        if (had) {
+            dropCache();
+            fs::remove(state_ / "snapshot", ec);
+        }
+    }
     cacheDamaged_ = 0;
     if (!pieceIndexLoaded_) {
         loadBadList();
@@ -2117,6 +2128,7 @@ Status Device::open() {
         dropSnapshot_ = false;
     }
     loadSnapshot();
+    l0_ = snap_.lastSequence;  // (0 for a snapshot that is lost or dropped)
     loadDoubt();
     if (snapshotLost_ && doubtSnapSeen_) {
         // A snapshot stood while this doubt window was open, and now none does: the paths this program put or pulled in the window were
@@ -2160,6 +2172,7 @@ Status Device::open() {
     if (Status st = refresh(true, true); !st.ok()) return st;
     if (ooSettle_)  // a Free record was read from the journals: the pin and the policy are looked at again
         if (Status st = settleOo(); !st.ok()) return st;
+    if (Status st = reconcileIndex(); !st.ok()) return st;
     if (auto own = damaged_.find(id_); own == damaged_.end()) {
         writer_.reset(new JournalWriter(*store_, id_, name_, std::max(snap_.lastSequence, readSeq_[id_]) + 1,
                                         std::max(snap_.lamport, drive_->maxLamport()), crypto()));
@@ -2292,6 +2305,74 @@ void Device::writeStampAtOpen() {
     Status st = writeStamp(*store_, crypto(), id_, end);
     if (!st.ok() && st.code != Status::AccessRefused)
         std::fprintf(stderr, "JeffDrive: the stamp object was not written (tried again at the next start): %s\n", st.message.c_str());
+}
+
+Status Device::reconcileIndex() {
+    if (!oo()) return Status::good();
+    std::vector<DeviceId> ids{id_};
+    for (const std::string &r : retiredIds()) {
+        DeviceId d;
+        if (deviceFromHex(r, d) && d != id_) ids.push_back(d);
+    }
+    const std::shared_ptr<const LeaveOutList> left = leaveOut();
+    for (const DeviceId &d : ids) {
+        const FreedIndexRead idx = readFreedIndex(freedIndexPath(folder_, d));
+        if (!idx.readable) continue;
+        std::map<std::string, char> newest;  // the newest line that names the path as a path of the drive
+        for (const SpareLine &l : idx.lines)
+            if (l.kind != 'R') newest[l.path] = l.kind;
+        for (const auto &kv : newest) {
+            if (kv.second != 'F' && kv.second != 'M' && kv.second != 'D') continue;  // a later H or C: the file came back
+            auto e = snap_.files.find(kv.first);
+            if (e == snap_.files.end()) continue;
+            if (!left->empty() && left->matchesPath(kv.first)) continue;
+            if (fileFacts(folder_ / fs::u8path(kv.first)).kind != FileFacts::Missing) continue;  // a file, or not known to be gone (blocked)
+            snap_.files.erase(e);
+            sweepFree_.insert(kv.first);
+            dirty_ = true;
+        }
+    }
+    return Status::good();
+}
+
+Status Device::flushSweepFree() {
+    for (auto it = sweepFree_.begin(); it != sweepFree_.end();)  // a path that has an entry again (a pull placed it) is not freed
+        it = snap_.files.count(*it) ? sweepFree_.erase(it) : std::next(it);
+    if (sweepFree_.empty() || held_) return Status::good();
+    if (!ownVerified_) {
+        bool same = true;
+        if (Status s = verifyOwnJournal(same); !s.ok()) return s;
+        if (!same) {
+            ownDiverged_ = cacheSuspect_ = dropSnapshot_ = true;
+            return io("this computer's journal differs from its local cache");
+        }
+    }
+    while (!sweepFree_.empty()) {
+        std::vector<FreeRecord> freed;
+        while (!sweepFree_.empty() && freed.size() < kFreesPerWrittenBatch) {
+            freed.push_back(FreeRecord{*sweepFree_.begin()});
+            sweepFree_.erase(sweepFree_.begin());
+        }
+        joinRoster();
+        const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
+        auto w = writer_->append({}, clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + std::ptrdiff_t(announce)), freed);
+        if (!w.ok()) {
+            for (const FreeRecord &f : freed) sweepFree_.insert(f.path);  // (the next open finds them again)
+            if (w.status.code == Status::Exists) ownDiverged_ = cacheSuspect_ = true;
+            return w.status;
+        }
+        forgetAnnounced(w.value);
+        noteUnsaved(w.value);
+        fold(snap_, w.value);
+        dirty_ = true;
+        addToDrive(w.value);
+        readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
+        saveCache();
+        if (unannouncedDirty_) saveUnannounced();
+    }
+    if (Status s = saveSnapshot(); !s.ok()) return s;
+    dirty_ = false;
+    return Status::good();
 }
 
 Status Device::refresh(bool findNew, bool ownToo, bool roster) {
@@ -3245,6 +3326,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             }
         }
     }
+
+    // A Free the journal lost, found at open (design 8.1): written before anything is walked (the entries are already gone from the snapshot, so
+    // neither the walk nor the empty-folder guard above saw them). Not while the folder is held (flushSweepFree looks at held_).
+    if (!heldWalk)
+        if (Status s = flushSweepFree(); !s.ok()) return s;
 
     // What the drive held when this device last read it. A file that differs
     // from the snapshot but is exactly the drive's current version of its
