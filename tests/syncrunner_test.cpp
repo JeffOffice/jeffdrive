@@ -537,6 +537,41 @@ TEST(runner_hydrate_brings_an_online_only_file_and_says_what_it_did) {
     b->runner->stop();
 }
 
+// A request to bring an online-only file while the folder is held is refused, with the reason in the status, and nothing is brought.
+TEST(runner_hydrate_while_the_folder_is_held_is_refused_and_says_why) {
+    MemStore bucket;
+    auto a = makeComputer("Alpha", bucket, "runner_hydrate_held");
+    writeFile(a->folder / "Work" / "plan.txt", body(1, 3000));
+    writeFile(a->folder / "Work" / "more.txt", body(3, 3000));
+    writeFile(a->folder / "Photos" / "big.bin", body(2, 9000));
+    CHECK(startAndSettle(*a));
+    MakeOptions mo;
+    mo.folderChoice = true;
+    mo.heldReadMs = 1;
+    auto b = makeComputer("Beta", bucket, "runner_hydrate_held", mo);
+    CHECK(b->device->setPolicy(FolderPolicy::chooseFolders({"Work"})).ok());
+    CHECK(startAndSettle(*b));
+    CHECK(fs::exists(b->folder / "Work" / "plan.txt"));
+    CHECK(!fs::exists(b->folder / "Photos" / "big.bin"));
+    // Everything that was here is gone: the folder is held until the person answers.
+    fs::remove(b->folder / "Work" / "plan.txt");
+    fs::remove(b->folder / "Work" / "more.txt");
+    b->manual->push("Work/plan.txt");
+    CHECK(b->clock->advance(2000));
+    CHECK(b->clock->awaitIdle());
+    CHECK(b->has(ProblemKind::FolderEmpty));
+    b->runner->hydrate({"Photos/big.bin"});
+    CHECK(untilTrue([&] { return b->runner->status().hydratePasses >= 1; }));
+    const RunnerStatus s = b->st();
+    CHECK_EQ(s.hydratePasses, uint64_t(1));
+    CHECK_EQ(s.hydrated, uint64_t(0));
+    CHECK(!s.hydrateRefused.empty());
+    CHECK(!fs::exists(b->folder / "Photos" / "big.bin"));
+    CHECK(b->has(ProblemKind::FolderEmpty));
+    a->runner->stop();
+    b->runner->stop();
+}
+
 // The file manager marks: the runner says which paths are not in sync, and says so only after the first full scan.
 TEST(runner_mark_snapshot_is_empty_and_scanned_once_settled_and_lists_waiting_changes) {
     MemStore bucket;
