@@ -3432,6 +3432,7 @@ struct Sim {
         fs::remove_all(to, ec);
         fs::copy(from, to, fs::copy_options::recursive, ec);
     }
+    int forceStage = -1;  // a plant makes a complete free (3)
     bool freeAllowed(const Dev &d) const { return !d.down && !d.offline && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted; }
     // The program starts again and syncs; then the freed files of this computer are judged at once (the policy may change before the next check).
     void afterLoss(Dev &d) {
@@ -3445,7 +3446,7 @@ struct Sim {
         if (!freeAllowed(d)) return;
         if (!d.dev) makeDevice(d);
         syncClean(d);  // what its records say is what its disk holds
-        if (!d.ledger.empty() || d.down) return;
+        if (d.down) return;
         DriveState ds;
         readAll(ds);
         const State drive = ds.state();
@@ -3453,7 +3454,7 @@ struct Sim {
         std::vector<std::string> cands;
         for (const auto &kv : disk) {
             const std::string &p = kv.first;
-            if (kv.second.dir || isTempName(p) || isLeft(d, p) || isProgramCopyName(p) || !onRuleOff(d, p) || pathFault(p) != PathFault::None) continue;
+            if (kv.second.dir || d.ledger.count(p) || isTempName(p) || isLeft(d, p) || isProgramCopyName(p) || !onRuleOff(d, p) || pathFault(p) != PathFault::None) continue;
             const auto f = drive.files.find(p);
             if (f == drive.files.end() || f->second.conflictCopy) continue;
             const std::string par = parentOf(p);
@@ -3466,7 +3467,7 @@ struct Sim {
         }
         if (cands.empty()) return;
         const std::string path = pick(cands);
-        const uint64_t stage = rnd(8);  // 0: stops after the plan line; 1: after the Free batch; 2: after the move, before its line; else all of it
+        const uint64_t stage = forceStage >= 0 ? uint64_t(forceStage) : rnd(8);  // 0: stops after the plan line; 1: after the Free batch; 2: after the move, before its line; else all of it
         const FileEntry &head = drive.files.at(path);
         const std::string key = keyOfRecipe(head.recipe());
         const DeviceId eid = d.dev->id();
@@ -3545,7 +3546,7 @@ struct Sim {
             if (Status st = appendFreedIndex(d.root, eid, {m}); !st.ok()) fail("records-lost-or-rewound", path, "the simulator could not write the index: " + st.message, 1u << d.idx);
             logDev(d, "frees " + path);
         }
-        if (stage >= 3 && chance(50)) { afterLoss(d); loseLastBatchStep(d, true); return; }
+        if (stage >= 3 && forceStage < 0 && chance(50)) { afterLoss(d); loseLastBatchStep(d, true); return; }
         afterLoss(d);
     }
     // The newest own batch of this computer is the one the simulator wrote for a Free (so a lost batch is the LAST one, design 8.1).
@@ -4722,6 +4723,21 @@ struct Sim {
         } else if (what == "records-lost" || what == "records-lost-back") {
             // A path a computer freed (and nobody touched since). records-lost: a Delete of it is journaled, as a program that forgot the Free would
             // (the drive loses the file). records-lost-back: the file's bytes are put on that disk with no act of a person or a pull.
+            forceStage = 3;  // (a free of its own, in case the run left none that nobody touched)
+            for (auto &dp : devs) {
+                bool have = false;
+                for (const auto &kv : freedLog[dp->idx]) have = have || fileFacts(dp->root / kv.first).kind == FileFacts::Missing;
+                if (have || dp->down || dp->offline || !dp->onCapable || !dp->folderChoice || !dp->policySet) continue;
+                if (!dp->dev) makeDevice(*dp);
+                Policy off;
+                off.defaultRule = Rule::Off;  // every folder off, so that a resident file may be freed
+                dp->store->arm(0, false, 0);
+                if (!dp->dev->setPolicy(toEngine(off)).ok()) continue;
+                dp->policy = off;
+                dp->policyRotted = false;  // (the program wrote it again)
+                freeStep(*dp);
+            }
+            forceStage = -1;
             DriveState ds;
             readAll(ds);
             const State drive = ds.state();
@@ -4746,22 +4762,18 @@ struct Sim {
                         ++truthEpoch;
                         did = "a Delete of the freed file " + P + " journaled for " + dp->name;
                     } else {
-                        bool copied = false;
-                        for (auto &ep : devs) {
-                            if (ep.get() == dp.get() || fileFacts(ep->root / P).kind != FileFacts::File) continue;
-                            fs::create_directories((dp->root / P).parent_path());
-                            std::error_code cec;
-                            fs::copy_file(ep->root / P, dp->root / P, fs::copy_options::overwrite_existing, cec);
-                            copied = !cec;
-                            if (copied) break;
-                        }
-                        if (!copied) continue;
+                        fs::create_directories((dp->root / P).parent_path());
+                        const Bytes b = makeBytes(300);
+                        std::ofstream o(dp->root / P, std::ios::binary | std::ios::trunc);
+                        o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+                        o.close();
+                        stamp(dp->root / P);
                         did = "the freed file " + P + " put back on the disk of " + dp->name + " with no act of a person or a pull";
                     }
                     break;
                 }
             }
-            if (did.empty()) plantWhy = "no freed file that nobody touched is on the drive and absent from its computer" + std::string(what == "records-lost-back" ? ", and held by another computer" : "");
+            if (did.empty()) plantWhy = "no freed file that nobody touched is on the drive and absent from its computer";
         } else if (what == "off-is-today") {
             // A computer that is off grows the reserved folder with a file in it (the first computer, which is off in this run).
             for (auto &dp : devs) {
