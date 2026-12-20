@@ -138,20 +138,36 @@ Result<std::set<std::string>> listTrash(ObjectStore &store) {
 Status GcGuard::load() {
     if (loaded_) return Status::good();
     auto intents = listIntents(store_, crypto_);
-    if (!intents.ok()) return intents.status;
+    size_t unreadable = 0;
+    if (!intents.ok()) {
+        const Status::Code c = intents.status.code;
+        if (c == Status::Unavailable || c == Status::IoError || c == Status::Paused) return intents.status;   // transient: ask again later
+        unreadable = 1;   // listing is refused for good: nobody can say what is named, so every reused pack is blocked
+        intents.value = IntentList();
+    }
     auto trash = listTrash(store_);
     if (!trash.ok()) return trash.status;
     for (const ListedIntent &i : intents.value.intents)
         for (const Fingerprint &p : i.body.packs) named_.insert(packKeyOfName(p));
-    unreadable_ = intents.value.unreadable;
+    unreadable_ = intents.value.unreadable + unreadable;
     trash_ = std::move(trash.value);
     loaded_ = true;
     return Status::good();
 }
 
-Result<bool> GcGuard::gcBlocked(const std::string &packKey) {
+Result<bool> GcGuard::nameBlocked(const std::string &packKey) {
+    std::lock_guard<std::mutex> lock(m_);
     Result<bool> r;
     if (Status s = load(); !s.ok()) { r.status = s; return r; }
+    r.value = named_.count(packKey) != 0 || trash_.count(packKey) != 0;
+    return r;
+}
+
+Result<bool> GcGuard::gcBlocked(const std::string &packKey) {
+    std::lock_guard<std::mutex> lock(m_);
+    Result<bool> r;
+    if (Status s = load(); !s.ok()) { r.status = s; return r; }
+    if (unreadable_ != 0) { r.value = true; return r; }
     if (named_.count(packKey) || trash_.count(packKey)) { r.value = true; return r; }
     auto it = exists_.find(packKey);
     if (it == exists_.end()) {

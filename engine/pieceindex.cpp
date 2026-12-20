@@ -41,13 +41,6 @@ std::vector<PieceLocation> PieceIndex::locations(const Fingerprint &f) const {
     return good;
 }
 
-size_t PieceIndex::badCopies(const Fingerprint &f) const {
-    if (bad_.empty()) return 0;
-    size_t n = 0;
-    for (const PieceLocation &l : locations(f)) n += isBad(f, l.packKey) ? 1 : 0;
-    return n;
-}
-
 bool PieceIndex::find(const Fingerprint &f, PieceLocation &out) const {
     auto it = pieces_.find(f);
     if (it == pieces_.end()) return false;

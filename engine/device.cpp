@@ -1514,13 +1514,23 @@ Status Device::saveUnannounced() {
 void Device::loadGcPending() {
     gcPending_.clear();
     gcSeen_ = false;
+    std::error_code ec;
+    if (!fs::exists(state_ / "gc-pending", ec)) return;
+    // A file that is there and cannot be trusted may have held the flag and packs: it counts as seen, so the next walk guards every
+    // pack it reuses (the pieces of a walk that was cut short are reused again by the next one, and so recorded again).
+    auto damaged = [&] {
+        gcPending_.clear();
+        gcSeen_ = true;
+    };
     Bytes raw;
-    if (!readWhole(state_ / "gc-pending", raw)) return;
-    if (!checksumOk(raw) || std::memcmp(raw.data(), kGcPendMagic, 8) != 0) return;
+    constexpr size_t kHead = 8 + 8 + 8, kSum = 32;
+    if (!readWhole(state_ / "gc-pending", raw) || raw.size() < kHead + kSum || !checksumOk(raw) ||
+        std::memcmp(raw.data(), kGcPendMagic, 8) != 0)
+        return damaged();
     In in{raw, 8};
     const uint64_t seen = in.u64();
     const uint64_t n = in.u64();
-    if (in.bad || n > (raw.size() - 8 - 16 - 32) / 32) return;
+    if (in.bad || n > (raw.size() - kHead - kSum) / 32 || raw.size() != kHead + n * 32 + kSum) return damaged();
     gcSeen_ = seen != 0;
     for (uint64_t i = 0; i < n; ++i) {
         Fingerprint name;
@@ -1602,6 +1612,13 @@ Status Device::guardReused(FileStore &fstore, bool journals, bool &hit) {
     if (added)
         if (Status s = saveGcPending(); !s.ok()) return s;
     return runGcGuard(hit);
+}
+
+// While the guard is on, a new pack never takes a name a cleaner has taken (an intent names it, or it is in trash/): pads and names again.
+void Device::guardNames(FileStore &fstore) {
+    if (!gcSeen_) return;
+    auto guard = std::make_shared<GcGuard>(*store_, crypto());
+    fstore.setNameBlocked([guard](const std::string &key) { return guard->nameBlocked(key); });
 }
 
 Status Device::runGcGuard(bool &hit) {
@@ -3034,6 +3051,7 @@ Status Device::verifyInner(VerifySummary &sum) {
     // A file with a piece that has no good copy left is read again and stored again.
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
     fstore.recordReuse(gcSeen_);
+    guardNames(fstore);
     for (const auto &kv : snap_.files) {
         bool missing = false;
         for (const RecipePiece &p : kv.second.recipe.pieces) missing = missing || !index_.contains(p.fp);
@@ -3497,6 +3515,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
     if (options_.packAhead > 0) fstore.setPackAhead(size_t(options_.packAhead));
     fstore.recordReuse(gcSeen_);
+    guardNames(fstore);
     // The names this computer leaves out are not looked at: not uploaded, and not noticed when they go. What the snapshot
     // knew of them is dropped, so nothing about them can look like a delete; the drive keeps its copy.
     const std::shared_ptr<const LeaveOutList> left = this->leaveOut();

@@ -5,6 +5,7 @@
 // predicate, gcBlocked(). Nothing here writes, copies, or removes an object.
 #pragma once
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -56,13 +57,17 @@ Result<std::set<std::string>> listTrash(ObjectStore &store);
 class GcGuard {
 public:
     GcGuard(ObjectStore &store, const DriveCrypto *crypto) : store_(store), crypto_(crypto) {}
-    // True when a reused piece of this pack must not be named: an intent names it, it is in trash/, or it is not there. An error when
-    // the bucket cannot say.
+    // True when a reused piece of this pack must not be named: an intent names it, it is in trash/, or it is not there; or an intent
+    // cannot be read (or gc/intent/ cannot be listed, not just for now), so any pack may be named. An error when the bucket cannot say.
     Result<bool> gcBlocked(const std::string &packKey);
+    // True when a NEW pack with this name must not be put: an intent names it, or it is in trash/. (Not "it is there": the same bytes put
+    // again are harmless unless the name is taken by a cleaner.) An error when the bucket cannot say. Safe to call from several threads.
+    Result<bool> nameBlocked(const std::string &packKey);
     int unreadableIntents() const { return int(unreadable_); }
 
 private:
     Status load();
+    std::mutex m_;
     ObjectStore &store_;
     const DriveCrypto *crypto_;
     bool loaded_ = false;

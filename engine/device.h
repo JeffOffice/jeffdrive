@@ -834,6 +834,7 @@ private:
     int64_t policyReadMs_ = -1;   // the runner's clock at the last read; -1: open() read it, no time taken yet
     Status guardReused(FileStore &fstore, bool journals, bool &hit);
     Status runGcGuard(bool &hit);
+    void guardNames(FileStore &fstore);
     Status checkUnannounced();
     void loadPackIndex();
     void savePackIndex();

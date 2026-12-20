@@ -63,6 +63,7 @@ public:
     Status flush() { return writer_.flush(); }
     // Pieces a store found already in the index (see PackWriter::recordReuse).
     void recordReuse(bool on) { writer_.recordReuse(on); }
+    void setNameBlocked(PackWriter::NameBlocked f) { writer_.setNameBlocked(std::move(f)); }
     std::vector<Fingerprint> takeReused() { return writer_.takeReused(); }
     size_t packsPut() const { return writer_.packsPut(); }
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.

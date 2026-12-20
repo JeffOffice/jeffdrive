@@ -137,6 +137,11 @@ public:
     // The pieces `add` found already in the index (not in a pack this writer is building), since the last call, once each; recorded
     // only after recordReuse(true), so a drive that does not guard against cleanup pays nothing.
     void recordReuse(bool on) { recordReuse_ = on; }
+    // Asked of each new pack's final name before its put (on any thread, so it must be safe to call at once from several): true means the
+    // name must not be written (a cleaner's intent names it, or it is in trash/); the pack is then padded with leading zero bytes and
+    // named again, until the name is free. An error status stops the pack. Without one set, packs are exactly what they were.
+    using NameBlocked = std::function<Result<bool>(const std::string &)>;
+    void setNameBlocked(NameBlocked f) { nameBlocked_ = std::move(f); }
     std::vector<Fingerprint> takeReused();
     // Called with each pack's name once it is sealed and named, on whichever thread did it (for tests).
     std::function<void(const std::string &)> sealedProbe;
@@ -157,7 +162,7 @@ private:
         Status status;
         bool skipped = false;  // not put, because a pack before it failed
         bool done = false;     // the job has finished (read and written under the gate's mutex)
-        size_t salt = 0;       // see PackWriter::salt_
+        NameBlocked blocked;   // copy of nameBlocked_ when the job was made
         int prep = 0;          // 0 not sealed, 1 being sealed and named, 2 done (under the gate's mutex)
     };
     struct InFlight {
@@ -169,7 +174,10 @@ private:
     void takeOne();  // waits for the oldest pack on its way and takes it in
     void takeAny();  // takes in the first pack that has finished, whichever it is (waits for one if none has)
     bool sealOne();  // seals and names a pack on its way that nobody has yet, if any; true if it did
-    static void saltPack(Bytes &data, std::vector<PackEntry> &entries, size_t salt);
+    static void padPack(Bytes &data, std::vector<PackEntry> &entries, size_t pad);
+    // Seals `data`, names it, and pads with zeros in front until `blocked` (may be empty) says the name is free. `pad` gets the bytes added.
+    static Status sealNamed(Bytes &data, std::vector<PackEntry> &entries, const DriveCrypto *crypto, const NameBlocked &blocked,
+                            std::string &key, size_t &pad);
     static void sealJob(Job &j, const DriveCrypto *crypto, const std::function<void(const std::string &)> &probe);
     void takeAt(std::deque<InFlight>::iterator it);
     void noteHeld();
@@ -189,9 +197,7 @@ private:
     size_t peak_ = 0;
     size_t ahead_ = 2;
     bool recordReuse_ = false;
-    // With recordReuse(): the bad copies of the pieces in the pack being built. A pack of such pieces is given that many bytes of padding in
-    // front, so that it is not named like the pack that was set aside (an intent may name that one, and a cleaner removes it).
-    size_t salt_ = 0;
+    NameBlocked nameBlocked_;
     std::unordered_set<Fingerprint, FingerprintHash> reused_;
     double slotWait_ = 0, flushWait_ = 0;
 };
