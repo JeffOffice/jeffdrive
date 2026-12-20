@@ -76,6 +76,7 @@ add_library(driveengine STATIC
   engine/cleanplan.cpp
   engine/cleanread.cpp
   engine/gcguard.cpp
+  engine/hold.cpp
   engine/servicetime.cpp
   engine/roster.cpp
   engine/s3store.cpp
@@ -147,6 +148,7 @@ add_executable(drivetests
   tests/cleanread_test.cpp
   tests/gcguard_test.cpp
   tests/gcreaders_test.cpp
+  tests/hold_test.cpp
   tests/servicetime_test.cpp
   tests/roster_test.cpp
   tests/drivestate_test.cpp

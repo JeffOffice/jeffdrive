@@ -19,6 +19,7 @@
 #include "drivecrypto.h"
 #include "filestore.h"
 #include "folderpolicy.h"
+#include "hold.h"
 #include "drivestate.h"
 #include "journal.h"
 #include "leaveout.h"
@@ -761,6 +762,9 @@ private:
     Status saveSnapshot();
     static void fold(Snapshot &s, const Batch &b, bool replay = false);
     int64_t clockMs() const;
+    // The keeper of a restore's or export's hold (hold.h), or null while cleanup is not in play on this drive (gcSeen_ false): then no hold
+    // is written and no request is made.
+    std::unique_ptr<HoldKeeper> makeHold();
     static void stamp(Entry &e, const FileFacts &f, int64_t atMs);
     // True if the facts of a file agree with the entry and are not racy: the
     // file was last modified well before the entry was made, and its change
@@ -1036,6 +1040,7 @@ private:
     std::vector<Fingerprint> unannounced_;
     std::set<std::string> gcPending_;  // pack keys
     bool gcSeen_ = false;
+    std::atomic<uint64_t> holdSerial_{0};   // the number of the next object of a hold (hold.h)
     std::vector<std::string> pendingPacks_;
     std::set<std::string> pendingSet_;
     PollSchedule schedule_{0};

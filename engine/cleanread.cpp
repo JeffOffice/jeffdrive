@@ -1,6 +1,7 @@
 #include "cleanread.h"
 #include <algorithm>
 #include <map>
+#include "hold.h"
 #include "pack.h"
 #include "roster.h"
 
@@ -152,10 +153,28 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
         }
         for (const ListedObject &o : keys) {
             if (!o.key.empty() && o.key.back() == '/') continue;
-            // Holds are not written yet: nothing can say what a fresh one names, so a fresh one stops the plan. A hold not renewed for 24 hours
-            // of service time is stale and ignored.
+            // A hold not renewed for 24 hours of service time is stale and ignored. A fresh one is read: the versions it names are live. One
+            // that cannot be read (damaged, sealed with another key, a key of no hold's shape) may name anything, so it stops the plan.
             const bool fresh = o.modified == kNoTime || !now.ok() || now.value - o.modified <= kHoldStaleSeconds;
-            if (fresh) in.holdsReadable = false;
+            if (!fresh) continue;
+            PlanHold h;
+            h.key = o.key;
+            h.modified = o.modified;
+            DeviceId who;
+            uint64_t number = 0;
+            if (!parseHoldKey(o.key, who, number)) { in.holdsReadable = false; continue; }
+            auto got = store.getRange(o.key, 0, kMaxHoldBytes + 1);
+            if (got.status.code == Status::NotFound) continue;   // listed, and removed since: its restore or export is over
+            if (!got.ok()) {
+                if (!answered(got.status)) { r.status = got.status; return r; }
+                in.holdsReadable = false;
+                continue;
+            }
+            if (got.value.size() > kMaxHoldBytes) { in.holdsReadable = false; continue; }
+            auto body = decodeHold(got.value, who, number, crypto);
+            if (!body.ok()) { in.holdsReadable = false; continue; }
+            h.versions = std::move(body.value.versions);
+            in.holds.push_back(std::move(h));
         }
     }
 

@@ -2366,6 +2366,11 @@ void Device::maybeWriteCheckpoint(uint64_t &written, uint64_t &tooLarge) {
 
 int64_t Device::clockMs() const { return hooks.clock ? hooks.clock() : nowMs(); }
 
+std::unique_ptr<HoldKeeper> Device::makeHold() {
+    if (!gcSeen_) return nullptr;
+    return std::make_unique<HoldKeeper>(countedStore(), crypto(), id_, [this]() { return ++holdSerial_; }, [this]() { return clockMs(); });
+}
+
 void Device::stamp(Entry &e, const FileFacts &f, int64_t atMs) {
     e.changeNs = f.changeNs;
     e.inode = f.inode;

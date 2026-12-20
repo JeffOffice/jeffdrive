@@ -517,12 +517,49 @@ static bool driveFolderHoldsFile(const State &s, const std::string &path, const 
     return false;
 }
 
+struct History::HoldScope {
+    History &h;
+    ~HoldScope() { h.holdEnd(); }
+};
+
+Status History::holdBegin(std::vector<VersionId> versions) {
+    holdLost_ = false;
+    hold_ = d_.makeHold();
+    if (!hold_) return Status::good();
+    Status s = hold_->begin(std::move(versions));
+    if (!s.ok()) hold_.reset();
+    return s;
+}
+
+void History::holdEnd() {
+    hold_.reset();   // removes the hold
+    holdLost_ = false;
+}
+
+// Before a batch of wants: the hold is still there (a lost one ends the restore), and renewed when an hour is up.
+bool History::holdOk() {
+    if (!hold_) return true;
+    if (!hold_->stillHeld()) {
+        holdLost_ = true;
+        return false;
+    }
+    (void)hold_->renewIfDue();
+    return true;
+}
+
 void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, const RestoreControl &control,
                     const std::set<std::string> *removed) {
     out.assign(wants.size(), RestoreOutcome());
     for (size_t i = 0; i < wants.size(); ++i) {
         out[i].result = RestoreResult::Cancelled;
         out[i].path = wants[i].target;
+    }
+    if (!holdOk()) {
+        for (RestoreOutcome &o : out) {
+            o.result = RestoreResult::MissingPiece;
+            o.detail = "the restore's hold on these versions is gone, so the drive may clean them up; the restore stopped";
+        }
+        return;
     }
     // Nothing may be written into a folder that is empty where files are recorded: the disk is probably away, and what is put there
     // would be put on the wrong disk, and would end the hold on the other files (docs/design.md, "An empty folder is not a deletion").
@@ -554,6 +591,7 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     std::vector<char> reported(wants.size(), 0);
     for (size_t from = 0; from < wants.size() && !killed;) {
         if (stop()) break;
+        if (hold_) (void)hold_->renewIfDue();
         std::vector<size_t> ready;
         std::vector<FileStore::RestoreJob> jobs;
         std::vector<fs::path> tmps;
@@ -927,7 +965,14 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
         f.bytesTotal += c.lastPut.change().recipe.size;
     }
     if (control.onTotal) control.onTotal(f.filesTotal, f.bytesTotal);
-    for (size_t at = 0; at < found.size();) {
+    HoldScope holdScope{*this};
+    {
+        std::vector<VersionId> held;
+        held.reserve(found.size());
+        for (const Cand &c : found) held.push_back(c.lastPut.version);
+        if (f.status = holdBegin(std::move(held)); !f.status.ok()) return f;
+    }
+    for (size_t at = 0; at < found.size() && !holdLost_;) {
         std::vector<Want> wants;
         for (size_t end = std::min(found.size(), at + 64); at < end; ++at) {
             Want w;
@@ -940,10 +985,11 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
         for (const RestoreOutcome &o : out) {
             if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) { f.cancelled = true; continue; }
             tally(f, o);
-            f.resumeAfter = o.path;
+            if (!holdLost_) f.resumeAfter = o.path;
         }
         if (f.cancelled) break;
     }
+    if (holdLost_) f.status = Status::error(Status::NotFound, "the restore's hold was removed from the drive, so the restore stopped");
     f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
     return f;
 }
@@ -1103,7 +1149,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
             }
             if (options.removeNewer && o.result == RestoreResult::InTheWay && control.onFile) control.onFile(o);   // past the cap: reported now
             tally(f, o);
-            if (!f.cancelled) f.resumeAfter = o.path;
+            if (!f.cancelled && !holdLost_) f.resumeAfter = o.path;
         }
         wants.clear();
     };
@@ -1115,6 +1161,25 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     const State &now = d_.currentState();
     const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
     const std::string from = folder.empty() ? std::string() : folder + "/";
+    // The hold names every version this restore will read, before it reads any (the same walk as the one below).
+    HoldScope holdScope{*this};
+    {
+        std::vector<VersionId> held;
+        if (d_.gcSeen_ && !options.afterInRemovals) {
+            for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end(); ++a) {
+                if (!from.empty() && a->first.compare(0, from.size(), from) != 0) break;
+                if (!options.after.empty() && a->first <= options.after) continue;
+                auto b = now.files.find(a->first);
+                if (b != now.files.end() && sameFile(a->second, b->second)) continue;
+                if (!left->empty() && left->matchesPath(a->first)) continue;
+                held.push_back(a->second.version);
+            }
+        }
+        if (f.status = holdBegin(std::move(held)); !f.status.ok()) {
+            if (asOf_ == keep) asOf_.reset();
+            return f;
+        }
+    }
     for (auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from); a != then.files.end() && !options.afterInRemovals; ++a) {
         if (!from.empty() && a->first.compare(0, from.size(), from) != 0) break;
         if (!options.after.empty() && a->first <= options.after) continue;
@@ -1133,11 +1198,11 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         w.ref.timeMs = a->second.batch ? a->second.batch->timeMs : 0;
         wants.push_back(std::move(w));
         if (wants.size() >= 64) flush();
-        if (f.cancelled) break;
+        if (f.cancelled || holdLost_) break;
     }
-    if (!f.cancelled) flush();
+    if (!f.cancelled && !holdLost_) flush();
     std::set<std::string> removed;
-    if (!f.cancelled && options.removeNewer) {
+    if (!f.cancelled && !holdLost_ && options.removeNewer) {
         // The removals are the person's own act: they are not held (see Device::recordOwnRemoval). A folder that is already held, or
         // found empty where files are recorded, takes none.
         uint64_t wouldDelete = 0;
@@ -1159,7 +1224,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
             }
         }
     }
-    if (!retryWants.empty()) {
+    if (!retryWants.empty() && !holdLost_) {
         std::vector<RestoreOutcome> again;
         if (!f.cancelled) {
             // The first look already reported these names: only a name that is now placed is reported again.
@@ -1175,6 +1240,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
             tally(f, last);
         }
     }
+    if (holdLost_) f.status = Status::error(Status::NotFound, "the restore's hold was removed from the drive, so the restore stopped");
     if (asOf_ == keep) asOf_.reset();   // a restore is over: the view goes (a resume builds it again)
     f.cost = {d_.storeRequestCount() - req0, d_.storeBytesDownloaded() - got0};
     return f;

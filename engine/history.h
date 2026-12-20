@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include "device.h"
+#include "hold.h"
 
 namespace jd {
 
@@ -310,6 +311,14 @@ private:
     int64_t serviceNowOffsetMs_ = 0;   // the service's time minus this computer's clock when refreshRetention last asked
     struct AsOfKept;
     std::shared_ptr<AsOfKept> asOf_;
+    // The hold of a restore in progress (hold.h, design R8): written before anything is read, checked before each batch of 64 wants,
+    // renewed hourly, removed when the restore ends. Null while cleanup is not in play on the drive: then nothing is written.
+    std::unique_ptr<HoldKeeper> hold_;
+    bool holdLost_ = false;   // a batch found the hold gone: the restore stops (the outcomes are MissingPiece)
+    Status holdBegin(std::vector<VersionId> versions);
+    void holdEnd();
+    bool holdOk();
+    struct HoldScope;
 };
 
 }  // namespace jd

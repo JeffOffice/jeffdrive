@@ -439,6 +439,17 @@ ExportResult ExportRun::go() {
         }
     }
 
+    // The hold names every version this export will read (design R8), written before any is read, checked and renewed each round, and
+    // removed when the run ends. An export from the bucket alone (a scratch folder, a store that refuses every write) holds nothing.
+    std::unique_ptr<HoldKeeper> hold;
+    if (private_.empty() && (hold = d_.makeHold())) {
+        std::vector<VersionId> held;
+        for (auto h = begin; inside(h); ++h) held.push_back(h->second.version);
+        if (Status hs = hold->begin(std::move(held)); !hs.ok()) {
+            sf_->removeTemp();
+            return refuse(hs.code, "the export could not tell the drive which versions it reads: " + hs.message);
+        }
+    }
     FileStore fstore(d_.countedStore(), d_.index_, d_.options_.packTarget, d_.crypto(), d_.transferPool());
     fstore.setPause(&cancel_.flag, &cancel_.wake);
     {
@@ -457,6 +468,13 @@ ExportResult ExportRun::go() {
             break;
         }
         if (!private_.empty()) tightenPrivate(private_);
+        if (hold) {
+            if (!hold->stillHeld()) {
+                sf_->removeTemp();
+                return refuse(Status::NotFound, "the export's hold on the drive's versions was removed, so the drive may clean them up; the export stopped");
+            }
+            (void)hold->renewIfDue();
+        }
         // One round: the next files, classified, then their missing bytes fetched together.
         struct Item {
             const FileEntry *e = nullptr;

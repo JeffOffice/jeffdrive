@@ -98,7 +98,7 @@ struct PlanInput {
     std::vector<PolicyEntry> policies;
     bool policiesReadable = true;      // false: policy/ could not be listed, or an object in it could not be read
     bool gcReadable = true;            // false: gc/ could not be listed or read
-    bool holdsReadable = true;         // false: a fresh hold exists that could not be read (holds are not written yet; any fresh one is unreadable)
+    bool holdsReadable = true;         // false: a fresh hold exists that could not be read (a fresh hold that cannot be decoded)
     std::vector<PlanIntent> intents;
     std::vector<PlanHold> holds;
     std::set<std::string> pendingPacks;   // this computer's state/gc-pending: packs a put in progress reuses a piece from
