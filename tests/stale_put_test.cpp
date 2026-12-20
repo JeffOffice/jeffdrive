@@ -11,9 +11,11 @@
 #include "check.h"
 #include "device.h"
 #include "drivestate.h"
+#include "gcguard.h"
 #include "history.h"
 #include "memstore.h"
 #include "platform.h"
+#include "policy.h"
 #include "sim/sim.h"
 
 namespace jd {
@@ -640,6 +642,48 @@ TEST(put_new_bytes_on_a_computer_in_doubt_beside_a_different_drive_file_become_a
     CHECK(readFile(p.b.root / "f1 (kept copy 1).txt") == randomBytes(77, 777));
     for (const std::string &f : filesOf(p.a.root)) CHECK(f.find("(changed on") == std::string::npos);
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+}
+
+// A kept copy whose pieces are the drive's own, in a pack a cleaner has named: the before-check hits, the copy is stored in a new pack, and
+// the next walk makes it; the drive keeps its file and the pack is not written again.
+TEST(put_a_kept_copy_whose_pieces_are_in_a_pack_a_cleaner_named_is_stored_in_a_new_pack) {
+    World w("put_gc_kept");
+    DeviceId cleaner{};
+    cleaner[0] = 9;
+    CHECK(writePolicy(w.mem, nullptr, cleaner, 30).ok());
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    writeFile(a.root / "f1.txt", randomBytes(1, 900));
+    a.sync();
+    b.sync();
+    a.sync();
+    writeFile(b.root / "f1.txt", randomBytes(10, 1010));   // the drive's f1 is B's
+    b.sync();
+    std::map<std::string, Bytes> before;
+    IntentBody body;
+    for (const auto &kv : w.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) {
+            before[kv.first] = kv.second;
+            Fingerprint n;
+            CHECK(packNameOfKey(kv.first, n));
+            body.packs.push_back(n);
+        }
+    CHECK(w.mem.put(intentKey(cleaner, 1), encodeIntent(body, cleaner, 1, nullptr)).ok());
+    writeFile(a.root / "f1.txt", randomBytes(10, 1010));   // A's own edit of the older f1: bytes the drive has, found in a named pack
+    writeFile(a.root / "g.txt", randomBytes(10, 1010));    // (a new name with the same bytes: reused, never a kept copy)
+    fs::remove(a.state / "snapshot");
+    a.restart();
+    for (int i = 0; i < 3; ++i) a.sync();
+    b.sync();
+    a.sync();
+    CHECK(readFile(a.root / "g.txt") == randomBytes(10, 1010));
+    CHECK(readFile(b.root / "g.txt") == randomBytes(10, 1010));
+    CHECK(filesOf(a.root) == filesOf(b.root));
+    for (const auto &kv : before) CHECK(w.mem.objects[kv.first] == kv.second);
+    size_t packsNow = 0;
+    for (const auto &kv : w.mem.objects) packsNow += kv.first.compare(0, 6, "packs/") == 0 ? 1 : 0;
+    CHECK(packsNow > before.size());   // the reused pieces were stored again
+    for (const Batch &bt : allBatches(w.mem))
+        for (const Fingerprint &n : bt.packs) CHECK(w.mem.objects.count(packKeyOfName(n)) == 1);
 }
 
 // An ordinary edit of the drive's own file, on a computer in doubt and no journal damaged: put as always.

@@ -20,8 +20,10 @@
 #include "check.h"
 #include "device.h"
 #include "drivestate.h"
+#include "gcguard.h"
 #include "memstore.h"
 #include "platform.h"
+#include "policy.h"
 
 using namespace jd;
 using jdtest::FailingStore;
@@ -2683,4 +2685,50 @@ TEST(sync_a_publish_ignores_a_populated_aside_folder) {
     CHECK(readFile(g.b.root / asideFolderName(id8, 5) / "inside.bin") == inside);
     CHECK(readFile(g.b.root / asideFolderName("ffffffff", 3) / g.leaf) == inside);
     CHECK(readFile(g.b.root / g.leaf) == g.v2);
+}
+
+// A drive with a retention policy: a second computer's put reuses the pieces of a pack a cleaner has named. Nothing names that pack, and
+// both computers end with the same files.
+TEST(sync_a_put_that_reuses_a_pack_a_cleaner_named_stores_the_pieces_again_and_both_computers_agree) {
+    World w("sync_gc_guard");
+    DeviceId cleaner{};
+    cleaner[0] = 9;
+    CHECK(writePolicy(w.mem, nullptr, cleaner, 30).ok());   // (written before either computer opens: both read it at open)
+    Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes x = randomBytes(31, 2500000);
+    writeFile(a.root / "x.bin", x);
+    a.sync();
+    b.sync();
+    std::set<std::string> named;
+    IntentBody body;
+    for (const auto &kv : w.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) {
+            named.insert(kv.first);
+            Fingerprint n;
+            CHECK(packNameOfKey(kv.first, n));
+            body.packs.push_back(n);
+        }
+    CHECK(!named.empty());
+    std::map<std::string, Bytes> before;
+    for (const std::string &k : named) before[k] = w.mem.objects[k];
+    CHECK(w.mem.put(intentKey(cleaner, 1), encodeIntent(body, cleaner, 1, nullptr)).ok());
+    writeFile(b.root / "y.bin", x);   // the same bytes under another name: every piece is reused
+    for (int i = 0; i < 3; ++i) {
+        b.sync();
+        a.sync();
+    }
+    CHECK(readFile(a.root / "y.bin") == x);
+    CHECK(readFile(b.root / "y.bin") == x);
+    CHECK(same(a.image(), b.image(), true, "gc guard"));
+    for (const std::string &k : named) CHECK(w.mem.objects[k] == before[k]);   // untouched
+    // Every pack a batch of B names after the intent is a new one.
+    JournalReader reader(w.mem);
+    size_t fresh = 0;
+    for (const DeviceId &id : reader.devices().value)
+        for (const Batch &bt : reader.readAfter(id, 0).value)
+            for (const Fingerprint &n : bt.packs) {
+                if (named.count(packKeyOfName(n)) == 0) ++fresh;
+                CHECK(w.mem.objects.count(packKeyOfName(n)) == 1);
+            }
+    CHECK(fresh >= 1);
 }

@@ -1,6 +1,7 @@
 // The writer's half of cleanup (gcguard.h): the intent body, the readers of gc/intent/ and trash/, gcBlocked(), and what a put does
 // with it: the packs a put reuses pieces from are written down, looked at before the batch, and a pack a cleaner named is not named by a
 // batch (its pieces are stored again). A drive with no retention policy makes no gc/ request and writes no new object.
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -141,6 +142,11 @@ Bytes randomBytes(uint64_t seed, size_t n) {
     return b;
 }
 
+Bytes readWholeFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
 void writeFile(const fs::path &p, const Bytes &b) {
     static int counter = 0;
     fs::create_directories(p.parent_path());
@@ -177,10 +183,17 @@ struct Rig {
     fs::path base, root, state;
     Watching mem;
     std::unique_ptr<Device> d;
-    explicit Rig(const std::string &n) : base(fs::path(JD_TEST_TMP) / n), root(base / "folder"), state(base / "state") {
+    std::shared_ptr<const OwnedCrypto> crypto;
+    const DriveCrypto *dc() const { return crypto ? crypto->crypto() : nullptr; }
+    explicit Rig(const std::string &n, bool sealed = false) : base(fs::path(JD_TEST_TMP) / n), root(base / "folder"), state(base / "state") {
         std::error_code ec;
         fs::remove_all(base, ec);
         fs::create_directories(root);
+        if (sealed) {
+            KeyResult made = createEncryptedDrive(mem, "pw", kFast);
+            CHECK(made.ok());
+            crypto = OwnedCrypto::make(made.drive.key);
+        }
         restart();
     }
     ~Rig() {
@@ -191,12 +204,19 @@ struct Rig {
         Device::Options o;
         o.displayName = "A";
         o.reserveBytes = 1 << 20;
+        o.crypto = crypto;
         d.reset(new Device(mem, root, state, o));
     }
     // The drive gets a policy shorter than Forever, and this computer reads it.
     void policy() {
-        CHECK(writePolicy(mem, nullptr, dev(9), 30).ok());
+        writePolicyOnly();
         CHECK(d->retention().ok());
+    }
+    void writePolicyOnly() { CHECK(writePolicy(mem, dc(), dev(9), 30).ok()); }
+    size_t policyLists() const {
+        size_t n = 0;
+        for (const std::string &k : mem.listed) n += k.compare(0, 7, "policy/") == 0 ? 1 : 0;
+        return n;
     }
     std::set<std::string> packs() {
         std::set<std::string> out;
@@ -229,7 +249,7 @@ struct Rig {
         CHECK(packNameOfKey(packKey, f));
         IntentBody b;
         b.packs = {f};
-        CHECK(mem.put(intentKey(dev(8), 1), encodeIntent(b, dev(8), 1, nullptr)).ok());
+        CHECK(mem.put(intentKey(dev(8), 1), encodeIntent(b, dev(8), 1, dc())).ok());
     }
 };
 
@@ -360,5 +380,145 @@ TEST(gcguard_a_drive_with_no_policy_lists_no_gc_or_trash_and_writes_no_new_objec
     CHECK_EQ(r.gcPendingSize(), uint64_t(0));
     for (const auto &kv : r.mem.objects) CHECK(kv.first.compare(0, 3, "gc/") != 0);
 }
+
+
+// ---- the policy is seen without the retention page
+
+// A drive whose policy another computer wrote, and a computer that never calls retention(): open() reads policy/ once, so it guards.
+TEST(gcguard_a_computer_that_never_opens_the_retention_page_still_guards_a_reuse) {
+    Rig r("gcguard_policy_seen");
+    const Bytes x = randomBytes(21, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.writePolicyOnly();   // another computer's policy; this one is restarted and never asks
+    r.restart();
+    const size_t before = r.policyLists();
+    CHECK(r.d->open().ok());
+    CHECK_EQ(r.policyLists(), before + 2);   // one read of policy/ at open (a listing is two calls: the page, then the empty end)
+    r.intentNaming(*r.packs().begin());
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 22));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));   // the before-check hit
+    CHECK_EQ(r.batches(), batchesBefore);
+    CHECK_EQ(r.policyLists(), before + 2);           // and no other read of policy/
+}
+
+// The runner's call: the read made at open counts, a fresh read costs nothing, a read older than 6 hours is made again.
+TEST(gcguard_the_runners_refresh_reads_the_policy_only_when_the_last_read_is_old) {
+    Rig r("gcguard_refresh");
+    const Bytes x = randomBytes(23, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());           // (no policy: nothing guards)
+    r.restart();
+    CHECK(r.d->open().ok());
+    const int64_t hour = 3600 * 1000, six = 6 * hour;
+    r.writePolicyOnly();                  // written by another computer after this one opened
+    const size_t lists = r.policyLists();
+    CHECK(r.d->refreshPolicy(1000, six).ok());                // takes the time of the read at open
+    CHECK(r.d->refreshPolicy(1000 + 5 * hour, six).ok());
+    CHECK(r.d->refreshPolicy(1000 + six, six).ok());          // (not more than 6 hours old)
+    CHECK_EQ(r.policyLists(), lists);
+    r.intentNaming(*r.packs().begin());
+    writeFile(r.root / "y.bin", withTail(x, 24));
+    CHECK_EQ(r.d->publish().value.batchesWritten, uint64_t(1));   // not guarding yet: the batch names the old pack
+    Rig q("gcguard_refresh2");
+    writeFile(q.root / "x.bin", x);
+    CHECK(q.d->publish().ok());
+    q.restart();
+    CHECK(q.d->open().ok());
+    CHECK(q.d->refreshPolicy(1000, six).ok());
+    q.writePolicyOnly();
+    const size_t qLists = q.policyLists();
+    CHECK(q.d->refreshPolicy(1000 + six + 1, six).ok());
+    CHECK_EQ(q.policyLists(), qLists + 2);
+    CHECK(q.d->refreshPolicy(1000 + six + 2, six).ok());      // fresh again
+    CHECK_EQ(q.policyLists(), qLists + 2);
+    q.intentNaming(*q.packs().begin());
+    writeFile(q.root / "y.bin", withTail(x, 25));
+    CHECK_EQ(q.d->publish().value.batchesWritten, uint64_t(0));
+}
+
+// ---- trash/
+
+TEST(gcguard_a_pack_in_trash_blocks_a_reuse) {
+    Rig r("gcguard_trash");
+    const Bytes x = randomBytes(26, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.policy();
+    const std::string old = *r.packs().begin();
+    CHECK(r.mem.put(trashKeyFor(old), r.mem.objects[old]).ok());   // a mover copied it; no intent is needed
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 27));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+    p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK(r.packs().size() >= 3);
+}
+
+// ---- a re-store never writes to a blocked key
+
+// A file with no tail: the pieces stored again are the same pieces in the same order, and a pack is named by its bytes.
+void sameNameCase(const char *dir, bool sealed, bool trash) {
+    Rig r(dir, sealed);
+    const Bytes x = randomBytes(28, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.policy();
+    CHECK_EQ(r.packs().size(), size_t(1));
+    const std::string old = *r.packs().begin();
+    const Bytes oldBytes = r.mem.objects[old];
+    if (trash) CHECK(r.mem.put(trashKeyFor(old), oldBytes).ok());
+    else r.intentNaming(old);
+    const size_t putsBefore = std::count(r.mem.written.begin(), r.mem.written.end(), old);
+    writeFile(r.root / "y.bin", x);
+    CHECK_EQ(r.d->publish().value.batchesWritten, uint64_t(0));   // the hit
+    auto p = r.d->publish();                                       // the pieces are stored again
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK_EQ(r.packs().size(), size_t(2));                         // a new pack, not the old one again
+    CHECK(r.mem.objects[old] == oldBytes);
+    CHECK_EQ(size_t(std::count(r.mem.written.begin(), r.mem.written.end(), old)), putsBefore);
+    GcGuard g(r.mem, r.dc());
+    for (const std::string &k : r.packs()) {
+        if (k == old) continue;
+        Fingerprint n;
+        CHECK(packNameOfKey(k, n));
+        if (!sealed) CHECK(r.announced().count(n) == 1);   // (the plain reader cannot open sealed batches)
+        CHECK(k != old);
+    }
+    // The drive reads back: the new pack serves the pieces of y.bin.
+    r.restart();
+    CHECK(r.d->sync().ok());
+    CHECK(readWholeFile(r.root / "y.bin") == x);
+    // And a second round: the new pack is named too, the pieces are stored a third time, under a name that is neither.
+    std::string second;
+    for (const std::string &k : r.packs()) if (k != old) second = k;
+    const Bytes secondBytes = r.mem.objects[second];
+    if (trash) CHECK(r.mem.put(trashKeyFor(second), secondBytes).ok());
+    else {
+        Fingerprint f1, f2;
+        CHECK(packNameOfKey(old, f1) && packNameOfKey(second, f2));
+        IntentBody b;
+        b.packs = {f1, f2};
+        CHECK(r.mem.put(intentKey(dev(8), 2), encodeIntent(b, dev(8), 2, r.dc())).ok());
+    }
+    writeFile(r.root / "z.bin", x);
+    CHECK_EQ(r.d->publish().value.batchesWritten, uint64_t(0));
+    CHECK(r.d->publish().ok());
+    CHECK_EQ(r.packs().size(), size_t(3));
+    CHECK(r.mem.objects[second] == secondBytes);
+    CHECK(r.mem.objects[old] == oldBytes);
+}
+
+TEST(gcguard_a_restore_of_pieces_never_writes_to_a_key_an_intent_names_plain) { sameNameCase("gcguard_same_plain", false, false); }
+TEST(gcguard_a_restore_of_pieces_never_writes_to_a_key_an_intent_names_sealed) { sameNameCase("gcguard_same_sealed", true, false); }
+TEST(gcguard_a_restore_of_pieces_never_writes_to_a_key_in_trash_plain) { sameNameCase("gcguard_same_trash", false, true); }
 
 }  // namespace
