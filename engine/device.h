@@ -336,6 +336,10 @@ public:
         std::function<bool()> stopBeforeGuard;
         // publish(): every batch of the walk is written and the after-check is next. true: stop here, as if killed.
         std::function<bool()> stopAfterAppend;
+        // The after-check: a held pack's pieces are stored again and the new pack is written, and its announcing batch is next. true: stop here, as if killed.
+        std::function<bool()> stopAfterHeal;
+        // This computer's monotonic clock in ms (the gap rule asks the service's time only after 60 s of it). Unset: the system's.
+        std::function<int64_t()> monotonicMs;
         // publish(): a batch is in the bucket and the local journal cache does not have it yet. true: stop here, as if killed.
         std::function<bool()> stopBeforeCacheWrite;
         // pull(): a file is restored to its temporary file, not yet checked a last time.
@@ -841,10 +845,15 @@ private:
     Status seePolicy();   // one read of policy/ (a LIST and the policy objects), noted for the guard
     int64_t policyReadMs_ = -1;   // the runner's clock at the last read; -1: open() read it, no time taken yet
     Status guardReused(FileStore &fstore, bool journals, bool &hit);
-    Status afterCheck(PublishSummary &sum);
-    Status gapCheck(int64_t &lastSvc, bool &trips);
-    std::set<Fingerprint> reusedWalk_;   // the pieces this walk's batches reuse from packs already announced (for the after-check)
-    Status runGcGuard(bool &hit);
+    Status settleGcPending(PublishSummary *sum);
+    Status announceOwnPacks();
+    struct GapState {
+        int64_t svc = -1;          // the service's time at the last answer (-1: none)
+        int64_t localMs = -1;      // this computer's monotonic time then (-1: never asked)
+    };
+    int64_t monoNowMs() const;
+    Status gapCheck(GapState &gap, bool &trips);
+    Status runGcGuard(bool &hit, const std::set<std::string> *only = nullptr);
     void guardNames(FileStore &fstore);
     Status checkUnannounced();
     void loadPackIndex();

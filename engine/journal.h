@@ -153,7 +153,7 @@ public:
     // Writes the next batch and returns it as written. Refuses to replace an
     // object that already exists: that would be two writers on one key (the
     // status is Exists then). `packs`: the names to announce, at most kMaxAnnouncedPacks.
-    // `freed` may be non-empty (at most kFreesPerWrittenBatch), and then `changes` may be empty. Every batch is written
+    // `freed` may be non-empty (at most kFreesPerWrittenBatch), and then `changes` may be empty; so may both when `packs` names packs (a batch that only announces them). Every batch is written
     // as version 5.
     Result<Batch> append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs = {},
                          std::vector<FreeRecord> freed = {});

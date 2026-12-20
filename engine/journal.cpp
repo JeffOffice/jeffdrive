@@ -458,7 +458,7 @@ Status JournalWriter::resume() {
 Result<Batch> JournalWriter::append(std::vector<Change> changes, int64_t timeMs, std::vector<Fingerprint> packs,
                                     std::vector<FreeRecord> freed) {
     Result<Batch> r;
-    if (changes.empty() && freed.empty()) { r.status = bad("a batch needs at least one change"); return r; }
+    if (changes.empty() && freed.empty() && packs.empty()) { r.status = bad("a batch needs at least one change"); return r; }
     if (freed.size() > kFreesPerWrittenBatch) { r.status = bad("too many free records in one batch"); return r; }
     if (next_ > kMaxSequence) { r.status = bad("journal is full"); return r; }
     Batch b;
