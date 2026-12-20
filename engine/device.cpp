@@ -1402,13 +1402,22 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
 // M4: is every piece of `recipe` in a pack that is in the bucket now (asked, once per pack) and that a batch names? A pack this computer
 // wrote that no batch announces yet is its own copy of the bytes, not the drive's: it does not count. 1 yes, 0 no, -1 the bucket could not say.
 int Device::packThere(const std::string &packKey, PackAsk &ask) {
+    if (gcSeen_) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!ask.started || now - ask.since >= kPackAskMaxAge) {
+            ask.started = true;
+            ask.since = now;
+            ask.there.clear();
+            ask.guard.reset();
+        }
+    }
     auto it = ask.there.find(packKey);
     if (it != ask.there.end()) return it->second;
     int answer;
-    if (gcSeen_) {   // (gcBlocked also says yes for a pack that is not there)
+    if (gcSeen_) {
         if (!ask.guard) ask.guard = std::make_shared<GcGuard>(countedStore(), crypto());
-        Result<bool> b = ask.guard->gcBlocked(packKey);
-        answer = b.ok() ? (b.value ? 0 : 1) : -1;
+        Result<GcGuard::PackState> b = ask.guard->packState(packKey);
+        answer = !b.ok() ? -1 : b.value == GcGuard::PackState::Free ? 1 : b.value == GcGuard::PackState::Held ? 2 : 0;
     } else {
         Result<bool> e = countedStore().exists(packKey);
         answer = e.ok() ? (e.value ? 1 : 0) : -1;
@@ -1752,13 +1761,17 @@ Status Device::settleGcPending(PublishSummary *sum) {
         inPack[k] = index_.piecesInPack(k);
         if (!inPack[k].empty()) continue;
         // The index does not know the pack and its packs/ copy cannot be read (a cleaner moved it): its index is read from trash/ before
-        // the name is let go, so nothing that was reused from it goes unhealed.
+        // the name is let go. If that cannot be read either (gone, or damaged) the pieces reused from it cannot be named, so they cannot be
+        // healed here: it is said in the log, and what a file still names is found missing by the next walk.
         Result<std::vector<PackEntry>> t = readPackIndex(*store_, trashKeyFor(k), crypto());
         if (t.ok()) {
             index_.adoptPack(k, t.value);
             inPack[k] = index_.piecesInPack(k);
         } else if (t.status.code != Status::NotFound && t.status.code != Status::Corrupt) {
             return t.status;
+        } else {
+            std::fprintf(stderr, "jeffdrive: WARNING after-check: the index of pack %s cannot be read from packs/ or trash/ (%s); pieces reused from it cannot be healed\n",
+                         k.c_str(), t.status.message.c_str());
         }
     }
     std::vector<std::pair<Fingerprint, Bytes>> healed;
@@ -4115,7 +4128,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                         HistoryOptions ho;
                         ho.packsExist = ho.searchPacks = true;
                         History asking(*this, ho);
-                        auto page = asking.versions(c.path, 0, size_t(1) << 20);
+                        auto page = asking.versions(c.path, 0, size_t(1) << 20, &packThere);
                         heldAsked = page.ok();
                         if (page.ok()) for (const VersionInfo &vi : page.value.items) held[vi.id] = vi.available;
                     }
@@ -4148,7 +4161,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                     HistoryOptions ho;
                     ho.packsExist = ho.searchPacks = true;
                     History asking(*this, ho);
-                    auto page = asking.versions(keptPath, 0, size_t(1) << 20);
+                    auto page = asking.versions(keptPath, 0, size_t(1) << 20, &packThere);
                     if (!page.ok()) return -1;
                     for (const VersionInfo &vi : page.value.items) {
                         if (!(vi.id == kv)) continue;
@@ -5607,7 +5620,8 @@ Status Device::pullInner(PullSummary &sum) {
             retriedAfterFailure = true;
             // A pack a cleaner took (NotFound) has had its pieces stored again somewhere new: packs/ is listed once and only the indexes
             // not read yet are read (not every index again); the pieces that failed are already marked, so the retry looks elsewhere.
-            bool onlyGone = gcSeen_;
+            // A pack that was unreadable earlier is not read again by that, which a rebuild does: any such pack means a rebuild.
+            bool onlyGone = gcSeen_ && index_.unreadableCount() == 0;
             for (size_t i : again) onlyGone = onlyGone && got[i].code == Status::NotFound;
             const Status st = onlyGone ? index_.addNewPacks(*store_, nullptr, crypto()) : index_.rebuild(*store_, nullptr, crypto());
             if (!st.ok()) {

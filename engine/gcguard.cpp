@@ -163,19 +163,26 @@ Result<bool> GcGuard::nameBlocked(const std::string &packKey) {
     return r;
 }
 
-Result<bool> GcGuard::gcBlocked(const std::string &packKey) {
+Result<GcGuard::PackState> GcGuard::packState(const std::string &packKey) {
     std::lock_guard<std::mutex> lock(m_);
-    Result<bool> r;
+    Result<PackState> r;
     if (Status s = load(); !s.ok()) { r.status = s; return r; }
-    if (unreadable_ != 0) { r.value = true; return r; }
-    if (named_.count(packKey) || trash_.count(packKey)) { r.value = true; return r; }
+    if (unreadable_ != 0 || named_.count(packKey) || trash_.count(packKey)) { r.value = PackState::Held; return r; }
     auto it = exists_.find(packKey);
     if (it == exists_.end()) {
         Result<bool> e = store_.exists(packKey);
         if (!e.ok()) { r.status = e.status; return r; }
         it = exists_.emplace(packKey, e.value).first;
     }
-    r.value = !it->second;
+    r.value = it->second ? PackState::Free : PackState::Gone;
+    return r;
+}
+
+Result<bool> GcGuard::gcBlocked(const std::string &packKey) {
+    Result<bool> r;
+    Result<PackState> s = packState(packKey);
+    if (!s.ok()) { r.status = s.status; return r; }
+    r.value = s.value != PackState::Free;
     return r;
 }
 

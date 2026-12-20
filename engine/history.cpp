@@ -101,7 +101,11 @@ struct History::Want {
 };
 
 struct History::Check {
-    PackAsk packThere;  // 1 there, 0 gone (or taken by a cleaner, R7), -1 could not tell
+    PackAsk packThere;  // 1 there, 0 gone, 2 held by a cleaner (R7), -1 could not tell
+    PackAsk *shared = nullptr;  // a caller's own (a publish walk's): its answers and guard are used, and expire, in place of the above
+    // A plan's answer without packsExist still must not say Yes for a pack a cleaner holds (R7): once a policy is seen, that one question is asked.
+    bool askHeld = false;
+    PackAsk &asked() { return shared ? *shared : packThere; }
     // A restore is about to fetch: a piece that is on the bad list is tried again by the fetch (a pack that was gone may
     // be back; one that verifies comes off the list), so it is not counted as missing here.
     bool tryBad = false;
@@ -214,11 +218,11 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
                 else ++unknown;
                 continue;
             }
-            if (!options_.packsExist) continue;
+            if (!options_.packsExist && !(c.askHeld && d_.gcSeen_)) continue;
             bool there = false, couldNotTell = false;
             for (const PieceLocation &loc : d_.index_.locations(fp)) {
                 if (d_.index_.isBad(fp, loc.packKey)) continue;
-                const int here = d_.packThere(loc.packKey, c.packThere);
+                const int here = d_.packThere(loc.packKey, c.asked());
                 if (here == 1) { there = true; break; }
                 if (here < 0) couldNotTell = true;
             }
@@ -295,7 +299,7 @@ std::vector<VersionRef> History::versionsForEntry(const std::string &path, const
     return out;
 }
 
-Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit) {
+Result<VersionPage> History::versions(const std::string &path, uint64_t offset, size_t limit, PackAsk *ask) {
     Result<VersionPage> r;
     if (r.status = ensureOpen(); !r.status.ok()) return r;
     const uint64_t req0 = d_.storeRequestCount(), got0 = d_.storeBytesDownloaded();
@@ -311,6 +315,7 @@ Result<VersionPage> History::versions(const std::string &path, uint64_t offset, 
     const int64_t clock = d_.clockMs();
     r.value.total = refs.size();
     Check check;
+    check.shared = ask;
     for (uint64_t k = offset; k < refs.size() && r.value.items.size() < limit; ++k) {
         const size_t i = refs.size() - 1 - size_t(k);  // newest first
         const VersionRef &v = refs[i];
@@ -415,6 +420,7 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
     const bool saved = options_.packsExist;
     options_.packsExist = packsExist;
     Check check;
+    check.askHeld = true;
     const std::set<std::string> contested = contestedPaths(now);
     const std::string from = folder.empty() ? std::string() : folder + "/";
     auto a = from.empty() ? then.files.begin() : then.files.lower_bound(from);

@@ -60,6 +60,10 @@ public:
     // True when a reused piece of this pack must not be named: an intent names it, it is in trash/, or it is not there; or an intent
     // cannot be read (or gc/intent/ cannot be listed, not just for now), so any pack may be named. An error when the bucket cannot say.
     Result<bool> gcBlocked(const std::string &packKey);
+    // Why a pack may not be counted on: Free (there, and no cleaner has it), Held (a cleaner has it: an intent names it, it is in trash/, or an
+    // intent cannot be read, so it may be there still), Gone (not in the bucket and not held). An error when the bucket cannot say.
+    enum class PackState { Free, Held, Gone };
+    Result<PackState> packState(const std::string &packKey);
     // True when a NEW pack with this name must not be put: an intent names it, or it is in trash/. (Not "it is there": the same bytes put
     // again are harmless unless the name is taken by a cleaner.) An error when the bucket cannot say. Safe to call from several threads.
     Result<bool> nameBlocked(const std::string &packKey);

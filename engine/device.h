@@ -9,6 +9,7 @@
 #include <functional>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -251,9 +252,14 @@ int keptCopyStandsForTest(const State &drive, const DriveState &history, const s
 
 class GcGuard;
 // What one decision (a walk, a History question) has learned about packs: the answers, and the intents and trash/ it read once.
+// With a policy seen the answers and the guard expire (kPackAskMaxAge of steady-clock time): a cleaner's intent or trash/ move after the
+// first question is seen by a long walk or restore, and the cost per decision stays small.
+constexpr std::chrono::seconds kPackAskMaxAge{60};
 struct PackAsk {
-    std::map<std::string, int> there;  // 1 there, 0 gone or taken by a cleaner, -1 could not be told
+    std::map<std::string, int> there;  // 1 there, 0 gone from the bucket, 2 held by a cleaner (an intent, trash/), -1 could not be told
     std::shared_ptr<GcGuard> guard;
+    bool started = false;                          // (only once a policy is seen)
+    std::chrono::steady_clock::time_point since;   // when `there` and `guard` were last emptied
 };
 
 class Device {
@@ -1012,8 +1018,9 @@ private:
     size_t doubtLimit() const { return options_.doubtMax ? options_.doubtMax : size_t(5000); }
     bool forgetMissingPacks(const Recipe &recipe);
     int piecesInAnnouncedPacks(const Recipe &recipe, PackAsk &there);
-    // R7: is this pack one a decision that trusts old History may count on? 1 yes, 0 no (not in the bucket; and, once a policy shorter than
-    // Forever has been seen, also named by a live intent or in trash/), -1 the bucket could not say. Asked once per pack in `ask`.
+    // R7: is this pack one a decision that trusts old History may count on? 1 yes, 0 gone from the bucket, 2 held by a cleaner (named by a
+    // live intent or in trash/, or an intent cannot be read; only once a policy shorter than Forever has been seen), -1 the bucket could not
+    // say. Callers trust only 1; only 0 may be written down as lost. Asked once per pack in `ask` (answers expire after kPackAskMaxAge).
     int packThere(const std::string &packKey, PackAsk &ask);
     void finishChoiceReport(std::set<std::string> awaiting, std::map<std::string, AwaitInfo> info, const std::set<std::string> &stillPending);
     static std::string notBackedUpReason();

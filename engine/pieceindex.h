@@ -74,6 +74,8 @@ public:
     // Forgets every location (not the bad list).
     void clear();
 
+    // How many packs are noted unreadable (addNewPacks() does not read those again; rebuild() does).
+    size_t unreadableCount() const { return unreadable_.size(); }
     // True if the index has read this pack, or found it unreadable.
     bool hasPack(const std::string &packKey) const { return packIds_.count(packKey) != 0 || unreadable_.count(packKey) != 0; }
     // True if some pack is known to hold the piece, bad location or not.

@@ -226,7 +226,8 @@ public:
     // The versions of one path, newest first, `limit` at a time from `offset`. Cost: no request for the list;
     // for the page, two requests per pack it uses that this computer has not read, and one per distinct pack
     // when packsExist.
-    Result<VersionPage> versions(const std::string &path, uint64_t offset, size_t limit);
+    // `ask`: a caller's own answers about packs (a publish walk asks many paths: one guard, one view, answers that expire).
+    Result<VersionPage> versions(const std::string &path, uint64_t offset, size_t limit, PackAsk *ask = nullptr);
     // Files under `folder` ("" is the whole drive) that were deleted and are not there now, newest deletion
     // first. Memory is one page, however many files were deleted; each call looks at every path once.
     Result<DeletedPage> deleted(const std::string &folder, const DeletedCursor &after, size_t limit);
