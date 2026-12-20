@@ -96,7 +96,7 @@ TEST(a_pull_after_new_packs_lists_no_packs_and_reads_only_the_announced_ones) {
     CHECK(g.ok());
     CHECK_EQ(g.value.fetched, uint64_t(50));
     const auto d = a.counts() - c0;
-    CHECK_EQ(d.list, uint64_t(2));   // the journal folders, and policy/ (read once at open)  // only the journal folders
+    CHECK_EQ(d.list, uint64_t(1));  // only the journal folders (the drive is open: no read of policy/)
     // folders, the batch and two misses, the roster's next number, and each new pack once, whole (its index comes from the same bytes)
     CHECK_EQ(d.total(), 1 + 3 + 1 + added);
 }
