@@ -84,8 +84,8 @@ while [ $# -gt 0 ]; do
         --jobs) jobs=$2; shift 2 ;;
         --timeout) limit=$2; limitgiven=1; shift 2 ;;
         --no-kind-swaps) kindswaps=1; shift ;;
-        --encrypted) crypt="--encrypted"; shift ;;
-        --plain) crypt="--plain"; shift ;;
+        --encrypted) crypt="$crypt --encrypted"; shift ;;
+        --plain) crypt="$crypt --plain"; shift ;;
         --restore-heavy) crypt="$crypt --restore-heavy"; heavy=1; shift ;;
         --folder-choice) fchoice="--folder-choice"; shift ;;
         --retention) crypt="$crypt --retention"; shift ;;
