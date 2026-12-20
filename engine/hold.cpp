@@ -112,43 +112,76 @@ Status HoldKeeper::begin(std::vector<VersionId> versions) {
         numbers_.push_back(next_());
         keys_.push_back(holdKey(device_, numbers_.back()));
     }
-    Status s = writeAll();
+    Status s = writeAll(false);
     if (!s.ok()) finish();
     return s;
 }
 
-Status HoldKeeper::writeAll() {
+Status HoldKeeper::writeAll(bool renewing) {
+    // The service's time is read before the first write, so the age counted from it is never short. Without it the hold's age could not
+    // be known later, so nothing is written.
     Result<int64_t> svc = store_.serviceTime();
+    if (!svc.ok()) return svc.status;
+    if (renewing && svc.value - wroteService_ >= kHoldLostSeconds) {
+        lost_ = true;
+        return Status::error(Status::NotFound, "the hold went stale before it was renewed");
+    }
     for (size_t i = 0; i < parts_.size(); ++i) {
         HoldBody b;
-        b.serviceTime = svc.ok() ? svc.value : 0;
+        b.serviceTime = svc.value;
         b.versions = parts_[i];
         if (Status s = store_.put(keys_[i], encodeHold(b, device_, numbers_[i], crypto_)); !s.ok()) return s;
     }
     wroteAt_ = clock_();
+    wroteService_ = svc.value;
     return Status::good();
 }
 
 bool HoldKeeper::stillHeld() {
+    if (lost_) return false;
+    if (keys_.empty()) return true;
     for (const std::string &k : keys_) {
         Result<bool> e = store_.exists(k);
-        if (e.ok() && !e.value) return false;
+        if (!e.ok() || !e.value) {   // gone, or not confirmed: never "held"
+            lost_ = true;
+            return false;
+        }
+    }
+    Result<int64_t> svc = store_.serviceTime();
+    if (!svc.ok() || svc.value - wroteService_ >= kHoldLostSeconds) {
+        lost_ = true;
+        return false;
     }
     return true;
 }
 
 Status HoldKeeper::renewIfDue() {
     if (keys_.empty()) return Status::good();
+    if (lost_) return Status::error(Status::NotFound, "the hold is lost");
     const int64_t now = clock_();
     if (now >= wroteAt_ && now - wroteAt_ < kHoldRenewMs) return Status::good();
-    return writeAll();
+    return writeAll(true);
 }
 
-void HoldKeeper::finish() {
-    for (const std::string &k : keys_) (void)removeHold(store_, k);
-    keys_.clear();
-    parts_.clear();
-    numbers_.clear();
+bool HoldKeeper::confirm() {
+    if (!stillHeld()) return false;
+    (void)renewIfDue();   // a failed write is not a loss yet: the age counts from the last one that worked, and stillHeld() sees it
+    return !lost_;
+}
+
+void HoldKeeper::finish() noexcept {
+    try {
+        for (const std::string &k : keys_) {
+            try {
+                (void)removeHold(store_, k);
+            } catch (...) {
+            }
+        }
+        keys_.clear();
+        parts_.clear();
+        numbers_.clear();
+    } catch (...) {
+    }
 }
 
 }  // namespace jd

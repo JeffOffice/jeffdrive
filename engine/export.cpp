@@ -469,11 +469,10 @@ ExportResult ExportRun::go() {
         }
         if (!private_.empty()) tightenPrivate(private_);
         if (hold) {
-            if (!hold->stillHeld()) {
+            if (!hold->confirm()) {
                 sf_->removeTemp();
-                return refuse(Status::NotFound, "the export's hold on the drive's versions was removed, so the drive may clean them up; the export stopped");
+                return refuse(Status::NotFound, "the export's hold on the drive's versions was removed or went stale, so the drive may clean them up; the export stopped");
             }
-            (void)hold->renewIfDue();
         }
         // One round: the next files, classified, then their missing bytes fetched together.
         struct Item {

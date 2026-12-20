@@ -539,11 +539,10 @@ void History::holdEnd() {
 // Before a batch of wants: the hold is still there (a lost one ends the restore), and renewed when an hour is up.
 bool History::holdOk() {
     if (!hold_) return true;
-    if (!hold_->stillHeld()) {
+    if (!hold_->confirm()) {
         holdLost_ = true;
         return false;
     }
-    (void)hold_->renewIfDue();
     return true;
 }
 
@@ -553,13 +552,6 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     for (size_t i = 0; i < wants.size(); ++i) {
         out[i].result = RestoreResult::Cancelled;
         out[i].path = wants[i].target;
-    }
-    if (!holdOk()) {
-        for (RestoreOutcome &o : out) {
-            o.result = RestoreResult::MissingPiece;
-            o.detail = "the restore's hold on these versions is gone, so the drive may clean them up; the restore stopped";
-        }
-        return;
     }
     // Nothing may be written into a folder that is empty where files are recorded: the disk is probably away, and what is put there
     // would be put on the wrong disk, and would end the hold on the other files (docs/design.md, "An empty folder is not a deletion").
@@ -590,8 +582,16 @@ void History::place(std::vector<Want> &wants, std::vector<RestoreOutcome> &out, 
     Check safeCheck;   // which packs are in the bucket, asked once each for all the files of this restore
     std::vector<char> reported(wants.size(), 0);
     for (size_t from = 0; from < wants.size() && !killed;) {
-        if (stop()) break;
-        if (hold_) (void)hold_->renewIfDue();
+        if (stop()) break;   // a stop is kept as a stop, whatever became of the hold
+        // Before any piece of these files is read: the hold is there and young. A lost one ends the restore; each file left says so.
+        if (!holdOk()) {
+            for (size_t j = from; j < wants.size(); ++j) {
+                if (out[j].result != RestoreResult::Cancelled) continue;
+                out[j].result = RestoreResult::MissingPiece;
+                out[j].detail = "the restore's hold on these versions is gone, so the drive may clean them up; the restore stopped";
+            }
+            break;
+        }
         std::vector<size_t> ready;
         std::vector<FileStore::RestoreJob> jobs;
         std::vector<fs::path> tmps;
@@ -982,10 +982,12 @@ FolderRestore History::restoreDeletedFolder(const std::string &folder, const Res
         }
         std::vector<RestoreOutcome> out;
         place(wants, out, control);
+        bool stalled = false;   // a hold lost in this batch: from the first file refused for it on, nothing was finished
         for (const RestoreOutcome &o : out) {
             if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) { f.cancelled = true; continue; }
             tally(f, o);
-            if (!holdLost_) f.resumeAfter = o.path;
+            if (holdLost_ && o.result == RestoreResult::MissingPiece) stalled = true;
+            if (!stalled) f.resumeAfter = o.path;
         }
         if (f.cancelled) break;
     }
@@ -1128,6 +1130,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     // taken out (the folder may have held only those): its outcome is counted after that, not now.
     std::vector<Want> retryWants;
     std::vector<RestoreOutcome> retryFirst;
+    std::string resumeBeforeRetry;   // resumeAfter as it stood before the first file that waits for its second try
     constexpr size_t kMaxRetries = 1000;
     // A name that may be tried again is reported once, with its last outcome, not twice.
     RestoreControl firstControl = control;
@@ -1138,10 +1141,13 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     auto flush = [&]() {
         if (wants.empty()) return;
         place(wants, out, firstControl);
+        bool stalled = false;   // a hold lost in this batch: the files from the first one refused for it on were not finished
         for (size_t i = 0; i < out.size(); ++i) {
             const RestoreOutcome &o = out[i];
+            if (holdLost_ && o.result == RestoreResult::MissingPiece) stalled = true;
             if (o.result == RestoreResult::Cancelled || o.result == RestoreResult::Killed) { f.cancelled = true; continue; }
             if (options.removeNewer && o.result == RestoreResult::InTheWay && retryWants.size() < kMaxRetries) {
+                if (retryWants.empty()) resumeBeforeRetry = f.resumeAfter;
                 retryWants.push_back(wants[i]);
                 retryFirst.push_back(o);
                 if (!f.cancelled) f.resumeAfter = o.path;
@@ -1149,7 +1155,7 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
             }
             if (options.removeNewer && o.result == RestoreResult::InTheWay && control.onFile) control.onFile(o);   // past the cap: reported now
             tally(f, o);
-            if (!f.cancelled && !holdLost_) f.resumeAfter = o.path;
+            if (!f.cancelled && !stalled) f.resumeAfter = o.path;
         }
         wants.clear();
     };
@@ -1202,6 +1208,9 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
     }
     if (!f.cancelled && !holdLost_) flush();
     std::set<std::string> removed;
+    // Taking the newer files out is the one step that cannot be undone, and the second try reads the hold's versions again: the hold is
+    // asked about before either. A lost one removes nothing.
+    if (!f.cancelled && !holdLost_ && options.removeNewer) holdOk();
     if (!f.cancelled && !holdLost_ && options.removeNewer) {
         // The removals are the person's own act: they are not held (see Device::recordOwnRemoval). A folder that is already held, or
         // found empty where files are recorded, takes none.
@@ -1224,9 +1233,11 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
             }
         }
     }
-    if (!retryWants.empty() && !holdLost_) {
+    if (!retryWants.empty()) {
+        // A hold lost before this point leaves these files unfinished: each is reported (it was held back above) and counted.
+        const bool lostBefore = holdLost_;
         std::vector<RestoreOutcome> again;
-        if (!f.cancelled) {
+        if (!f.cancelled && !lostBefore) {
             // The first look already reported these names: only a name that is now placed is reported again.
             RestoreControl second = control;
             second.onFile = [&](const RestoreOutcome &o) { if (control.onFile && o.result != RestoreResult::InTheWay) control.onFile(o); };
@@ -1235,9 +1246,21 @@ FolderRestore History::applyAsOf(int64_t timeMs, const std::string &folder, cons
         for (size_t i = 0; i < retryFirst.size(); ++i) {
             const bool ran = i < again.size() && again[i].result != RestoreResult::Cancelled && again[i].result != RestoreResult::Killed;
             if (!ran && !again.empty()) f.cancelled = true;
-            const RestoreOutcome &last = ran ? again[i] : retryFirst[i];
-            if (last.result == RestoreResult::InTheWay && control.onFile) control.onFile(last);
+            RestoreOutcome last = ran ? again[i] : retryFirst[i];
+            if (lostBefore) {
+                last.result = RestoreResult::MissingPiece;
+                last.detail = "the restore's hold on these versions is gone, so the drive may clean them up; the restore stopped";
+                if (control.onFile) control.onFile(last);
+            } else if (last.result == RestoreResult::InTheWay && control.onFile) {
+                control.onFile(last);
+            }
             tally(f, last);
+        }
+        // The resume point never passes a file that was not finished: a restore that lost its hold starts again at the first of them
+        // (the files after it that were placed are found there, and cost nothing).
+        if (holdLost_) {
+            f.resumeAfter = resumeBeforeRetry;
+            f.resumeInRemovals = false;
         }
     }
     if (holdLost_) f.status = Status::error(Status::NotFound, "the restore's hold was removed from the drive, so the restore stopped");

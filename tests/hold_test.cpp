@@ -5,8 +5,10 @@
 #include <fstream>
 #include <memory>
 #include <random>
+#include <ctime>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include "check.h"
 #include "device.h"
 #include "drivekey.h"
@@ -128,13 +130,37 @@ public:
     }
     Status put(const std::string &k, const Bytes &d) override {
         note(k);
-        if (k.compare(0, 8, "gc/hold/") == 0) ++holdPuts[k];
+        if (k.compare(0, 8, "gc/hold/") == 0) {
+            if (failHoldPuts) return Status::error(Status::Unavailable, "refused");
+            ++holdPuts[k];
+            Status s = MemStore::put(k, d);
+            if (eraseHoldAfterPut) objects.erase(k);
+            return s;
+        }
         return MemStore::put(k, d);
     }
-    Result<bool> exists(const std::string &k) override { note(k); return MemStore::exists(k); }
+    Result<bool> exists(const std::string &k) override {
+        note(k);
+        if (existsFails) {
+            Result<bool> r;
+            r.status = Status::error(Status::Unavailable, "no answer");
+            return r;
+        }
+        return MemStore::exists(k);
+    }
     Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override { note(p); return MemStore::list(p, a, n); }
     Result<std::vector<ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override { note(p); return MemStore::listTimed(p, a, n); }
     Status remove(const std::string &k) override { note(k); return MemStore::remove(k); }
+    // What the hold tests watch: pack reads, the hold's state at the first of them, and faults to inject.
+    int packGets = 0;
+    bool holdThereAtFirstPackGet = false;
+    bool failHoldPuts = false, existsFails = false, eraseHoldAfterPut = false;
+    void sawPack(const std::string &k) {
+        if (k.compare(0, 6, "packs/") != 0) return;
+        if (packGets++ == 0) holdThereAtFirstPackGet = !holds().empty();
+    }
+    Result<Bytes> getRange(const std::string &k, uint64_t o, uint64_t l) override { sawPack(k); return MemStore::getRange(k, o, l); }
+    Result<Tail> getTail(const std::string &k, uint64_t l) override { sawPack(k); return MemStore::getTail(k, l); }
     std::vector<std::string> holds() {
         std::vector<std::string> out;
         for (const auto &kv : objects)
@@ -170,6 +196,11 @@ struct Rig {
     std::shared_ptr<const OwnedCrypto> crypto;
     int64_t now = kStartMs, then = 0;
     const DriveCrypto *dc() const { return crypto ? crypto->crypto() : nullptr; }
+    // The service's clock as the hold sees it: the real time plus a skew a test moves (a computer that slept, a service that moved on).
+    int64_t skewSeconds = 0;
+    void armService() {
+        mem.serviceClock = [this]() { return int64_t(std::time(nullptr)) + skewSeconds; };
+    }
     Rig(const std::string &n, bool policy, bool sealed = false) : base(fs::path(JD_TEST_TMP) / n), root(base / "folder"), state(base / "state") {
         std::error_code ec;
         fs::remove_all(base, ec);
@@ -300,21 +331,102 @@ TEST(hold_a_hold_is_renewed_every_hour_by_writing_the_same_key_again) {
     CHECK_EQ(q.mem.holdPuts.begin()->second, 1);
 }
 
+std::string pathOf(int i) { return "f" + std::to_string(i) + ".bin"; }
+
+// Every file of the folder is whole: the first version (3000 bytes) or the second (3100), never a stub, and nothing else is there.
+void checkNoHalfFile(Rig &r) {
+    size_t files = 0;
+    for (const auto &e : fs::recursive_directory_iterator(r.root)) {
+        if (!e.is_regular_file()) continue;
+        ++files;
+        const uint64_t n = e.file_size();
+        CHECK(n == 3000 || n == 3100);
+    }
+    CHECK_EQ(files, size_t(kFiles));
+    CHECK(!fs::exists(r.state / "restore"));   // the restore's temporary copies are gone
+}
+
+// The paths of a restore to `then`, in the order a restore takes them.
+std::vector<std::string> restoreOrder() {
+    std::vector<std::string> v;
+    for (int i = 0; i < kFiles; ++i) v.push_back(pathOf(i));
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
 TEST(hold_a_restore_stops_when_its_hold_vanishes_and_says_so_per_file) {
     Rig r("hold_vanish", true);
     History h(*r.d);
     RestoreControl rc;
-    int calls = 0;
-    rc.onFile = [&](const RestoreOutcome &) {
+    int calls = 0, missing = 0;
+    std::string detail;
+    rc.onFile = [&](const RestoreOutcome &o) {
+        if (o.result == RestoreResult::MissingPiece) { ++missing; detail = o.detail; }
         if (++calls == 1)
-            for (const std::string &k : r.mem.holds()) r.mem.objects.erase(k);   // dropped by someone else, after the first batch began
+            for (const std::string &k : r.mem.holds()) r.mem.objects.erase(k);   // dropped by someone else, after the first chunk began
     };
     FolderRestore f = h.applyAsOf(r.then, "", ApplyOptions(), rc);
     CHECK(!f.status.ok());
-    CHECK_EQ(f.restored, uint64_t(64));        // the first batch of 64 was checked before the hold went
-    CHECK_EQ(f.missingPiece, uint64_t(64));    // the second was refused whole
-    CHECK(f.restored + f.missingPiece < uint64_t(kFiles));   // and the rest was never tried
+    CHECK_EQ(int(f.status.code), int(Status::NotFound));
+    CHECK_EQ(f.restored, uint64_t(32));        // the first chunk of 32 was read before the hold went
+    CHECK_EQ(f.missingPiece, uint64_t(32));    // the rest of its batch of 64 was refused whole, and the later batches never tried
+    CHECK_EQ(missing, 32);                     // and every one of them was reported to the caller, not only counted
+    CHECK(detail.find("hold") != std::string::npos);
+    CHECK_EQ(f.resumeAfter, restoreOrder()[31]);   // the restart is after the last file that was placed, not after the refused ones
     CHECK(r.mem.holds().empty());
+    int whole = 0;
+    for (int i = 0; i < kFiles; ++i) whole += fs::file_size(r.root / pathOf(i)) == 3000 ? 1 : 0;
+    CHECK_EQ(whole, 32);
+    checkNoHalfFile(r);
+}
+
+TEST(hold_a_restore_that_is_stopped_keeps_the_stop_when_the_hold_is_lost_too) {
+    Rig r("hold_vanish_cancel", true);
+    History h(*r.d);
+    RestoreControl rc;
+    bool stopNow = false;
+    rc.cancelled = [&]() { return stopNow; };
+    int calls = 0;
+    rc.onFile = [&](const RestoreOutcome &) {
+        if (++calls != 64) return;   // the last file of the first batch: the next batch finds the stop and the lost hold together
+        stopNow = true;
+        for (const std::string &k : r.mem.holds()) r.mem.objects.erase(k);
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", ApplyOptions(), rc);
+    CHECK(f.cancelled);
+    CHECK_EQ(f.restored, uint64_t(64));
+    CHECK_EQ(f.missingPiece, uint64_t(0));   // the person's stop is a stop, not a refusal for a hold
+    checkNoHalfFile(r);
+}
+
+TEST(hold_the_hold_is_there_before_the_first_piece_is_read) {
+    for (bool exportToo : {false, true}) {
+        Rig r(exportToo ? "hold_first_export" : "hold_first", true);
+        if (exportToo) {
+            ExportOptions o;
+            o.driveId = "test-drive";
+            CHECK(exportDrive(*r.d, r.base / "out", o).status.ok());
+        } else {
+            History h(*r.d);
+            CHECK(h.applyAsOf(r.then, "", ApplyOptions()).status.ok());
+        }
+        CHECK(r.mem.packGets > 0);
+        CHECK(r.mem.holdThereAtFirstPackGet);
+    }
+}
+
+TEST(hold_a_hold_lost_before_the_first_read_means_no_piece_is_read) {
+    Rig r("hold_lost_first", true);
+    r.mem.eraseHoldAfterPut = true;   // gone the moment it is written
+    History h(*r.d);
+    FolderRestore f = h.applyAsOf(r.then, "", ApplyOptions());
+    CHECK(!f.status.ok());
+    CHECK_EQ(int(f.status.code), int(Status::NotFound));
+    CHECK_EQ(r.mem.packGets, 0);
+    CHECK_EQ(f.restored, uint64_t(0));
+    CHECK_EQ(f.missingPiece, uint64_t(64));
+    CHECK(f.resumeAfter.empty());
+    checkNoHalfFile(r);
 }
 
 TEST(hold_an_export_stops_when_its_hold_vanishes) {
@@ -330,7 +442,299 @@ TEST(hold_an_export_stops_when_its_hold_vanishes) {
     };
     ExportResult x = exportDrive(*r.d, r.base / "out", o, c);
     CHECK(!x.status.ok());
+    CHECK_EQ(int(x.status.code), int(Status::NotFound));
     CHECK(x.written < uint64_t(kFiles));
+    CHECK_EQ(x.written, uint64_t(10));   // the round that was under way, no more
+    size_t files = 0;
+    for (const auto &e : fs::recursive_directory_iterator(r.base / "out"))
+        if (e.is_regular_file() && e.path().filename() != kExportMarker) {
+            ++files;
+            CHECK_EQ(e.file_size(), uint64_t(3100));   // whole files only
+        }
+    CHECK_EQ(files, size_t(10));
+}
+
+// ---- a hold that is there but stale, renewals that fail, answers that do not come
+
+TEST(hold_a_hold_not_written_for_twenty_hours_of_service_time_is_lost_though_it_is_there) {
+    MemStore mem;
+    uint64_t n = 0;
+    int64_t clock = 0, svc = 1800000000;
+    mem.serviceClock = [&] { return svc; };
+    HoldKeeper k(mem, nullptr, dev(1), [&] { return ++n; }, [&] { return clock; });
+    CHECK(k.begin({VersionId{dev(1), 1, 0}}).ok());
+    svc += 19 * 3600;
+    CHECK(k.stillHeld());
+    svc += 2 * 3600;   // 21 hours: the cleaner will ignore it at 24, we stop at 20
+    CHECK_EQ(mem.objects.size(), size_t(1));   // it is there
+    CHECK(!k.stillHeld());
+    CHECK(k.lost());
+    svc -= 10 * 3600;
+    CHECK(!k.stillHeld());   // and a lost hold stays lost
+}
+
+TEST(hold_a_sleep_of_a_day_is_not_hidden_by_writing_the_hold_again) {
+    MemStore mem;
+    uint64_t n = 0;
+    int64_t clock = 0, svc = 1800000000;
+    mem.serviceClock = [&] { return svc; };
+    HoldKeeper k(mem, nullptr, dev(1), [&] { return ++n; }, [&] { return clock; });
+    CHECK(k.begin({VersionId{dev(1), 1, 0}}).ok());
+    const Bytes before = mem.objects.begin()->second;
+    clock += 25 * 3600 * 1000LL;   // the computer slept 25 hours; the service's time went on too
+    svc += 25 * 3600;
+    CHECK(!k.renewIfDue().ok());   // it is not renewed: that would put back what the cleaner may have ignored
+    CHECK(mem.objects.begin()->second == before);
+    CHECK(!k.stillHeld());
+    CHECK(!k.confirm());
+}
+
+TEST(hold_a_renewal_that_fails_leaves_the_age_counting_from_the_last_good_write) {
+    MemStore mem;
+    uint64_t n = 0;
+    int64_t clock = 0, svc = 1800000000;
+    mem.serviceClock = [&] { return svc; };
+    struct Refusing : MemStore {
+        bool refuse = false;
+        Status put(const std::string &k, const Bytes &d) override { return refuse ? Status::error(Status::Unavailable, "no") : MemStore::put(k, d); }
+    } store;
+    store.serviceClock = [&] { return svc; };
+    HoldKeeper k(store, nullptr, dev(1), [&] { return ++n; }, [&] { return clock; });
+    CHECK(k.begin({VersionId{dev(1), 1, 0}}).ok());
+    store.refuse = true;
+    for (int hour = 1; hour <= 10; ++hour) {
+        clock += 3600 * 1000LL;
+        svc += 3600;
+        CHECK(!k.renewIfDue().ok());      // each hour a renewal is tried, and refused
+        CHECK(k.stillHeld());             // 10 hours old: still good
+    }
+    svc += 11 * 3600;                      // 21 hours since the last write that worked
+    clock += 11 * 3600 * 1000LL;
+    CHECK(!k.confirm());
+    // A renewal that works moves the age.
+    Refusing again;
+    again.serviceClock = [&] { return svc; };
+    HoldKeeper q(again, nullptr, dev(2), [&] { return ++n; }, [&] { return clock; });
+    CHECK(q.begin({VersionId{dev(2), 1, 0}}).ok());
+    svc += 15 * 3600;
+    clock += 15 * 3600 * 1000LL;
+    CHECK(q.renewIfDue().ok());
+    svc += 15 * 3600;
+    CHECK(q.stillHeld());   // 30 hours since the start, 15 since the renewal
+}
+
+TEST(hold_a_bucket_or_clock_that_cannot_answer_is_never_held) {
+    Rig r("hold_cannot_answer", true);
+    {
+        uint64_t n = 0;
+        HoldKeeper k(r.mem, r.dc(), dev(1), [&] { return ++n; }, [&] { return int64_t(0); });
+        CHECK(k.begin({VersionId{dev(1), 1, 0}}).ok());
+        r.mem.existsFails = true;
+        CHECK(!k.stillHeld());
+        r.mem.existsFails = false;
+        CHECK(!k.stillHeld());   // lost stays lost
+    }
+    {
+        uint64_t n = 0;
+        HoldKeeper k(r.mem, r.dc(), dev(1), [&] { return ++n + 100; }, [&] { return int64_t(0); });
+        CHECK(k.begin({VersionId{dev(1), 1, 0}}).ok());
+        r.mem.serviceClockFails = true;
+        CHECK(!k.stillHeld());
+        r.mem.serviceClockFails = false;
+    }
+    {   // and a hold cannot begin without a service time to count its age from
+        uint64_t n = 0;
+        HoldKeeper k(r.mem, r.dc(), dev(1), [&] { return ++n + 200; }, [&] { return int64_t(0); });
+        r.mem.serviceClockFails = true;
+        CHECK(!k.begin({VersionId{dev(1), 1, 0}}).ok());
+        CHECK_EQ(k.objects(), size_t(0));
+    }
+}
+
+TEST(hold_a_restore_stops_when_the_service_moved_a_day_on_between_batches_though_the_hold_is_there) {
+    Rig r("hold_stale_restore", true);
+    r.armService();
+    History h(*r.d);
+    RestoreControl rc;
+    int calls = 0;
+    rc.onFile = [&](const RestoreOutcome &) {
+        if (++calls == 1) {
+            r.now += 25 * 3600 * 1000LL;   // the computer slept; it renews on waking if nobody asks first
+            r.skewSeconds += 25 * 3600;
+        }
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", ApplyOptions(), rc);
+    CHECK(!f.status.ok());
+    CHECK_EQ(int(f.status.code), int(Status::NotFound));
+    CHECK_EQ(f.restored, uint64_t(32));
+    CHECK_EQ(f.missingPiece, uint64_t(32));
+    CHECK_EQ(r.mem.holdPuts.begin()->second, 1);   // never written again after the lapse
+    CHECK_EQ(f.resumeAfter, restoreOrder()[31]);
+    checkNoHalfFile(r);
+}
+
+TEST(hold_a_restore_whose_renewals_fail_stops_when_the_hold_is_stale) {
+    Rig r("hold_renew_fails", true);
+    r.armService();
+    History h(*r.d);
+    RestoreControl rc;
+    int calls = 0;
+    rc.onFile = [&](const RestoreOutcome &) {
+        if (++calls == 1) {
+            r.mem.failHoldPuts = true;
+            r.now += 2 * 3600 * 1000LL;       // a renewal is due, and refused: the restore goes on, the hold is only 2 hours old
+            r.skewSeconds += 2 * 3600;
+        } else if (calls == 33) {
+            r.now += 19 * 3600 * 1000LL;      // and 21 hours after the last write that worked it is lost
+            r.skewSeconds += 19 * 3600;
+        }
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", ApplyOptions(), rc);
+    CHECK(!f.status.ok());
+    CHECK_EQ(f.restored, uint64_t(64));
+    CHECK_EQ(f.missingPiece, uint64_t(64));   // the whole second batch: nothing of it had been read
+    checkNoHalfFile(r);
+}
+
+TEST(hold_an_export_stops_when_its_hold_goes_stale_or_unconfirmed) {
+    for (int how = 0; how < 2; ++how) {
+        Rig r(how ? "hold_export_exists" : "hold_export_stale", true);
+        r.armService();
+        ExportOptions o;
+        o.driveId = "test-drive";
+        o.filesPerRound = 10;
+        ExportControl c;
+        int calls = 0;
+        c.onFile = [&](const std::string &, int) {
+            if (++calls != 1) return;
+            if (how == 0) { r.now += 25 * 3600 * 1000LL; r.skewSeconds += 25 * 3600; }
+            else r.mem.existsFails = true;
+        };
+        ExportResult x = exportDrive(*r.d, r.base / "out", o, c);
+        CHECK(!x.status.ok());
+        CHECK_EQ(x.written, uint64_t(10));
+        if (how == 0) CHECK_EQ(r.mem.holdPuts.begin()->second, 1);
+    }
+}
+
+// ---- removeNewer with a lost hold
+
+// f1.bin was a file then; now a folder stands there with a file in it. A restore with removeNewer finds the name in the way, takes the
+// newer file out, and tries the name again.
+struct InTheWayRig : Rig {
+    InTheWayRig(const std::string &n) : Rig(n, true) {
+        fs::remove(root / "f1.bin");
+        writeFile(root / "f1.bin" / "inner.txt", randomBytes(7, 900));
+        CHECK(d->publish().ok());
+        now += 1000;
+        mem.holdPuts.clear();
+    }
+};
+
+TEST(hold_removeNewer_with_a_hold_lost_in_the_first_pass_reports_the_waiting_files_and_resumes_before_them) {
+    InTheWayRig r("hold_rn_first");
+    History h(*r.d);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    RestoreControl rc;
+    int calls = 0, forF1 = 0;
+    RestoreResult f1Result = RestoreResult::Restored;
+    rc.onFile = [&](const RestoreOutcome &o) {
+        if (o.path == "f1.bin") { ++forF1; f1Result = o.result; }
+        if (++calls == 1)
+            for (const std::string &k : r.mem.holds()) r.mem.objects.erase(k);
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", ao, rc);
+    CHECK(!f.status.ok());
+    CHECK_EQ(int(f.status.code), int(Status::NotFound));
+    CHECK_EQ(forF1, 1);                                    // the waiting file is reported, once
+    CHECK(f1Result == RestoreResult::MissingPiece);
+    CHECK(f.missingPiece >= uint64_t(1));
+    CHECK_EQ(f.movedToDeleted, uint64_t(0));               // nothing was removed
+    CHECK(fs::exists(r.root / "f1.bin" / "inner.txt"));
+    CHECK_EQ(f.resumeAfter, std::string("f0.bin"));        // a restart takes up at f1.bin, which was not finished
+    CHECK(!f.resumeInRemovals);
+}
+
+TEST(hold_removeNewer_with_a_hold_lost_before_the_removals_removes_nothing_and_retries_nothing) {
+    InTheWayRig r("hold_rn_before_removal");
+    History h(*r.d);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    RestoreControl rc;
+    int calls = 0, forF1 = 0;
+    rc.onFile = [&](const RestoreOutcome &o) {
+        if (o.path == "f1.bin") ++forF1;
+        if (++calls == 128)   // inside the last batch: every earlier check passed, the next is the one before the removals
+            for (const std::string &k : r.mem.holds()) r.mem.objects.erase(k);
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", ao, rc);
+    CHECK(!f.status.ok());
+    CHECK_EQ(int(f.status.code), int(Status::NotFound));
+    CHECK_EQ(f.movedToDeleted, uint64_t(0));
+    CHECK(fs::exists(r.root / "f1.bin" / "inner.txt"));     // the newer file was not taken out
+    CHECK(fs::is_directory(r.root / "f1.bin"));
+    CHECK_EQ(forF1, 1);                                     // the waiting file was reported, not dropped
+    CHECK_EQ(f.resumeAfter, std::string("f0.bin"));
+    CHECK(!f.resumeInRemovals);
+    CHECK(r.mem.holds().empty());
+}
+
+TEST(hold_removeNewer_with_a_hold_lost_in_the_second_try_reports_and_resumes_before_the_waiting_files) {
+    InTheWayRig r("hold_rn_second");
+    History h(*r.d);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    RestoreControl rc;
+    int calls = 0, forF1 = 0;
+    RestoreResult f1Result = RestoreResult::Restored;
+    rc.onFile = [&](const RestoreOutcome &o) {
+        if (o.path == "f1.bin") { ++forF1; f1Result = o.result; }
+        // The only call after all 129 other files were placed and the removal was reported is the second try.
+        if (o.result == RestoreResult::MovedToDeleted)
+            for (const std::string &k : r.mem.holds()) r.mem.objects.erase(k);
+        ++calls;
+    };
+    FolderRestore f = h.applyAsOf(r.then, "", ao, rc);
+    CHECK(!f.status.ok());
+    CHECK_EQ(f.movedToDeleted, uint64_t(1));   // the removal came before the loss, and was a real one
+    CHECK_EQ(forF1, 1);
+    CHECK(f1Result == RestoreResult::MissingPiece);
+    CHECK_EQ(f.resumeAfter, std::string("f0.bin"));
+    CHECK(!f.resumeInRemovals);
+}
+
+// ---- finish never throws
+
+TEST(hold_finish_and_the_destructor_never_throw) {
+    struct Throwing : MemStore {
+        bool boom = false;
+        Status remove(const std::string &k) override {
+            if (boom) throw std::runtime_error("remove failed");
+            return MemStore::remove(k);
+        }
+    } mem;
+    uint64_t n = 0;
+    bool threw = false;
+    try {
+        HoldKeeper k(mem, nullptr, dev(1), [&] { return ++n; }, [] { return int64_t(0); });
+        CHECK(k.begin({VersionId{dev(1), 1, 0}}).ok());
+        mem.boom = true;
+        k.finish();
+        k.finish();
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
+    try {
+        HoldKeeper k(mem, nullptr, dev(1), [&] { return ++n; }, [] { return int64_t(0); });
+        mem.boom = false;
+        CHECK(k.begin({VersionId{dev(1), 2, 0}}).ok());
+        mem.boom = true;
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw);
 }
 
 // ---- the one function that removes a hold
