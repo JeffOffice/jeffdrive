@@ -346,13 +346,13 @@ SLOW_TEST(startup_and_catch_up_requests_on_a_long_drive) {
     r.restart(0);
     const auto before = a.counts();
     CHECK(r.pcs[0].dev->pull().ok());
-    CHECK_EQ((a.counts() - before).total(), uint64_t(8));  // the list, the three probes, the roster's three entries and next number
+    CHECK_EQ((a.counts() - before).total(), uint64_t(9));  // the list, the three probes, the roster's three entries and next number, and policy/ (read once at open)
     CHECK_EQ((a.counts() - before).bytesIn, uint64_t(3 * 24));  // the roster's three entries
-    CHECK_EQ(n.restart.list, uint64_t(1));
-    CHECK_EQ(n.restart.total(), uint64_t(8));
+    CHECK_EQ(n.restart.list, uint64_t(2));  // the journal folders and policy/
+    CHECK_EQ(n.restart.total(), uint64_t(9));
     CHECK_EQ(n.restart.bytesIn, uint64_t(3 * 24));  // the roster's three entries
     CHECK_EQ(n.catchUp.list, uint64_t(1));
     CHECK(n.catchUp.total() <= 4 + 2 * n.packsAdded + 50);
-    CHECK_EQ(n.join.list, uint64_t(2));  // the checkpoint folder (nothing there in this drive) and the journal folders
+    CHECK_EQ(n.join.list, uint64_t(3));  // the checkpoint folder (nothing there in this drive), the journal folders, and policy/
     CHECK(n.join.total() < n.batches + 60);  // the journals once, and only the packs the files need
 }
