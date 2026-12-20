@@ -65,6 +65,12 @@ public:
     void recordReuse(bool on) { writer_.recordReuse(on); }
     void setNameBlocked(PackWriter::NameBlocked f) { writer_.setNameBlocked(std::move(f)); }
     std::vector<Fingerprint> takeReused() { return writer_.takeReused(); }
+    // Adds bytes that were read from the bucket and already checked against `fp` (the after-check's heal): a piece the index has
+    // no good copy of goes into a new pack. False if the bytes do not hash to `fp`. Call flush() after the last.
+    bool storeVerified(const Fingerprint &fp, const Bytes &bytes) {
+        auto r = writer_.add(bytes.data(), bytes.size());
+        return r.ok() && r.value == fp;
+    }
     size_t packsPut() const { return writer_.packsPut(); }
     // A true flag at *pause makes restoreMany() stop fetching: files not finished get Status::Paused.
     // A pause is also wakened through `wake` (whoever sets the flag calls wake->notify() after it): the call that is

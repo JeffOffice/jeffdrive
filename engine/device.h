@@ -38,6 +38,9 @@ class ExportRun;
 // What publish() did, for the caller to show or log.
 struct PublishSummary {
     uint64_t filesScanned = 0;
+    uint64_t piecesHealed = 0;  // reused pieces whose pack was taken after the batch named them: stored again from the bucket (the after-check)
+    uint64_t piecesUnhealed = 0;  // the same, and no copy could be read: the publish says so as an error
+    bool guardHit = false;  // the cleanup guard's before-check found a reused piece's pack taken: nothing was journaled, the pieces are marked bad
     uint64_t filesStored = 0;  // read through the cutter (new or changed on disk)
     uint64_t filesRechecked = 0;  // read again only to compare with the record (nothing uploaded)
     uint64_t putsJournaled = 0;
@@ -328,6 +331,11 @@ public:
         std::function<void()> snapshotSaved;                        // the snapshot was written (counts the saves)
         // publish(): every pack is uploaded and no batch is written yet. true: stop here, as if killed.
         std::function<bool()> stopAfterPacks;
+        // publish(): the packs are in and pieces of packs already on the drive were chosen for reuse, and nothing has been checked yet (the
+        // before-check is next). true: stop here, as if killed. A test may act on the bucket here, as a cleaner would.
+        std::function<bool()> stopBeforeGuard;
+        // publish(): every batch of the walk is written and the after-check is next. true: stop here, as if killed.
+        std::function<bool()> stopAfterAppend;
         // publish(): a batch is in the bucket and the local journal cache does not have it yet. true: stop here, as if killed.
         std::function<bool()> stopBeforeCacheWrite;
         // pull(): a file is restored to its temporary file, not yet checked a last time.
@@ -833,6 +841,9 @@ private:
     Status seePolicy();   // one read of policy/ (a LIST and the policy objects), noted for the guard
     int64_t policyReadMs_ = -1;   // the runner's clock at the last read; -1: open() read it, no time taken yet
     Status guardReused(FileStore &fstore, bool journals, bool &hit);
+    Status afterCheck(PublishSummary &sum);
+    Status gapCheck(int64_t &lastSvc, bool &trips);
+    std::set<Fingerprint> reusedWalk_;   // the pieces this walk's batches reuse from packs already announced (for the after-check)
     Status runGcGuard(bool &hit);
     void guardNames(FileStore &fstore);
     Status checkUnannounced();

@@ -335,6 +335,7 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
 const char kSegMagic[8] = {'J', 'D', 'J', 'C', 'A', 'C', 0x01, '\n'};
 const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
 const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
+constexpr int64_t kGapSeconds = 600;  // the gap rule (R6): more than 10 minutes of service time between two requests
 const char kGcPendMagic[8] = {'J', 'D', 'G', 'C', 'P', 'N', 0x01, '\n'};
 constexpr int kMaxSegments = 16;  // more files than this for one computer are joined into one
 
@@ -1595,6 +1596,7 @@ Status Device::guardReused(FileStore &fstore, bool journals, bool &hit) {
     hit = false;
     const std::vector<Fingerprint> reused = fstore.takeReused();
     if (!gcSeen_ || !journals) return Status::good();
+    reusedWalk_.insert(reused.begin(), reused.end());
     bool added = false;
     for (const Fingerprint &fp : reused) {
         bool mine = false;
@@ -1639,6 +1641,84 @@ Status Device::runGcGuard(bool &hit) {
     if (index_.badChanged()) saveBadList();
     hit = true;
     return saveGcPending();
+}
+
+// The gap rule (R6): the service's time is asked once (only while a reused piece waits for its batch). More than 10 minutes since the
+// last answer (a computer that slept, or a very slow upload), or no answer, and the packs are looked at again: `trips` is true when one
+// of them is held now. Nothing is marked here.
+Status Device::gapCheck(int64_t &lastSvc, bool &trips) {
+    trips = false;
+    if (!gcSeen_ || gcPending_.empty()) return Status::good();
+    const Result<int64_t> t = store_->serviceTime();
+    const bool jumped = !t.ok() || lastSvc == kNoTime || t.value - lastSvc > kGapSeconds;
+    if (t.ok()) lastSvc = t.value;
+    if (!jumped) return Status::good();
+    GcGuard guard(*store_, crypto());
+    for (const std::string &k : gcPending_) {
+        Result<bool> b = guard.gcBlocked(k);
+        if (!b.ok()) return b.status;
+        if (b.value) { trips = true; return Status::good(); }
+    }
+    return Status::good();
+}
+
+// The after-check (R6): the batches of this walk stand. A reused piece whose pack a cleaner holds now (an intent names it, it is in
+// trash/, or it is gone) is read from the BUCKET (packs/ or trash/: the disk may have changed), checked against its fingerprint, and put
+// in a new pack, which the next batch announces. gc-pending is cleared only when that succeeded; a piece no copy of which can be read is
+// an error of the publish (the batch names it), and the pending packs stay.
+Status Device::afterCheck(PublishSummary &sum) {
+    if (!gcSeen_ || gcPending_.empty()) return Status::good();
+    GcGuard guard(*store_, crypto());
+    std::set<std::string> held;
+    for (const std::string &k : gcPending_) {
+        Result<bool> b = guard.gcBlocked(k);
+        if (!b.ok()) return b.status;
+        if (b.value) held.insert(k);
+    }
+    std::vector<std::pair<Fingerprint, Bytes>> healed;
+    std::vector<Fingerprint> lost;
+    for (const Fingerprint &fp : reusedWalk_) {
+        bool safe = false;
+        std::vector<PieceLocation> where;
+        for (const PieceLocation &loc : index_.locations(fp)) {
+            if (!held.count(loc.packKey)) { safe = safe || !index_.isBad(fp, loc.packKey); continue; }
+            where.push_back(loc);
+        }
+        if (safe || where.empty()) continue;
+        Bytes got;
+        bool have = false;
+        for (const PieceLocation &loc : where) {
+            for (const std::string &key : {loc.packKey, trashKeyFor(loc.packKey)}) {
+                PieceLocation at = loc;
+                at.packKey = key;
+                Result<Bytes> r = readPiece(*store_, at, fp, crypto());
+                if (r.ok()) { got = std::move(r.value); have = true; break; }
+                if (r.status.code != Status::NotFound && r.status.code != Status::Corrupt) return r.status;   // (not known: nothing is decided)
+            }
+            if (have) break;
+        }
+        if (have) healed.emplace_back(fp, std::move(got));
+        else lost.push_back(fp);
+    }
+    if (!healed.empty()) {
+        for (const auto &h : healed)
+            for (const PieceLocation &loc : index_.locations(h.first))
+                if (held.count(loc.packKey)) index_.markBad(h.first, loc.packKey);
+        if (index_.badChanged()) saveBadList();
+        FileStore fstore(*store_, index_, options_.packTarget, crypto(), cuttingPool());
+        guardNames(fstore);
+        for (const auto &h : healed)
+            if (!fstore.storeVerified(h.first, h.second)) return io("a piece read for the after-check does not hash to its name");
+        if (Status s = fstore.flush(); !s.ok()) return s;
+        sum.piecesHealed += healed.size();
+    }
+    if (!lost.empty()) {
+        sum.piecesUnhealed += lost.size();
+        const std::string why = std::to_string(lost.size()) + " pieces named by this walk's batches are in a pack a cleaner took, and no copy of them can be read from the bucket";
+        std::fprintf(stderr, "jeffdrive: ERROR after-check: %s\n", why.c_str());
+        return Status::error(Status::Corrupt, why);
+    }
+    return Status::good();
 }
 
 // open(): each own unannounced pack is asked for (never announced without that): one that is gone drops its name and its pieces are
@@ -4263,12 +4343,24 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     sum.packSlotWait = fstore.slotWaitSeconds();
     sum.packFlushWait = fstore.flushWaitSeconds();
     // The before-check (R6): the packs the reused pieces came from are written down, then looked at; a hit writes no batch.
+    reusedWalk_.clear();
+    if (hooks.stopBeforeGuard && hooks.stopBeforeGuard()) {
+        killed_ = true;
+        return io("stopped before the guard (test)");
+    }
+    int64_t lastSvc = kNoTime;
     {
         bool hit = false;
         if (Status s = guardReused(fstore, !units.empty(), hit); !s.ok()) return s;
         if (hit) {
+            reusedWalk_.clear();
             ++sum.skipped;
+            sum.guardHit = true;
             return Status::good();
+        }
+        if (!gcPending_.empty()) {   // (a pack was reused: the service's time is noted, for the gap rule)
+            const Result<int64_t> t = store_->serviceTime();
+            if (t.ok()) lastSvc = t.value;
         }
     }
     if (hooks.stopAfterPacks && hooks.stopAfterPacks()) {
@@ -4307,6 +4399,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             return begun;
         }
     }
+    bool gapHit = false;
     for (size_t at = 0; at < units.size();) {
         std::vector<Change> chunk;
         size_t ids = 0;  // replaced versions named in the chunk so far
@@ -4317,6 +4410,14 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             ids += unitIds;
             for (Change &c : units[at]) chunk.push_back(std::move(c));
             ++at;
+        }
+        {   // the gap rule: a long wait since the last look redoes it; a pack held now stops the rest of the walk (what stands is healed below)
+            bool trips = false;
+            if (Status s = gapCheck(lastSvc, trips); !s.ok()) return s;
+            if (trips) {
+                gapHit = true;
+                break;
+            }
         }
         joinRoster();  // just before the first batch of a computer the roster lacks (never fails the publish)
         const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
@@ -4362,7 +4463,25 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (hooks.stopAfterBatch && hooks.stopAfterBatch(size_t(sum.batchesWritten)))
             return io("stopped after a batch (test)");
     }
-    if (!gcPending_.empty()) {   // every batch of this walk is on the bucket
+    if (hooks.stopAfterAppend && hooks.stopAfterAppend()) {
+        killed_ = true;
+        return io("stopped after the append (test)");
+    }
+    if (gapHit && sum.batchesWritten == 0) {   // nothing stands: as a before-check hit
+        bool hit = false;
+        if (Status s = runGcGuard(hit); !s.ok()) return s;
+        reusedWalk_.clear();
+        ++sum.skipped;
+        sum.guardHit = true;
+        return Status::good();
+    }
+    if (Status s = afterCheck(sum); !s.ok()) return s;
+    if (gapHit) {
+        ++sum.skipped;   // (the rest of the walk waits for the next one)
+        sum.guardHit = true;
+    }
+    reusedWalk_.clear();
+    if (!gcPending_.empty()) {   // every batch of this walk is on the bucket, and its reused pieces are safe
         gcPending_.clear();
         (void)saveGcPending();
     }
