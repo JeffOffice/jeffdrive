@@ -283,6 +283,7 @@ Result<Fingerprint> PackWriter::add(const uint8_t *data, size_t size) {
         return r;
     }
     if (data_.empty()) data_.reserve(target_ + kMaxPiece + kSealOverhead);
+    if (recordReuse_) salt_ += index_.badCopies(r.value);
     PackEntry e;
     e.fp = r.value;
     e.offset = data_.size();
@@ -319,10 +320,18 @@ Status PackWriter::flush() {
 Status PackWriter::seal() {
     if (pool_) return sealAsync();
     const size_t dataSize = data_.size();
+    const size_t salt = salt_;
+    saltPack(data_, entries_, salt);
     sealPack(data_, entries_, crypto_);
     const std::string key = packKeyFor(data_);
     Status st = store_.put(key, data_);
     if (!st.ok()) {
+        if (salt != 0) {  // the pack is built again from its pieces at the next flush
+            data_.erase(data_.begin() + std::ptrdiff_t(dataSize + salt), data_.end());
+            data_.erase(data_.begin(), data_.begin() + std::ptrdiff_t(salt));
+            for (PackEntry &e : entries_) e.offset -= salt;
+            return st;
+        }
         data_.resize(dataSize);  // keep the pieces; a later flush retries
         return st;
     }
@@ -332,6 +341,7 @@ Status PackWriter::seal() {
     data_.clear();
     entries_.clear();
     pending_.clear();
+    salt_ = 0;
     return Status::good();
 }
 
@@ -347,6 +357,8 @@ Status PackWriter::sealAsync() {
     auto job = std::make_shared<Job>();
     job->data = std::move(data_);
     job->entries = std::move(entries_);
+    job->salt = salt_;
+    salt_ = 0;
     data_ = Bytes();
     entries_.clear();
     for (const PackEntry &e : job->entries) flyingPieces_.insert(e.fp);
@@ -404,9 +416,18 @@ Status PackWriter::sealAsync() {
     return Status::good();
 }
 
+// `salt` bytes of zeros in front of the pieces: the offsets move, the pieces do not. A pack is named by its bytes, so a pack of the same pieces
+// in the same order would otherwise be named like one that is already there.
+void PackWriter::saltPack(Bytes &data, std::vector<PackEntry> &entries, size_t salt) {
+    if (salt == 0) return;
+    data.insert(data.begin(), salt, uint8_t(0));
+    for (PackEntry &e : entries) e.offset += salt;
+}
+
 // Seals the pack and names it by its hash: the part of a put that needs no connection. Whoever calls it has
 // marked the job (prep 1) under the gate's mutex first, so one thread does it for each pack.
 void PackWriter::sealJob(Job &j, const DriveCrypto *crypto, const std::function<void(const std::string &)> &probe) {
+    saltPack(j.data, j.entries, j.salt);
     sealPack(j.data, j.entries, crypto);
     j.key = packKeyFor(j.data);
     if (probe) probe(j.key);

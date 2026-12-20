@@ -157,6 +157,7 @@ private:
         Status status;
         bool skipped = false;  // not put, because a pack before it failed
         bool done = false;     // the job has finished (read and written under the gate's mutex)
+        size_t salt = 0;       // see PackWriter::salt_
         int prep = 0;          // 0 not sealed, 1 being sealed and named, 2 done (under the gate's mutex)
     };
     struct InFlight {
@@ -168,6 +169,7 @@ private:
     void takeOne();  // waits for the oldest pack on its way and takes it in
     void takeAny();  // takes in the first pack that has finished, whichever it is (waits for one if none has)
     bool sealOne();  // seals and names a pack on its way that nobody has yet, if any; true if it did
+    static void saltPack(Bytes &data, std::vector<PackEntry> &entries, size_t salt);
     static void sealJob(Job &j, const DriveCrypto *crypto, const std::function<void(const std::string &)> &probe);
     void takeAt(std::deque<InFlight>::iterator it);
     void noteHeld();
@@ -187,6 +189,9 @@ private:
     size_t peak_ = 0;
     size_t ahead_ = 2;
     bool recordReuse_ = false;
+    // With recordReuse(): the bad copies of the pieces in the pack being built. A pack of such pieces is given that many bytes of padding in
+    // front, so that it is not named like the pack that was set aside (an intent may name that one, and a cleaner removes it).
+    size_t salt_ = 0;
     std::unordered_set<Fingerprint, FingerprintHash> reused_;
     double slotWait_ = 0, flushWait_ = 0;
 };
