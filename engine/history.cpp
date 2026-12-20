@@ -101,7 +101,7 @@ struct History::Want {
 };
 
 struct History::Check {
-    std::map<std::string, int> packThere;  // 1 there, 0 gone, -1 could not tell
+    PackAsk packThere;  // 1 there, 0 gone (or taken by a cleaner, R7), -1 could not tell
     // A restore is about to fetch: a piece that is on the bad list is tried again by the fetch (a pack that was gone may
     // be back; one that verifies comes off the list), so it is not counted as missing here.
     bool tryBad = false;
@@ -218,13 +218,9 @@ void History::checkPieces(const VersionRef &v, Check &c, Availability &a, uint64
             bool there = false, couldNotTell = false;
             for (const PieceLocation &loc : d_.index_.locations(fp)) {
                 if (d_.index_.isBad(fp, loc.packKey)) continue;
-                auto it = c.packThere.find(loc.packKey);
-                if (it == c.packThere.end()) {
-                    Result<bool> e = d_.countedStore().exists(loc.packKey);
-                    it = c.packThere.emplace(loc.packKey, e.ok() ? (e.value ? 1 : 0) : -1).first;
-                }
-                if (it->second == 1) { there = true; break; }
-                if (it->second < 0) couldNotTell = true;
+                const int here = d_.packThere(loc.packKey, c.packThere);
+                if (here == 1) { there = true; break; }
+                if (here < 0) couldNotTell = true;
             }
             if (!there) {
                 if (couldNotTell) undecided = true;

@@ -150,6 +150,11 @@ void PieceIndex::addPackEntries(const std::string &key, const std::vector<PackEn
     for (const PackEntry &e : entries) add(e.fp, key, e.offset, e.length);
 }
 
+void PieceIndex::adoptPack(const std::string &key, const std::vector<PackEntry> &entries) {
+    if (unreadable_.erase(key) != 0) changed_ = true;
+    addPackEntries(key, entries);
+}
+
 void PieceIndex::markUnreadable(const std::string &key) {
     unreadable_.insert(key);
     changed_ = true;

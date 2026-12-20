@@ -1401,7 +1401,23 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
 
 // M4: is every piece of `recipe` in a pack that is in the bucket now (asked, once per pack) and that a batch names? A pack this computer
 // wrote that no batch announces yet is its own copy of the bytes, not the drive's: it does not count. 1 yes, 0 no, -1 the bucket could not say.
-int Device::piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, int> &there) {
+int Device::packThere(const std::string &packKey, PackAsk &ask) {
+    auto it = ask.there.find(packKey);
+    if (it != ask.there.end()) return it->second;
+    int answer;
+    if (gcSeen_) {   // (gcBlocked also says yes for a pack that is not there)
+        if (!ask.guard) ask.guard = std::make_shared<GcGuard>(countedStore(), crypto());
+        Result<bool> b = ask.guard->gcBlocked(packKey);
+        answer = b.ok() ? (b.value ? 0 : 1) : -1;
+    } else {
+        Result<bool> e = countedStore().exists(packKey);
+        answer = e.ok() ? (e.value ? 1 : 0) : -1;
+    }
+    ask.there.emplace(packKey, answer);
+    return answer;
+}
+
+int Device::piecesInAnnouncedPacks(const Recipe &recipe, PackAsk &there) {
     std::set<Fingerprint> seen;
     bool unknown = false;
     for (const RecipePiece &p : recipe.pieces) {
@@ -1411,13 +1427,9 @@ int Device::piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, i
             if (index_.isBad(p.fp, loc.packKey)) continue;
             Fingerprint name;
             if (packNameOfKey(loc.packKey, name) && std::find(unannounced_.begin(), unannounced_.end(), name) != unannounced_.end()) continue;
-            auto it = there.find(loc.packKey);
-            if (it == there.end()) {
-                Result<bool> e = countedStore().exists(loc.packKey);
-                it = there.emplace(loc.packKey, e.ok() ? (e.value ? 1 : 0) : -1).first;
-            }
-            if (it->second == 1) { good = true; break; }
-            if (it->second < 0) couldNot = true;
+            const int here = packThere(loc.packKey, there);
+            if (here == 1) { good = true; break; }
+            if (here < 0) couldNot = true;
         }
         if (good) continue;
         if (!couldNot) return 0;
@@ -1432,18 +1444,14 @@ int Device::piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, i
 bool Device::forgetMissingPacks(const Recipe &recipe) {
     bool told = true;
     std::set<Fingerprint> seen;
-    std::map<std::string, int> there;
+    PackAsk there;
     for (const RecipePiece &p : recipe.pieces) {
         if (!seen.insert(p.fp).second) continue;
         for (const PieceLocation &loc : index_.locations(p.fp)) {
             if (index_.isBad(p.fp, loc.packKey)) continue;
-            auto it = there.find(loc.packKey);
-            if (it == there.end()) {
-                Result<bool> e = countedStore().exists(loc.packKey);
-                it = there.emplace(loc.packKey, e.ok() ? (e.value ? 1 : 0) : -1).first;
-            }
-            if (it->second < 0) told = false;
-            else if (it->second == 0) index_.markBad(p.fp, loc.packKey);
+            const int here = packThere(loc.packKey, there);
+            if (here < 0) told = false;
+            else if (here == 0) index_.markBad(p.fp, loc.packKey);
         }
     }
     if (index_.badChanged()) saveBadList();
@@ -1742,6 +1750,16 @@ Status Device::settleGcPending(PublishSummary *sum) {
             if (!s.ok() && s.code != Status::NotFound) return s;
         }
         inPack[k] = index_.piecesInPack(k);
+        if (!inPack[k].empty()) continue;
+        // The index does not know the pack and its packs/ copy cannot be read (a cleaner moved it): its index is read from trash/ before
+        // the name is let go, so nothing that was reused from it goes unhealed.
+        Result<std::vector<PackEntry>> t = readPackIndex(*store_, trashKeyFor(k), crypto());
+        if (t.ok()) {
+            index_.adoptPack(k, t.value);
+            inPack[k] = index_.piecesInPack(k);
+        } else if (t.status.code != Status::NotFound && t.status.code != Status::Corrupt) {
+            return t.status;
+        }
     }
     std::vector<std::pair<Fingerprint, Bytes>> healed;
     std::vector<Fingerprint> lost;
@@ -4033,7 +4051,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         std::map<VersionId, Availability> held;  // the versions of one path whose pieces the bucket has (asked once per path)
         std::string heldFor;
         bool heldAsked = false;  // the page for heldFor could be had
-        std::map<std::string, int> packThere;  // packs asked about in this walk: 1 is in the bucket, 0 is not, -1 could not be told
+        PackAsk packThere;  // packs asked about in this walk: 1 is in the bucket, 0 is not (or a cleaner has it), -1 could not be told
         std::vector<std::string> keepNow;
         std::set<std::string> keepForCutView;
         // Is the drive's record cut by a damaged journal that is not this computer's own old one? (A retired identity's lost part
@@ -5587,7 +5605,12 @@ Status Device::pullInner(PullSummary &sum) {
             if (got[i].code == Status::Corrupt || got[i].code == Status::NotFound) again.push_back(i);
         if (!again.empty()) {
             retriedAfterFailure = true;
-            if (Status st = index_.rebuild(*store_, nullptr, crypto()); !st.ok()) {
+            // A pack a cleaner took (NotFound) has had its pieces stored again somewhere new: packs/ is listed once and only the indexes
+            // not read yet are read (not every index again); the pieces that failed are already marked, so the retry looks elsewhere.
+            bool onlyGone = gcSeen_;
+            for (size_t i : again) onlyGone = onlyGone && got[i].code == Status::NotFound;
+            const Status st = onlyGone ? index_.addNewPacks(*store_, nullptr, crypto()) : index_.rebuild(*store_, nullptr, crypto());
+            if (!st.ok()) {
                 dropAll();
                 groupStatus = st;
                 return finish(groupStatus, false);

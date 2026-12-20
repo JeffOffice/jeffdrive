@@ -86,6 +86,8 @@ public:
     // The same, for a pack whose index came from somewhere else (the bytes of a whole-pack request): an empty
     // list notes the pack as unreadable, as addPack() does. markUnreadable(): the pack is missing or damaged.
     void addPackEntries(const std::string &packKey, const std::vector<PackEntry> &entries);
+    // The entries of a pack whose own copy cannot be read, taken from another copy of it (trash/): the pack stops counting as unreadable.
+    void adoptPack(const std::string &packKey, const std::vector<PackEntry> &entries);
     void markUnreadable(const std::string &packKey);
     // Called with a pack's key right after this program has put it.
     std::function<void(const std::string &packKey)> onPackWritten;

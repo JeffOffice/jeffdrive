@@ -249,6 +249,13 @@ constexpr uint64_t kBatchEstimateMaxPieces = 2000000;
 int keptCopyStandsForTest(const State &drive, const DriveState &history, const std::string &path, const Recipe &recipe,
                           const std::function<int(const std::string &, const VersionId &)> &safe);
 
+class GcGuard;
+// What one decision (a walk, a History question) has learned about packs: the answers, and the intents and trash/ it read once.
+struct PackAsk {
+    std::map<std::string, int> there;  // 1 there, 0 gone or taken by a cleaner, -1 could not be told
+    std::shared_ptr<GcGuard> guard;
+};
+
 class Device {
 public:
     struct Options {
@@ -662,6 +669,7 @@ private:
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
     friend struct DeviceHydrateAccess;  // tests: the snapshot's entries
     friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
+    friend struct DeviceReaderAccess;  // tests: the readers that trust History (forgetMissingPacks, piecesInAnnouncedPacks), the index, the snapshot
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
         progress_.filesTotal = progress_.filesDone = progress_.bytesTotal = progress_.bytesDone = 0;
@@ -1003,7 +1011,10 @@ private:
     std::set<std::string> keepChosen_;     // the person chose "keep as copies": the next walk makes the copies
     size_t doubtLimit() const { return options_.doubtMax ? options_.doubtMax : size_t(5000); }
     bool forgetMissingPacks(const Recipe &recipe);
-    int piecesInAnnouncedPacks(const Recipe &recipe, std::map<std::string, int> &there);
+    int piecesInAnnouncedPacks(const Recipe &recipe, PackAsk &there);
+    // R7: is this pack one a decision that trusts old History may count on? 1 yes, 0 no (not in the bucket; and, once a policy shorter than
+    // Forever has been seen, also named by a live intent or in trash/), -1 the bucket could not say. Asked once per pack in `ask`.
+    int packThere(const std::string &packKey, PackAsk &ask);
     void finishChoiceReport(std::set<std::string> awaiting, std::map<std::string, AwaitInfo> info, const std::set<std::string> &stillPending);
     static std::string notBackedUpReason();
     // History: a person's own restore of `path` is about to be put in place: settled, and written down durably first. False if
