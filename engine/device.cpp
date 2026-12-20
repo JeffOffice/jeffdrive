@@ -1770,7 +1770,7 @@ Status Device::settleGcPending(PublishSummary *sum) {
         } else if (t.status.code != Status::NotFound && t.status.code != Status::Corrupt) {
             return t.status;
         } else {
-            std::fprintf(stderr, "jeffdrive: WARNING after-check: the index of pack %s cannot be read from packs/ or trash/ (%s); pieces reused from it cannot be healed\n",
+            std::fprintf(stderr, "jeffdrive: WARNING after-check: the index of pack %s cannot be read from its own copy or the cleaner's (%s); pieces reused from it cannot be healed\n",
                          k.c_str(), t.status.message.c_str());
         }
     }
