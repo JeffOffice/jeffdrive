@@ -176,11 +176,18 @@ public:
     int svcCalls = 0;                // serviceTime() calls since armed (see armService)
     int svcJumpAt = 0;               // from this call on (1-based; 0: never) the service's time is `svcJump` seconds later, and onJump runs once
     int64_t svcJump = 0;
+    bool failPackPuts = false;       // a put of a pack fails
+    bool svcFail = false;            // serviceTime() answers an error
+    int intentLists = 0;             // lists of gc/intent/
     std::function<void()> onJump;
     void armService(int at, int64_t jump, std::function<void()> then) { svcCalls = 0; svcJumpAt = at; svcJump = jump; onJump = std::move(then); }
     jd::Result<int64_t> serviceTime() override {
         ++svcCalls;
         jd::Result<int64_t> r;
+        if (svcFail) {
+            r.status = jd::Status::error(jd::Status::Unavailable, "no service time (test)");
+            return r;
+        }
         r.value = 1800000000;
         if (svcJumpAt > 0 && svcCalls >= svcJumpAt) {
             r.value += svcJump;
@@ -190,6 +197,7 @@ public:
     }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         listed.push_back(p);
+        if (p.compare(0, 10, "gc/intent/") == 0) ++intentLists;
         if (refuseIntentList && p.compare(0, 10, "gc/intent/") == 0) {
             jd::Result<std::vector<std::string>> r;
             r.status = jd::Status::error(jd::Status::AccessRefused, "refused (test)");
@@ -201,7 +209,11 @@ public:
         listed.push_back(p);
         return MemStore::listTimed(p, a, n);
     }
-    jd::Status put(const std::string &k, const jd::Bytes &d) override { written.push_back(k); return MemStore::put(k, d); }
+    jd::Status put(const std::string &k, const jd::Bytes &d) override {
+        if (failPackPuts && k.compare(0, 6, "packs/") == 0) return jd::Status::error(jd::Status::IoError, "put refused (test)");
+        written.push_back(k);
+        return MemStore::put(k, d);
+    }
     jd::Status putIfAbsent(const std::string &k, const jd::Bytes &d) override { written.push_back(k); return MemStore::putIfAbsent(k, d); }
     bool touchedGc() const {
         for (const auto *v : {&listed, &written})
@@ -216,6 +228,8 @@ struct Rig {
     Watching mem;
     std::unique_ptr<Device> d;
     std::shared_ptr<const OwnedCrypto> crypto;
+    int64_t mono = 0;       // this computer's monotonic clock for the gap rule (ms)
+    size_t perBatch = 0;    // changes per batch (0: the default)
     const DriveCrypto *dc() const { return crypto ? crypto->crypto() : nullptr; }
     explicit Rig(const std::string &n, bool sealed = false) : base(fs::path(JD_TEST_TMP) / n), root(base / "folder"), state(base / "state") {
         std::error_code ec;
@@ -237,7 +251,9 @@ struct Rig {
         o.displayName = "A";
         o.reserveBytes = 1 << 20;
         o.crypto = crypto;
+        if (perBatch > 0) o.changesPerBatch = perBatch;
         d.reset(new Device(mem, root, state, o));
+        d->hooks.monotonicMs = [this]() { return mono; };
     }
     // The drive gets a policy shorter than Forever, and this computer reads it.
     void policy() {
@@ -314,7 +330,7 @@ TEST(gcguard_a_reused_piece_of_a_named_pack_is_stored_again_and_no_batch_names_t
     p = r.d->publish();                              // the next walk stores the pieces in a new pack and announces it
     CHECK(p.ok());
     CHECK_EQ(p.value.batchesWritten, uint64_t(1));
-    CHECK_EQ(r.packs().size(), size_t(3));           // the pieces of the named pack are in a pack of their own now
+    CHECK_EQ(r.packs().size(), size_t(4));           // the pieces of the named pack are in a pack of their own now, and the one piece no file stored again (x's last) is healed into another
     for (const std::string &k : r.packs()) {
         Fingerprint n;
         CHECK(packNameOfKey(k, n));
@@ -339,7 +355,7 @@ TEST(gcguard_the_file_changed_after_a_hit_writes_the_new_bytes_and_never_the_old
     auto p = r.d->publish();
     CHECK(p.ok());
     CHECK_EQ(p.value.batchesWritten, uint64_t(1));
-    CHECK_EQ(r.packs().size(), size_t(3));
+    CHECK_EQ(r.packs().size(), size_t(4));           // (as above: every indexed piece of the held pack is healed)
 }
 
 TEST(gcguard_a_pack_not_named_and_present_is_reused_as_before) {
@@ -822,6 +838,7 @@ TEST(gcguard_gap_rule_a_jump_of_11_minutes_redoes_the_before_check) {
     const size_t batchesBefore = q.r.batches();
     // The intent appears during the walk, and the service's time is 11 minutes later at the next request (the computer slept).
     q.r.mem.armService(2, 11 * 60, [&]() { q.r.intentNaming(q.old); });
+    q.r.d->hooks.stopAfterPacks = [&]() { q.r.mono += 61000; return false; };   // 61 s of this computer's own time pass
     auto p = q.r.d->publish();
     q.r.mem.armService(0, 0, nullptr);
     CHECK(p.ok());
@@ -838,6 +855,7 @@ TEST(gcguard_gap_rule_a_jump_of_9_minutes_does_not_and_the_after_check_still_hea
     ReuseRig q("gcguard_gap_small");
     const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
     q.r.mem.armService(2, 9 * 60, [&]() { q.r.intentNaming(q.old); });
+    q.r.d->hooks.stopAfterPacks = [&]() { q.r.mono += 61000; return false; };
     auto p = q.r.d->publish();
     q.r.mem.armService(0, 0, nullptr);
     CHECK(p.ok());
@@ -859,4 +877,206 @@ TEST(gcguard_gap_rule_asks_the_service_time_only_when_a_pack_is_reused) {
     writeFile(r.root / "y.bin", readWholeFile(r.root / "x.bin"));
     CHECK(r.d->publish().ok());
     CHECK(r.mem.svcCalls >= 1 && r.mem.svcCalls <= 2);      // one at the before-check, one before the one batch
+}
+
+// ---- review fixes R1 to R5
+
+namespace {
+const uint64_t kFlagOnly = 8 + 8 + 8 + 32;   // gc-pending with the flag and no pack
+bool isAnnounced(Rig &r, const std::string &packKey) {
+    Fingerprint n;
+    return packNameOfKey(packKey, n) && r.announced().count(n) == 1;
+}
+}  // namespace
+
+TEST(gcguard_r1_a_kill_between_append_and_heal_is_healed_and_announced_at_open) {
+    ReuseRig q("gcguard_r1_kill");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); return true; };   // the cleaner names the pack, the program is killed
+    CHECK(!q.r.d->publish().ok());
+    CHECK_EQ(q.r.packs().size(), size_t(1));              // nothing healed yet
+    CHECK(q.r.gcPendingSize() > kFlagOnly);               // the pack is written down
+    q.r.restart();                                        // a new process
+    CHECK(q.r.d->open().ok());
+    checkHealed(q, want);
+    std::set<std::string> others = q.r.packs();
+    others.erase(q.old);
+    CHECK(isAnnounced(q.r, *others.begin()));             // announced at once, no batch of a later walk needed
+    CHECK_EQ(q.r.gcPendingSize(), kFlagOnly);             // and only then cleared
+}
+
+TEST(gcguard_r1_a_failed_heal_put_keeps_the_pack_pending_until_a_later_publish_heals) {
+    ReuseRig q("gcguard_r1_putfail");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        q.r.mem.failPackPuts = true;   // the heal pack's put fails
+        return false;
+    };
+    CHECK(!q.r.d->publish().ok());
+    q.r.mem.failPackPuts = false;
+    q.r.d->hooks.stopAfterAppend = nullptr;
+    CHECK(q.r.gcPendingSize() > kFlagOnly);
+    CHECK(q.r.d->publish().ok());                         // the next publish redoes it from the written-down set
+    checkHealed(q, want);
+    CHECK_EQ(q.r.gcPendingSize(), kFlagOnly);
+}
+
+TEST(gcguard_r2_a_kill_between_heal_and_announce_announces_at_open_and_clears_only_after) {
+    ReuseRig q("gcguard_r2_kill");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); return false; };
+    q.r.d->hooks.stopAfterHeal = []() { return true; };   // killed with the heal pack on the bucket and not announced
+    CHECK(!q.r.d->publish().ok());
+    std::set<std::string> others = q.r.packs();
+    others.erase(q.old);
+    CHECK_EQ(others.size(), size_t(1));
+    CHECK(!isAnnounced(q.r, *others.begin()));
+    CHECK(q.r.gcPendingSize() > kFlagOnly);               // still pending: the announce is not on the bucket
+    q.r.restart();
+    CHECK(q.r.d->open().ok());
+    CHECK(isAnnounced(q.r, *others.begin()));
+    CHECK_EQ(q.r.gcPendingSize(), kFlagOnly);
+    checkHealed(q, want);
+}
+
+TEST(gcguard_r2_a_heal_is_announced_at_once_by_its_own_batch) {
+    ReuseRig q("gcguard_r2_now");
+    q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); return false; };
+    CHECK(q.r.d->publish().ok());                         // no later batch is written
+    std::set<std::string> others = q.r.packs();
+    others.erase(q.old);
+    CHECK_EQ(others.size(), size_t(1));
+    CHECK(isAnnounced(q.r, *others.begin()));
+    CHECK_EQ(q.r.gcPendingSize(), kFlagOnly);
+}
+
+TEST(gcguard_r3_verify_repair_reuse_of_a_pack_that_becomes_held_is_healed) {
+    Rig r("gcguard_r3_verify");
+    const Bytes x = randomBytes(31, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.policy();
+    const std::string p1 = *r.packs().begin();
+    writeFile(r.root / "y.bin", withTail(x, 32));         // reuses x's pieces from p1, stores its tail in p2
+    CHECK(r.d->publish().ok());
+    std::string p2;
+    for (const std::string &k : r.packs()) if (k != p1) p2 = k;
+    CHECK(!p2.empty());
+    const std::set<Fingerprint> want = piecesOf(r.mem, p1, r.dc());
+    CHECK(r.mem.remove(p2).ok());                         // y's tail is gone: verify stores it again
+    r.restart();
+    auto v = r.d->verify();
+    CHECK(v.ok());
+    CHECK(r.gcPendingSize() > kFlagOnly);                 // verify recorded the pack it reused from
+    r.intentNaming(p1);                                   // and a cleaner takes that pack
+    CHECK(r.d->publish().ok());
+    CHECK_EQ(r.gcPendingSize(), kFlagOnly);
+    // every piece of p1 stands in a pack that is not p1 and is announced
+    std::set<Fingerprint> have;
+    for (const std::string &k : r.packs()) {
+        if (k == p1 || !isAnnounced(r, k)) continue;
+        for (const Fingerprint &f : piecesOf(r.mem, k, r.dc())) have.insert(f);
+    }
+    for (const Fingerprint &f : want) CHECK(have.count(f) == 1);
+}
+
+TEST(gcguard_r1_bytes_nowhere_keeps_erroring_and_the_pack_stays_pending) {
+    ReuseRig q("gcguard_r1_nowhere");
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        CHECK(q.r.mem.remove(q.old).ok());
+        return false;
+    };
+    CHECK(!q.r.d->publish().ok());
+    q.r.d->hooks.stopAfterAppend = nullptr;
+    const uint64_t pending = q.r.gcPendingSize();
+    CHECK(pending > kFlagOnly);
+    for (int i = 0; i < 2; ++i) {
+        auto p = q.r.d->publish();                        // again: the same error, nothing cleared silently
+        CHECK(!p.ok());
+        CHECK(p.status.code == Status::Corrupt);
+        CHECK_EQ(q.r.gcPendingSize(), pending);
+    }
+    q.r.restart();
+    CHECK(!q.r.d->publish().ok());
+    CHECK_EQ(q.r.gcPendingSize(), pending);
+}
+
+namespace {
+// x.bin, a.txt, b.txt are on the drive; the policy is seen; the folder is emptied (a hold begins) and the person answers Delete All; then y.bin
+// and z.bin (the bytes of x.bin) are made: one chunk per change, so the walk has several chunks.
+struct HoldRig {
+    Rig r;
+    Bytes x;
+    std::string old;
+    explicit HoldRig(const std::string &n) : r(n), x(randomBytes(41, 3000000)) {
+        r.perBatch = 1;
+        r.restart();
+        writeFile(r.root / "x.bin", x);
+        writeFile(r.root / "a.txt", randomBytes(42, 700));
+        writeFile(r.root / "b.txt", randomBytes(43, 800));
+        CHECK(r.d->publish().ok());
+        r.policy();
+        CHECK_EQ(r.packs().size(), size_t(1));
+        old = *r.packs().begin();
+        for (const char *f : {"x.bin", "a.txt", "b.txt"}) fs::remove(r.root / f);
+        auto p = r.d->publish();
+        CHECK(p.ok() && p.value.held);
+        CHECK(r.d->recordDeleteAll(3).ok());
+        writeFile(r.root / "y.bin", x);
+        writeFile(r.root / "z.bin", x);
+    }
+};
+}  // namespace
+
+TEST(gcguard_r4_a_gap_hit_in_the_middle_of_the_chunk_loop_keeps_the_delete_all_answer_and_the_hold) {
+    HoldRig q("gcguard_r4_hold");
+    q.r.d->hooks.stopAfterBatch = [&](size_t n) {         // after the first batch the computer sleeps and a cleaner names the pack
+        if (n == 1) q.r.mono += 61000;
+        return false;
+    };
+    q.r.mem.armService(2, 11 * 60, [&]() { q.r.intentNaming(q.old); });
+    auto p = q.r.d->publish();
+    q.r.mem.armService(0, 0, nullptr);
+    q.r.d->hooks.stopAfterBatch = nullptr;
+    CHECK(p.ok());
+    CHECK(p.value.guardHit);
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));        // more units were left
+    CHECK(q.r.d->deleteAllRecorded());                    // the answer is not dropped
+    CHECK(q.r.d->held());                                 // and the hold is not ended
+    p = q.r.d->publish();                                 // the next walk finishes it
+    CHECK(p.ok());
+    CHECK(!p.value.guardHit);
+    CHECK(!q.r.d->deleteAllRecorded());
+    CHECK(!q.r.d->held());
+    CHECK_EQ(q.r.gcPendingSize(), kFlagOnly);
+}
+
+TEST(gcguard_r5_the_service_time_is_asked_once_per_60_seconds_of_local_time_over_a_long_walk) {
+    HoldRig q("gcguard_r5_calls");
+    q.r.mem.armService(0, 0, nullptr);
+    q.r.mem.svcCalls = 0;
+    CHECK(q.r.d->publish().ok());                         // five chunks, no local time passes
+    CHECK(q.r.mem.svcCalls <= 1);                         // (the one after the packs)
+    q.r.mem.svcCalls = 0;
+    // the same with 61 s between chunks: one more request each time and no more
+    HoldRig w("gcguard_r5_calls2");
+    w.r.d->hooks.stopAfterBatch = [&](size_t) { w.r.mono += 61000; return false; };
+    w.r.mem.armService(0, 0, nullptr);
+    CHECK(w.r.d->publish().ok());
+    CHECK(w.r.mem.svcCalls >= 3 && w.r.mem.svcCalls <= 6);
+}
+
+TEST(gcguard_r5_a_failed_service_time_redoes_the_before_check_once_then_waits_60_seconds) {
+    HoldRig q("gcguard_r5_fail");
+    q.r.mem.intentLists = 0;
+    CHECK(q.r.d->publish().ok());
+    const int quiet = q.r.mem.intentLists;                // the lists the guard itself makes when every ask answers
+    HoldRig w("gcguard_r5_fail2");
+    w.r.mem.svcFail = true;
+    w.r.d->hooks.stopAfterBatch = [&](size_t n) { if (n == 1) w.r.mono += 61000; return false; };   // one 61 s wait in the middle
+    w.r.mem.intentLists = 0;
+    CHECK(w.r.d->publish().ok());
+    CHECK(w.r.mem.intentLists <= quiet + 2);              // the before-check redone once, not at every chunk
 }
