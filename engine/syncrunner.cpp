@@ -950,6 +950,7 @@ void SyncRunner::doPublish(int64_t now) {
     }
     succeeded();
     publishOk(r.value);
+    if (r.value.guardHit) fullScan_ = true;   // the cleanup guard held a put back (nothing was journaled, the pieces are stored again by the next walk): that walk is now
     if (r.value.held) {  // the folder is empty where files are recorded: no Delete was journaled (new files went out), and nothing is pulled
         setEmptyHeld(r.value.heldFiles);
         fullScan_ = true;  // when the hold ends, everything is looked at once more
