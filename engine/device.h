@@ -92,6 +92,10 @@ struct PublishSummary {
     bool held = false;
     uint64_t heldFiles = 0;
     uint64_t holdId = 0;  // which hold (Device::holdId)
+    // The hold stays, or the person's choice was let go, because a folder could not be read whole (a listing broke off under files the
+    // choice covers): the notice can say "a folder could not be read". It is true on the walks that kept the choice for the next walk,
+    // and on the one that let it go (the person is asked again).
+    bool heldNotRead = false;
 };
 
 // A drive path left alone because the disk holds, at that place, an entry spelled differently (Q.dat for q.dat on a disk that ignores letter case).
@@ -796,18 +800,26 @@ private:
         uint64_t hold = 0;  // the hold it answers
         uint64_t shown = 0;
         int64_t atMs = 0;
+        uint32_t kept = 0;  // walks in a row that could not carry it out (a listing broke off) and kept it
     };
     DeleteAllRecord readDeleteAll() const;
     void dropDeleteAll();
+    void keepDeleteAll(const DeleteAllRecord &r);  // writes it again with one more kept walk
+    // A kept click covers only the files it was shown: those of the hold's frozen record, with the bytes they had then, and no more
+    // than were shown, and not after a day.
+    bool clickCovers(const DeleteAllRecord &r, const State &drive, const std::set<std::string> &leaveOut, const std::vector<std::string> &unlistable) const;
     // A restore that removes files writes down which (state/own-removal) before it removes the first, and again, finished, when it
     // has ended; only a finished record lets out Deletes, and only for the paths it lists, and only while the folder holds no file.
     struct OwnRemoval {
         bool present = false;
         bool finished = false;
+        int64_t atMs = 0;
+        uint32_t kept = 0;  // walks in a row that could not account for a listed path (a listing broke off) and kept the record
         std::vector<std::string> paths;
     };
     OwnRemoval readOwnRemoval() const;
     void dropOwnRemoval();
+    void keepOwnRemoval(const OwnRemoval &r);  // writes it again with one more kept walk
     // The listed paths of a finished record that are not files now (those are the ones whose Deletes it lets out).
     std::set<std::string> ownRemovedPaths();
     // True when every Delete a Delete All would let out is one of `own`'s paths.

@@ -3501,7 +3501,10 @@ Device::DeleteAllRecord Device::readDeleteAll() const {
     unsigned long long hold = 0, shown = 0;
     long long at = 0;
     r.present = true;  // (a record of another format names no hold: hold 0, and the publish drops it)
-    if (std::sscanf(t.c_str(), "%15s %llu %llu %lld", tag, &hold, &shown, &at) != 4 || std::string(tag) != "JDDELETEALL2") return r;
+    unsigned kept = 0;
+    const int got = std::sscanf(t.c_str(), "%15s %llu %llu %lld %u", tag, &hold, &shown, &at, &kept);
+    if (got < 4 || std::string(tag) != "JDDELETEALL2") return r;
+    r.kept = got == 5 ? kept : 0;
     r.hold = hold;
     r.shown = shown;
     r.atMs = at;
@@ -3512,6 +3515,36 @@ void Device::dropDeleteAll() {
     std::error_code ec;
     fs::remove(state_ / "delete-all", ec);
     syncFolder(state_);
+}
+
+// The walks in a row that may keep a click or a restore's record that a broken listing kept from being carried out; the next one lets it go.
+static constexpr uint32_t kMaxKeptWalks = 3;
+static constexpr int64_t kClickMaxAgeMs = 24LL * 3600 * 1000;
+
+void Device::keepDeleteAll(const DeleteAllRecord &r) {
+    const std::string t = "JDDELETEALL2 " + std::to_string(r.hold) + " " + std::to_string(r.shown) + " " + std::to_string(r.atMs) + " " + std::to_string(r.kept + 1) + "\n";
+    (void)writeAtomic(state_ / "delete-all", Bytes(t.begin(), t.end()));  // (not written: the count stays, and the click stays with it)
+}
+
+bool Device::clickCovers(const DeleteAllRecord &r, const State &drive, const std::set<std::string> &leaveOut, const std::vector<std::string> &unlistable) const {
+    const int64_t now = clockMs();
+    if (now > r.atMs && now - r.atMs > kClickMaxAgeMs) return false;
+    uint64_t n = 0;
+    for (const auto &kv : snap_.files) {
+        if (leaveOut.count(kv.first) || parked_.count(kv.first) || goneFate(kv.first, drive) != GoneFate::Journal) continue;
+        bool blocked = false;
+        for (const std::string &u : unlistable)
+            blocked = blocked || (kv.first.size() > u.size() && kv.first.compare(0, u.size(), u) == 0 && kv.first[u.size()] == '/');
+        if (blocked) continue;
+        const FileFacts f = fileFacts(folder_ / fs::u8path(kv.first));
+        if (f.kind != FileFacts::Missing && f.kind != FileFacts::Folder) continue;
+        ++n;
+        if (frozenKnown_) {  // a file recorded after the click, or made again with other bytes, was never shown
+            auto was = frozen_.find(kv.first);
+            if (was == frozen_.end() || !sameRecipe(was->second.recipe, kv.second.recipe)) return false;
+        }
+    }
+    return n <= r.shown;
 }
 
 bool Device::deleteAllRecorded() const { return readDeleteAll().present; }
@@ -3558,9 +3591,13 @@ Device::OwnRemoval Device::readOwnRemoval() const {
     char tag[16] = {0};
     int finished = 0;
     long long at = 0;
-    if (std::sscanf(t.substr(0, eol).c_str(), "%15s %d %lld", tag, &finished, &at) != 3 || std::string(tag) != "JDOWNREMOVAL1") return r;
+    unsigned kept = 0;
+    const int got = std::sscanf(t.substr(0, eol).c_str(), "%15s %d %lld %u", tag, &finished, &at, &kept);
+    if (got < 3 || std::string(tag) != "JDOWNREMOVAL1") return r;
     r.present = true;
     r.finished = finished == 1;
+    r.atMs = at;
+    r.kept = got == 4 ? kept : 0;
     for (size_t from = eol + 1; from < t.size();) {
         size_t end = t.find('\n', from);
         if (end == std::string::npos) end = t.size();
@@ -3568,6 +3605,12 @@ Device::OwnRemoval Device::readOwnRemoval() const {
         from = end + 1;
     }
     return r;
+}
+
+void Device::keepOwnRemoval(const OwnRemoval &r) {
+    std::string t = "JDOWNREMOVAL1 1 " + std::to_string(r.atMs) + " " + std::to_string(r.kept + 1) + "\n";
+    for (const std::string &p : r.paths) t += p + "\n";
+    (void)writeAtomic(state_ / "own-removal", Bytes(t.begin(), t.end()));
 }
 
 void Device::dropOwnRemoval() {
@@ -3784,7 +3827,16 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 endHold();
                 answer = DeleteAllRecord();
             } else if (answer.present && present == 0) {
-                deleteAllInForce = true;
+                if (answer.kept > 0 && !clickCovers(answer, currentState(), leaveOut, unlistable)) {
+                    // A click kept from an earlier walk answers only what it was shown, and for a day: files recorded since (or
+                    // made again with other bytes), or an old click, are asked about again. Nothing is deleted by it.
+                    dropDeleteAll();
+                    answer = DeleteAllRecord();
+                    heldWalk = true;
+                    heldUnlistable = unlistable;
+                } else {
+                    deleteAllInForce = true;
+                }
             } else {  // (a listing that fails is not "a recorded file is back")
                 heldWalk = true;  // walked and uploaded as usual; nothing that is a Delete, and nothing that writes into the folder
                 heldUnlistable = unlistable;
@@ -4656,9 +4708,14 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         }
     }
     if (unmetClick > 0 && deleteAllInForce && held_) {
+        // Kept for the next walk, but not for ever: a listing that always breaks off lets the click go after a few walks (the hold
+        // stays, and the person is asked again, with the report saying a folder could not be read).
+        if (answer.kept >= kMaxKeptWalks) dropDeleteAll();
+        else keepDeleteAll(answer);
         sum.held = true;
         sum.heldFiles = heldFiles_ = unmetClick;
         sum.holdId = holdId_;
+        sum.heldNotRead = true;
         return Status::good();
     }
     // The walk reached its end: a hold is over, and the person's Delete All (carried out, or not needed) has done its work. The
@@ -4669,7 +4726,11 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             return io("stopped before the Delete All record was removed (test)");
         }
         if (answer.present) dropDeleteAll();
-        if (!own.empty() && !unmetOwn) dropOwnRemoval();
+        if (!own.empty()) {
+            const OwnRemoval rec = readOwnRemoval();
+            if (unmetOwn && rec.present && rec.kept < kMaxKeptWalks) keepOwnRemoval(rec);  // (a record that is let go leaves the next walk to ask)
+            else dropOwnRemoval();
+        }
     }
     endHold();
     stoppedRestore_ = false;  // (the folder was not emptied: the stopped restore is not why anything is asked)

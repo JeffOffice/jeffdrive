@@ -9,6 +9,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <unistd.h>
 #include "check.h"
 #include "device.h"
 #include "drivestate.h"
@@ -1585,5 +1586,237 @@ TEST(empty_fix_a_hold_after_a_stopped_restore_says_so_and_a_plain_one_does_not) 
         p.unplug();
         CHECK(p.a.dev->publish().value.held);
         CHECK(!p.a.dev->holdAfterStoppedRestore());
+    }
+}
+
+// ---- Delete All kept across walks when a listing breaks off (F1-F3)
+
+namespace {
+// A hold with the click made (shown 3), the folder otherwise empty but for a name the listing can break off at.
+struct KeptSetup {
+    Pair p;
+    uint64_t hold = 0;
+    explicit KeptSetup(const std::string &name) : p(name) {
+        p.unplug();
+        fs::create_directories(p.a.root / "keep");
+        auto r = p.a.dev->publish();
+        CHECK(r.ok() && r.value.held);
+        hold = r.value.holdId;
+        CHECK(p.a.dev->recordDeleteAll(3).ok());
+    }
+    PublishSummary brokenRoot() {
+        p.a.dev->hooks.breakListing = [](const std::string &rel, size_t) { return rel.empty(); };
+        auto r = p.a.dev->publish();
+        p.a.dev->hooks.breakListing = nullptr;
+        CHECK(r.ok());
+        return r.value;
+    }
+};
+std::string clickText(const Node &n) { return textOfFile(n.state / "delete-all"); }
+}  // namespace
+
+// Only part of the folder breaks off: the files that are known gone are deleted, the one that is not stays asked for, and the
+// next good walk finishes it.
+TEST(empty_kept_partial_break_in_a_subfolder_journals_the_rest_and_keeps_one) {
+    Pair p("empty_f1_partial");
+    p.unplug();
+    fs::create_directories(p.a.root / "sub");
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    writeFile(p.a.root / "sub" / "new.txt", randomBytes(60, 300));  // (the listing of sub has a name to break at)
+    p.a.dev->hooks.breakListing = [](const std::string &rel, size_t) { return rel == "sub"; };
+    r = p.a.dev->publish();
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(r.ok() && r.value.held);
+    CHECK(r.value.heldNotRead);
+    CHECK_EQ(r.value.heldFiles, uint64_t(1));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));  // a.txt and b.txt
+    CHECK(p.a.recordFile());
+    CHECK(p.a.dev->held());
+    r = p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    CHECK(!p.a.recordFile());
+    CHECK(!p.a.dev->held());
+    CHECK(fs::exists(p.a.root / "sub" / "new.txt"));
+}
+
+// A subfolder the system will not list at all is not a broken listing: its recorded files are not counted, and the hold ends.
+TEST(empty_kept_an_unlistable_folder_ends_the_hold_as_before) {
+    if (geteuid() == 0) return;  // (root lists any folder)
+    Pair p("empty_f1_unlistable");
+    p.unplug();
+    fs::create_directories(p.a.root / "sub");
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    fs::permissions(p.a.root / "sub", fs::perms::none);
+    r = p.a.dev->publish();
+    fs::permissions(p.a.root / "sub", fs::perms::owner_all);
+    CHECK(r.ok() && !r.value.held);
+    CHECK(!r.value.heldNotRead);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));
+    CHECK(!p.a.recordFile());
+    CHECK(!p.a.dev->held());
+    CHECK_EQ(DeviceEmptyAccess::recorded(*p.a.dev), size_t(1));  // sub/c.txt: not known gone
+}
+
+// A file that is on the disk but was not listed is not gone: the click does not wait for it, and it is not deleted.
+TEST(empty_kept_a_file_present_but_not_listed_is_skipped) {
+    Pair p("empty_f1_present");
+    p.unplug();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    writeFile(p.a.root / "sub" / "c.txt", randomBytes(61, 400));  // other bytes than the recorded file
+    p.a.dev->hooks.breakListing = [](const std::string &rel, size_t) { return rel == "sub"; };
+    r = p.a.dev->publish();
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));
+    CHECK(!p.a.recordFile());
+    CHECK(!p.a.dev->held());
+    CHECK(p.a.dev->publish().ok());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));
+    CHECK(fs::exists(p.a.root / "sub" / "c.txt"));
+}
+
+// A recorded file that is back ends the hold and takes the click with it; one made again with other bytes is never deleted.
+TEST(empty_kept_a_recreated_file_ends_the_hold_and_is_never_deleted) {
+    for (int sameBytes = 0; sameBytes < 2; ++sameBytes) {
+        KeptSetup k("empty_f1_recreated_" + std::to_string(sameBytes));
+        PublishSummary s = k.brokenRoot();
+        CHECK(s.held && s.heldNotRead);
+        CHECK(k.p.a.recordFile());
+        if (sameBytes) {
+            k.p.plugIn();
+            auto r = k.p.a.dev->publish();
+            CHECK(r.ok() && !r.value.held);
+            CHECK(!k.p.a.recordFile() && !k.p.a.dev->held());
+            CHECK_EQ(deletesIn(k.p.w.mem), size_t(0));
+            CHECK_EQ(filesOf(k.p.a.root).size(), size_t(3));
+        } else {
+            writeFile(k.p.a.root / "a.txt", randomBytes(62, 500));
+            auto r = k.p.a.dev->publish();
+            CHECK(r.ok() && !r.value.held);
+            CHECK_EQ(deletesIn(k.p.w.mem), size_t(2));  // b.txt and sub/c.txt, not a.txt
+            CHECK(fs::exists(k.p.a.root / "a.txt"));
+            CHECK(!k.p.a.recordFile() && !k.p.a.dev->held());
+        }
+    }
+}
+
+// A listing that always breaks off lets the click go after three kept walks, which survive a restart; the person is asked again.
+TEST(empty_kept_a_listing_that_always_breaks_off_is_bounded) {
+    KeptSetup k("empty_f2_bound");
+    for (int walk = 1; walk <= 3; ++walk) {
+        PublishSummary s = k.brokenRoot();
+        CHECK(s.held && s.heldNotRead);
+        CHECK_EQ(s.holdId, k.hold);
+        CHECK(k.p.a.recordFile());
+        CHECK(clickText(k.p.a).find(" " + std::to_string(walk) + "\n") != std::string::npos);  // the count is in the record
+        if (walk == 2) {
+            k.p.a.restart();  // (the count and the hold are kept)
+            CHECK(k.p.a.dev->held());
+            CHECK_EQ(k.p.a.dev->holdId(), k.hold);
+            CHECK(k.p.a.recordFile());
+        }
+    }
+    PublishSummary s = k.brokenRoot();  // the fourth lets it go
+    CHECK(s.held && s.heldNotRead);
+    CHECK_EQ(s.holdId, k.hold);
+    CHECK(!k.p.a.recordFile());
+    CHECK(k.p.a.dev->held());
+    CHECK_EQ(deletesIn(k.p.w.mem), size_t(0));
+    auto r = k.p.a.dev->publish();  // a good listing now asks again, deleting nothing
+    CHECK(r.ok() && r.value.held && !r.value.heldNotRead);
+    CHECK_EQ(deletesIn(k.p.w.mem), size_t(0));
+    CHECK(k.p.a.dev->recordDeleteAll(3).ok());  // and a new click carries out
+    r = k.p.a.dev->publish();
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(deletesIn(k.p.w.mem), size_t(3));
+}
+
+// A kept click answers only what it was shown: a file recorded after it is never deleted by it; the person is asked again.
+TEST(empty_kept_a_stale_click_does_not_delete_a_file_recorded_after_it) {
+    Pair p("empty_f1_stale");
+    p.unplug();
+    fs::create_directories(p.a.root / "sub");
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    writeFile(p.a.root / "sub" / "x.txt", randomBytes(63, 300));
+    writeFile(p.a.root / "new.txt", randomBytes(64, 300));  // recorded after the click
+    p.a.dev->hooks.breakListing = [](const std::string &rel, size_t) { return rel == "sub"; };
+    r = p.a.dev->publish();
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(r.ok() && r.value.held);
+    CHECK(p.a.recordFile());
+    CHECK(p.a.entry("new.txt") != nullptr);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));
+    fs::remove(p.a.root / "new.txt");  // the folder is empty again (the disk went away, or the person deleted it)
+    fs::remove_all(p.a.root / "sub");
+    r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(2));  // no more than before: new.txt and sub/c.txt wait for the person
+    CHECK(!p.a.recordFile());
+    CHECK(p.a.dev->held());
+}
+
+// A click that is more than a day old is let go.
+TEST(empty_kept_an_old_click_is_not_carried_out) {
+    Pair p("empty_f1_old");
+    int64_t now = 5000000;
+    p.a.dev->hooks.clock = [&] { return now; };
+    p.unplug();
+    fs::create_directories(p.a.root / "keep");
+    CHECK(p.a.dev->publish().value.held);
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    p.a.dev->hooks.breakListing = [](const std::string &rel, size_t) { return rel.empty(); };
+    CHECK(p.a.dev->publish().value.held);
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(p.a.recordFile());
+    now += 25LL * 3600 * 1000;
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK(!p.a.recordFile());
+}
+
+// A restore's record is kept the same way, and bounded the same way.
+TEST(empty_kept_a_restores_record_survives_a_broken_listing_but_not_for_ever) {
+    for (int bound = 0; bound < 2; ++bound) {
+        Pair p("empty_f3_own_" + std::to_string(bound));
+        History h(*p.a.dev);
+        ApplyOptions ao;
+        ao.removeNewer = true;
+        CHECK(h.applyAsOf(kBeforeEverything, "", ao).status.ok());
+        CHECK(p.a.restoreRecordFile());
+        fs::create_directories(p.a.root / "keep");
+        p.a.restart();
+        auto broken = [&] {
+            p.a.dev->hooks.breakListing = [](const std::string &rel, size_t) { return rel.empty(); };
+            auto r = p.a.dev->publish();
+            p.a.dev->hooks.breakListing = nullptr;
+            CHECK(r.ok());
+            return r.value;
+        };
+        const int walks = bound ? 4 : 1;
+        for (int i = 0; i < walks; ++i) {
+            PublishSummary s = broken();
+            CHECK(!s.held);
+            CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+            CHECK_EQ(p.a.restoreRecordFile(), i < 3);
+        }
+        auto r = p.a.dev->publish();
+        if (bound) {
+            CHECK(r.ok() && r.value.held);  // let go: the emptying is asked about
+            CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+        } else {
+            CHECK(r.ok() && !r.value.held);  // kept: the restore's own removal goes out
+            CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+            CHECK(!p.a.restoreRecordFile());
+        }
     }
 }
