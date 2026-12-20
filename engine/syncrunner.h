@@ -248,6 +248,7 @@ private:
     bool publishDue(int64_t now, int64_t &next);
     void fullSync(int64_t now);
     void doPublish(int64_t now);
+    void refreshPolicy(int64_t now);
     void doPoll(int64_t now);
     bool hydrateAsked();
     std::vector<std::string> takeHydrate();

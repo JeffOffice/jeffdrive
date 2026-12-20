@@ -1550,6 +1550,28 @@ void Device::noteRetention(const RetentionState &s) {
     (void)saveGcPending();
 }
 
+Status Device::seePolicy() {
+    auto set = readPolicies(*store_, crypto());
+    if (!set.ok()) return set.status;
+    auto now = store_->serviceTime();
+    if (!now.ok()) return now.status;
+    noteRetention(retentionState(set.value.entries, now.value, set.value.unreadable));
+    return Status::good();
+}
+
+Status Device::refreshPolicy(int64_t nowMs, int64_t maxAgeMs) {
+    if (!opened_ || !drive_) return Status::good();
+    if (policyReadMs_ < 0) {
+        policyReadMs_ = nowMs;
+        return Status::good();
+    }
+    if (nowMs - policyReadMs_ <= maxAgeMs) return Status::good();
+    // Stamped before the read: a failure is tried again in the next cycle only after the same wait would not do; one minute here.
+    Status st = seePolicy();
+    policyReadMs_ = st.ok() ? nowMs : nowMs - maxAgeMs + 60 * 1000;
+    return st;
+}
+
 // The before-check. Pieces a put found in the index are reused: their packs are recorded (durably, before any batch names the pieces),
 // and then each is asked of gcBlocked(). A pack that is blocked has all its pieces marked bad, so the next walk stores them again and the
 // batch that announces the new pack is the one that goes out; this walk writes nothing (`hit`). A pack this computer wrote that no batch
@@ -2295,6 +2317,9 @@ Status Device::open() {
     // Packs of this computer's own that no batch announced, and the index file does not know (it was lost, or
     // the program was stopped before it was saved): read now, so that nothing is stored twice.
     if (Status st = checkUnannounced(); !st.ok()) return st;
+    // The policy is read once here (one LIST), so that a computer whose person never opens the retention page guards too.
+    policyReadMs_ = -1;
+    if (Status st = seePolicy(); !st.ok()) return st;
     if (bool hit = false; !gcPending_.empty())  // a stop between a put's reuse and its batch: the guard is run before the first publish
         if (Status st = runGcGuard(hit); !st.ok()) return st;
     // Temporary files of a pull that was stopped, and files it had moved aside.

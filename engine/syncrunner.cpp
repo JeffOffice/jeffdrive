@@ -18,6 +18,7 @@ constexpr size_t kProblemListMax = 20;
 constexpr size_t kSkipPathsMax = 10;
 constexpr int64_t kAskEveryMs = 1000;  // "may I sync now?" is asked no more often than this
 constexpr int64_t kEtaWarmupMs = 3000;
+constexpr int64_t kPolicyRefreshMs = int64_t(6) * 3600 * 1000;
 constexpr size_t kWalkStepEntries = 16;  // the walk for refused names looks at its stop flag this often
 constexpr uint64_t kLowDiskBytes = uint64_t(16) << 20;
 
@@ -971,6 +972,12 @@ void SyncRunner::doPublish(int64_t now) {
     if (r.value.batchesWritten > 0) doPull(now);
 }
 
+void SyncRunner::refreshPolicy(int64_t now) {
+    if (!enterDevice()) return;
+    (void)device_->refreshPolicy(now, kPolicyRefreshMs);   // (a failed read is tried again in a minute; nothing here is a problem to show)
+    leaveDevice();
+}
+
 void SyncRunner::doPoll(int64_t now) {
     if (!enterDevice()) return;
     Result<PollSummary> r = device_->poll(sched_.findDevicesDue(now));
@@ -1389,6 +1396,8 @@ void SyncRunner::loop() {
                 dirty_[std::string()] = d;
                 markDirtyAdd(std::string());
             }
+            // The policy is read again when the last read is more than 6 hours old (the guard against cleanup needs it); a fresh read costs nothing.
+            guarded([&] { refreshPolicy(now); });
             if (fullScan_) {
                 guarded([&] { fullSync(now); });
                 acted = true;

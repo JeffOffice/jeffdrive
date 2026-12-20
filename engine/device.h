@@ -468,6 +468,10 @@ public:
     // when it is not open). An error when the policies or the service's time cannot be read. A policy that cannot be read is not
     // an error: the state then says so (RetentionState::unreadable) and keeps everything.
     Result<RetentionState> retention();
+    // The sync runner's call, once a cycle: reads policy/ again when the last read is more than `maxAgeMs` old on the runner's clock
+    // (`nowMs`), so a computer whose person never opens the retention page still guards its puts. The read made by open() counts: the
+    // first call only takes the time. Costs nothing while the read is fresh.
+    Status refreshPolicy(int64_t nowMs, int64_t maxAgeMs);
     // Writes a new policy of this computer: keep for `days` (kForeverDays: forever). Nothing is removed from the bucket,
     // and no policy is ever replaced. `seenDays` is the setting the person SAW when choosing: when the drive's setting is
     // another one now, nothing is written and *changedElsewhere is set (BadArgument). Writing what is already the setting
@@ -826,6 +830,8 @@ private:
     void loadGcPending();
     Status saveGcPending();
     void noteRetention(const RetentionState &s);
+    Status seePolicy();   // one read of policy/ (a LIST and the policy objects), noted for the guard
+    int64_t policyReadMs_ = -1;   // the runner's clock at the last read; -1: open() read it, no time taken yet
     Status guardReused(FileStore &fstore, bool journals, bool &hit);
     Status runGcGuard(bool &hit);
     Status checkUnannounced();
