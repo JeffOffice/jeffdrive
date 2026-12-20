@@ -17,6 +17,9 @@
 #include "policy.h"
 
 using namespace jd;
+namespace {
+const char kGcPendMagicForTest[8] = {'J', 'D', 'G', 'C', 'P', 'N', 0x01, '\n'};
+}
 using jdtest::MemStore;
 namespace fs = std::filesystem;
 
@@ -114,6 +117,14 @@ TEST(gcguard_the_readers_and_the_one_predicate) {
     CHECK(trashKeyFor(trashed) == std::string("trash/") + trashed.substr(6));
     IntentBody b = sample();
     CHECK(mem.put(intentKey(dev(2), 1), encodeIntent(b, dev(2), 1, nullptr)).ok());
+    {
+        GcGuard clean(mem, nullptr);
+        CHECK(clean.gcBlocked(named).ok() && clean.gcBlocked(named).value);
+        CHECK(clean.gcBlocked(trashed).value);
+        CHECK(clean.gcBlocked(missing).value);   // not there
+        CHECK(!clean.gcBlocked(healthy).value);
+        CHECK_EQ(clean.unreadableIntents(), 0);
+    }
     CHECK(mem.put(intentKey(dev(2), 2), Bytes{1, 2, 3}).ok());   // damaged: names nothing, is counted
     auto all = listIntents(mem, nullptr);
     CHECK(all.ok());
@@ -125,12 +136,11 @@ TEST(gcguard_the_readers_and_the_one_predicate) {
     auto trash = listTrash(mem);
     CHECK(trash.ok() && trash.value == std::set<std::string>{trashed});
 
+    // An intent that cannot be read may name anything: every pack counts as blocked (R3); a new pack's name is still free.
     GcGuard g(mem, nullptr);
-    CHECK(g.gcBlocked(named).ok() && g.gcBlocked(named).value);
-    CHECK(g.gcBlocked(trashed).value);
-    CHECK(g.gcBlocked(missing).value);   // not there
-    CHECK(!g.gcBlocked(healthy).value);
+    CHECK(g.gcBlocked(healthy).ok() && g.gcBlocked(healthy).value);
     CHECK_EQ(g.unreadableIntents(), 1);
+    CHECK(g.nameBlocked(named).value && !g.nameBlocked(healthy).value);
 }
 
 // ---- what a put does
@@ -161,8 +171,14 @@ void writeFile(const fs::path &p, const Bytes &b) {
 class Watching : public MemStore {
 public:
     std::vector<std::string> listed, written;
+    bool refuseIntentList = false;   // listing gc/intent/ fails with a code that is not transient
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         listed.push_back(p);
+        if (refuseIntentList && p.compare(0, 10, "gc/intent/") == 0) {
+            jd::Result<std::vector<std::string>> r;
+            r.status = jd::Status::error(jd::Status::AccessRefused, "refused (test)");
+            return r;
+        }
         return MemStore::list(p, a, n);
     }
     jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override {
@@ -485,13 +501,15 @@ void sameNameCase(const char *dir, bool sealed, bool trash) {
     CHECK_EQ(r.packs().size(), size_t(2));                         // a new pack, not the old one again
     CHECK(r.mem.objects[old] == oldBytes);
     CHECK_EQ(size_t(std::count(r.mem.written.begin(), r.mem.written.end(), old)), putsBefore);
-    GcGuard g(r.mem, r.dc());
     for (const std::string &k : r.packs()) {
-        if (k == old) continue;
         Fingerprint n;
         CHECK(packNameOfKey(k, n));
+        if (k == old) {
+            CHECK(r.mem.objects[k] == oldBytes);
+            continue;
+        }
         if (!sealed) CHECK(r.announced().count(n) == 1);   // (the plain reader cannot open sealed batches)
-        CHECK(k != old);
+        CHECK(r.mem.objects[k] != oldBytes);               // the new pack is not the old bytes under another name
     }
     // The drive reads back: the new pack serves the pieces of y.bin.
     r.restart();
@@ -521,4 +539,147 @@ TEST(gcguard_a_restore_of_pieces_never_writes_to_a_key_an_intent_names_plain) { 
 TEST(gcguard_a_restore_of_pieces_never_writes_to_a_key_an_intent_names_sealed) { sameNameCase("gcguard_same_sealed", true, false); }
 TEST(gcguard_a_restore_of_pieces_never_writes_to_a_key_in_trash_plain) { sameNameCase("gcguard_same_trash", false, true); }
 
+// ---- the guard's gaps (second review: R1, R2, R3, R7)
+
+TEST(gcguard_an_intent_that_cannot_be_read_blocks_every_reuse) {
+    Rig r("gcguard_unreadable");
+    const Bytes x = randomBytes(31, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.policy();
+    CHECK(r.mem.put(intentKey(dev(8), 1), Bytes{1, 2, 3}).ok());   // names nothing it can say
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 32));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+}
+
+TEST(gcguard_a_gc_intent_list_that_is_refused_blocks_every_reuse) {
+    Rig r("gcguard_list_refused");
+    const Bytes x = randomBytes(33, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.policy();
+    r.mem.refuseIntentList = true;
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 34));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+}
+
+Bytes withSum(Bytes body) {
+    const Fingerprint f = fingerprint(body.data(), body.size());
+    body.insert(body.end(), f.begin(), f.end());
+    return body;
+}
+Bytes u64le(uint64_t v) {
+    Bytes b(8);
+    for (size_t i = 0; i < 8; ++i) b[i] = uint8_t(v >> (8 * i));
+    return b;
+}
+Bytes cat(Bytes a, const Bytes &b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// A gc-pending file that cannot be trusted turns the guard on (it may have held the flag): the next walk guards its reuse, though the
+// drive has no policy and this computer has seen none.
+void damagedPendingCase(const char *dir, const Bytes &file) {
+    Rig r(dir);
+    const Bytes x = randomBytes(35, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.intentNaming(*r.packs().begin());
+    fs::create_directories(r.state);
+    {
+        std::ofstream o(r.state / "gc-pending", std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(file.data()), std::streamsize(file.size()));
+    }
+    r.restart();
+    CHECK(r.d->open().ok());
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 36));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+}
+
+TEST(gcguard_a_gc_pending_file_cut_after_the_magic_is_damaged) {
+    damagedPendingCase("gcguard_pend40", withSum(Bytes(kGcPendMagicForTest, kGcPendMagicForTest + 8)));   // 40 bytes in all
+}
+TEST(gcguard_a_gc_pending_file_with_no_count_is_damaged) {
+    damagedPendingCase("gcguard_pend48", withSum(cat(Bytes(kGcPendMagicForTest, kGcPendMagicForTest + 8), u64le(1))));   // 48 bytes in all
+}
+TEST(gcguard_a_gc_pending_file_with_a_count_past_its_body_is_damaged) {
+    damagedPendingCase("gcguard_pend_count", withSum(cat(cat(Bytes(kGcPendMagicForTest, kGcPendMagicForTest + 8), u64le(0)), u64le(1000000))));
+}
+TEST(gcguard_a_gc_pending_file_with_trailing_bytes_is_damaged) {
+    damagedPendingCase("gcguard_pend_tail", withSum(cat(cat(cat(Bytes(kGcPendMagicForTest, kGcPendMagicForTest + 8), u64le(0)), u64le(0)), Bytes{9, 9, 9, 9, 9})));
+}
+TEST(gcguard_a_gc_pending_file_that_is_not_a_file_is_damaged_not_forgotten) {
+    damagedPendingCase("gcguard_pend_junk", Bytes{1, 2, 3});
+}
+
+TEST(gcguard_a_damaged_policy_object_turns_the_guard_on) {
+    Rig r("gcguard_bad_policy");
+    const Bytes x = randomBytes(37, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    CHECK(r.mem.put(policyKey(dev(9), 1), Bytes{1, 2, 3}).ok());
+    r.intentNaming(*r.packs().begin());
+    r.restart();
+    CHECK(r.d->open().ok());
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 38));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+}
+
+// A pack with the same bytes as one a cleaner named, when the index knows nothing of the old one (it was never announced here): the
+// new pack's own name is checked, and padded until it is free.
+TEST(gcguard_a_new_pack_that_would_take_a_blocked_name_is_padded_to_a_free_one) {
+    Bytes stray;
+    std::string blockedKey;
+    const Bytes x = randomBytes(39, 3000000);
+    {
+        Rig a("gcguard_pad_a");
+        writeFile(a.root / "x.bin", x);
+        CHECK(a.d->publish().ok());
+        CHECK_EQ(a.packs().size(), size_t(1));
+        blockedKey = *a.packs().begin();
+        stray = a.mem.objects[blockedKey];
+    }
+    Rig r("gcguard_pad_b");
+    CHECK(r.mem.put(blockedKey, stray).ok());   // on the drive, announced by nobody, unknown to the index
+    r.intentNaming(blockedKey);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->open().ok());
+    CHECK(r.d->retention().ok());
+    r.policy();
+    const size_t putsBefore = std::count(r.mem.written.begin(), r.mem.written.end(), blockedKey);
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK_EQ(r.packs().size(), size_t(2));
+    CHECK(r.mem.objects[blockedKey] == stray);
+    CHECK_EQ(size_t(std::count(r.mem.written.begin(), r.mem.written.end(), blockedKey)), putsBefore);
+    for (const std::string &k : r.packs()) {
+        if (k == blockedKey) continue;
+        CHECK(r.mem.objects[k].size() > stray.size() && r.mem.objects[k].size() < stray.size() + 64);   // a few bytes of padding
+        Fingerprint n;
+        CHECK(packNameOfKey(k, n) && r.announced().count(n) == 1);
+    }
+    r.restart();
+    CHECK(r.d->sync().ok());
+    CHECK(readWholeFile(r.root / "x.bin") == x);
+}
+
 }  // namespace
+
