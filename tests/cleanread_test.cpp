@@ -6,6 +6,7 @@
 #include "check.h"
 #include "cleanread.h"
 #include "drivekey.h"
+#include "hold.h"
 #include "memstore.h"
 #include "pack.h"
 #include "policy.h"
@@ -177,6 +178,46 @@ TEST(cleanread_planning_writes_nothing_and_asks_only_reads) {
     CHECK(d.mem.objects == before);
     // And the bucket holds no intent, no trash, no hold afterwards.
     for (const auto &kv : d.mem.objects) CHECK(kv.first.compare(0, 3, "gc/") != 0 && kv.first.compare(0, 6, "trash/") != 0);
+}
+
+// A hold that can be decoded is read, not refused on: the versions it names are live, so the pack of a replaced version is not planned.
+TEST(cleanread_a_fresh_readable_hold_keeps_its_versions_live_and_a_stale_one_does_not) {
+    for (bool encrypted : {false, true}) {
+        Healthy d(encrypted);
+        HoldBody b;
+        b.serviceTime = kNow - 3600;
+        b.versions = {d.v1};
+        const std::string key = holdKey(dev(2), 1);
+        d.at(kNow - 3600);
+        CHECK(d.mem.put(key, encodeHold(b, dev(2), 1, d.crypto())).ok());
+        auto in = d.gather();
+        CHECK(in.ok());
+        CHECK(in.value.holdsReadable);
+        CHECK_EQ(in.value.holds.size(), size_t(1));
+        if (in.value.holds.size() == 1) CHECK(in.value.holds[0].versions == std::vector<VersionId>{d.v1});
+        PlanResult r = plan(in.value);
+        CHECK(!refused(r));
+        if (!refused(r)) CHECK(std::get<Plan>(r).packs.empty());   // pack A holds v1's piece: held
+        // Not renewed for a day: stale, never read, and the pack is planned again.
+        d.mem.setModified(key, kNow - 2 * kDay);
+        in = d.gather();
+        CHECK(in.value.holdsReadable && in.value.holds.empty());
+        r = plan(in.value);
+        CHECK(!refused(r));
+        if (!refused(r)) CHECK_EQ(std::get<Plan>(r).packs.size(), size_t(1));
+        // A fresh hold that is damaged, or sealed for another key, still stops the plan.
+        d.mem.setModified(key, kNow - 3600);
+        Bytes bad = encodeHold(b, dev(2), 1, d.crypto());
+        if (encrypted) bad[bad.size() / 2] ^= 0x10; else bad.pop_back();   // (a plain body has no check but its length)
+        d.mem.objects[key] = bad;
+        in = d.gather();
+        CHECK(!in.value.holdsReadable);
+        if (encrypted) {
+            d.mem.objects[key] = encodeHold(b, dev(2), 2, d.crypto());   // a body made for another key
+            in = d.gather();
+            CHECK(!in.value.holdsReadable);
+        }
+    }
 }
 
 TEST(cleanread_the_unproven_bucket_a_damaged_batch_and_an_old_build_each_refuse) {

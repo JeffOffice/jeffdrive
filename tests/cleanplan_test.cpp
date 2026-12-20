@@ -570,6 +570,27 @@ TEST(cleanplan_a_pack_with_one_live_piece_is_never_planned) {
     CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));
 }
 
+// Several holds, one naming a version that no batch holds: the others still hold theirs, and the unknown one changes nothing.
+TEST(cleanplan_every_fresh_hold_keeps_what_it_names_and_an_unknown_version_changes_nothing) {
+    Scene u;
+    u.padNewest();
+    VersionId a = u.put(1, "x", {1}, VersionId(), kNow - 300 * kDay, {0});
+    u.put(1, "x", {2}, a, kNow - 250 * kDay);
+    VersionId c = u.put(1, "y", {5}, VersionId(), kNow - 300 * kDay, {1});
+    u.put(1, "y", {6}, c, kNow - 250 * kDay);
+    u.pack(0, {1, 3}, kNow - 300 * kDay);
+    u.pack(1, {5, 7}, kNow - 300 * kDay);
+    CHECK_EQ(keysOf(plan(u.in)).size(), size_t(2));
+    VersionId ghost = a;
+    ghost.sequence += 1000;
+    u.in.holds.push_back({"gc/hold/k-1", kNow - 3600, {a, ghost}});
+    CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));   // x's pack is held, y's is not
+    u.in.holds.push_back({"gc/hold/k-2", kNow - 100, {c}});
+    CHECK(keysOf(plan(u.in)).empty());
+    u.in.holds[0].modified = kNow - 25 * 3600;        // 25 hours: stale
+    CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));   // only y's hold is left
+}
+
 TEST(cleanplan_a_computer_that_never_stamped_makes_the_plan_refuse) {
     Scene s;
     s.padNewest();
