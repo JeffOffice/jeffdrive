@@ -1262,6 +1262,11 @@ struct Sim {
         d.dev->hooks.beforeRename = [hit](const std::string &) { if (hit("beforeRename")) throw PowerCut(); };
         d.dev->hooks.stopAfterBatch = [hit](size_t) { return hit("stopAfterBatch"); };
         d.dev->hooks.stopBeforeSnapshot = [hit]() { return hit("stopBeforeSnapshot"); };
+        if (opt.retention && opt.pretendDelete) {
+            // (the writer's half, slice D2: a cleaner may take a step between a put's choice of a reused piece and its checks, and between the batches and the after-check)
+            d.dev->hooks.stopBeforeGuard = [this]() { interleaveCleaner(); return false; };
+            d.dev->hooks.stopAfterAppend = [this]() { interleaveCleaner(); return false; };
+        }
         d.dev->hooks.afterDiskChange = [this, hit, dp](const std::string &path) {
             if (!hit("afterDiskChange")) return false;
             noteArrivalCut(*dp, path);
@@ -5460,7 +5465,7 @@ struct Sim {
         nWaits += g.value.waiting;
         nR3d += g.value.foldersKept;
         checkLedger(d, "while settling");
-        return p.value.batchesWritten + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
+        return p.value.batchesWritten + p.value.guardHit + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
                g.value.foldersMade + g.value.foldersRemoved;
     }
 
@@ -6420,6 +6425,10 @@ struct Sim {
     // moment and before any sync: a later jump of the clock, or a piece put into the bucket again from a disk, excuses nothing (R11, F2 1+2).
     void removePack(const std::string &key) {
         judgeRemoval(key);
+        if (opt.pretendDelete) {   // the mover (R2) copies a pack to trash/ before it removes it: a writer heals from there
+            const auto o = mem.objects.find(key);
+            if (o != mem.objects.end() && key.compare(0, 6, "packs/") == 0) { mem.objects["trash/" + key.substr(6)] = o->second; mem.modified["trash/" + key.substr(6)] = svcNow(); }
+        }
         mem.objects.erase(key);
         mem.modified.erase(key);
         for (auto it = nlpGood.begin(); it != nlpGood.end();) it = it->first == key ? nlpGood.erase(it) : std::next(it);
