@@ -3,6 +3,7 @@
 // batch (its pieces are stored again). A drive with no retention policy makes no gc/ request and writes no new object.
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <random>
@@ -172,6 +173,21 @@ class Watching : public MemStore {
 public:
     std::vector<std::string> listed, written;
     bool refuseIntentList = false;   // listing gc/intent/ fails with a code that is not transient
+    int svcCalls = 0;                // serviceTime() calls since armed (see armService)
+    int svcJumpAt = 0;               // from this call on (1-based; 0: never) the service's time is `svcJump` seconds later, and onJump runs once
+    int64_t svcJump = 0;
+    std::function<void()> onJump;
+    void armService(int at, int64_t jump, std::function<void()> then) { svcCalls = 0; svcJumpAt = at; svcJump = jump; onJump = std::move(then); }
+    jd::Result<int64_t> serviceTime() override {
+        ++svcCalls;
+        jd::Result<int64_t> r;
+        r.value = 1800000000;
+        if (svcJumpAt > 0 && svcCalls >= svcJumpAt) {
+            r.value += svcJump;
+            if (svcCalls == svcJumpAt && onJump) onJump();
+        }
+        return r;
+    }
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         listed.push_back(p);
         if (refuseIntentList && p.compare(0, 10, "gc/intent/") == 0) {
@@ -683,3 +699,164 @@ TEST(gcguard_a_new_pack_that_would_take_a_blocked_name_is_padded_to_a_free_one) 
 
 }  // namespace
 
+
+// ---- slice D2: the after-check and the gap rule
+
+namespace {
+
+// The fingerprints a pack holds.
+std::set<Fingerprint> piecesOf(ObjectStore &store, const std::string &key, const DriveCrypto *c) {
+    std::set<Fingerprint> out;
+    auto e = readPackIndex(store, key, c);
+    CHECK(e.ok());
+    for (const PackEntry &x : e.value) out.insert(x.fp);
+    return out;
+}
+
+// x.bin synced, the policy seen, then y.bin with the same bytes: all its pieces are reused from the one announced pack `old`.
+struct ReuseRig {
+    Rig r;
+    Bytes x;
+    std::string old;
+    explicit ReuseRig(const std::string &n, bool sealed = false) : r(n, sealed), x(randomBytes(21, 3000000)) {
+        writeFile(r.root / "x.bin", x);
+        CHECK(r.d->publish().ok());
+        r.policy();
+        CHECK_EQ(r.packs().size(), size_t(1));
+        old = *r.packs().begin();
+        writeFile(r.root / "y.bin", x);
+    }
+};
+
+// Every piece of the old pack is readable from a pack that no intent names and that is not the old one.
+void checkHealed(ReuseRig &q, const std::set<Fingerprint> &want) {
+    std::set<std::string> others = q.r.packs();
+    others.erase(q.old);
+    CHECK_EQ(others.size(), size_t(1));
+    if (others.size() != 1) return;
+    const std::string fresh = *others.begin();
+    CHECK(fresh != q.old);
+    CHECK(piecesOf(q.r.mem, fresh, q.r.dc()) == want);
+}
+
+}  // namespace
+
+TEST(gcguard_after_check_an_intent_between_append_and_check_is_healed_from_packs) {
+    ReuseRig q("gcguard_after_packs");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); return false; };   // the cleaner names the pack right after the batch
+    auto p = q.r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));   // the batch stands
+    CHECK(p.value.piecesHealed >= want.size());
+    CHECK_EQ(p.value.piecesUnhealed, uint64_t(0));
+    checkHealed(q, want);
+    CHECK_EQ(q.r.gcPendingSize(), uint64_t(8 + 8 + 8 + 32));   // cleared: the flag only
+    // The healed pack is announced by the next batch.
+    writeFile(q.r.root / "z.txt", Bytes(100, 3));
+    CHECK(q.r.d->publish().ok());
+    for (const std::string &k : q.r.packs()) {
+        Fingerprint n;
+        CHECK(packNameOfKey(k, n));
+        CHECK(q.r.announced().count(n) == 1);
+    }
+}
+
+TEST(gcguard_after_check_heals_from_trash_when_packs_is_gone) {
+    ReuseRig q("gcguard_after_trash");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        CHECK(q.r.mem.put(trashKeyFor(q.old), q.r.mem.objects[q.old]).ok());   // E copies to trash/, then removes from packs/
+        CHECK(q.r.mem.remove(q.old).ok());
+        return false;
+    };
+    auto p = q.r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK(p.value.piecesHealed >= want.size());
+    checkHealed(q, want);
+    CHECK_EQ(q.r.gcPendingSize(), uint64_t(8 + 8 + 8 + 32));
+}
+
+TEST(gcguard_after_check_sealed_drive_heals_from_trash) {
+    ReuseRig q("gcguard_after_sealed", true);
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        CHECK(q.r.mem.put(trashKeyFor(q.old), q.r.mem.objects[q.old]).ok());
+        CHECK(q.r.mem.remove(q.old).ok());
+        return false;
+    };
+    auto p = q.r.d->publish();
+    CHECK(p.ok());
+    CHECK(p.value.piecesHealed >= want.size());
+    checkHealed(q, want);
+}
+
+TEST(gcguard_after_check_with_bytes_nowhere_is_an_error_and_gc_pending_stays) {
+    ReuseRig q("gcguard_after_lost");
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        CHECK(q.r.mem.remove(q.old).ok());   // gone, and no copy in trash/
+        return false;
+    };
+    auto p = q.r.d->publish();
+    CHECK(!p.ok());                                  // said loudly
+    CHECK(p.value.piecesUnhealed > 0);
+    CHECK(q.r.gcPendingSize() > uint64_t(8 + 8 + 8 + 32));   // the pack stays written down
+    CHECK_EQ(q.r.packs().size(), size_t(0));         // nothing was stored from nowhere
+}
+
+TEST(gcguard_after_check_a_pack_that_stays_free_heals_nothing) {
+    ReuseRig q("gcguard_after_free");
+    auto p = q.r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK_EQ(p.value.piecesHealed, uint64_t(0));
+    CHECK_EQ(q.r.packs().size(), size_t(1));
+}
+
+TEST(gcguard_gap_rule_a_jump_of_11_minutes_redoes_the_before_check) {
+    ReuseRig q("gcguard_gap_jump");
+    const size_t batchesBefore = q.r.batches();
+    // The intent appears during the walk, and the service's time is 11 minutes later at the next request (the computer slept).
+    q.r.mem.armService(2, 11 * 60, [&]() { q.r.intentNaming(q.old); });
+    auto p = q.r.d->publish();
+    q.r.mem.armService(0, 0, nullptr);
+    CHECK(p.ok());
+    CHECK(p.value.guardHit);
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));   // no batch names the pack
+    CHECK_EQ(q.r.batches(), batchesBefore);
+    p = q.r.d->publish();                            // the next walk stores the pieces again
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK_EQ(p.value.piecesHealed, uint64_t(0));
+}
+
+TEST(gcguard_gap_rule_a_jump_of_9_minutes_does_not_and_the_after_check_still_heals) {
+    ReuseRig q("gcguard_gap_small");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.mem.armService(2, 9 * 60, [&]() { q.r.intentNaming(q.old); });
+    auto p = q.r.d->publish();
+    q.r.mem.armService(0, 0, nullptr);
+    CHECK(p.ok());
+    CHECK(!p.value.guardHit);
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK(p.value.piecesHealed >= want.size());
+}
+
+TEST(gcguard_gap_rule_asks_the_service_time_only_when_a_pack_is_reused) {
+    Rig r("gcguard_gap_calls");
+    writeFile(r.root / "x.bin", randomBytes(22, 3000000));
+    CHECK(r.d->publish().ok());
+    r.policy();
+    r.mem.armService(0, 0, nullptr);
+    r.mem.svcCalls = 0;
+    writeFile(r.root / "n.bin", randomBytes(23, 500000));   // new bytes: nothing is reused
+    CHECK(r.d->publish().ok());
+    CHECK_EQ(r.mem.svcCalls, 0);
+    writeFile(r.root / "y.bin", readWholeFile(r.root / "x.bin"));
+    CHECK(r.d->publish().ok());
+    CHECK(r.mem.svcCalls >= 1 && r.mem.svcCalls <= 2);      // one at the before-check, one before the one batch
+}
