@@ -477,9 +477,9 @@ void polling(const Config &c) {
     }
     if (real.steps.size() == 7) {
         // a restart: the journal folders once, each computer's next batch (A's own, B's, and C's), and the roster:
-        // its three entries (24 bytes each) and the next number
-        CHECK_EQ(real.steps[5].list, uint64_t(1));
-        CHECK_EQ(real.steps[5].total(), uint64_t(8));
+        // its three entries (24 bytes each) and the next number; and the list of policy/ that open() makes
+        CHECK_EQ(real.steps[5].list, uint64_t(2));
+        CHECK_EQ(real.steps[5].total(), uint64_t(9));
         CHECK_EQ(real.steps[5].bytesIn, uint64_t(3 * 24));
         // a catch-up never lists packs/: one list (the journal folders), the new batch and the probes, the reads
         // of each new pack (each pack once, whole, when most of it is wanted; else a trailer, an index, and ranges)
