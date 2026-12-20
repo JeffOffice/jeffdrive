@@ -1550,12 +1550,17 @@ void Device::noteRetention(const RetentionState &s) {
     (void)saveGcPending();
 }
 
+// The guard turns on for any policy of the drive shorter than Forever, or one that cannot be read (it may be short). No service time is
+// needed: a policy that is not yet in force turns the guard on early, which costs a few lists and loses nothing.
 Status Device::seePolicy() {
     auto set = readPolicies(*store_, crypto());
     if (!set.ok()) return set.status;
-    auto now = store_->serviceTime();
-    if (!now.ok()) return now.status;
-    noteRetention(retentionState(set.value.entries, now.value, set.value.unreadable));
+    bool shorter = set.value.unreadable > 0;
+    for (const PolicyEntry &e : set.value.entries) shorter = shorter || e.days != kForeverDays;
+    if (shorter && !gcSeen_) {
+        gcSeen_ = true;
+        (void)saveGcPending();
+    }
     return Status::good();
 }
 

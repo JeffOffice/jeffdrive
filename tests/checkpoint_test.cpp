@@ -384,9 +384,9 @@ TEST(joining_with_a_checkpoint_costs_one_list_one_get_a_check_per_computer_and_t
     CHECK(p.ok());
     const auto d = j.store->counts() - before;
     std::printf("  JOIN with a checkpoint at %llu of %zu batches: %s\n", (unsigned long long)total, r.journalBatches(), d.text().c_str());
-    // 2 lists: checkpoint/ and the journal folders. Gets: the checkpoint, one check batch for each of the 3
+    // 3 lists: checkpoint/, the journal folders, and policy/. Gets: the checkpoint, one check batch for each of the 3
     // computers, the tail, and for each computer the next batch that is not there.
-    CHECK_EQ(d.list, uint64_t(2));
+    CHECK_EQ(d.list, uint64_t(3));   // (and the list of policy/ that open() makes)
     // The roster adds its entries (one for each of the 3 computers) and the next number that is not there.
     CHECK_EQ(d.get + d.range, uint64_t(1 + 3 + tail + 3 + 3 + 1));
     CHECK(j.dev->openReport().checkpointUsed);
@@ -397,7 +397,7 @@ TEST(joining_with_a_checkpoint_costs_one_list_one_get_a_check_per_computer_and_t
     CHECK(f.dev->poll().ok());
     const auto fd = f.store->counts() - fb;
     CHECK_EQ(fd.get + fd.range, uint64_t(r.journalBatches() + 3 + 3 + 1));
-    CHECK(fd.list == 2);
+    CHECK(fd.list == 3);
 }
 
 TEST(a_checkpoint_that_does_not_open_or_parse_is_skipped_and_the_whole_drive_is_read) {
@@ -825,7 +825,7 @@ SLOW_TEST(a_joiner_on_a_drive_of_two_thousand_batches_with_a_checkpoint_at_ninet
     CHECK(r.pcs[2].dev->poll().ok());
     const auto d = c.counts() - before;
     std::printf("  JOIN with a checkpoint at %llu of %zu batches: %s\n", (unsigned long long)total, journals, d.text().c_str());
-    CHECK_EQ(d.list, uint64_t(2));
+    CHECK_EQ(d.list, uint64_t(3));   // (and the list of policy/ that open() makes)
     CHECK_EQ(d.get + d.range, uint64_t(1 + 3 + (journals - total) + 3 + 3 + 1));  // and the roster's three entries and next number
     CHECK(r.pcs[2].dev->openReport().checkpointUsed);
     CHECK_EQ(r.pcs[2].dev->openReport().checkpointBatches, total);

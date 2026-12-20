@@ -652,12 +652,17 @@ TEST(put_a_kept_copy_whose_pieces_are_in_a_pack_a_cleaner_named_is_stored_in_a_n
     cleaner[0] = 9;
     CHECK(writePolicy(w.mem, nullptr, cleaner, 30).ok());
     Node a(w.base, "A", w.mem), b(w.base, "B", w.mem);
+    const Bytes big = randomBytes(10, 3000000);
+    Bytes bigTail = big;
+    const Bytes tail = randomBytes(11, 600000);
+    bigTail.insert(bigTail.end(), tail.begin(), tail.end());
     writeFile(a.root / "f1.txt", randomBytes(1, 900));
     a.sync();
     b.sync();
     a.sync();
-    writeFile(b.root / "f1.txt", randomBytes(10, 1010));   // the drive's f1 is B's
+    writeFile(b.root / "f1.txt", big);   // the drive's f1 is B's
     b.sync();
+    a.sync();   // A has the drive's f1 and knows its pack
     std::map<std::string, Bytes> before;
     IntentBody body;
     for (const auto &kv : w.mem.objects)
@@ -668,20 +673,20 @@ TEST(put_a_kept_copy_whose_pieces_are_in_a_pack_a_cleaner_named_is_stored_in_a_n
             body.packs.push_back(n);
         }
     CHECK(w.mem.put(intentKey(cleaner, 1), encodeIntent(body, cleaner, 1, nullptr)).ok());
-    writeFile(a.root / "f1.txt", randomBytes(10, 1010));   // A's own edit of the older f1: bytes the drive has, found in a named pack
-    writeFile(a.root / "g.txt", randomBytes(10, 1010));    // (a new name with the same bytes: reused, never a kept copy)
+    writeFile(a.root / "f1.txt", bigTail);   // A's own edit of the older f1 (a kept copy): the drive's bytes and a tail
+    writeFile(a.root / "g.txt", bigTail);   // a new name: its first pieces are the drive's, in a named pack
     fs::remove(a.state / "snapshot");
     a.restart();
     for (int i = 0; i < 3; ++i) a.sync();
     b.sync();
     a.sync();
-    CHECK(readFile(a.root / "g.txt") == randomBytes(10, 1010));
-    CHECK(readFile(b.root / "g.txt") == randomBytes(10, 1010));
+    CHECK(readFile(a.root / "g.txt") == bigTail);
+    CHECK(readFile(b.root / "g.txt") == bigTail);
     CHECK(filesOf(a.root) == filesOf(b.root));
     for (const auto &kv : before) CHECK(w.mem.objects[kv.first] == kv.second);
     size_t packsNow = 0;
     for (const auto &kv : w.mem.objects) packsNow += kv.first.compare(0, 6, "packs/") == 0 ? 1 : 0;
-    CHECK(packsNow > before.size());   // the reused pieces were stored again
+    CHECK(packsNow >= before.size() + 2);   // the tail, and the reused pieces stored again
     for (const Batch &bt : allBatches(w.mem))
         for (const Fingerprint &n : bt.packs) CHECK(w.mem.objects.count(packKeyOfName(n)) == 1);
 }
