@@ -418,6 +418,35 @@ TEST(empty_a_restore_is_refused_while_held) {
 
 // ---- S2: Delete All
 
+// A walk that carries the click out but whose listing breaks off cannot account for the files: the click and the hold stay, and the
+// next good walk deletes them and ends the hold (no new question, and nothing asked again).
+TEST(empty_delete_all_walk_with_a_listing_that_breaks_off_keeps_click_and_hold) {
+    Pair p("empty_s2_broken");
+    p.unplug();
+    fs::create_directories(p.a.root / "keep");  // (the listing has a name to break off at)
+    auto r = p.a.dev->publish();
+    CHECK(r.ok() && r.value.held);
+    const uint64_t hold = r.value.holdId;
+    CHECK(p.a.dev->recordDeleteAll(3).ok());
+    p.a.dev->hooks.breakListing = [&](const std::string &rel, size_t) { return rel.empty(); };
+    r = p.a.dev->publish();
+    p.a.dev->hooks.breakListing = nullptr;
+    CHECK(r.ok());
+    CHECK(r.value.held);
+    CHECK_EQ(r.value.holdId, hold);
+    CHECK(p.a.dev->held());
+    CHECK(p.a.recordFile());
+    CHECK_EQ(deletesIn(p.w.mem), size_t(0));
+    CHECK_EQ(DeviceEmptyAccess::recorded(*p.a.dev), size_t(3));
+    r = p.a.dev->publish();  // the next walk lists the folder whole
+    CHECK(r.ok() && !r.value.held);
+    CHECK_EQ(r.value.deletesJournaled, uint64_t(3));
+    CHECK_EQ(deletesIn(p.w.mem), size_t(3));
+    CHECK(!p.a.recordFile());
+    CHECK(!p.a.dev->held());
+    CHECK_EQ(DeviceEmptyAccess::recorded(*p.a.dev), size_t(0));
+}
+
 TEST(empty_delete_all_deletes_exactly_the_recorded_files_once) {
     Pair p("empty_s2_once");
     p.unplug();

@@ -4635,6 +4635,32 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         sum.holdId = holdId_;
         return Status::good();
     }
+    // A click, or a restore's own removal, covers recorded files this walk could not account for (a listing broke off under them:
+    // they are not seen and not known to be gone). It has not been carried out yet: the Delete All record and the hold stay, so the
+    // next walk carries it out (a file made again meanwhile is seen then, and ends the hold with the click). A folder the system
+    // would not list at all (`unlistable`) is no such case: its files are not in the count, and the hold ends as it always did.
+    uint64_t unmetClick = 0;
+    bool unmetOwn = false;
+    if (answer.present || !own.empty()) {
+        for (const auto &kv : snap_.files) {
+            if (seenFiles.count(kv.first) || seenOther.count(kv.first) || leaveOut.count(kv.first) || parked_.count(kv.first) || !isBlocked(kv.first)) continue;
+            if (goneFate(kv.first, currentState()) != GoneFate::Journal) continue;
+            bool noList = false;
+            for (const std::string &u : unlistable)
+                noList = noList || (kv.first.size() > u.size() && kv.first.compare(0, u.size(), u) == 0 && kv.first[u.size()] == '/');
+            if (noList) continue;
+            const FileFacts f = fileFacts(folder_ / fs::u8path(kv.first));
+            if (f.kind != FileFacts::Missing && f.kind != FileFacts::Folder) continue;
+            if (answer.present) ++unmetClick;
+            if (own.count(kv.first)) unmetOwn = true;
+        }
+    }
+    if (unmetClick > 0 && deleteAllInForce && held_) {
+        sum.held = true;
+        sum.heldFiles = heldFiles_ = unmetClick;
+        sum.holdId = holdId_;
+        return Status::good();
+    }
     // The walk reached its end: a hold is over, and the person's Delete All (carried out, or not needed) has done its work. The
     // snapshot is saved first: a stop in between leaves a record that a later publish finds nothing to delete for.
     if (answer.present || !own.empty()) {
@@ -4643,7 +4669,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             return io("stopped before the Delete All record was removed (test)");
         }
         if (answer.present) dropDeleteAll();
-        if (!own.empty()) dropOwnRemoval();
+        if (!own.empty() && !unmetOwn) dropOwnRemoval();
     }
     endHold();
     stoppedRestore_ = false;  // (the folder was not emptied: the stopped restore is not why anything is asked)
