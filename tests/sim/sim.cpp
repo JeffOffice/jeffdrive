@@ -6204,6 +6204,7 @@ struct Sim {
         if (secs >= (opt.pretendDelete ? int64_t(4) : int64_t(20)) * 86400) {
             if (bigJumpsLeft <= 0) return opt.pretendDelete ? int64_t(3) * 86400 : int64_t(8) * 86400;
             --bigJumpsLeft;
+            if (opt.pretendDelete) return std::min<int64_t>(secs, int64_t(12) * 86400);  // (the sweep must fit in 20% of the drive)
         }
         return secs;
     }
