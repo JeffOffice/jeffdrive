@@ -1780,7 +1780,7 @@ Status Device::settleGcPending(PublishSummary *sum) {
         // one is passed over.
         Result<std::vector<std::string>> copies = trashCopiesOf(*store_, k);
         if (!copies.ok()) return copies.status;
-        Status last = Status::error(Status::NotFound, "no copy in trash/");
+        Status last = Status::error(Status::NotFound, "no copy was moved aside");
         bool got = false;
         for (const std::string &tk : copies.value) {
             Result<std::vector<PackEntry>> t = readPackIndex(*store_, tk, crypto());

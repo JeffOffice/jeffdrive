@@ -1,6 +1,7 @@
 #include "pieceindex.h"
 #include <algorithm>
 #include <cstring>
+#include "gcguard.h"
 #include "pack.h"
 
 namespace jd {
@@ -159,7 +160,7 @@ Status PieceIndex::adoptTrash(ObjectStore &store, const DriveCrypto *crypto, std
     if (added) *added = 0;
     std::string cursor;
     for (;;) {
-        auto l = store.list("trash/", cursor, 1000);
+        auto l = store.list(kTrashPrefix, cursor, 1000);
         if (!l.ok()) return l.status;
         if (l.value.empty()) return Status::good();
         for (const std::string &key : l.value) {
