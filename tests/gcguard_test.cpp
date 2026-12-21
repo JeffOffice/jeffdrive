@@ -45,13 +45,14 @@ IntentBody sample() {
     IntentBody b;
     b.serviceTime = 1800000000;
     b.localTime = 1800000123;
-    b.packs = {name(1), name(77)};
-    b.proofs = {4, 9, 12345678901ULL};
+    b.effectiveDays = 30;
+    b.packs = {IntentPack(name(1), 1700000001, 4096), IntentPack(name(77), 1700000002, 77)};
+    b.proofs = {{dev(1), 4}, {dev(2), 9}, {dev(3), 12345678901ULL}};
     return b;
 }
 
 bool same(const IntentBody &a, const IntentBody &b) {
-    return a.serviceTime == b.serviceTime && a.localTime == b.localTime && a.packs == b.packs && a.proofs == b.proofs;
+    return a.serviceTime == b.serviceTime && a.localTime == b.localTime && a.effectiveDays == b.effectiveDays && a.packs == b.packs && a.proofs == b.proofs;
 }
 
 TEST(gcguard_the_intent_body_round_trips_plain_and_sealed) {
@@ -94,7 +95,7 @@ TEST(gcguard_a_damaged_or_truncated_intent_is_corrupt_never_a_crash) {
     badMagic[0] ^= 1;
     CHECK(!decodeIntent(badMagic, dev(1), 3, nullptr).ok());
     Bytes hugeCount = plain;
-    hugeCount[25 + 3] = 0x7f;   // a pack count far beyond the bytes
+    hugeCount[33 + 3] = 0x7f;   // a pack count far beyond the bytes
     CHECK(!decodeIntent(hugeCount, dev(1), 3, nullptr).ok());
 
     MemStore mem;
@@ -217,6 +218,14 @@ public:
             jd::Result<std::vector<jd::ListedObject>> r;
             r.status = jd::Status::error(jd::Status::Unavailable, "no policy list (test)");
             return r;
+        }
+        if (p.compare(0, 10, "gc/intent/") == 0) {   // (the intent readers list with times)
+            ++intentLists;
+            if (refuseIntentList) {
+                jd::Result<std::vector<jd::ListedObject>> r;
+                r.status = jd::Status::error(jd::Status::AccessRefused, "refused (test)");
+                return r;
+            }
         }
         return MemStore::listTimed(p, a, n);
     }

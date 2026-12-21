@@ -1,5 +1,6 @@
 #include "gcguard.h"
 #include <cstring>
+#include <iterator>
 #include "crypto.h"
 #include "pack.h"
 
@@ -7,7 +8,7 @@ namespace jd {
 
 namespace {
 constexpr uint8_t kIntentMagic[8] = {'J', 'D', 'I', 'N', 'T', 'N', 0x1A, '\n'};
-constexpr uint8_t kIntentVersion = 1;
+constexpr uint8_t kIntentVersion = 2;
 
 void putU32(Bytes &o, uint32_t v) {
     for (int i = 0; i < 4; ++i) o.push_back(uint8_t(v >> (8 * i)));
@@ -38,15 +39,36 @@ std::string trashKeyFor(const std::string &packKey) {
     return std::string(kTrashPrefix) + (packKey.compare(0, p.size(), p) == 0 ? packKey.substr(p.size()) : packKey);
 }
 
+std::string trashKeyFor(const std::string &packKey, const std::string &intent, uint32_t attempt) {
+    const std::string p = kIntentPrefix;
+    return trashKeyFor(packKey) + "." + (intent.compare(0, p.size(), p) == 0 ? intent.substr(p.size()) : intent) + "." + std::to_string(attempt);
+}
+
+std::string packKeyOfTrashKey(const std::string &trashKey) {
+    const std::string pre = kTrashPrefix;
+    if (trashKey.size() <= pre.size() || trashKey.compare(0, pre.size(), pre) != 0 || trashKey.back() == '/') return std::string();
+    const std::string rest = trashKey.substr(pre.size());
+    return "packs/" + rest.substr(0, rest.find('.'));
+}
+
 Bytes encodeIntent(const IntentBody &b, const DeviceId &device, uint64_t number, const DriveCrypto *crypto) {
+    if (b.packs.size() > kMaxIntentPacks || b.proofs.size() > kMaxIntentProofs) return Bytes();
     Bytes o(kIntentMagic, kIntentMagic + 8);
     o.push_back(kIntentVersion);
     putU64(o, uint64_t(b.serviceTime));
     putU64(o, uint64_t(b.localTime));
+    putU64(o, b.effectiveDays);
     putU32(o, uint32_t(b.packs.size()));
-    for (const Fingerprint &p : b.packs) o.insert(o.end(), p.begin(), p.end());
+    for (const IntentPack &p : b.packs) {
+        o.insert(o.end(), p.name.begin(), p.name.end());
+        putU64(o, uint64_t(p.modified));
+        putU64(o, p.bytes);
+    }
     putU32(o, uint32_t(b.proofs.size()));
-    for (uint64_t n : b.proofs) putU64(o, n);
+    for (const IntentProof &n : b.proofs) {
+        o.insert(o.end(), n.device.begin(), n.device.end());
+        putU64(o, n.lastBatch);
+    }
     if (!crypto) return o;
     const std::string key = intentKey(device, number);
     return seal(*crypto->key, Purpose::Journals, o, Bytes(key.begin(), key.end()));
@@ -64,46 +86,76 @@ Result<IntentBody> decodeIntent(const Bytes &bytes, const DeviceId &device, uint
     } else {
         plain = bytes;
     }
-    constexpr size_t kHead = 8 + 1 + 8 + 8 + 4;
+    constexpr size_t kHead = 8 + 1 + 8 + 8 + 8 + 4;
     if (plain.size() < kHead || std::memcmp(plain.data(), kIntentMagic, 8) != 0) return bad("wrong shape");
     if (plain[8] != kIntentVersion) return bad("unknown version");
     IntentBody b;
     b.serviceTime = int64_t(getU64(plain.data() + 9));
     b.localTime = int64_t(getU64(plain.data() + 17));
-    const uint32_t np = getU32(plain.data() + 25);
+    b.effectiveDays = getU64(plain.data() + 25);
+    const uint32_t np = getU32(plain.data() + 33);
     if (np > kMaxIntentPacks) return bad("too many packs");
     size_t at = kHead;
-    if (plain.size() - at < size_t(np) * 32 + 4) return bad("cut short");
+    if (plain.size() - at < size_t(np) * 48 + 4) return bad("cut short");
     for (uint32_t i = 0; i < np; ++i) {
-        Fingerprint f;
-        std::memcpy(f.data(), plain.data() + at, 32);
-        at += 32;
-        b.packs.push_back(f);
+        IntentPack p;
+        std::memcpy(p.name.data(), plain.data() + at, 32);
+        p.modified = int64_t(getU64(plain.data() + at + 32));
+        p.bytes = getU64(plain.data() + at + 40);
+        at += 48;
+        b.packs.push_back(p);
     }
     const uint32_t nn = getU32(plain.data() + at);
     at += 4;
     if (nn > kMaxIntentProofs) return bad("too many proofs");
-    if (plain.size() - at != size_t(nn) * 8) return bad("wrong length");
-    for (uint32_t i = 0; i < nn; ++i, at += 8) b.proofs.push_back(getU64(plain.data() + at));
+    if (plain.size() - at != size_t(nn) * 24) return bad("wrong length");
+    for (uint32_t i = 0; i < nn; ++i, at += 24) {
+        IntentProof p;
+        std::memcpy(p.device.data(), plain.data() + at, 16);
+        p.lastBatch = getU64(plain.data() + at + 16);
+        b.proofs.push_back(p);
+    }
     r.value = std::move(b);
     return r;
 }
 
-Result<IntentList> listIntents(ObjectStore &store, const DriveCrypto *crypto, const std::string &after) {
+bool IntentCache::find(const std::string &key, ListedIntent &out) const {
+    auto it = items_.find(key);
+    if (it == items_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void IntentCache::retainOnly(const std::set<std::string> &listed) {
+    for (auto it = items_.begin(); it != items_.end();) it = listed.count(it->first) ? std::next(it) : items_.erase(it);
+}
+
+Result<IntentList> listIntents(ObjectStore &store, const DriveCrypto *crypto, const std::string &after, IntentCache *cache) {
     Result<IntentList> r;
     std::string cursor = after.empty() ? std::string(kIntentPrefix) : after;
-    std::vector<std::string> keys;
+    std::vector<ListedObject> keys;
     for (;;) {
-        auto l = store.list(kIntentPrefix, cursor, 500);
+        auto l = store.listTimed(kIntentPrefix, cursor, 500);
         if (!l.ok()) { r.status = l.status; return r; }
         if (l.value.empty()) break;
-        for (std::string &k : l.value) keys.push_back(std::move(k));
-        cursor = keys.back();
+        for (ListedObject &k : l.value) keys.push_back(std::move(k));
+        cursor = keys.back().key;
     }
-    for (const std::string &k : keys) {
+    if (cache && after.empty()) {
+        std::set<std::string> listed;
+        for (const ListedObject &k : keys) listed.insert(k.key);
+        cache->retainOnly(listed);
+    }
+    for (const ListedObject &o : keys) {
+        const std::string &k = o.key;
         if (!k.empty() && k.back() == '/') continue;   // a folder placeholder some services make
         ListedIntent li;
+        if (cache && cache->find(k, li)) {
+            r.value.intents.push_back(std::move(li));
+            continue;
+        }
         if (!parseIntentKey(k, li.device, li.number)) { ++r.value.unreadable; continue; }
+        li.modified = o.modified;
         auto got = store.getRange(k, 0, kMaxIntentBytes + 1);
         if (!got.ok()) {
             if (got.status.code == Status::NotFound) continue;   // removed since the list
@@ -115,6 +167,7 @@ Result<IntentList> listIntents(ObjectStore &store, const DriveCrypto *crypto, co
         auto body = decodeIntent(got.value, li.device, li.number, crypto);
         if (!body.ok()) { ++r.value.unreadable; continue; }
         li.body = std::move(body.value);
+        if (cache) cache->put(k, li);
         r.value.intents.push_back(std::move(li));
     }
     return r;
@@ -129,7 +182,7 @@ Result<std::set<std::string>> listTrash(ObjectStore &store) {
         if (!l.ok()) { r.status = l.status; return r; }
         if (l.value.empty()) break;
         for (const std::string &k : l.value)
-            if (k.size() > pre.size() && k.back() != '/') r.value.insert("packs/" + k.substr(pre.size()));
+            if (k.size() > pre.size() && k.back() != '/') r.value.insert(packKeyOfTrashKey(k));
         cursor = l.value.back();
     }
     return r;
@@ -137,7 +190,7 @@ Result<std::set<std::string>> listTrash(ObjectStore &store) {
 
 Status GcGuard::load() {
     if (loaded_) return Status::good();
-    auto intents = listIntents(store_, crypto_);
+    auto intents = listIntents(store_, crypto_, std::string(), cache_);
     size_t unreadable = 0;
     if (!intents.ok()) {
         const Status::Code c = intents.status.code;
@@ -148,7 +201,7 @@ Status GcGuard::load() {
     auto trash = listTrash(store_);
     if (!trash.ok()) return trash.status;
     for (const ListedIntent &i : intents.value.intents)
-        for (const Fingerprint &p : i.body.packs) named_.insert(packKeyOfName(p));
+        for (const IntentPack &p : i.body.packs) named_.insert(packKeyOfName(p.name));
     unreadable_ = intents.value.unreadable + unreadable;
     trash_ = std::move(trash.value);
     loaded_ = true;
