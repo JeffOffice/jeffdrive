@@ -1404,8 +1404,8 @@ Device::ChoiceResult Device::deleteHere(const std::vector<std::string> &paths) {
 // wrote that no batch announces yet is its own copy of the bytes, not the drive's: it does not count. 1 yes, 0 no, -1 the bucket could not say.
 int Device::packThere(const std::string &packKey, PackAsk &ask) {
     if (gcSeen_) {
-        const auto now = std::chrono::steady_clock::now();
-        if (!ask.started || now - ask.since >= kPackAskMaxAge) {
+        const int64_t now = monoNowMs();
+        if (!ask.started || now - ask.since >= std::chrono::duration_cast<std::chrono::milliseconds>(kPackAskMaxAge).count()) {
             ask.started = true;
             ask.since = now;
             ask.there.clear();
@@ -4595,6 +4595,17 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             Status begun = beginHold(sum.heldFiles);
             sum.holdId = holdId_;
             return begun;
+        }
+    }
+    // A long walk may have slept for days since policy/ was read at its start. With no policy seen, reuse was recorded for nothing and
+    // the batches below would name pieces unguarded: read again just before the first append. A policy now: nothing is appended (the
+    // packs uploaded stay, harmless) and the next walk records its reuse under the guard. A failed read fails the walk as at its start.
+    if (!units.empty() && !gcSeen_ && policyReadAwakeMs_ >= 0 && monoNowMs() - policyReadAwakeMs_ > kPolicyRefreshAwakeMs) {
+        if (Status s = seePolicy(); !s.ok()) return s;
+        if (gcSeen_) {
+            ++sum.skipped;
+            sum.guardHit = true;
+            return Status::good();
         }
     }
     bool gapHit = false;

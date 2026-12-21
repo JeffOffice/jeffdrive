@@ -257,14 +257,14 @@ int keptCopyStandsForTest(const State &drive, const DriveState &history, const s
 
 class GcGuard;
 // What one decision (a walk, a History question) has learned about packs: the answers, and the intents and trash/ it read once.
-// With a policy seen the answers and the guard expire (kPackAskMaxAge of steady-clock time): a cleaner's intent or trash/ move after the
+// With a policy seen the answers and the guard expire (kPackAskMaxAge of suspend-inclusive time, monoNowMs): a cleaner's intent or trash/ move after the
 // first question is seen by a long walk or restore, and the cost per decision stays small.
 constexpr std::chrono::seconds kPackAskMaxAge{60};
 struct PackAsk {
     std::map<std::string, int> there;  // 1 there, 0 gone from the bucket, 2 held by a cleaner (an intent, trash/), -1 could not be told
     std::shared_ptr<GcGuard> guard;
     bool started = false;                          // (only once a policy is seen)
-    std::chrono::steady_clock::time_point since;   // when `there` and `guard` were last emptied
+    int64_t since = 0;                             // (monoNowMs) when `there` and `guard` were last emptied
 };
 
 class Device {
