@@ -172,6 +172,7 @@ void writeFile(const fs::path &p, const Bytes &b) {
 class Watching : public MemStore {
 public:
     std::vector<std::string> listed, written;
+    bool refusePolicyList = false;   // listing policy/ fails
     bool refuseIntentList = false;   // listing gc/intent/ fails with a code that is not transient
     int svcCalls = 0;                // serviceTime() calls since armed (see armService)
     int svcJumpAt = 0;               // from this call on (1-based; 0: never) the service's time is `svcJump` seconds later, and onJump runs once
@@ -198,6 +199,11 @@ public:
     jd::Result<std::vector<std::string>> list(const std::string &p, const std::string &a, size_t n) override {
         listed.push_back(p);
         if (p.compare(0, 10, "gc/intent/") == 0) ++intentLists;
+        if (refusePolicyList && p.compare(0, 7, "policy/") == 0) {
+            jd::Result<std::vector<std::string>> r;
+            r.status = jd::Status::error(jd::Status::Unavailable, "no policy list (test)");
+            return r;
+        }
         if (refuseIntentList && p.compare(0, 10, "gc/intent/") == 0) {
             jd::Result<std::vector<std::string>> r;
             r.status = jd::Status::error(jd::Status::AccessRefused, "refused (test)");
@@ -207,6 +213,11 @@ public:
     }
     jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &p, const std::string &a, size_t n) override {
         listed.push_back(p);
+        if (refusePolicyList && p.compare(0, 7, "policy/") == 0) {
+            jd::Result<std::vector<jd::ListedObject>> r;
+            r.status = jd::Status::error(jd::Status::Unavailable, "no policy list (test)");
+            return r;
+        }
         return MemStore::listTimed(p, a, n);
     }
     jd::Status put(const std::string &k, const jd::Bytes &d) override {
@@ -877,6 +888,108 @@ TEST(gcguard_gap_rule_asks_the_service_time_only_when_a_pack_is_reused) {
     writeFile(r.root / "y.bin", readWholeFile(r.root / "x.bin"));
     CHECK(r.d->publish().ok());
     CHECK(r.mem.svcCalls >= 1 && r.mem.svcCalls <= 2);      // one at the before-check, one before the one batch
+}
+
+// ---- suspend: the clock these rules use runs through a sleep (the fake one here stands for CLOCK_BOOTTIME; the system's own clock the
+// engine used before did not move while the machine slept).
+
+namespace {
+int64_t g_bootMs = 5000000;
+int64_t fakeBootMs() { return g_bootMs; }
+struct SuspendClock {
+    SuspendClock() { g_bootMs = 5000000; setAwakeClockForTest(&fakeBootMs); }
+    ~SuspendClock() { setAwakeClockForTest(nullptr); }
+    void sleepFor(int64_t ms) { g_bootMs += ms; }
+};
+}  // namespace
+
+// (a) A computer that slept 8 days never ran the runner's 6-hour read; the first walk reads policy/ before it reuses a piece.
+TEST(gcguard_suspend_a_walk_after_an_8_day_sleep_reads_the_policy_before_it_reuses) {
+    SuspendClock clk;
+    Rig r("gcguard_suspend_policy");
+    const Bytes x = randomBytes(41, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.restart();
+    r.d->hooks.monotonicMs = nullptr;   // the system's clock (here the fake)
+    CHECK(r.d->open().ok());
+    r.writePolicyOnly();                // a cleaner's drive, written after this computer last looked
+    r.intentNaming(*r.packs().begin());
+    clk.sleepFor(int64_t(8) * 24 * 3600 * 1000);
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 42));
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));   // the before-check hit: no batch names the removed pack
+    CHECK(p.value.guardHit);
+    CHECK_EQ(r.batches(), batchesBefore);
+}
+
+// A failed read after a long sleep does not let the walk go on unguarded: it fails, writes nothing, and the next try reads again.
+TEST(gcguard_suspend_a_failed_policy_read_after_a_sleep_stops_the_walk_before_any_put) {
+    SuspendClock clk;
+    Rig r("gcguard_suspend_failed");
+    const Bytes x = randomBytes(43, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.restart();
+    r.d->hooks.monotonicMs = nullptr;
+    CHECK(r.d->open().ok());
+    r.writePolicyOnly();
+    r.intentNaming(*r.packs().begin());
+    clk.sleepFor(int64_t(8) * 24 * 3600 * 1000);
+    const size_t batchesBefore = r.batches(), packsBefore = r.packs().size();
+    writeFile(r.root / "y.bin", withTail(x, 44));
+    r.mem.refusePolicyList = true;
+    CHECK(!r.d->publish().ok());
+    CHECK_EQ(r.batches(), batchesBefore);
+    CHECK_EQ(r.packs().size(), packsBefore);
+    r.mem.refusePolicyList = false;
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+}
+
+// Feature off: steady running adds no read of policy/; one read follows a real gap (6 hours) and no more.
+TEST(gcguard_suspend_a_drive_with_no_policy_sees_one_read_after_a_gap_and_none_while_running) {
+    SuspendClock clk;
+    Rig r("gcguard_suspend_off");
+    writeFile(r.root / "x.bin", randomBytes(45, 400000));
+    r.d->hooks.monotonicMs = nullptr;
+    CHECK(r.d->publish().ok());
+    const size_t base = r.policyLists();
+    for (int i = 0; i < 5; ++i) {
+        clk.sleepFor(3600 * 1000);
+        writeFile(r.root / ("f" + std::to_string(i)), randomBytes(50 + uint64_t(i), 300000));
+        CHECK(r.d->publish().ok());
+    }
+    CHECK_EQ(r.policyLists(), base);
+    clk.sleepFor(int64_t(2) * 3600 * 1000);
+    writeFile(r.root / "g", randomBytes(60, 300000));
+    CHECK(r.d->publish().ok());
+    const size_t after = r.policyLists();
+    CHECK(after > base);   // the one read
+    clk.sleepFor(3600 * 1000);
+    writeFile(r.root / "h", randomBytes(61, 300000));
+    CHECK(r.d->publish().ok());
+    CHECK_EQ(r.policyLists(), after);
+}
+
+// (b) A sleep between the before-check and the append (seconds on the system's old clock, 61+ s on this one) redoes the before-check.
+TEST(gcguard_suspend_a_sleep_between_the_before_check_and_the_append_is_caught) {
+    SuspendClock clk;
+    ReuseRig q("gcguard_suspend_gap");
+    q.r.d->hooks.monotonicMs = nullptr;
+    const size_t batchesBefore = q.r.batches();
+    q.r.mem.armService(2, 11 * 60, [&]() { q.r.intentNaming(q.old); });
+    q.r.d->hooks.stopAfterPacks = [&]() { clk.sleepFor(11 * 60 * 1000); return false; };
+    auto p = q.r.d->publish();
+    q.r.mem.armService(0, 0, nullptr);
+    CHECK(p.ok());
+    CHECK(p.value.guardHit);
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(q.r.batches(), batchesBefore);
 }
 
 // ---- review fixes R1 to R5
