@@ -12,6 +12,7 @@
 #include "device.h"
 #include "drivekey.h"
 #include "export.h"
+#include "gcguard.h"
 #include "history.h"
 #include "memstore.h"
 #include "pack.h"
@@ -1119,4 +1120,131 @@ TEST(export_history_and_deleted_files_ignore_free_records) {
     s.r.both();
     CHECK(fs::exists(s.r.root(0) / "ghost-two") && fs::exists(s.r.root(1) / "ghost-two"));
     CHECK(fs::exists(s.r.root(1) / "a.txt"));
+}
+
+// ---- E3: an export reads what a cleaner moved to trash/ (3.6) ----
+
+namespace {
+// A cleaner's copy of every pack, under a key of its own (per intent and per attempt); `keep` false: packs/ no longer has it.
+void moveToTrash(Rig &r, bool keep, const char *intentOf = "x") {
+    DeviceId d{};
+    d[0] = uint8_t(intentOf[0]);
+    uint64_t nonce = 0x1000;
+    std::vector<std::string> packs;
+    for (const auto &kv : r.mem.objects)
+        if (kv.first.compare(0, 6, "packs/") == 0) packs.push_back(kv.first);
+    CHECK(!packs.empty());
+    for (const std::string &k : packs) {
+        const Bytes whole = r.mem.objects[k];
+        r.mem.objects[trashKeyFor(k, intentKey(d, 1), 1, ++nonce)] = whole;
+        if (!keep) r.mem.objects.erase(k);
+    }
+}
+
+// Two small files that share a pack.
+struct SmallDrive {
+    Rig r;
+    Tree want;
+    explicit SmallDrive(const std::string &name, const std::string &secret = "") : r(name, secret) {
+        r.secretText = secret;
+        put(r.root(0) / "a.txt", bytesOf(41, 3000), kStart - 3 * kDay);
+        put(r.root(0) / "b.txt", bytesOf(42, 4000), kStart - 2 * kDay);
+        r.sync(0);
+        r.both();
+        if (secret.empty()) CHECK(createUnencryptedDrive(r.mem).ok());   // (the key object an export from the bucket alone opens)
+        want = treeOf(r.root(0));
+        CHECK_EQ(want.files.size(), size_t(2));
+    }
+    ExportResult exportIt(const std::string &name, ExportOptions o = {}, ExportControl c = {}) {
+        o.scratch = r.base / ("scratch-" + name);
+        return exportFromBucket(r.store, r.secretText, r.dest(name), o, c);
+    }
+};
+
+size_t trashReads(Rig &r) {
+    size_t n = 0;
+    for (const auto &kv : r.store.asked)
+        if (kv.first.compare(0, 6, "trash/") == 0) n += size_t(kv.second);
+    return n;
+}
+
+void exportOnlyInTrash(const char *name, const char *secret) {
+    SmallDrive s(name, secret);
+    moveToTrash(s.r, false);
+    for (const auto &kv : s.r.mem.objects) CHECK(kv.first.compare(0, 6, "packs/") != 0);
+    ExportResult x = s.exportIt("out");
+    CHECK(x.ok());
+    CHECK_EQ(x.failed, uint64_t(0));
+    CHECK_EQ(x.writesRefused, uint64_t(0));
+    CHECK(treeOf(s.r.dest("out")) == s.want);
+    CHECK(trashReads(s.r) > 0);
+}
+}  // namespace
+
+TEST(export_reads_a_pack_that_is_only_in_trash) { exportOnlyInTrash("exp_trash_only", ""); }
+TEST(export_reads_a_pack_that_is_only_in_trash_on_an_encrypted_drive) { exportOnlyInTrash("exp_trash_only_enc", "pw"); }
+
+TEST(export_prefers_packs_when_a_pack_is_in_both_and_never_reads_trash) {
+    SmallDrive s("exp_trash_both");
+    moveToTrash(s.r, true);
+    ExportResult x = s.exportIt("out");
+    CHECK(x.ok());
+    CHECK_EQ(x.writesRefused, uint64_t(0));
+    CHECK(treeOf(s.r.dest("out")) == s.want);
+    CHECK_EQ(trashReads(s.r), size_t(0));   // nothing was missing: trash/ was not even looked into
+}
+
+TEST(export_retries_a_known_piece_from_trash_when_its_pack_is_moved_mid_export) {
+    for (const char *secret : {"", "pw"}) {
+        SmallDrive s(std::string("exp_trash_mid") + (*secret ? "_enc" : ""), secret);
+        ExportOptions o;
+        o.filesPerRound = 1;   // a.txt in the first round, b.txt in the second
+        bool moved = false;
+        ExportControl c;
+        c.onFile = [&](const std::string &, int) {
+            if (moved) return;
+            moved = true;   // the cleaner moves the packs now: the pack of b.txt's pieces was read in round one, and is gone
+            moveToTrash(s.r, false);
+        };
+        ExportResult x = s.exportIt("out", o, c);
+        CHECK(moved);
+        CHECK(x.ok());
+        CHECK_EQ(x.failed, uint64_t(0));
+        CHECK_EQ(x.writesRefused, uint64_t(0));
+        CHECK(treeOf(s.r.dest("out")) == s.want);
+    }
+}
+
+TEST(export_names_a_trash_copy_whose_index_is_damaged) {
+    SmallDrive s("exp_trash_damaged");
+    moveToTrash(s.r, false);
+    std::string damagedKey;
+    for (auto &kv : s.r.mem.objects)
+        if (kv.first.compare(0, 6, "trash/") == 0) {
+            kv.second.resize(kv.second.size() - 40);   // the trailer is cut: the index cannot be found
+            damagedKey = kv.first;
+        }
+    CHECK(!damagedKey.empty());
+    ExportResult x = s.exportIt("out");
+    CHECK(!x.ok());
+    CHECK(x.failed > 0);
+    CHECK_EQ(x.writesRefused, uint64_t(0));
+    bool named = false;
+    for (const auto &f : x.failures) named = named || f.reason.find(damagedKey) != std::string::npos;
+    CHECK(named);
+    // Another copy of the same pack that reads is used instead.
+    SmallDrive t("exp_trash_damaged_two");
+    moveToTrash(t.r, false);
+    std::map<std::string, Bytes> good;
+    for (auto &kv : t.r.mem.objects)
+        if (kv.first.compare(0, 6, "trash/") == 0) good[kv.first] = kv.second;
+    for (auto &kv : good) {
+        Bytes cut = kv.second;
+        cut.resize(cut.size() - 40);
+        t.r.mem.objects[kv.first.substr(0, kv.first.find('.')) + ".00000000000000000000000000000000-00000001.1"] = cut;   // sorts first
+    }
+    ExportResult y = t.exportIt("out");
+    CHECK(y.ok());
+    CHECK_EQ(y.writesRefused, uint64_t(0));
+    CHECK(treeOf(t.r.dest("out")) == t.want);
 }

@@ -155,6 +155,30 @@ void PieceIndex::adoptPack(const std::string &key, const std::vector<PackEntry> 
     addPackEntries(key, entries);
 }
 
+Status PieceIndex::adoptTrash(ObjectStore &store, const DriveCrypto *crypto, std::vector<std::string> *damaged, size_t *added) {
+    if (added) *added = 0;
+    std::string cursor;
+    for (;;) {
+        auto l = store.list("trash/", cursor, 1000);
+        if (!l.ok()) return l.status;
+        if (l.value.empty()) return Status::good();
+        for (const std::string &key : l.value) {
+            if (key.back() == '/' || hasPack(key)) continue;
+            auto entries = readPackIndex(store, key, crypto);
+            if (entries.status.code == Status::NotFound) continue;
+            if (entries.status.code == Status::Corrupt || (entries.ok() && entries.value.empty())) {
+                unreadable_.insert(key);
+                if (damaged) damaged->push_back(key);
+                continue;
+            }
+            if (!entries.ok()) return entries.status;
+            addPackEntries(key, entries.value);
+            if (added) ++*added;
+        }
+        cursor = l.value.back();
+    }
+}
+
 void PieceIndex::markUnreadable(const std::string &key) {
     unreadable_.insert(key);
     changed_ = true;

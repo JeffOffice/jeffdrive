@@ -91,6 +91,11 @@ public:
     // The entries of a pack whose own copy cannot be read, taken from another copy of it (trash/): the pack stops counting as unreadable.
     void adoptPack(const std::string &packKey, const std::vector<PackEntry> &entries);
     void markUnreadable(const std::string &packKey);
+    // Lists trash/ and adds each copy a cleaner made (key "trash/<hex>.<intent>.<attempt>") as a pack of its own, so a piece whose pack was
+    // moved there is found. A copy already added is not read again; one that is gone is skipped; one whose index is damaged goes into
+    // `damaged` (its key) and is not asked for again. `added`: how many copies were added. An error (a store that does not answer): returned,
+    // and what was added stays. Reads only; packs/ locations are listed first, so a pack that is in both places is read from packs/.
+    Status adoptTrash(ObjectStore &store, const DriveCrypto *crypto, std::vector<std::string> *damaged = nullptr, size_t *added = nullptr);
     // Called with a pack's key right after this program has put it.
     std::function<void(const std::string &packKey)> onPackWritten;
     void packWritten(const std::string &packKey) const { if (onPackWritten) onPackWritten(packKey); }

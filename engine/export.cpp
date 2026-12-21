@@ -180,6 +180,19 @@ private:
     uint64_t skipped_ = 0;                 // record objects the bucket lists that the device did not apply (a damaged one, and all after a hole)
     std::string unchecked_;                // why the listing of the record objects could not be read, if it could not
     std::unique_ptr<SafeFolder> sf_;
+    // Copies in trash/ whose index cannot be read: named in what is said about a piece that is nowhere else.
+    std::vector<std::string> trashDamaged_;
+    // Looks in trash/ (read only) for the copies a cleaner made. True when a copy was added that was not known before.
+    bool adoptTrash() {
+        size_t added = 0;
+        const Status s = d_.index_.adoptTrash(d_.countedStore(), d_.crypto(), &trashDamaged_, &added);
+        return s.ok() && added > 0;
+    }
+    std::string trashNote() const {
+        std::string out;
+        for (const std::string &k : trashDamaged_) out += (out.empty() ? "; the copy " : ", ") + k;
+        return out.empty() ? out : out + " has a damaged index";
+    }
     std::unordered_set<uint64_t> claimed_;  // inodes of the destination's files that a drive path has taken in this run
 };
 
@@ -541,9 +554,10 @@ ExportResult ExportRun::go() {
                 d_.index_.addNewPacks(d_.countedStore(), nullptr, d_.crypto());
                 missing = unknown();
             }
+            if (missing > 0 && adoptTrash()) missing = unknown();   // a cleaner may have moved the pack to trash/ (3.6)
             if (missing > 0) {
                 m.how = 2;
-                m.why = std::to_string(missing) + " piece(s) are not in the bucket" + (found.ok() ? "" : ": " + found.message);
+                m.why = std::to_string(missing) + " piece(s) are not in the bucket" + (found.ok() ? "" : ": " + found.message) + trashNote();
                 continue;
             }
             fs::path tmpPath;
@@ -568,7 +582,12 @@ ExportResult ExportRun::go() {
             int how = m.how;
             std::string why = m.why;
             if (how == 0) {
-                const Status &s = got[m.job];
+                Status s = got[m.job];
+                if ((s.code == Status::NotFound || s.code == Status::Corrupt) && adoptTrash()) {
+                    // A pack this export had read the index of was moved to trash/ since: the copies are known now, and the file is read once more.
+                    std::vector<FileStore::RestoreJob> again{jobs[m.job]};
+                    s = fstore.restoreMany(again)[0];
+                }
                 if (s.code == Status::Paused) {
                     sf_->dropTempFile(m.tmpName);
                     r_.cancelled = true;
@@ -577,7 +596,7 @@ ExportResult ExportRun::go() {
                 if (!s.ok()) {
                     sf_->dropTempFile(m.tmpName);
                     how = 2;
-                    why = s.code == Status::NotFound || s.code == Status::Corrupt ? "a piece is not in the bucket or does not check out: " + s.message : s.message;
+                    why = s.code == Status::NotFound || s.code == Status::Corrupt ? "a piece is not in the bucket or does not check out: " + s.message + trashNote() : s.message;
                 } else if (kill("fetched", m.target)) {
                     break;
                 } else {
