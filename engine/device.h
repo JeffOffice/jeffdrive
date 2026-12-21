@@ -873,6 +873,8 @@ private:
     Status saveGcPending();
     void noteRetention(const RetentionState &s);
     Status seePolicy();   // one read of policy/ (a LIST and the policy objects), noted for the guard
+    Status ensurePolicyFresh();
+    int64_t policyReadAwakeMs_ = -1;   // the suspend-inclusive clock (monoNowMs) at the last good read of policy/; -1: none yet
     int64_t policyReadMs_ = -1;   // the runner's clock at the last read; -1: open() read it, no time taken yet
     Status guardReused(FileStore &fstore, bool journals, bool &hit);
     Status settleGcPending(PublishSummary *sum);

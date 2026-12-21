@@ -25,7 +25,7 @@ constexpr uint64_t kLowDiskBytes = uint64_t(16) << 20;
 class RealClock : public RunnerClock {
 public:
     int64_t nowMs() override {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        return awakeAndAsleepMs();   // runs through suspend, so the 6-hour policy read falls due after a long sleep
     }
     void waitUntil(int64_t deadlineMs, FolderWatcher &watcher) override {
         const int64_t rem = deadlineMs - nowMs();

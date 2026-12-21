@@ -5,6 +5,7 @@
 #include <sys/syscall.h>
 #endif
 #ifdef __APPLE__
+#include <mach/mach_time.h>
 #include <stdio.h>
 #endif
 #include <dirent.h>
@@ -588,6 +589,24 @@ std::unique_ptr<SafeFolder> SafeFolder::open(const std::filesystem::path &root, 
         return nullptr;
     }
     return std::unique_ptr<SafeFolder>(new PosixFolder(fd, root));
+}
+
+static std::atomic<int64_t (*)()> g_testClock{nullptr};
+void setAwakeClockForTest(int64_t (*clock)()) { g_testClock = clock; }
+
+int64_t awakeAndAsleepMs() {
+    if (auto *c = g_testClock.load()) return c();
+#ifdef __APPLE__
+    static const mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t; mach_timebase_info(&t); return t; }();
+    return int64_t(double(mach_continuous_time()) * double(tb.numer) / double(tb.denom) / 1e6);
+#else
+    timespec ts;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
+#endif
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 
 }  // namespace jd

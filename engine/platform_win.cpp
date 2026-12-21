@@ -403,4 +403,12 @@ std::unique_ptr<SafeFolder> SafeFolder::open(const std::filesystem::path &root, 
     return std::unique_ptr<SafeFolder>(new PathFolder(root));
 }
 
+// GetTickCount64 counts sleep and hibernation (QueryUnbiasedInterruptTime does not), at about 15 ms steps: enough for hours and minutes.
+static std::atomic<int64_t (*)()> g_testClock{nullptr};
+void setAwakeClockForTest(int64_t (*clock)()) { g_testClock = clock; }
+int64_t awakeAndAsleepMs() {
+    if (auto *c = g_testClock.load()) return c();
+    return int64_t(GetTickCount64());
+}
+
 }  // namespace jd

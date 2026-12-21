@@ -62,6 +62,12 @@ struct FileFacts {
 // itself included.
 inline bool sameIdentity(const FileFacts &a, const FileFacts &b) { return a.inode != 0 && a.inode == b.inode; }
 FileFacts fileFacts(const std::filesystem::path &path);
+// Milliseconds on a clock that keeps running while the computer is suspended or hibernated (Linux CLOCK_BOOTTIME, macOS
+// mach_continuous_time, Windows GetTickCount64). std::chrono::steady_clock stops in sleep on Linux, so it cannot time the
+// cleanup guard's "read the policy again" and "a long wait since the last look" rules. Only differences mean anything.
+int64_t awakeAndAsleepMs();
+// Tests only: a clock to use in place of the system's, so a test can make the machine "sleep" (null: the system's again).
+void setAwakeClockForTest(int64_t (*clock)());
 // Why a file cannot be opened for reading. Locked: another program holds it (a sharing or lock violation; busy;
 // a mandatory lock). NoPermission: this user may not read it. Other: anything else (gone, a bad disk, ...).
 enum class ReadFault { None, Locked, NoPermission, Other };

@@ -336,6 +336,7 @@ const char kSegMagic[8] = {'J', 'D', 'J', 'C', 'A', 'C', 0x01, '\n'};
 const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
 const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
 constexpr int64_t kGapAskMs = 60 * 1000;  // the service's time is asked at most this often by the gap rule (local monotonic time)
+constexpr int64_t kPolicyRefreshAwakeMs = int64_t(6) * 3600 * 1000;  // as the runner's: a walk after a longer gap reads policy/ first
 constexpr int64_t kGapSeconds = 600;  // the gap rule (R6): more than 10 minutes of service time between two requests
 const char kGcPendMagic[8] = {'J', 'D', 'G', 'C', 'P', 'N', 0x01, '\n'};
 constexpr int kMaxSegments = 16;  // more files than this for one computer are joined into one
@@ -1590,7 +1591,18 @@ Status Device::seePolicy() {
         gcSeen_ = true;
         (void)saveGcPending();
     }
+    policyReadAwakeMs_ = monoNowMs();
     return Status::good();
+}
+
+// Before a walk puts anything: a drive this computer has not seen a policy on is looked at again when the last read is more than
+// kPolicyRefreshAwakeMs old on the suspend-inclusive clock (a laptop that slept for days), so no put reuses a piece unguarded. When
+// the read fails the walk does not go on (nothing is written; the next try reads again): reusing without a look could use a pack a
+// cleaner removed. A guard already on (gcSeen_) needs no read, and a fresh read costs nothing.
+Status Device::ensurePolicyFresh() {
+    if (gcSeen_ || policyReadAwakeMs_ < 0) return Status::good();
+    if (monoNowMs() - policyReadAwakeMs_ <= kPolicyRefreshAwakeMs) return Status::good();
+    return seePolicy();
 }
 
 Status Device::refreshPolicy(int64_t nowMs, int64_t maxAgeMs) {
@@ -1666,7 +1678,7 @@ Status Device::runGcGuard(bool &hit, const std::set<std::string> *only) {
 
 int64_t Device::monoNowMs() const {
     if (hooks.monotonicMs) return hooks.monotonicMs();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return awakeAndAsleepMs();   // through suspend: a sleep between the before-check and the append is time that passed
 }
 
 // The gap rule (R6): more than 10 minutes of service time between two looks (a computer that slept, or a very slow upload) redoes the
@@ -3094,6 +3106,7 @@ Result<PublishSummary> Device::publish(const std::set<std::string> &leaveOut) {
         r.value = PublishSummary();
         ownDiverged_ = false;
         st = opened_ ? Status::good() : open();
+        if (st.ok()) st = ensurePolicyFresh();
         if (st.ok()) st = publishInner(r.value, leaveOut);
         // After any failure the next call starts again from the disk and the
         // journal: a request that failed may still have done its work.
