@@ -261,9 +261,20 @@ RefOut reference(const PlanInput &in) {
             }
     const __int128 horizon = daysSeconds(out.effective) + 7 * kDay;
     std::set<VersionId> held;
+    std::set<VersionId> folders;
+    for (const PlanDevice &d : in.devices)
+        for (const PlanBatch &b : d.batches)
+            for (size_t i = 0; i < b.batch.changes.size(); ++i)
+                if (b.batch.changes[i].kind == Change::Folder) folders.insert(VersionId{d.id, b.batch.sequence, uint32_t(i)});
     for (const PlanHold &h : in.holds) {
         const bool fresh = h.modified == kNoTime || (__int128)in.serviceNow - h.modified <= kDay;
-        if (fresh) for (const VersionId &v : h.versions) held.insert(v);
+        if (!fresh) continue;
+        for (const VersionId &v : h.versions) {
+            held.insert(v);
+            bool read = folders.count(v) != 0;
+            for (const RefVersion &t : vs) read = read || t.id == v;
+            if (!read) out.reasons.insert(Why::HoldNamesUnread);   // a version no journal showed
+        }
     }
     std::set<Fingerprint> live;
     for (const RefVersion &t : vs) {
@@ -423,6 +434,11 @@ PlanInput randomInput(Gen &g) {
         s.in.devices.push_back(d);
     }
     if (g.chance(5)) s.in.holds.push_back({"gc/hold/x-1", kNow - int64_t(g.r(3)) * 50000, {made.empty() ? VersionId() : made[g.r(made.size())]}});
+    if (g.chance(4)) {   // a hold that names a version no journal shows
+        VersionId ghost = made.empty() ? VersionId() : made[g.r(made.size())];
+        ghost.sequence += 1000;
+        s.in.holds.push_back({"gc/hold/x-2", kNow - int64_t(g.r(3)) * 50000, {ghost}});
+    }
     if (g.chance(8) && npacks) s.in.pendingPacks.insert(packKeyOf(unsigned(g.r(npacks))));
     for (size_t i = 0, n = g.r(3); i < n; ++i) {
         PlanIntent in;
@@ -496,7 +512,7 @@ TEST(cleanplan_property_plan_agrees_with_an_independent_reference_on_random_driv
     CHECK(refusedCount > 800);
     for (Why w : {Why::DamagedBatch, Why::Gap, Why::UnknownKey, Why::Unreadable, Why::RetiredIsActive, Why::PolicyUnreadable, Why::GcUnreadable,
                   Why::TimeMissing, Why::TimeFarFromLocal, Why::TimeBeforeModified, Why::TimeBeforeIntent, Why::NotStamped, Why::StampAhead, Why::RosterDamaged, Why::ListNotProven,
-                  Why::ModifiedMissing, Why::HoldUnreadable, Why::OverTheCap}) {
+                  Why::ModifiedMissing, Why::HoldUnreadable, Why::HoldNamesUnread, Why::OverTheCap}) {
         if (byReason[w] < 5) jdtest::fail(__FILE__, __LINE__, std::string("the random drives rarely or never reach ") + whyName(w));
     }
 }
@@ -570,8 +586,9 @@ TEST(cleanplan_a_pack_with_one_live_piece_is_never_planned) {
     CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));
 }
 
-// Several holds, one naming a version that no batch holds: the others still hold theirs, and the unknown one changes nothing.
-TEST(cleanplan_every_fresh_hold_keeps_what_it_names_and_an_unknown_version_changes_nothing) {
+// Several holds, one naming a version that no batch holds: the plan refuses with that hold's key and drops nothing; when the hold is stale
+// (or gone) the others still hold theirs.
+TEST(cleanplan_a_fresh_hold_that_names_an_unread_version_refuses_and_a_stale_one_is_ignored) {
     Scene u;
     u.padNewest();
     VersionId a = u.put(1, "x", {1}, VersionId(), kNow - 300 * kDay, {0});
@@ -584,11 +601,21 @@ TEST(cleanplan_every_fresh_hold_keeps_what_it_names_and_an_unknown_version_chang
     VersionId ghost = a;
     ghost.sequence += 1000;
     u.in.holds.push_back({"gc/hold/k-1", kNow - 3600, {a, ghost}});
-    CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));   // x's pack is held, y's is not
+    CHECK(refused(plan(u.in)));
+    CHECK(refusal(plan(u.in)).why == Why::HoldNamesUnread);
+    CHECK(refusal(plan(u.in)).holdKey == "gc/hold/k-1");
+    CHECK(std::string(whyName(Why::HoldNamesUnread)) == "HoldNamesUnread");
+    // The dry run is not a refusal: its figures stand, and the hold still protects what it names (x's pack is held, y's is free).
+    const Figures f = dryRun(u.in);
+    CHECK(f.known);
+    CHECK_EQ(f.freeablePacks, uint64_t(1));
     u.in.holds.push_back({"gc/hold/k-2", kNow - 100, {c}});
-    CHECK(keysOf(plan(u.in)).empty());
-    u.in.holds[0].modified = kNow - 25 * 3600;        // 25 hours: stale
-    CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));   // only y's hold is left
+    CHECK_EQ(dryRun(u.in).freeablePacks, uint64_t(0));
+    u.in.holds[0].modified = kNow - 25 * 3600;        // 25 hours: stale, ignored
+    CHECK(!refused(plan(u.in)));
+    CHECK_EQ(keysOf(plan(u.in)).size(), size_t(1));   // only y's hold is left, and it names what is read
+    u.in.holds[0].modified = kNow - 23 * 3600;        // fresh again
+    CHECK(refused(plan(u.in)));
 }
 
 TEST(cleanplan_a_computer_that_never_stamped_makes_the_plan_refuse) {

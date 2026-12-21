@@ -314,6 +314,7 @@ QString DrivesTab::waitingText(int why)
     case Why::PolicyUnreadable:
     case Why::GcUnreadable:
     case Why::HoldUnreadable:
+    case Why::HoldNamesUnread:
     case Why::Unreadable: return say("Cleanup is waiting because something on your drive could not be read.");
     case Why::RetiredIsActive: return say("Cleanup is waiting because a computer marked as gone has written to the drive again.");
     case Why::OverTheCap: return say("Cleanup is waiting: more could be freed at once than one cleanup removes.");

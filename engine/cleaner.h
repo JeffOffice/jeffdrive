@@ -20,6 +20,7 @@
 #include "cleanplan.h"
 #include "drivecrypto.h"
 #include "gcguard.h"
+#include "policy.h"
 #include "store.h"
 
 namespace jd {
@@ -28,6 +29,9 @@ namespace jd {
 constexpr size_t kCleanBatchPacks = 20;
 // S5 is redone at most this many times when the last look finds something new.
 constexpr int kCleanReplans = 3;
+// No intent and no removal while the newest policy/ object is younger than this on service time (3.7): a person who just changed the setting
+// has time to change it back. Checked at S1, S5 and S6; plan() and the dry run do not know it.
+constexpr int64_t kPolicyWaitSeconds = int64_t(24) * 3600;
 // A finished intent is kept this long beyond the longest retention seen.
 constexpr int64_t kIntentKeepExtraSeconds = int64_t(90) * 24 * 3600;
 
@@ -60,6 +64,7 @@ struct CleanerConfig {
 struct CleanerReport {
     enum class Outcome {
         Idle,           // nothing to do (no plan, or an empty one)
+        PolicyWait,     // the newest policy/ object is under 24 hours old (kPolicyWaitSeconds): no intent, no removal
         Refused,        // plan() refused: `refused` says why; nothing was written
         NotSettled,     // S2 did not settle: no intent was written
         IntentWritten,  // S3: `intentsWritten` intents are in the bucket, the wait runs
@@ -103,6 +108,9 @@ std::vector<std::string> intentPacksLeftOut(const IntentBody &intent, const std:
 // under trash/ is refused (BadArgument) and nothing is removed.
 Result<bool> removeTrashCopy(ObjectStore &store, const std::string &trashKey, int64_t judgedModified);
 
+// True when the newest of `policies` was written less than kPolicyWaitSeconds before `serviceNow` (a later one: also true).
+bool policyTooYoung(const std::vector<PolicyEntry> &policies, int64_t serviceNow);
+
 class Cleaner {
 public:
     explicit Cleaner(CleanerConfig config) : c_(std::move(config)) {}
@@ -110,7 +118,7 @@ public:
     IntentCache &intentCache() { return cache_; }
 
 private:
-    enum class Exec { Moved, Spent, Refused, Changed, Stopped, Failed };
+    enum class Exec { Moved, Spent, Refused, Changed, Stopped, Failed, PolicyWait };
     Exec execute(const ListedIntent &li, CleanerReport &r);
     Exec movePacks(const ListedIntent &li, const std::vector<IntentPack> &packs, const PlanInput &in, CleanerReport &r);
     // S6: true when nothing new was seen (go on); `failed`: the bucket did not answer (r.status set).

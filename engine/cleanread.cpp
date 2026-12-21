@@ -52,6 +52,42 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
     in.serviceTimeKnown = now.ok();
     in.serviceNow = now.ok() ? now.value : 0;
 
+    // ---- gc/hold/: BEFORE the journals. A restore or export writes its hold after it has read the versions it names, so every version
+    // a hold names is in the journals read below; a hold read after them could name one they do not show (plan() then refuses).
+    {
+        std::vector<ListedObject> keys;
+        Status s = listTimedAll(store, kHoldPrefix, keys);
+        if (!s.ok()) {
+            if (!answered(s)) { r.status = s; return r; }
+            in.gcReadable = false;
+        }
+        for (const ListedObject &o : keys) {
+            if (!o.key.empty() && o.key.back() == '/') continue;
+            // A hold not renewed for 24 hours of service time is stale and ignored. A fresh one is read: the versions it names are live. One
+            // that cannot be read (damaged, sealed with another key, a key of no hold's shape) may name anything, so it stops the plan.
+            const bool fresh = o.modified == kNoTime || !now.ok() || now.value - o.modified <= kHoldStaleSeconds;
+            if (!fresh) continue;
+            PlanHold h;
+            h.key = o.key;
+            h.modified = o.modified;
+            DeviceId who;
+            uint64_t number = 0;
+            if (!parseHoldKey(o.key, who, number)) { in.holdsReadable = false; continue; }
+            auto got = store.getRange(o.key, 0, kMaxHoldBytes + 1);
+            if (got.status.code == Status::NotFound) continue;   // listed, and removed since: its restore or export is over
+            if (!got.ok()) {
+                if (!answered(got.status)) { r.status = got.status; return r; }
+                in.holdsReadable = false;
+                continue;
+            }
+            if (got.value.size() > kMaxHoldBytes) { in.holdsReadable = false; continue; }
+            auto body = decodeHold(got.value, who, number, crypto);
+            if (!body.ok()) { in.holdsReadable = false; continue; }
+            h.versions = std::move(body.value.versions);
+            in.holds.push_back(std::move(h));
+        }
+    }
+
     // ---- the computers
     JournalReader reader(store, crypto);
     auto journals = reader.devices();
@@ -144,37 +180,6 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
             if (!parseIntentKey(o.key, i.device, i.number)) { in.gcReadable = false; continue; }
             i.modified = o.modified;
             in.intents.push_back(i);
-        }
-        keys.clear();
-        s = listTimedAll(store, kHoldPrefix, keys);
-        if (!s.ok()) {
-            if (!answered(s)) { r.status = s; return r; }
-            in.gcReadable = false;
-        }
-        for (const ListedObject &o : keys) {
-            if (!o.key.empty() && o.key.back() == '/') continue;
-            // A hold not renewed for 24 hours of service time is stale and ignored. A fresh one is read: the versions it names are live. One
-            // that cannot be read (damaged, sealed with another key, a key of no hold's shape) may name anything, so it stops the plan.
-            const bool fresh = o.modified == kNoTime || !now.ok() || now.value - o.modified <= kHoldStaleSeconds;
-            if (!fresh) continue;
-            PlanHold h;
-            h.key = o.key;
-            h.modified = o.modified;
-            DeviceId who;
-            uint64_t number = 0;
-            if (!parseHoldKey(o.key, who, number)) { in.holdsReadable = false; continue; }
-            auto got = store.getRange(o.key, 0, kMaxHoldBytes + 1);
-            if (got.status.code == Status::NotFound) continue;   // listed, and removed since: its restore or export is over
-            if (!got.ok()) {
-                if (!answered(got.status)) { r.status = got.status; return r; }
-                in.holdsReadable = false;
-                continue;
-            }
-            if (got.value.size() > kMaxHoldBytes) { in.holdsReadable = false; continue; }
-            auto body = decodeHold(got.value, who, number, crypto);
-            if (!body.ok()) { in.holdsReadable = false; continue; }
-            h.versions = std::move(body.value.versions);
-            in.holds.push_back(std::move(h));
         }
     }
 

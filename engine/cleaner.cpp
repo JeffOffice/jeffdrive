@@ -131,6 +131,13 @@ std::vector<std::string> intentPacksLeftOut(const IntentBody &intent, const std:
     return out;
 }
 
+bool policyTooYoung(const std::vector<PolicyEntry> &policies, int64_t serviceNow) {
+    if (policies.empty()) return false;
+    int64_t newest = INT64_MIN;
+    for (const PolicyEntry &e : policies) newest = std::max(newest, e.when());
+    return (__int128)serviceNow - newest < kPolicyWaitSeconds;
+}
+
 Result<bool> removeTrashCopy(ObjectStore &store, const std::string &trashKey, int64_t judgedModified) {
     if (trashKey.compare(0, 6, kTrashPrefix) != 0 || trashKey.size() <= 6 || trashKey.back() == '/') {   // never a pack, an intent, or a hold
         Result<bool> bad;
@@ -157,6 +164,10 @@ bool Cleaner::lastLook(const ListedIntent &li, const Plan &plan, const PlanInput
     if (!pol.ok()) return fail(pol.status);
     if (pol.value.unreadable != 0 || effectiveRetention(pol.value.entries, now.value) > li.body.effectiveDays) {
         r.log.push_back("last look: the retention grew or policy/ cannot be read");
+        return false;
+    }
+    if (policyTooYoung(pol.value.entries, now.value)) {   // S6 too: a policy written during the sweep
+        r.log.push_back("last look: a policy is less than 24 hours old");
         return false;
     }
     JournalReader reader(store, c_.crypto);
@@ -282,6 +293,10 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
             return Exec::Refused;
         }
         const Plan &p = std::get<Plan>(pr);
+        if (policyTooYoung(in.value.policies, in.value.serviceNow)) {   // S5
+            r.log.push_back("a policy is less than 24 hours old: nothing is removed yet");
+            return Exec::PolicyWait;
+        }
         if (p.effectiveDays > li.body.effectiveDays) {
             ++r.voided;
             r.log.push_back("void: the retention grew since " + intentKey(li.device, li.number));
@@ -328,6 +343,11 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     }
     const Plan &p = std::get<Plan>(pr);
     if (p.packs.empty()) return Exec::Spent;
+    if (policyTooYoung(in.value.policies, in.value.serviceNow)) {   // S1: after plan(), so the figures of the dry run stay
+        r.log.push_back("a policy is less than 24 hours old: no intent yet");
+        r.outcome = CleanerReport::Outcome::PolicyWait;
+        return Exec::Spent;
+    }
     if (!c_.settleOwn || !c_.settleOwn()) {   // S2: no answer is "not settled"
         r.outcome = CleanerReport::Outcome::NotSettled;
         return Exec::Spent;
@@ -427,6 +447,7 @@ CleanerReport Cleaner::run() {
         case Exec::Changed: r.outcome = O::Changed; break;
         case Exec::Stopped: r.outcome = O::Stopped; return r;
         case Exec::Failed: r.outcome = O::Failed; return r;
+        case Exec::PolicyWait: r.outcome = O::PolicyWait; return r;
         }
         prune(packsNow, own, r);
         return r;
@@ -439,11 +460,11 @@ CleanerReport Cleaner::run() {
     const Exec w = writeIntents(r);
     switch (w) {
     case Exec::Moved: r.outcome = O::IntentWritten; break;
-    case Exec::Spent: if (r.outcome != O::NotSettled) r.outcome = O::Idle; break;
+    case Exec::Spent: if (r.outcome != O::NotSettled && r.outcome != O::PolicyWait) r.outcome = O::Idle; break;
     case Exec::Refused: r.outcome = O::Refused; return r;
     case Exec::Stopped: r.outcome = O::Stopped; return r;
     case Exec::Failed: r.outcome = O::Failed; return r;
-    case Exec::Changed: break;
+    case Exec::Changed: case Exec::PolicyWait: break;
     }
     prune(packsNow, own, r);
     return r;

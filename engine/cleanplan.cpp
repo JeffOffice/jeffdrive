@@ -63,6 +63,7 @@ struct Analysis {
     uint64_t versionsOld = 0, versionsKept = 0;
     std::vector<const PlanPack *> candidates;
     uint64_t candidateBytes = 0, heldBytes = 0, waitingBytes = 0, totalBytes = 0;
+    std::string unreadHold;   // the key of the first fresh hold that names a version this read did not see ("" none)
 };
 
 // Works out what is live and which packs hold none of it. It decides nothing about refusing.
@@ -76,11 +77,13 @@ Analysis analyze(const PlanInput &in) {
     // Every put and delete (never a folder), with where it came from.
     std::vector<Ver> vers;
     std::unordered_map<VersionId, uint32_t, IdHash> byId;
+    std::unordered_set<VersionId, IdHash> folderIds;   // read, and never a hold's business: a hold naming one is not "unread"
+
     for (const PlanDevice &d : in.devices)
         for (const PlanBatch &b : d.batches)
             for (size_t i = 0; i < b.batch.changes.size(); ++i) {
                 const Change &c = b.batch.changes[i];
-                if (c.kind == Change::Folder) continue;
+                if (c.kind == Change::Folder) { folderIds.insert(VersionId{d.id, b.batch.sequence, uint32_t(i)}); continue; }
                 Ver v;
                 v.change = &c;
                 v.modified = b.modified;
@@ -105,8 +108,10 @@ Analysis analyze(const PlanInput &in) {
     for (const PlanHold &h : in.holds) {
         const bool fresh = h.modified == kNoTime || (__int128)in.serviceNow - h.modified <= kHoldStaleSeconds;
         if (!fresh) continue;
-        for (const VersionId &v : h.versions)
+        for (const VersionId &v : h.versions) {
             if (auto it = byId.find(v); it != byId.end()) vers[it->second].held = true;
+            else if (!folderIds.count(v) && a.unreadHold.empty()) a.unreadHold = h.key;   // never dropped: plan() refuses with it
+        }
     }
     std::unordered_set<Fingerprint, FpHash> live;
     for (const Ver &v : vers) {
@@ -222,6 +227,7 @@ const char *whyName(Why w) {
     case Why::ListNotProven: return "ListNotProven";
     case Why::ModifiedMissing: return "ModifiedMissing";
     case Why::HoldUnreadable: return "HoldUnreadable";
+    case Why::HoldNamesUnread: return "HoldNamesUnread";
     case Why::OverTheCap: return "OverTheCap";
     }
     return "?";
@@ -293,6 +299,15 @@ PlanResult plan(const PlanInput &in) {
         if (p.modified == kNoTime) return refuse(Why::ModifiedMissing, "The bucket does not say when its files were written, so cleanup is off.");
 
     const Analysis a = analyze(in);
+    if (!a.unreadHold.empty()) {
+        // A fresh restore or export names a version this read did not see (the hold was read first, so the version is newer than the
+        // journals): what it will read cannot be known, so nothing is planned. The hold is never dropped.
+        Refused r;
+        r.why = Why::HoldNamesUnread;
+        r.holdKey = a.unreadHold;
+        r.reason = "A restore or export is in progress that names something this check has not read, so cleanup waits.";
+        return r;
+    }
     if ((__int128)a.candidateBytes * 100 > (__int128)a.totalBytes * kSweepMaxPercent || a.candidateBytes > kSweepMaxBytes)
         return refuse(Why::OverTheCap, "More of the drive could be freed at once than one cleanup removes, so cleanup stops and shows it.");
 

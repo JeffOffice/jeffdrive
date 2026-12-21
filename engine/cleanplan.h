@@ -127,6 +127,7 @@ enum class Why {
     ListNotProven,
     ModifiedMissing,     // a pack with no LastModified
     HoldUnreadable,      // a fresh hold: holds cannot be read yet
+    HoldNamesUnread,     // a fresh hold names a version the plan's journals did not show (Refused::holdKey): never dropped
     OverTheCap,          // more than one sweep may remove
 };
 const char *whyName(Why w);
@@ -138,6 +139,7 @@ struct Refused {
     DeviceId device{};                 // the computer it is about, when it is about one
     bool hasDevice = false;
     std::string computer;              // its name
+    std::string holdKey;               // HoldNamesUnread: the hold's key
     int64_t since = kNoTime;           // service time from which its records cannot be read, when known
     std::vector<DeviceId> devices;     // NotStamped: all of them
     std::vector<std::string> deviceNames;   // ... and their names, in the same order (the name of a computer that never wrote a batch is its id's start)

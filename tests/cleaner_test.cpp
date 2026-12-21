@@ -9,6 +9,7 @@
 #include <thread>
 #include "check.h"
 #include "cleaner.h"
+#include "cleanread.h"
 #include "drivekey.h"
 #include "gcguard.h"
 #include "hold.h"
@@ -46,9 +47,21 @@ public:
     jd::Status::Code copyFailsWith = jd::Status::Ok;
     int serviceCalls = 0, failServiceAt = 0;         // the failServiceAt-th call to serviceTime() fails
     int holdLists = 0;
+    std::function<void(int count)> afterHoldList;    // called after the count-th listing of gc/hold/ (the answer is already decided)
+    std::vector<std::string> *readLog = nullptr;     // when set: "holds" for each listing of gc/hold/, "journals" for each listing of the computers
     std::map<std::string, int> singleLists;
+    jd::Result<std::vector<std::string>> listFolders(const std::string &prefix, size_t limit) override {
+        if (readLog && prefix == "journal/") readLog->push_back("journals");
+        return MemStore::listFolders(prefix, limit);
+    }
     jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &prefix, const std::string &after, size_t limit) override {
-        if (prefix == "gc/hold/") ++holdLists;
+        if (prefix == "gc/hold/") {
+            const int n = ++holdLists;
+            if (readLog) readLog->push_back("holds");
+            auto answer = MemStore::listTimed(prefix, after, limit);
+            if (afterHoldList && after.empty()) afterHoldList(n);
+            return answer;
+        }
         if (limit == 1 && prefix.compare(0, 6, "packs/") == 0 && prefix.size() > 6) {
             const int n = ++singleLists[prefix];
             if (onSingleList) onSingleList(prefix, n);
@@ -1517,4 +1530,165 @@ TEST(cleaner_each_removal_of_packs_trash_and_intents_has_one_caller) {
     CHECK_EQ(trash, 1);
     CHECK_EQ(intents, 1);
     CHECK_EQ(trashCopies, 1);
+}
+
+// ---- E2: holds first, a hold that names an unread version, and the 24 hour policy wait ----
+
+namespace {
+void writeHold(World &w, const DeviceId &who, std::vector<VersionId> versions, int64_t ago = 0) {
+    HoldBody hb;
+    hb.serviceTime = w.svc - ago;
+    hb.versions = std::move(versions);
+    w.clock = w.svc - ago;
+    CHECK(w.mem.put(holdKey(who, 1), encodeHold(hb, who, 1, w.crypto())).ok());
+    w.clock = w.svc;
+}
+VersionId ghostVersion(const World &w) {
+    VersionId g = w.v1s[0];
+    g.sequence += 1000;   // a batch no journal has
+    return g;
+}
+// A policy of the same length written `ago` seconds before the service's now.
+void writePolicyAgo(World &w, int64_t ago, uint64_t days = 30) {
+    w.clock = w.svc - ago;
+    CHECK(writePolicy(w.mem, w.crypto(), dev(1), days).ok());
+    w.clock = w.svc;
+}
+}  // namespace
+
+TEST(cleaner_reads_the_holds_before_the_journals) {
+    World w(3);
+    std::vector<std::string> log;
+    w.mem.readLog = &log;
+    GatherOptions go;
+    go.self = w.self;
+    go.localNow = w.local;
+    go.listAfterWriteProven = true;
+    CHECK(gatherPlanInput(w.mem, w.crypto(), go).ok());
+    w.mem.readLog = nullptr;
+    size_t firstHold = log.size(), firstJournal = log.size();
+    for (size_t i = log.size(); i-- > 0;) {
+        if (log[i] == "holds") firstHold = i;
+        if (log[i] == "journals") firstJournal = i;
+    }
+    CHECK(firstHold < log.size() && firstJournal < log.size());
+    CHECK(firstHold < firstJournal);
+}
+
+TEST(cleaner_a_fresh_hold_that_names_a_version_it_did_not_read_refuses_and_stays) {
+    World w(3);
+    writeHold(w, dev(3), {w.v1s[0], ghostVersion(w)});
+    Cleaner c(w.config(w.self));
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::Refused);
+    CHECK(r.refused.why == Why::HoldNamesUnread);
+    CHECK(r.refused.holdKey == holdKey(dev(3), 1));
+    CHECK_EQ(w.intents(), size_t(0));
+    CHECK(w.mem.objects.count(holdKey(dev(3), 1)) == 1);   // never dropped
+    w.expectNoneLost();
+    // The same hold, once it is not fresh, is ignored (a stale hold names nothing).
+    w.mem.setModified(holdKey(dev(3), 1), w.svc - 3 * kDay);
+    CHECK(c.run().outcome == O::IntentWritten);
+}
+
+TEST(cleaner_a_stale_hold_that_names_an_unread_version_is_ignored) {
+    World w(3);
+    writeHold(w, dev(3), {ghostVersion(w)}, 3 * kDay);
+    w.mem.setModified(holdKey(dev(3), 1), w.svc - 3 * kDay);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    writeHold(w, dev(3), {ghostVersion(w)}, 25 * 3600);   // still older than a day
+    w.mem.setModified(holdKey(dev(3), 1), w.svc - 25 * 3600);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::Executed);
+    CHECK_EQ(r.removed, size_t(3));
+    w.expectSwept();
+}
+
+TEST(cleaner_a_hold_that_appears_between_s5_and_s6_stops_the_sweep_before_any_copy) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    const int base = w.mem.holdLists;
+    bool wrote = false;
+    w.mem.afterHoldList = [&](int n) {
+        if (n == base + 1 && !wrote) { wrote = true; writeHold(w, dev(3), w.v1s); }   // S5's listing is done; S6 is next
+    };
+    CleanerConfig cfg = w.config(w.self);
+    Cleaner c2(cfg);
+    CleanerReport r = c2.run();
+    CHECK(wrote);
+    CHECK_EQ(r.copied, size_t(0));   // stopped at S6, not later at the check before a removal
+    CHECK_EQ(r.removed, size_t(0));
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k));
+    bool saw = false;
+    for (const std::string &l : r.log) saw = saw || l.find("last look: a new or changed hold") != std::string::npos;
+    CHECK(saw);
+}
+
+TEST(cleaner_a_policy_23_hours_old_blocks_and_one_25_hours_old_allows) {
+    {
+        World w(3);
+        writePolicyAgo(w, 23 * 3600);
+        Cleaner c(w.config(w.self));
+        CleanerReport r = c.run();
+        CHECK(r.outcome == O::PolicyWait);
+        CHECK_EQ(w.intents(), size_t(0));
+        w.advance(2 * 3600);   // now 25 hours old
+        CHECK(c.run().outcome == O::IntentWritten);
+    }
+    {
+        World w(3);
+        writePolicyAgo(w, 25 * 3600);
+        Cleaner c(w.config(w.self));
+        CHECK(c.run().outcome == O::IntentWritten);
+    }
+}
+
+TEST(cleaner_a_newer_policy_during_the_seven_day_wait_blocks_at_s5) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    writePolicyAgo(w, 3600);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::PolicyWait);   // not Changed: S5 itself said so, before any last look
+    CHECK_EQ(r.copied, size_t(0));
+    CHECK_EQ(r.removed, size_t(0));
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k));
+    w.advance(24 * 3600);
+    CleanerReport again = c.run();
+    CHECK(again.outcome == O::Executed);
+    CHECK_EQ(again.removed, size_t(3));
+}
+
+TEST(cleaner_a_policy_that_appears_between_batches_blocks_at_s6) {
+    World w(25);
+    CleanerReport r = betweenBatches(w, nullptr, [&] { writePolicyAgo(w, 0); });   // the same length: only its age matters
+    CHECK_EQ(r.removed, size_t(20));
+    CHECK_EQ(leftIn(w), size_t(5));
+    CHECK(r.outcome == O::PolicyWait);
+    bool saw = false;
+    for (const std::string &l : r.log) saw = saw || l.find("last look: a policy is less than 24 hours old") != std::string::npos;
+    CHECK(saw);
+    w.expectNoneLost();
+}
+
+TEST(cleaner_the_dry_run_still_shows_figures_under_a_young_policy) {
+    World w(3);
+    writePolicyAgo(w, 3600);
+    GatherOptions go;
+    go.self = w.self;
+    go.localNow = w.local;
+    go.listAfterWriteProven = true;
+    auto in = gatherPlanInput(w.mem, w.crypto(), go);
+    CHECK(in.ok());
+    const Figures f = dryRun(in.value);
+    CHECK(f.known);
+    CHECK_EQ(f.freeablePacks, uint64_t(3));
+    CHECK(std::holds_alternative<Plan>(plan(in.value)));   // plan() does not know the wait either
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::PolicyWait);
 }
