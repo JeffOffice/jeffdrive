@@ -182,6 +182,21 @@ Result<IntentList> listIntents(ObjectStore &store, const DriveCrypto *crypto, co
     return r;
 }
 
+Result<std::vector<std::string>> trashCopiesOf(ObjectStore &store, const std::string &packKey) {
+    Result<std::vector<std::string>> r;
+    const std::string base = trashKeyFor(packKey);
+    std::string cursor;
+    for (;;) {
+        auto l = store.list(base, cursor, 1000);
+        if (!l.ok()) { r.status = l.status; r.value.clear(); return r; }
+        if (l.value.empty()) break;
+        for (const std::string &k : l.value)
+            if (k == base || (k.size() > base.size() && k[base.size()] == '.' && k.back() != '/')) r.value.push_back(k);
+        cursor = l.value.back();
+    }
+    return r;
+}
+
 Result<std::set<std::string>> listTrash(ObjectStore &store) {
     Result<std::set<std::string>> r;
     std::string cursor;

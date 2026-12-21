@@ -1775,16 +1775,27 @@ Status Device::settleGcPending(PublishSummary *sum) {
         // The index does not know the pack and its packs/ copy cannot be read (a cleaner moved it): its index is read from trash/ before
         // the name is let go. If that cannot be read either (gone, or damaged) the pieces reused from it cannot be named, so they cannot be
         // healed here: it is said in the log, and what a file still names is found missing by the next walk.
-        Result<std::vector<PackEntry>> t = readPackIndex(*store_, trashKeyFor(k), crypto());
-        if (t.ok()) {
-            index_.adoptPack(k, t.value);
-            inPack[k] = index_.piecesInPack(k);
-        } else if (t.status.code != Status::NotFound && t.status.code != Status::Corrupt) {
-            return t.status;
-        } else {
-            std::fprintf(stderr, "jeffdrive: WARNING after-check: the index of pack %s cannot be read from its own copy or the cleaner's (%s); pieces reused from it cannot be healed\n",
-                         k.c_str(), t.status.message.c_str());
+        // Every copy a cleaner made is a copy of the same pack (each was verified before the pack was removed), but a copy can be a damaged
+        // one (a store that copies in two steps): they are tried in key order, the first whose index reads is used, and a missing or damaged
+        // one is passed over.
+        Result<std::vector<std::string>> copies = trashCopiesOf(*store_, k);
+        if (!copies.ok()) return copies.status;
+        Status last = Status::error(Status::NotFound, "no copy in trash/");
+        bool got = false;
+        for (const std::string &tk : copies.value) {
+            Result<std::vector<PackEntry>> t = readPackIndex(*store_, tk, crypto());
+            if (t.ok()) {
+                index_.adoptPack(k, t.value);
+                inPack[k] = index_.piecesInPack(k);
+                got = true;
+                break;
+            }
+            if (t.status.code != Status::NotFound && t.status.code != Status::Corrupt) return t.status;
+            last = t.status;
         }
+        if (!got)
+            std::fprintf(stderr, "jeffdrive: WARNING after-check: the index of pack %s cannot be read from its own copy or the cleaner's (%s); pieces reused from it cannot be healed\n",
+                         k.c_str(), last.message.c_str());
     }
     std::vector<std::pair<Fingerprint, Bytes>> healed;
     std::vector<Fingerprint> lost;
@@ -1808,7 +1819,11 @@ Status Device::settleGcPending(PublishSummary *sum) {
             Bytes got;
             bool have = false;
             for (const PieceLocation &loc : where) {
-                for (const std::string &key : {loc.packKey, trashKeyFor(loc.packKey)}) {
+                Result<std::vector<std::string>> copies = trashCopiesOf(*store_, loc.packKey);
+                if (!copies.ok()) return copies.status;
+                std::vector<std::string> keys{loc.packKey};
+                keys.insert(keys.end(), copies.value.begin(), copies.value.end());
+                for (const std::string &key : keys) {
                     PieceLocation at = loc;
                     at.packKey = key;
                     Result<Bytes> r = readPiece(*store_, at, fp, crypto());

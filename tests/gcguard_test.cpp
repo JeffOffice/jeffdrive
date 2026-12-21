@@ -830,6 +830,35 @@ TEST(gcguard_after_check_sealed_drive_heals_from_trash) {
     checkHealed(q, want);
 }
 
+// E3: a cleaner's copy has a key per intent and per attempt, so the heal lists trash/ by pack instead of asking for one key.
+namespace {
+void healFromCopies(const char *dir, bool sealed, bool damagedFirst) {
+    ReuseRig q(dir, sealed);
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        const Bytes whole = q.r.mem.objects[q.old];
+        if (damagedFirst) {   // a half-written copy that sorts first: passed over
+            Bytes half(whole.begin(), whole.begin() + std::ptrdiff_t(whole.size() / 2));
+            CHECK(q.r.mem.put(trashKeyFor(q.old, intentKey(dev(8), 1), 1, 0x1111), half).ok());
+        }
+        CHECK(q.r.mem.put(trashKeyFor(q.old, intentKey(dev(8), 2), 1, 0xabcdef), whole).ok());
+        CHECK(q.r.mem.remove(q.old).ok());
+        return false;
+    };
+    auto p = q.r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+    CHECK_EQ(p.value.piecesUnhealed, uint64_t(0));
+    CHECK(p.value.piecesHealed >= want.size());
+    checkHealed(q, want);
+}
+}  // namespace
+
+TEST(gcguard_after_check_heals_from_a_per_attempt_copy) { healFromCopies("gcguard_after_attempt", false, false); }
+TEST(gcguard_after_check_heals_from_a_per_attempt_copy_sealed) { healFromCopies("gcguard_after_attempt_s", true, false); }
+TEST(gcguard_after_check_passes_over_a_damaged_copy_and_takes_the_next) { healFromCopies("gcguard_after_attempt_d", false, true); }
+
 TEST(gcguard_after_check_with_bytes_nowhere_is_an_error_and_gc_pending_stays) {
     ReuseRig q("gcguard_after_lost");
     q.r.d->hooks.stopAfterAppend = [&]() {

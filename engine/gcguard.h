@@ -101,6 +101,8 @@ struct IntentList {
 // The intents whose key sorts after `after` (empty: all), read and decoded; with a cache, only keys it does not hold are read. An error
 // status: the listing itself failed.
 Result<IntentList> listIntents(ObjectStore &store, const DriveCrypto *crypto, const std::string &after = std::string(), IntentCache *cache = nullptr);
+// Every copy of one pack in trash/ ("packs/<hex>" in, the keys out, in key order): the unsuffixed key and each "<hex>.<intent>.<attempt>". One LIST.
+Result<std::vector<std::string>> trashCopiesOf(ObjectStore &store, const std::string &packKey);
 // The pack keys ("packs/<hex>") of the objects in trash/ (a copy's suffix is cut off).
 Result<std::set<std::string>> listTrash(ObjectStore &store);
 
