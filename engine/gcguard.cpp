@@ -1,4 +1,5 @@
 #include "gcguard.h"
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include "crypto.h"
@@ -39,9 +40,15 @@ std::string trashKeyFor(const std::string &packKey) {
     return std::string(kTrashPrefix) + (packKey.compare(0, p.size(), p) == 0 ? packKey.substr(p.size()) : packKey);
 }
 
-std::string trashKeyFor(const std::string &packKey, const std::string &intent, uint32_t attempt) {
+std::string trashKeyFor(const std::string &packKey, const std::string &intent, uint32_t attempt, uint64_t nonce) {
     const std::string p = kIntentPrefix;
-    return trashKeyFor(packKey) + "." + (intent.compare(0, p.size(), p) == 0 ? intent.substr(p.size()) : intent) + "." + std::to_string(attempt);
+    std::string tail = std::to_string(attempt);
+    if (nonce != 0) {
+        char hex[20];
+        std::snprintf(hex, sizeof hex, "-%016llx", static_cast<unsigned long long>(nonce));
+        tail += hex;
+    }
+    return trashKeyFor(packKey) + "." + (intent.compare(0, p.size(), p) == 0 ? intent.substr(p.size()) : intent) + "." + tail;
 }
 
 std::string packKeyOfTrashKey(const std::string &trashKey) {
@@ -120,6 +127,7 @@ Result<IntentBody> decodeIntent(const Bytes &bytes, const DeviceId &device, uint
 }
 
 bool IntentCache::find(const std::string &key, ListedIntent &out) const {
+    std::lock_guard<std::mutex> lock(m_);
     auto it = items_.find(key);
     if (it == items_.end()) return false;
     out = it->second;
@@ -127,6 +135,7 @@ bool IntentCache::find(const std::string &key, ListedIntent &out) const {
 }
 
 void IntentCache::retainOnly(const std::set<std::string> &listed) {
+    std::lock_guard<std::mutex> lock(m_);
     for (auto it = items_.begin(); it != items_.end();) it = listed.count(it->first) ? std::next(it) : items_.erase(it);
 }
 

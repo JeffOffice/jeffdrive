@@ -3,6 +3,7 @@
 #include <set>
 #include <variant>
 #include "cleanread.h"
+#include "crypto.h"
 #include "hold.h"
 #include "pack.h"
 #include "policy.h"
@@ -33,25 +34,40 @@ Result<bool> listOne(ObjectStore &store, const std::string &key, int64_t &modifi
     return r;
 }
 
-// The attempt number for the next copy of a pack for one intent: one more than the highest already in trash/.
-Result<uint32_t> nextAttempt(ObjectStore &store, const std::string &packKey, const std::string &intent) {
-    Result<uint32_t> r;
-    std::string pre = trashKeyFor(packKey, intent, 0);
-    pre.pop_back();   // "trash/<x>.<intent>."
-    uint32_t top = 0;
+// The numbers of this computer's intents that have a copy in trash/ ("trash/<hex>.<device>-<number>.<attempt>"): the cleaner moved at least one pack.
+Result<std::set<uint64_t>> ownTrashNumbers(ObjectStore &store, const DeviceId &self) {
+    Result<std::set<uint64_t>> r;
+    const std::string pre = kTrashPrefix, hex = toHex(self);
     std::string cursor;
     for (;;) {
         auto l = store.list(pre, cursor, 1000);
         if (!l.ok()) { r.status = l.status; return r; }
         if (l.value.empty()) break;
         for (const std::string &k : l.value) {
-            const std::string tail = k.substr(pre.size());
-            if (!tail.empty() && tail.size() < 10 && tail.find_first_not_of("0123456789") == std::string::npos) top = std::max(top, uint32_t(std::stoul(tail)));
+            const size_t d1 = k.find('.', pre.size());
+            if (d1 == std::string::npos) continue;
+            const size_t d2 = k.find('.', d1 + 1);
+            const std::string seg = k.substr(d1 + 1, d2 == std::string::npos ? std::string::npos : d2 - d1 - 1);
+            if (seg.size() <= hex.size() + 1 || seg.size() > hex.size() + 1 + 18 || seg.compare(0, hex.size(), hex) != 0 || seg[hex.size()] != '-') continue;
+            const std::string digits = seg.substr(hex.size() + 1);
+            if (digits.find_first_not_of("0123456789") != std::string::npos) continue;
+            r.value.insert(std::stoull(digits));
         }
         cursor = l.value.back();
     }
-    r.value = top + 1;
     return r;
+}
+
+uint64_t randomNonce() {
+    uint64_t n = 0;
+    do randomBytes(reinterpret_cast<uint8_t *>(&n), sizeof n);
+    while (n == 0);
+    return n;
+}
+
+// The one remover of an intent (the prune, and an intent that moved nothing).
+Status removeIntent(ObjectStore &store, const std::string &intentKey) {
+    return store.remove(intentKey);
 }
 
 bool transient(const Status &s) { return s.code == Status::Unavailable || s.code == Status::IoError || s.code == Status::Paused; }
@@ -88,21 +104,39 @@ bool intentFinished(const IntentBody &body, const std::map<std::string, int64_t>
     return true;
 }
 
-std::vector<IntentPack> intersectIntent(const IntentBody &intent, const Plan &fresh) {
+std::vector<IntentPack> intersectIntent(const IntentBody &intent, const Plan &fresh, size_t *probes) {
     std::vector<IntentPack> out;
     if (fresh.effectiveDays > intent.effectiveDays) return out;   // the retention grew: the intent is void
+    std::map<std::string, const PlanPackProof *> have;
+    for (const PlanPackProof &h : fresh.packs) have.emplace(h.key, &h);
     for (const IntentPack &want : intent.packs) {
-        const std::string key = packKeyOfName(want.name);
-        for (const PlanPackProof &have : fresh.packs)
-            if (have.key == key) {
-                if (have.modified == want.modified && have.bytes == want.bytes) out.push_back(want);
-                break;
-            }
+        if (probes) ++*probes;
+        auto it = have.find(packKeyOfName(want.name));
+        if (it != have.end() && it->second->modified == want.modified && it->second->bytes == want.bytes) out.push_back(want);
+    }
+    return out;
+}
+
+std::vector<std::string> intentPacksLeftOut(const IntentBody &intent, const std::vector<IntentPack> &kept, const std::map<std::string, int64_t> &inPacks, size_t *probes) {
+    std::set<std::string> keep;
+    for (const IntentPack &k : kept) keep.insert(packKeyOfName(k.name));
+    std::vector<std::string> out;
+    for (const IntentPack &k : intent.packs) {
+        if (probes) ++*probes;
+        const std::string key = packKeyOfName(k.name);
+        if (keep.count(key)) continue;
+        auto it = inPacks.find(key);
+        if (it != inPacks.end() && it->second == k.modified) out.push_back(key);
     }
     return out;
 }
 
 Result<bool> removeTrashCopy(ObjectStore &store, const std::string &trashKey, int64_t judgedModified) {
+    if (trashKey.compare(0, 6, kTrashPrefix) != 0 || trashKey.size() <= 6 || trashKey.back() == '/') {   // never a pack, an intent, or a hold
+        Result<bool> bad;
+        bad.status = Status::error(Status::BadArgument, "not a key under trash/");
+        return bad;
+    }
     int64_t m = kNoTime;
     Result<bool> there = listOne(store, trashKey, m);
     if (!there.ok() || !there.value) return there;
@@ -137,15 +171,21 @@ bool Cleaner::lastLook(const ListedIntent &li, const Plan &plan, const PlanInput
             return false;
         }
     }
+    lookNow_ = now.value;
+    return holdsUnchanged(in, now.value, r, failed);
+}
+
+bool Cleaner::holdsUnchanged(const PlanInput &in, int64_t serviceNow, CleanerReport &r, bool &failed) {
+    failed = false;
     std::vector<ListedObject> holds;
-    if (Status s = listTimedAll(store, kHoldPrefix, holds); !s.ok()) return fail(s);
+    if (Status s = listTimedAll(*c_.store, kHoldPrefix, holds); !s.ok()) { failed = true; r.status = s; return false; }
+    std::map<std::string, int64_t> known;
+    for (const PlanHold &h : in.holds) known[h.key] = h.modified;
     for (const ListedObject &o : holds) {
         if (!o.key.empty() && o.key.back() == '/') continue;
-        if (o.modified != kNoTime && now.value - o.modified > kHoldStaleSeconds) continue;   // stale: ignored, as plan() ignores it
-        bool known = false;
-        for (const PlanHold &h : in.holds)
-            if (h.key == o.key && h.modified == o.modified) { known = true; break; }
-        if (!known) {
+        if (o.modified != kNoTime && serviceNow - o.modified > kHoldStaleSeconds) continue;   // stale: ignored, as plan() ignores it
+        auto it = known.find(o.key);
+        if (it == known.end() || it->second != o.modified) {
             r.log.push_back("last look: a new or changed hold " + o.key);
             return false;
         }
@@ -153,7 +193,7 @@ bool Cleaner::lastLook(const ListedIntent &li, const Plan &plan, const PlanInput
     return true;
 }
 
-Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<IntentPack> &packs, CleanerReport &r) {
+Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<IntentPack> &packs, const PlanInput &in, CleanerReport &r) {
     ObjectStore &store = *c_.store;
     const std::string intent = intentKey(li.device, li.number);
     for (const IntentPack &p : packs) {
@@ -166,14 +206,12 @@ Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<Inten
         if (!there.ok()) { r.status = there.status; return Exec::Failed; }
         if (!there.value) { ++r.skipped; r.log.push_back("already gone: " + packKey); continue; }
         if (m != p.modified) { ++r.skipped; r.log.push_back("changed since the plan: " + packKey); continue; }
-        auto tail = store.getTail(packKey, 1);
+        auto tail = store.getTail(packKey, kCleanVerifyTailBytes);
         if (tail.status.code == Status::NotFound) { ++r.skipped; continue; }
         if (!tail.ok()) { r.status = tail.status; return Exec::Failed; }
         if (tail.value.objectSize != p.bytes) { ++r.skipped; r.log.push_back("size changed: " + packKey); continue; }
-        // S7.2: a trash key no one has written (per intent and per attempt).
-        Result<uint32_t> attempt = nextAttempt(store, packKey, intent);
-        if (!attempt.ok()) { r.status = attempt.status; return Exec::Failed; }
-        const std::string trashKey = trashKeyFor(packKey, intent, attempt.value);
+        // S7.2: a trash key no one has written (per intent, per attempt, and a random nonce, so no two runs ever write one key).
+        const std::string trashKey = trashKeyFor(packKey, intent, 1, randomNonce());
         Status cp = store.copy(packKey, trashKey);
         if (!cp.ok()) {
             if (transient(cp)) { r.status = cp; return Exec::Failed; }
@@ -183,10 +221,10 @@ Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<Inten
         }
         ++r.copied;
         if (c_.hooks.stopAfterCopy && c_.hooks.stopAfterCopy()) return Exec::Stopped;
-        // S7.3: the copy is there and as long as the record says.
-        auto check = store.getTail(trashKey, 1);
+        // S7.3: the copy is there, as long as the record says, and ends in the same bytes (the trailer and the index) as the pack.
+        auto check = store.getTail(trashKey, kCleanVerifyTailBytes);
         if (!check.ok() && transient(check.status)) { r.status = check.status; return Exec::Failed; }
-        if (!check.ok() || check.value.objectSize != p.bytes) { ++r.skipped; r.log.push_back("copy did not verify: " + packKey); continue; }
+        if (!check.ok() || check.value.objectSize != p.bytes || check.value.bytes != tail.value.bytes) { ++r.skipped; r.log.push_back("copy did not verify: " + packKey); continue; }
         ++r.verified;
         if (c_.hooks.stopAfterVerify && c_.hooks.stopAfterVerify()) return Exec::Stopped;
         // S7.4: still the same pack (not put again while it was copied).
@@ -194,6 +232,10 @@ Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<Inten
         if (!there.ok()) { r.status = there.status; return Exec::Failed; }
         if (!there.value) { ++r.skipped; r.log.push_back("gone while copied: " + packKey); continue; }
         if (m != p.modified) { ++r.skipped; r.log.push_back("put again while copied: " + packKey); continue; }
+        if (c_.hooks.stopAfterRecheck && c_.hooks.stopAfterRecheck()) return Exec::Stopped;
+        // A last look at the holds before EACH removal (one LIST): a restore that began while this batch ran is seen here.
+        bool failed = false;
+        if (!holdsUnchanged(in, lookNow_, r, failed)) return failed ? Exec::Failed : Exec::Changed;
         // S7.5: the one removal of a pack.
         Status rm = store.remove(packKey);
         if (!rm.ok()) { r.status = rm; return Exec::Failed; }
@@ -203,8 +245,28 @@ Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<Inten
     return Exec::Moved;
 }
 
+Cleaner::Exec Cleaner::emptyIntersection(const ListedIntent &li, CleanerReport &r) {
+    auto own = ownTrashNumbers(*c_.store, c_.self);
+    if (!own.ok()) { r.status = own.status; return Exec::Failed; }
+    const std::string key = intentKey(li.device, li.number);
+    if (own.value.count(li.number) == 0) {
+        // It never moved a pack, so unblocking its names is safe.
+        Status s = removeIntent(*c_.store, key);
+        if (!s.ok()) { r.status = s; return Exec::Failed; }
+        ++r.intentsDropped;
+        droppedNow_.insert(key);
+        r.log.push_back("nothing of " + key + " is deletable any more and none of it was moved: removed");
+    } else {
+        finishedNow_.insert(key);   // partly moved: what is left is out of the plan, so it is finished; it is pruned at the normal age
+        r.log.push_back("nothing left of " + key + " is deletable: finished");
+    }
+    return Exec::Spent;
+}
+
 Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
     ObjectStore &store = *c_.store;
+    const size_t movedAtStart = r.removed;
+    auto nothingMore = [&] { return r.removed > movedAtStart ? Exec::Moved : emptyIntersection(li, r); };
     for (int round = 0;; ++round) {
         // S5
         GatherOptions go;
@@ -223,19 +285,14 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
         if (p.effectiveDays > li.body.effectiveDays) {
             ++r.voided;
             r.log.push_back("void: the retention grew since " + intentKey(li.device, li.number));
-            return Exec::Spent;
+            return nothingMore();
         }
         const std::vector<IntentPack> packs = intersectIntent(li.body, p);
-        std::set<std::string> kept;
-        for (const IntentPack &k : packs) kept.insert(packKeyOfName(k.name));
-        for (const IntentPack &k : li.body.packs) {
-            const std::string key = packKeyOfName(k.name);
-            if (kept.count(key)) continue;
-            for (const PlanPack &have : in.value.packs)
-                if (have.key == key && have.modified == k.modified) { ++r.skipped; r.log.push_back("not in the new plan: " + key); break; }
-        }
+        std::map<std::string, int64_t> inPacks;
+        for (const PlanPack &have : in.value.packs) inPacks[have.key] = have.modified;
+        for (const std::string &key : intentPacksLeftOut(li.body, packs, inPacks)) { ++r.skipped; r.log.push_back("not in the new plan: " + key); }
+        if (packs.empty()) return nothingMore();
         bool changed = false;
-        size_t movedBefore = r.removed;
         for (size_t at = 0; at < packs.size() && !changed; at += kCleanBatchPacks) {
             // S6: once per batch.
             bool failed = false;
@@ -244,11 +301,13 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
                 changed = true;
                 break;
             }
+            if (c_.hooks.stopAfterLook && c_.hooks.stopAfterLook()) return Exec::Stopped;
             const std::vector<IntentPack> batch(packs.begin() + std::ptrdiff_t(at), packs.begin() + std::ptrdiff_t(std::min(packs.size(), at + kCleanBatchPacks)));
-            Exec e = movePacks(li, batch, r);
+            Exec e = movePacks(li, batch, in.value, r);
+            if (e == Exec::Changed) { changed = true; break; }
             if (e != Exec::Moved) return e;
         }
-        if (!changed) return r.removed > movedBefore ? Exec::Moved : Exec::Spent;
+        if (!changed) return r.removed > movedAtStart ? Exec::Moved : Exec::Spent;
         if (round + 1 >= kCleanReplans) return Exec::Changed;
     }
 }
@@ -269,15 +328,26 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     }
     const Plan &p = std::get<Plan>(pr);
     if (p.packs.empty()) return Exec::Spent;
-    if (c_.settleOwn && !c_.settleOwn()) {   // S2
+    if (!c_.settleOwn || !c_.settleOwn()) {   // S2: no answer is "not settled"
         r.outcome = CleanerReport::Outcome::NotSettled;
         return Exec::Spent;
     }
-    const std::vector<IntentBody> bodies = intentBodies(p, p.localNow);
+    // A number is never used twice: past this computer's intents in the bucket (plan.intentNumber - 1), its copies in trash/ (an intent that
+    // was removed or pruned leaves them), the counter kept on this computer, and what this object used.
+    uint64_t top = std::max<uint64_t>(p.intentNumber, 1) - 1;
+    auto trash = ownTrashNumbers(store, c_.self);
+    if (!trash.ok()) { r.status = trash.status; return Exec::Failed; }
+    if (!trash.value.empty()) top = std::max(top, *trash.value.rbegin());
+    if (c_.readIntentCounter) top = std::max(top, c_.readIntentCounter());
+    top = std::max(top, lastNumber_);
+    std::vector<IntentBody> bodies = intentBodies(p, p.localNow, c_.maxPacksPerIntent);
     for (size_t i = 0; i < bodies.size(); ++i) {   // S3
-        const uint64_t number = p.intentNumber + i;
+        const uint64_t number = top + 1 + i;
+        if (c_.writeIntentCounter && !c_.writeIntentCounter(number)) { r.status = Status::error(Status::IoError, "the intent counter cannot be written"); return Exec::Failed; }
+        bodies[i].localTime = localNow();   // the wait counts from the put, not from the gather
         const Bytes bytes = encodeIntent(bodies[i], c_.self, number, c_.crypto);
         if (bytes.empty()) { r.status = Status::error(Status::BadArgument, "intent over the cap"); return Exec::Failed; }
+        lastNumber_ = std::max(lastNumber_, number);
         Status s = store.putIfAbsent(intentKey(c_.self, number), bytes);
         if (!s.ok()) { r.status = s; return Exec::Failed; }
         ++r.intentsWritten;
@@ -295,12 +365,14 @@ void Cleaner::prune(const std::map<std::string, int64_t> &packsNow, const std::v
     uint64_t longest = 0;
     for (const PolicyEntry &e : pol.value.entries) longest = std::max(longest, e.days);
     for (const ListedIntent &li : own) {
-        if (!intentFinished(li.body, packsNow)) continue;
+        const std::string key = intentKey(li.device, li.number);
+        if (droppedNow_.count(key)) continue;
+        if (!intentFinished(li.body, packsNow) && !finishedNow_.count(key)) continue;
         const uint64_t days = std::max(longest, li.body.effectiveDays);
         if (days == kForeverDays) continue;
         const int64_t at = li.modified != kNoTime ? li.modified : li.body.serviceTime;
         if ((__int128)now.value - at <= (__int128)daysToSeconds(days) + kIntentKeepExtraSeconds) continue;
-        Status s = store.remove(intentKey(li.device, li.number));   // the one removal of an intent
+        Status s = removeIntent(store, key);
         if (s.ok()) ++r.pruned;
     }
 }
@@ -308,6 +380,8 @@ void Cleaner::prune(const std::map<std::string, int64_t> &packsNow, const std::v
 CleanerReport Cleaner::run() {
     CleanerReport r;
     using O = CleanerReport::Outcome;
+    finishedNow_.clear();
+    droppedNow_.clear();
     auto failed = [&](const Status &s) { r.outcome = O::Failed; r.status = s; return r; };
     if (!c_.store) return failed(Status::error(Status::BadArgument, "no store"));
     ObjectStore &store = *c_.store;
@@ -330,14 +404,24 @@ CleanerReport Cleaner::run() {
 
     bool waiting = false;
     for (const ListedIntent &li : unfinished) {
+        // S4: seven days on the service's clock from the moment the service stored the intent, and on this computer's clock from the moment
+        // this computer put it (not from the gather before it). No LastModified: not waited.
+        if (li.modified == kNoTime) { waiting = true; continue; }
         IntentRecord rec;
-        rec.serviceAt = li.body.serviceTime;
+        rec.serviceAt = std::max(li.modified, li.body.serviceTime);
         rec.localAt = li.body.localTime;
         rec.effectiveDays = li.body.effectiveDays;
-        if (!waitPassed(rec, now.value, localNow())) { waiting = true; continue; }   // S4
+        if (!waitPassed(rec, now.value, localNow())) { waiting = true; continue; }
         const Exec e = execute(li, r);
         switch (e) {
-        case Exec::Spent: continue;   // nothing moved: the next intent, or a new plan
+        case Exec::Spent: {
+            const std::string key = intentKey(li.device, li.number);
+            if (finishedNow_.count(key) || droppedNow_.count(key)) continue;   // nothing of it is worth moving: the next intent, or a new plan
+            // It could move nothing (every pack skipped) but is still deletable: no new intent while it is, the next run tries it again.
+            r.log.push_back("moved nothing: " + key + " is tried again on the next run, no new intent");
+            prune(packsNow, own, r);
+            return r;
+        }
         case Exec::Moved: r.outcome = O::Executed; break;
         case Exec::Refused: r.outcome = O::Refused; return r;
         case Exec::Changed: r.outcome = O::Changed; break;

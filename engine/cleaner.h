@@ -14,6 +14,7 @@
 #pragma once
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "cleanplan.h"
@@ -30,10 +31,15 @@ constexpr int kCleanReplans = 3;
 // A finished intent is kept this long beyond the longest retention seen.
 constexpr int64_t kIntentKeepExtraSeconds = int64_t(90) * 24 * 3600;
 
-// Each hook is asked after the step it is named for (after each pack's copy, verify, remove; after each intent put); true: stop here, as if
-// this computer died, and run() returns Stopped. A kill test counts the calls.
+// How many bytes at the end of a pack (its trailer and index) a copy must repeat exactly before the pack is removed.
+constexpr uint64_t kCleanVerifyTailBytes = 64 * 1024;
+
+// Each hook is asked after the step it is named for (after each pack's copy, verify, second look, remove; after each intent put; after the
+// last look of a batch); true: stop here, as if this computer died, and run() returns Stopped. A kill test counts the calls.
 struct CleanerHooks {
     std::function<bool()> stopAfterIntent, stopAfterCopy, stopAfterVerify, stopAfterRemove;
+    std::function<bool()> stopAfterLook;      // S6 passed, before the batch's first pack
+    std::function<bool()> stopAfterRecheck;   // between S7.4 and S7.5: the second look at packs/x is done, the removal is not
 };
 
 struct CleanerConfig {
@@ -42,7 +48,12 @@ struct CleanerConfig {
     DeviceId self{};
     std::function<int64_t()> localClock;     // this computer's own clock, seconds since 1970
     bool listAfterWriteProven = true;
-    std::function<bool()> settleOwn;         // S2: true when this computer's own writer state is settled (none: nothing to settle)
+    std::function<bool()> settleOwn;         // S2: true when this computer's own writer state is settled. NONE: not settled (fails closed)
+    // The highest intent number this computer ever used, kept on this computer (none: only the bucket is asked). The number is written
+    // BEFORE the intent is put; a write that fails stops the put.
+    std::function<uint64_t()> readIntentCounter;
+    std::function<bool(uint64_t)> writeIntentCounter;
+    size_t maxPacksPerIntent = kMaxIntentPacks;
     CleanerHooks hooks;
 };
 
@@ -67,6 +78,7 @@ struct CleanerReport {
     size_t skipped = 0;     // a pack left alone: changed, absent, not in the new plan, or its copy did not verify
     size_t voided = 0;      // intents void by a longer retention
     size_t pruned = 0;
+    size_t intentsDropped = 0;   // intents removed at once: nothing in them was still deletable and nothing of them was ever moved
     std::vector<std::string> log;
 };
 
@@ -78,10 +90,17 @@ bool intentFinished(const IntentBody &body, const std::map<std::string, int64_t>
 
 // R4 step 4: the packs of the intent that the fresh plan also names, with the same LastModified and size, when the retention did not
 // grow. A journal that grew is NOT a reason by itself (the writers' own checks and the last look cover it).
-std::vector<IntentPack> intersectIntent(const IntentBody &intent, const Plan &fresh);
+// `probes` (a test's counter): how many keys were looked up; the work is one lookup per pack of the intent, never a pack against a pack.
+std::vector<IntentPack> intersectIntent(const IntentBody &intent, const Plan &fresh, size_t *probes = nullptr);
+
+// The packs of the intent that are still in the bucket (`inPacks`, with the LastModified they have now) as recorded and are not in `kept`.
+// Also one lookup per pack.
+std::vector<std::string> intentPacksLeftOut(const IntentBody &intent, const std::vector<IntentPack> &kept, const std::map<std::string, int64_t> &inPacks,
+                                            size_t *probes = nullptr);
 
 // Removes one copy from trash/ (the one remover of trash/, for the sweep): the key is listed again first; absent: nothing to do (false);
-// a LastModified other than the one the caller judged (a copy that is not the one it looked at): left alone (false).
+// a LastModified other than the one the caller judged (a copy that is not the one it looked at): left alone (false). A key that is not
+// under trash/ is refused (BadArgument) and nothing is removed.
 Result<bool> removeTrashCopy(ObjectStore &store, const std::string &trashKey, int64_t judgedModified);
 
 class Cleaner {
@@ -93,15 +112,23 @@ public:
 private:
     enum class Exec { Moved, Spent, Refused, Changed, Stopped, Failed };
     Exec execute(const ListedIntent &li, CleanerReport &r);
-    Exec movePacks(const ListedIntent &li, const std::vector<IntentPack> &packs, CleanerReport &r);
+    Exec movePacks(const ListedIntent &li, const std::vector<IntentPack> &packs, const PlanInput &in, CleanerReport &r);
     // S6: true when nothing new was seen (go on); `failed`: the bucket did not answer (r.status set).
     bool lastLook(const ListedIntent &li, const Plan &plan, const PlanInput &in, CleanerReport &r, bool &failed);
+    // One LIST of gc/hold/: true when every fresh hold is one the plan read (same key, same LastModified).
+    bool holdsUnchanged(const PlanInput &in, int64_t serviceNow, CleanerReport &r, bool &failed);
+    // An intent whose S5 intersection is empty: removed at once when it moved nothing, else it counts as finished.
+    Exec emptyIntersection(const ListedIntent &li, CleanerReport &r);
     Exec writeIntents(CleanerReport &r);
     void prune(const std::map<std::string, int64_t> &packsNow, const std::vector<ListedIntent> &own, CleanerReport &r);
     int64_t localNow() const { return c_.localClock ? c_.localClock() : 0; }
 
     CleanerConfig c_;
     IntentCache cache_;
+    uint64_t lastNumber_ = 0;                // the highest intent number this object used
+    int64_t lookNow_ = 0;                    // the service time of the last look (S6)
+    std::set<std::string> finishedNow_;      // intents this run found finished by the S5 rule (they name no pack worth moving)
+    std::set<std::string> droppedNow_;       // intents this run removed because they moved nothing
 };
 
 }  // namespace jd

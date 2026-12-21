@@ -30,8 +30,9 @@ std::string intentKey(const DeviceId &device, uint64_t number);
 std::string trashKeyFor(const std::string &packKey);
 // The key of one copy a cleaner makes: "trash/<hex>.<intent tail>.<attempt>" (the intent tail is "<32 hex>-<8 digits>", what follows
 // "gc/intent/"). Per intent AND per attempt, so a copy is never written under a key twice and a sweep working from an old list can
-// never remove a copy made after it.
-std::string trashKeyFor(const std::string &packKey, const std::string &intentKey, uint32_t attempt);
+// never remove a copy made after it. A nonzero `nonce` (random, 64 bits) is added as "<attempt>-<16 hex>", so two runs of one computer
+// that both think they are on attempt n still never write one key.
+std::string trashKeyFor(const std::string &packKey, const std::string &intentKey, uint32_t attempt, uint64_t nonce = 0);
 // "packs/<hex>" for a key in trash/, with or without the suffix a copy carries; empty for any other key.
 std::string packKeyOfTrashKey(const std::string &trashKey);
 
@@ -74,15 +75,23 @@ struct ListedIntent {
 };
 // Decoded intents by key. An intent never changes (a key is written once), so a key already read is not fetched again. Only an intent that
 // was read and decoded is kept: an unreadable one is asked for again every time, so a later repair is seen.
+// Safe to use from several threads (guards on one drive share it).
 class IntentCache {
 public:
     bool find(const std::string &key, ListedIntent &out) const;
-    void put(const std::string &key, const ListedIntent &li) { items_[key] = li; }
+    void put(const std::string &key, const ListedIntent &li) {
+        std::lock_guard<std::mutex> lock(m_);
+        items_[key] = li;
+    }
     // Forget every key not in `listed` (an intent pruned from the bucket).
     void retainOnly(const std::set<std::string> &listed);
-    size_t size() const { return items_.size(); }
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(m_);
+        return items_.size();
+    }
 
 private:
+    mutable std::mutex m_;
     std::map<std::string, ListedIntent> items_;
 };
 struct IntentList {

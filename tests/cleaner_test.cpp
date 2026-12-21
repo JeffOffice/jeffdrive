@@ -3,8 +3,10 @@
 // and the grep that keeps one caller for each removal.
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <functional>
 #include <sstream>
+#include <thread>
 #include "check.h"
 #include "cleaner.h"
 #include "drivekey.h"
@@ -37,20 +39,56 @@ DeviceId dev(uint8_t n) {
 class Racy : public MemStore {
 public:
     std::function<void(const std::string &key, int count)> onSingleList;
+    std::function<bool(const std::string &key, int count)> failSingleList;   // true: that listing of one pack key fails (Unavailable)
+    std::function<void()> beforeIntentPut, beforeCopy;                       // each is called once, then cleared
     bool truncateCopies = false;
+    bool flipCopyTail = false;                       // a copy with the right size and the last byte changed
+    jd::Status::Code copyFailsWith = jd::Status::Ok;
+    int serviceCalls = 0, failServiceAt = 0;         // the failServiceAt-th call to serviceTime() fails
+    int holdLists = 0;
     std::map<std::string, int> singleLists;
     jd::Result<std::vector<jd::ListedObject>> listTimed(const std::string &prefix, const std::string &after, size_t limit) override {
+        if (prefix == "gc/hold/") ++holdLists;
         if (limit == 1 && prefix.compare(0, 6, "packs/") == 0 && prefix.size() > 6) {
             const int n = ++singleLists[prefix];
             if (onSingleList) onSingleList(prefix, n);
+            if (failSingleList && failSingleList(prefix, n)) {
+                jd::Result<std::vector<jd::ListedObject>> r;
+                r.status = jd::Status::error(jd::Status::Unavailable, "the listing failed");
+                return r;
+            }
         }
         return MemStore::listTimed(prefix, after, limit);
     }
+    jd::Result<int64_t> serviceTime() override {
+        if (failServiceAt != 0 && ++serviceCalls == failServiceAt) {
+            jd::Result<int64_t> r;
+            r.status = jd::Status::error(jd::Status::Unavailable, "no service time");
+            return r;
+        }
+        if (failServiceAt == 0) ++serviceCalls;
+        return MemStore::serviceTime();
+    }
+    jd::Status putIfAbsent(const std::string &key, const jd::Bytes &data) override {
+        if (key.compare(0, 10, "gc/intent/") == 0 && beforeIntentPut) {
+            auto f = std::move(beforeIntentPut);
+            beforeIntentPut = nullptr;
+            f();
+        }
+        return MemStore::putIfAbsent(key, data);
+    }
     jd::Status copy(const std::string &from, const std::string &to) override {
-        if (!truncateCopies) return MemStore::copy(from, to);
+        if (beforeCopy) {
+            auto f = std::move(beforeCopy);
+            beforeCopy = nullptr;
+            f();
+        }
+        if (copyFailsWith != jd::Status::Ok) return jd::Status::error(copyFailsWith, "the copy failed");
+        if (!truncateCopies && !flipCopyTail) return MemStore::copy(from, to);
         auto got = get(from);
         if (!got.ok()) return got.status;
-        got.value.resize(got.value.size() / 2);
+        if (truncateCopies) got.value.resize(got.value.size() / 2);
+        else got.value.back() ^= 0xFF;
         return put(to, got.value);
     }
 };
@@ -65,6 +103,7 @@ struct World {
     };
     std::vector<std::string> dead, live;   // pack keys
     std::map<std::string, Bytes> original;
+    std::map<std::string, Made> madeDead;
     std::vector<VersionId> v1s;
     DeviceId self = dev(1);
 
@@ -86,6 +125,7 @@ struct World {
             v1s.push_back(v1);
             dead.push_back(a.key);
             live.push_back(b.key);
+            madeDead[a.key] = a;
         }
         Made big = pack(std::string(400000, 'x') + "big", kNow - 200 * kDay);   // keeps the dead packs under the 20 percent cap
         put("big", big, VersionId(), kNow - 200 * kDay, {big.key});
@@ -93,6 +133,20 @@ struct World {
         for (int i = 0; i < 20; ++i) pack({"pad" + std::to_string(i)}, kNow - 1000 + i);   // the newest 20 are never planned
         std::sort(dead.begin(), dead.end());
         clock = kNow;
+    }
+    // One more file with an old first version in a pack of its own (the pack is a candidate again); the clock is put back.
+    std::string addDeadPair(const std::string &name) {
+        const int64_t keep = clock;
+        Made a = pack("the first version of " + name, kNow - 290 * kDay);
+        Made b = pack("the second version of " + name, kNow - 240 * kDay);
+        VersionId v1 = put(name, a, VersionId(), kNow - 290 * kDay, {a.key});
+        put(name, b, v1, kNow - 240 * kDay, {b.key});
+        dead.push_back(a.key);
+        live.push_back(b.key);
+        madeDead[a.key] = a;
+        std::sort(dead.begin(), dead.end());
+        clock = keep;
+        return a.key;
     }
     Made pack(const std::string &text, int64_t t) {
         clock = t;
@@ -145,6 +199,7 @@ struct World {
         c.crypto = crypto();
         c.self = who;
         c.localClock = [this] { return local; };
+        c.settleOwn = [] { return true; };
         return c;
     }
     bool inPacks(const std::string &k) { return mem.objects.count(k) != 0; }
@@ -161,11 +216,16 @@ struct World {
             if (kv.first.compare(0, 10, "gc/intent/") == 0) ++n;
         return n;
     }
-    // Nothing is ever in neither place, whatever moment this is asked.
+    // Nothing is ever in neither place, whatever moment this is asked, and what is there is the bytes that were put.
     void expectNoneLost() {
         for (const auto &kv : original) {
-            bool trash = !trashOf(kv.first).empty();
-            if (!inPacks(kv.first) && !trash) jdtest::fail(__FILE__, __LINE__, "a pack is in neither packs/ nor trash/: " + kv.first);
+            if (inPacks(kv.first)) {
+                if (mem.objects[kv.first] != kv.second) jdtest::fail(__FILE__, __LINE__, "a pack in packs/ has other bytes: " + kv.first);
+                continue;
+            }
+            bool good = false;
+            for (const std::string &tk : trashOf(kv.first)) good = good || mem.objects[tk] == kv.second;
+            if (!good) jdtest::fail(__FILE__, __LINE__, "a pack is in neither packs/ nor trash/ with its own bytes: " + kv.first);
         }
     }
     // The end of a sweep: each dead pack is out of packs/ with an identical copy in trash/, each live pack untouched.
@@ -516,6 +576,8 @@ TEST(cleaner_a_retention_that_grew_voids_the_intent) {
     CHECK_EQ(r.removed, size_t(0));
     CHECK_EQ(r.voided, size_t(1));
     CHECK(r.outcome == O::Idle);   // the same run plans again under the new retention: nothing is dead
+    CHECK_EQ(r.intentsDropped, size_t(1));   // it never moved a pack: it is removed at once, so it blocks no name
+    CHECK_EQ(w.intents(), size_t(0));
     for (const std::string &k : w.dead) CHECK(w.inPacks(k) && w.trashOf(k).empty());
 }
 
@@ -801,14 +863,14 @@ TEST(cleaner_an_unfinished_intent_is_never_pruned) {
     World w(3);
     Cleaner c(w.config(w.self));
     CHECK(c.run().outcome == O::IntentWritten);
-    w.advance(1 * kDay);
-    CHECK(writePolicy(w.mem, w.crypto(), dev(1), 365).ok());   // the intent is void and its packs stay
-    w.advance(7 * kDay);
-    CHECK_EQ(c.run().voided, size_t(1));
+    w.advance(8 * kDay);
+    w.mem.copyFailsWith = Status::AccessRefused;   // every pack is skipped: the intent stays unfinished
+    CHECK(c.run().outcome == O::Idle);
     w.advance(600 * kDay);
     CleanerReport r = c.run();
     CHECK_EQ(r.pruned, size_t(0));
     CHECK(w.mem.objects.count(intentKey(w.self, 1)) == 1);
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k));
 }
 
 TEST(cleaner_a_forever_drive_never_prunes) {
@@ -842,7 +904,568 @@ TEST(cleaner_a_trash_copy_is_removed_only_as_judged) {
     CHECK(absent.ok() && !absent.value);
 }
 
+// ---- the review's fixes ----
+
+// MUST 1: an intent that could move nothing blocks a new intent; the next run tries it again.
+TEST(cleaner_no_new_intent_while_an_unfinished_one_moved_nothing) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    w.mem.copyFailsWith = Status::AccessRefused;
+    for (int i = 0; i < 3; ++i) {
+        CleanerReport r = c.run();
+        CHECK(r.outcome == O::Idle);
+        CHECK_EQ(r.removed, size_t(0));
+        CHECK_EQ(r.intentsWritten, size_t(0));
+        CHECK_EQ(w.intents(), size_t(1));
+        bool said = false;
+        for (const std::string &l : r.log) said = said || l.find("tried again on the next run") != std::string::npos;
+        CHECK(said);
+    }
+    w.mem.copyFailsWith = Status::Ok;
+    CleanerReport e = c.run();   // the old intent is the one that runs
+    CHECK(e.outcome == O::Executed);
+    CHECK_EQ(e.removed, size_t(3));
+    CHECK_EQ(w.intents(), size_t(1));
+    w.expectSwept();
+}
+
+// MUST 2: nothing deletable left and nothing moved: removed at once. (The retention test above checks the void case.)
+TEST(cleaner_an_intent_whose_packs_became_live_and_moved_nothing_is_removed_at_once) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(1 * kDay);
+    int i = 0;
+    for (const std::string &k : w.dead) w.put("again" + std::to_string(i++), w.madeDead[k], VersionId(), w.svc, {k});   // a new batch uses the old pieces
+    w.advance(7 * kDay);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::Idle);
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(r.intentsDropped, size_t(1));
+    CHECK_EQ(w.intents(), size_t(0));
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k) && w.trashOf(k).empty());
+}
+
+// MUST 2: a partly moved intent whose rest left the plan is finished: it blocks no new intent, and it is pruned at the normal age.
+TEST(cleaner_a_partly_moved_intent_whose_rest_left_the_plan_is_finished_then_pruned) {
+    World w(25);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CleanerConfig cfg = w.config(w.self);
+    int removes = 0;
+    cfg.hooks.stopAfterRemove = [&] { return ++removes == int(kCleanBatchPacks); };
+    Cleaner killed(cfg);
+    CHECK(killed.run().outcome == O::Stopped);
+    int i = 0;
+    for (const std::string &k : w.dead)
+        if (w.inPacks(k)) w.put("again" + std::to_string(i++), w.madeDead[k], VersionId(), w.svc, {k});   // the five that are left are used again
+    CHECK_EQ(i, 5);
+    const std::string fresh = w.addDeadPair("brand new");
+    w.advance(1 * kDay);
+    Cleaner c2(w.config(w.self));
+    CleanerReport r = c2.run();
+    CHECK(r.outcome == O::IntentWritten);   // the old intent did not block it
+    CHECK_EQ(w.intents(), size_t(2));
+    CHECK(w.mem.objects.count(intentKey(w.self, 2)) == 1);
+    CHECK(w.mem.objects.count(intentKey(w.self, 1)) == 1);   // it moved packs, so it stays as a record
+    w.advance(8 * kDay);
+    CHECK(c2.run().outcome == O::Executed);   // the new one runs
+    CHECK(!w.inPacks(fresh));
+    w.advance(121 * kDay);
+    CleanerReport p = c2.run();
+    CHECK(p.pruned >= size_t(1));
+    CHECK(w.mem.objects.count(intentKey(w.self, 1)) == 0);
+    w.expectNoneLost();
+}
+
+// MUST 3: the wait counts from the intent object's LastModified and from this computer's clock at the put, not from the gather.
+TEST(cleaner_the_wait_counts_from_the_put_on_the_service_clock) {
+    World w(3);
+    w.mem.beforeIntentPut = [&] { w.svc += 1800; w.clock = w.svc; };   // the service's clock is half an hour on when the put lands
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.local = kNow + 1800;
+    w.svc = w.local + 7 * kDay - 1800;   // 7 days after the gather, 7 days less half an hour after the put
+    w.local = w.svc;
+    w.clock = w.svc;
+    CHECK(c.run().outcome == O::Waiting);
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k));
+    w.svc += 1799;
+    w.local = w.svc;
+    CHECK(c.run().outcome == O::Waiting);
+    w.svc += 1;
+    w.local = w.svc;
+    CHECK(c.run().outcome == O::Executed);
+}
+
+TEST(cleaner_the_wait_counts_from_the_put_on_this_computers_clock) {
+    World w(3);
+    CleanerConfig cfg = w.config(w.self);
+    cfg.settleOwn = [&] { w.local += 1800; return true; };   // this computer's clock is half an hour on by the time it puts
+    Cleaner c(cfg);
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.svc = kNow + 7 * kDay;   // 7 days after the gather and the put on the service's clock
+    w.clock = w.svc;
+    w.local = kNow + 7 * kDay;   // 7 days after the gather, 7 days less half an hour after the put
+    CHECK(c.run().outcome == O::Waiting);
+    w.local += 1799;
+    CHECK(c.run().outcome == O::Waiting);
+    w.local += 1;
+    CHECK(c.run().outcome == O::Executed);
+}
+
+TEST(cleaner_seven_days_exactly_on_each_clock) {
+    {
+        World w(3);
+        Cleaner c(w.config(w.self));
+        CHECK(c.run().outcome == O::IntentWritten);
+        w.svc += 7 * kDay - 1;
+        w.local += 7 * kDay;
+        CHECK(c.run().outcome == O::Waiting);
+        w.svc += 1;
+        CHECK(c.run().outcome == O::Executed);
+    }
+    {
+        World w(3);
+        Cleaner c(w.config(w.self));
+        CHECK(c.run().outcome == O::IntentWritten);
+        w.svc += 7 * kDay;
+        w.local += 7 * kDay - 1;
+        CHECK(c.run().outcome == O::Waiting);
+        w.local += 1;
+        CHECK(c.run().outcome == O::Executed);
+    }
+}
+
+// MUST 5
+TEST(cleaner_removeTrashCopy_refuses_a_key_outside_trash) {
+    MemStore mem;
+    mem.serviceClock = [] { return kNow; };
+    for (const std::string &k : {"packs/" + std::string(64, 'a'), std::string("gc/intent/x"), std::string("gc/hold/y"), std::string("trashy/z"), std::string("trash")}) {
+        CHECK(mem.put(k, Bytes{1}).ok());
+        mem.setModified(k, 100);
+        auto r = removeTrashCopy(mem, k, 100);
+        CHECK(!r.ok() && r.status.code == Status::BadArgument);
+        CHECK(mem.objects.count(k) == 1);
+    }
+    CHECK(mem.put("trash/", Bytes{1}).ok());
+    CHECK(!removeTrashCopy(mem, "trash/", kNoTime).ok());
+}
+
+// MUST 6
+TEST(cleaner_a_copy_with_the_right_size_and_other_bytes_is_not_trusted) {
+    World w(3);
+    w.mem.flipCopyTail = true;
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CleanerReport r = c.run();
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(r.skipped, size_t(3));
+    CHECK_EQ(r.verified, size_t(0));
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k));
+    w.expectNoneLost();
+}
+
+// MUST 7: one lookup per pack, never a pack against a pack.
+TEST(cleaner_intersecting_and_leaving_out_look_each_pack_up_once) {
+    constexpr size_t n = kMaxIntentPacks;
+    Plan plan;
+    plan.effectiveDays = 30;
+    IntentBody b;
+    b.effectiveDays = 30;
+    std::map<std::string, int64_t> inPacks;
+    for (size_t i = 0; i < n; ++i) {
+        Fingerprint f{};
+        f[0] = uint8_t(i);
+        f[1] = uint8_t(i >> 8);
+        f[2] = uint8_t(i >> 16);
+        if (i % 2 == 0) plan.packs.push_back({packKeyOfName(f), 5, 7});
+        b.packs.push_back({f, 5, 7});
+        inPacks[packKeyOfName(f)] = 5;
+    }
+    size_t probes = 0;
+    const std::vector<IntentPack> kept = intersectIntent(b, plan, &probes);
+    CHECK_EQ(kept.size(), n / 2);
+    CHECK(probes <= 2 * n);
+    probes = 0;
+    const std::vector<std::string> left = intentPacksLeftOut(b, kept, inPacks, &probes);
+    CHECK_EQ(left.size(), n / 2);
+    CHECK(probes <= 2 * n);
+}
+
+// MUST 8
+TEST(cleaner_an_intent_number_is_not_used_again_after_the_intent_was_removed) {
+    World w(3);
+    uint64_t counter = 0;
+    int writes = 0;
+    auto cfg = [&] {
+        CleanerConfig c = w.config(w.self);
+        c.readIntentCounter = [&] { return counter; };
+        c.writeIntentCounter = [&](uint64_t n) { counter = n; ++writes; return true; };
+        return c;
+    };
+    Cleaner a(cfg());
+    CHECK(a.run().outcome == O::IntentWritten);
+    CHECK_EQ(counter, uint64_t(1));
+    w.advance(1 * kDay);
+    int i = 0;
+    for (const std::string &k : w.dead) w.put("again" + std::to_string(i++), w.madeDead[k], VersionId(), w.svc, {k});
+    w.advance(7 * kDay);
+    CHECK_EQ(a.run().intentsDropped, size_t(1));
+    CHECK_EQ(w.intents(), size_t(0));
+    w.addDeadPair("a later file");
+    Cleaner b(cfg());   // a new object: only the counter remembers
+    CHECK(b.run().outcome == O::IntentWritten);
+    CHECK(w.mem.objects.count(intentKey(w.self, 1)) == 0);
+    CHECK(w.mem.objects.count(intentKey(w.self, 2)) == 1);
+    CHECK_EQ(counter, uint64_t(2));
+}
+
+TEST(cleaner_an_intent_number_is_not_used_again_while_its_trash_copies_exist) {
+    World w(3);
+    Cleaner a(w.config(w.self));
+    CHECK(a.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CHECK(a.run().outcome == O::Executed);
+    w.mem.objects.erase(intentKey(w.self, 1));   // gone, as if pruned
+    w.mem.modified.erase(intentKey(w.self, 1));
+    w.addDeadPair("a later file");
+    Cleaner b(w.config(w.self));
+    CHECK(b.run().outcome == O::IntentWritten);
+    CHECK(w.mem.objects.count(intentKey(w.self, 1)) == 0);
+    CHECK(w.mem.objects.count(intentKey(w.self, 2)) == 1);
+}
+
+TEST(cleaner_a_counter_that_cannot_be_written_stops_the_put) {
+    World w(3);
+    CleanerConfig cfg = w.config(w.self);
+    cfg.writeIntentCounter = [](uint64_t) { return false; };
+    Cleaner c(cfg);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::Failed);
+    CHECK_EQ(w.intents(), size_t(0));
+}
+
+TEST(cleaner_two_runs_of_one_computer_that_copy_at_once_write_two_keys) {
+    World w(1);
+    Cleaner a(w.config(w.self));
+    CHECK(a.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CleanerConfig other = w.config(w.self);
+    other.hooks.stopAfterCopy = [] { return true; };
+    Cleaner b(other);
+    w.mem.beforeCopy = [&] { CHECK(b.run().outcome == O::Stopped); };   // B copies the same pack for the same intent while A is about to
+    CleanerReport r = a.run();
+    CHECK(r.outcome == O::Executed);
+    const auto t = w.trashOf(w.dead[0]);
+    CHECK_EQ(t.size(), size_t(2));
+    if (t.size() == 2) CHECK(t[0] != t[1]);
+    for (const std::string &k : t) {
+        const std::string tail = k.substr(k.rfind('.') + 1);   // "<attempt>-<16 hex>"
+        CHECK_EQ(tail.size(), size_t(18));
+        CHECK(tail[1] == '-');
+    }
+    w.expectSwept();
+}
+
+TEST(cleaner_the_intent_cache_holds_up_under_several_threads) {
+    IntentCache cache;
+    ListedIntent li;
+    li.number = 1;
+    std::vector<std::thread> threads;
+    std::atomic<int> found{0};
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < 4000; ++i) {
+                const std::string key = intentKey(dev(uint8_t(t + 1)), uint64_t(i % 50 + 1));
+                cache.put(key, li);
+                ListedIntent got;
+                if (cache.find(key, got)) ++found;
+                if (i % 7 == 0) cache.retainOnly({key});
+                (void)cache.size();
+            }
+        });
+    for (std::thread &t : threads) t.join();
+    CHECK(found.load() > 0);
+}
+
+// MUST 9
+TEST(cleaner_with_no_settle_answer_no_intent_is_written) {
+    World w(3);
+    CleanerConfig cfg = w.config(w.self);
+    cfg.settleOwn = nullptr;
+    Cleaner c(cfg);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::NotSettled);
+    CHECK_EQ(w.intents(), size_t(0));
+}
+
+// SHOULD 4: the holds are listed before EACH removal, and a hook sits between S7.4 and S7.5.
+TEST(cleaner_a_hold_that_appears_between_two_removals_of_one_batch_stops_the_batch) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CleanerConfig cfg = w.config(w.self);
+    int removes = 0;
+    cfg.hooks.stopAfterRemove = [&] {
+        if (++removes == 1) {
+            HoldBody hb;
+            hb.serviceTime = w.svc;
+            hb.versions = w.v1s;
+            w.clock = w.svc;
+            CHECK(w.mem.put(holdKey(dev(3), 1), encodeHold(hb, dev(3), 1, w.crypto())).ok());
+        }
+        return false;
+    };
+    Cleaner c2(cfg);
+    CleanerReport r = c2.run();
+    CHECK_EQ(r.removed, size_t(1));   // the other two are in the same batch of 20: only the check before each removal saw the hold
+    size_t left = 0;
+    for (const std::string &k : w.dead) left += w.inPacks(k) ? 1 : 0;
+    CHECK_EQ(left, size_t(2));
+    w.expectNoneLost();
+}
+
+TEST(cleaner_the_holds_are_listed_before_each_removal) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    const int before = w.mem.holdLists;
+    CHECK(c.run().outcome == O::Executed);
+    CHECK_EQ(w.mem.holdLists - before, 1 + 1 + 3);   // S5, S6 once for the batch, and one for each of the three removals
+}
+
+TEST(cleaner_a_kill_between_the_second_look_and_the_removal_loses_nothing) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CleanerConfig cfg = w.config(w.self);
+    int calls = 0;
+    cfg.hooks.stopAfterRecheck = [&] { return ++calls == 2; };
+    Cleaner killed(cfg);
+    CleanerReport r = killed.run();
+    CHECK(r.outcome == O::Stopped);
+    CHECK_EQ(r.removed, size_t(1));
+    size_t left = 0;
+    for (const std::string &k : w.dead) left += w.inPacks(k) ? 1 : 0;
+    CHECK_EQ(left, size_t(2));   // the second pack: copied, verified, looked at again, not removed
+    w.expectNoneLost();
+    Cleaner again(w.config(w.self));
+    CHECK(again.run().outcome == O::Executed);
+    w.expectSwept();
+    w.expectNoneLost();
+}
+
+TEST(cleaner_a_kill_in_the_last_look_copies_nothing) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CleanerConfig cfg = w.config(w.self);
+    cfg.hooks.stopAfterLook = [] { return true; };
+    Cleaner killed(cfg);
+    CHECK(killed.run().outcome == O::Stopped);
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k) && w.trashOf(k).empty());
+    Cleaner again(w.config(w.self));
+    CHECK(again.run().outcome == O::Executed);
+    w.expectSwept();
+}
+
+// ---- a store that fails at each step ----
+
+namespace {
+// Runs the sweep with `arm` applied to the store just before the executing run; expects Failed with nothing removed and nothing lost, and
+// that the next run, with the store well again, finishes.
+void failsThenRecovers(const std::function<void(World &)> &arm, const std::function<void(World &)> &heal, size_t copied, size_t left) {
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    arm(w);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::Failed);
+    CHECK(r.status.code == Status::Unavailable);
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(r.copied, copied);
+    size_t there = 0;
+    for (const std::string &k : w.dead) there += w.inPacks(k) ? 1 : 0;
+    CHECK_EQ(there, left);
+    w.expectNoneLost();
+    heal(w);
+    CleanerReport e = c.run();
+    CHECK(e.outcome == O::Executed);
+    w.expectSwept();
+    w.expectNoneLost();
+}
+}  // namespace
+
+TEST(cleaner_a_copy_that_is_unavailable_stops_the_run_and_loses_nothing) {
+    failsThenRecovers([](World &w) { w.mem.copyFailsWith = Status::Unavailable; }, [](World &w) { w.mem.copyFailsWith = Status::Ok; }, 0, 3);
+}
+
+TEST(cleaner_a_listing_of_one_pack_that_fails_stops_the_run_at_the_first_look) {
+    failsThenRecovers([](World &w) { w.mem.failSingleList = [](const std::string &, int n) { return n == 1; }; }, [](World &w) { w.mem.failSingleList = nullptr; }, 0, 3);
+}
+
+TEST(cleaner_a_listing_of_one_pack_that_fails_stops_the_run_at_the_second_look) {
+    failsThenRecovers([](World &w) { w.mem.failSingleList = [](const std::string &, int n) { return n == 2; }; }, [](World &w) { w.mem.failSingleList = nullptr; }, 1, 3);
+}
+
+TEST(cleaner_a_service_time_that_fails_at_the_last_look_stops_the_run) {
+    int upToLook = 0;   // how many calls to serviceTime() came before the first single-key listing: the last of them is S6
+    {
+        World w(3);
+        Cleaner c(w.config(w.self));
+        CHECK(c.run().outcome == O::IntentWritten);
+        w.advance(8 * kDay);
+        const int base = w.mem.serviceCalls;
+        w.mem.onSingleList = [&](const std::string &, int) { if (upToLook == 0) upToLook = w.mem.serviceCalls - base; };
+        CHECK(c.run().outcome == O::Executed);
+    }
+    CHECK(upToLook > 0);
+    World w(3);
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    w.mem.failServiceAt = w.mem.serviceCalls + upToLook;
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::Failed);
+    CHECK_EQ(r.copied, size_t(0));
+    CHECK_EQ(r.removed, size_t(0));
+    for (const std::string &k : w.dead) CHECK(w.inPacks(k));
+    w.mem.failServiceAt = 0;
+    CHECK(c.run().outcome == O::Executed);
+    w.expectSwept();
+}
+
+// ---- the last look between two batches ----
+
+namespace {
+// 25 dead packs: the first batch of 20 is removed; `between` runs after the 20th removal; the report and the world are returned.
+CleanerReport betweenBatches(World &w, const std::function<void()> &before, const std::function<void()> &between) {
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    if (before) before();
+    CleanerConfig cfg = w.config(w.self);
+    int removes = 0;
+    bool done = false;
+    cfg.hooks.stopAfterRemove = [&] {
+        if (++removes == int(kCleanBatchPacks) && !done) {
+            done = true;
+            w.clock = w.svc;
+            between();
+        }
+        return false;
+    };
+    Cleaner c2(cfg);
+    return c2.run();
+}
+size_t leftIn(World &w) {
+    size_t n = 0;
+    for (const std::string &k : w.dead) n += w.inPacks(k) ? 1 : 0;
+    return n;
+}
+}  // namespace
+
+TEST(cleaner_a_policy_that_grew_between_batches_stops_the_sweep) {
+    World w(25);
+    CleanerReport r = betweenBatches(w, nullptr, [&] { CHECK(writePolicy(w.mem, w.crypto(), dev(1), 365).ok()); });
+    CHECK_EQ(r.removed, size_t(20));
+    CHECK_EQ(leftIn(w), size_t(5));
+    w.expectNoneLost();
+}
+
+TEST(cleaner_a_policy_that_cannot_be_read_between_batches_stops_the_sweep) {
+    World w(25);
+    CleanerReport r = betweenBatches(w, nullptr, [&] { CHECK(w.mem.put(policyKey(dev(2), 1), Bytes{1, 2, 3}).ok()); });
+    CHECK_EQ(r.removed, size_t(20));
+    CHECK_EQ(leftIn(w), size_t(5));
+    w.expectNoneLost();
+}
+
+TEST(cleaner_a_stale_hold_between_batches_does_not_stop_the_sweep) {
+    World w(25);
+    CleanerReport r = betweenBatches(w, nullptr, [&] {
+        HoldBody hb;
+        hb.serviceTime = w.svc - 3 * kDay;
+        hb.versions = w.v1s;
+        CHECK(w.mem.put(holdKey(dev(3), 1), encodeHold(hb, dev(3), 1, w.crypto())).ok());
+        w.mem.setModified(holdKey(dev(3), 1), w.svc - 3 * kDay);   // older than kHoldStaleSeconds: ignored, as plan() ignores it
+    });
+    CHECK_EQ(r.removed, size_t(25));
+    w.expectSwept();
+}
+
+TEST(cleaner_a_hold_that_changed_between_batches_stops_the_sweep) {
+    World w(25);
+    auto holdOf = [&](std::vector<VersionId> v) {
+        HoldBody hb;
+        hb.serviceTime = w.svc;
+        hb.versions = std::move(v);
+        w.clock = w.svc;
+        CHECK(w.mem.put(holdKey(dev(3), 1), encodeHold(hb, dev(3), 1, w.crypto())).ok());
+    };
+    CleanerReport r = betweenBatches(
+        w, [&] { holdOf({w.v1s[0]}); },   // known to the plan: names one version
+        [&] { w.advance(1); holdOf(w.v1s); });   // the same key, written again, now naming all of them
+    CHECK_EQ(r.removed, size_t(20));
+    CHECK_EQ(leftIn(w), size_t(5));
+    bool saw = false;
+    for (const std::string &l : r.log) saw = saw || l.find("changed hold") != std::string::npos;
+    CHECK(saw);
+    w.expectNoneLost();
+}
+
+TEST(cleaner_a_hold_that_is_known_and_unchanged_does_not_stop_the_sweep) {
+    World w(25);
+    CleanerReport r = betweenBatches(
+        w,
+        [&] {
+            HoldBody hb;
+            hb.serviceTime = w.svc;
+            hb.versions = {w.v1s[0]};
+            w.clock = w.svc;
+            CHECK(w.mem.put(holdKey(dev(3), 1), encodeHold(hb, dev(3), 1, w.crypto())).ok());
+        },
+        [] {});
+    CHECK_EQ(r.removed, size_t(24));   // the one pack a hold names stays; the rest go
+    CHECK_EQ(leftIn(w), size_t(1));
+    w.expectNoneLost();
+}
+
+// ---- two intents through run() ----
+
+TEST(cleaner_a_plan_over_the_cap_is_two_intents_that_each_run) {
+    World w(3);
+    CleanerConfig cfg = w.config(w.self);
+    cfg.maxPacksPerIntent = 2;
+    Cleaner c(cfg);
+    CleanerReport r = c.run();
+    CHECK(r.outcome == O::IntentWritten);
+    CHECK_EQ(r.intentsWritten, size_t(2));
+    CHECK(w.mem.objects.count(intentKey(w.self, 1)) == 1 && w.mem.objects.count(intentKey(w.self, 2)) == 1);
+    w.advance(8 * kDay);
+    CleanerReport a = c.run();
+    CHECK(a.outcome == O::Executed);
+    CHECK_EQ(a.removed, size_t(2));
+    CleanerReport b = c.run();
+    CHECK(b.outcome == O::Executed);
+    CHECK_EQ(b.removed, size_t(1));
+    w.expectSwept();
+    w.expectNoneLost();
+    CHECK(c.run().outcome == O::Idle);
+}
+
 // ---- one caller for each removal ----
+
 
 namespace {
 std::string readEngine(const std::filesystem::path &p) {
@@ -875,6 +1498,11 @@ TEST(cleaner_each_removal_of_packs_trash_and_intents_has_one_caller) {
             const bool copies = (line.find(".copy(") != std::string::npos || line.find("->copy(") != std::string::npos) && line.find("copy()") == std::string::npos &&
                                 line.find("inner_.copy(from, to)") == std::string::npos && line.find("ObjectStore::copy") == std::string::npos;
             const std::string where = name + ":" + std::to_string(n) + ": " + line;
+            if (name == "cleaner.cpp" && line.find("remove(") != std::string::npos && line.find("//") == std::string::npos) {
+                const bool allowed = line.find("store.remove(packKey)") != std::string::npos || line.find("store.remove(trashKey)") != std::string::npos ||
+                                     line.find("store.remove(intentKey)") != std::string::npos;
+                if (!allowed) jdtest::fail(__FILE__, __LINE__, "a removal in cleaner.cpp that is not one of the three: " + where);
+            }
             if (removes && (mentions(line, "pack"))) { ++packs; if (name != "cleaner.cpp") jdtest::fail(__FILE__, __LINE__, "removes a pack outside the cleaner: " + where); }
             if (removes && (mentions(line, "trash"))) { ++trash; if (name != "cleaner.cpp") jdtest::fail(__FILE__, __LINE__, "removes from trash outside the cleaner: " + where); }
             if (removes && (mentions(line, "intent"))) { ++intents; if (name != "cleaner.cpp") jdtest::fail(__FILE__, __LINE__, "removes an intent outside the cleaner: " + where); }
