@@ -181,6 +181,9 @@ struct Figures {
 using PlanResult = std::variant<Refused, Plan>;
 PlanResult plan(const PlanInput &in);
 Figures dryRun(const PlanInput &in);
+// Every piece that is live under R1 (holds included), for a check that no live piece is left without a copy (the trash sweep). It decides
+// nothing about refusing: call plan() first.
+std::set<Fingerprint> livePieces(const PlanInput &in);
 
 // ---- The wait and the intent: pure rules for a later slice's mover ----
 

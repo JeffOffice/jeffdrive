@@ -139,4 +139,56 @@ private:
     std::set<std::string> droppedNow_;       // intents this run removed because they moved nothing
 };
 
+// ---- The trash sweep (3.4): any computer, no intent ----
+
+// A copy in trash/ stays this long on the service's clock (from its LastModified) AND on this computer's own clock (from the moment this
+// computer first saw its key).
+constexpr int64_t kTrashKeepSeconds = int64_t(14) * 24 * 3600;
+
+// The intent key ("gc/intent/<32 hex>-<8 digits>") a trash key carries; empty for a key with no intent (an unsuffixed copy) or any other key.
+std::string intentKeyOfTrashKey(const std::string &trashKey);
+
+struct SweepConfig {
+    ObjectStore *store = nullptr;
+    const DriveCrypto *crypto = nullptr;
+    DeviceId self{};
+    std::function<int64_t()> localClock;     // this computer's own clock, seconds since 1970
+    bool listAfterWriteProven = true;
+    // `state/trash-seen` of this computer: when it first saw each trash key. Empty: kept in the Sweeper only (a test). A file that is
+    // missing or cannot be read means every key is new (the safe way: another 14 days).
+    std::string seenPath;
+    // A test's hook, called right before a copy is removed (after the sweep judged it).
+    std::function<void(const std::string &trashKey)> beforeRemove;
+};
+
+struct SweepReport {
+    enum class Outcome {
+        Idle,       // trash/ is empty
+        Done,       // the sweep ran (see the counts)
+        Refused,    // the fresh gather was refused (`refused`): nothing was removed
+        Failed,     // the bucket did not answer: `status`
+    };
+    Outcome outcome = Outcome::Idle;
+    Status status;
+    bool isRefused = false;
+    Refused refused;
+    size_t seen = 0;           // copies in trash/
+    size_t young = 0;          // kept: not 14 days old on both clocks
+    size_t unfinished = 0;     // kept: the intent that made it is not finished (or an intent cannot be read)
+    size_t kept = 0;           // kept for another reason (a restored pack, an index that cannot be read, a changed key)
+    size_t restored = 0;       // packs copied back to packs/
+    size_t removed = 0;
+    std::vector<std::string> log;
+};
+
+class Sweeper {
+public:
+    explicit Sweeper(SweepConfig config) : c_(std::move(config)) {}
+    SweepReport run();
+
+private:
+    SweepConfig c_;
+    std::map<std::string, int64_t> seenMemory_;
+};
+
 }  // namespace jd

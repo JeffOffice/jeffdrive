@@ -1,5 +1,8 @@
 #include "cleaner.h"
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <set>
 #include <variant>
 #include "cleanread.h"
@@ -467,6 +470,197 @@ CleanerReport Cleaner::run() {
     case Exec::Changed: case Exec::PolicyWait: break;
     }
     prune(packsNow, own, r);
+    return r;
+}
+
+// ---- The trash sweep ----
+
+std::string intentKeyOfTrashKey(const std::string &trashKey) {
+    const std::string pre = kTrashPrefix;
+    if (trashKey.compare(0, pre.size(), pre) != 0) return std::string();
+    const size_t d1 = trashKey.find('.', pre.size());
+    if (d1 == std::string::npos) return std::string();
+    const size_t d2 = trashKey.find('.', d1 + 1);
+    const std::string key = std::string(kIntentPrefix) + trashKey.substr(d1 + 1, d2 == std::string::npos ? std::string::npos : d2 - d1 - 1);
+    DeviceId d{};
+    uint64_t n = 0;
+    return parseIntentKey(key, d, n) ? key : std::string();
+}
+
+namespace {
+
+const char kSeenHeader[] = "jeffdrive trash-seen 1";
+
+std::map<std::string, int64_t> readSeenFile(const std::string &path) {
+    std::map<std::string, int64_t> out;
+    std::ifstream in(path);
+    std::string line;
+    if (!in || !std::getline(in, line) || line != kSeenHeader) return out;
+    while (std::getline(in, line)) {
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos || sp == 0) continue;
+        const std::string num = line.substr(0, sp);
+        if (num.find_first_not_of("0123456789") != std::string::npos || num.size() > 18) continue;
+        const std::string key = line.substr(sp + 1);
+        if (key.compare(0, 6, kTrashPrefix) == 0) out[key] = std::stoll(num);
+    }
+    return out;
+}
+
+bool writeSeenFile(const std::string &path, const std::map<std::string, int64_t> &seen) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dest(path);
+    if (dest.has_parent_path()) fs::create_directories(dest.parent_path(), ec);
+    const fs::path tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        out << kSeenHeader << "\n";
+        for (const auto &kv : seen) out << kv.second << ' ' << kv.first << "\n";
+        if (!out) return false;
+    }
+    fs::rename(tmp, dest, ec);
+    return !ec;
+}
+
+}  // namespace
+
+SweepReport Sweeper::run() {
+    SweepReport r;
+    using O = SweepReport::Outcome;
+    auto failed = [&](const Status &s) { r.outcome = O::Failed; r.status = s; return r; };
+    if (!c_.store) return failed(Status::error(Status::BadArgument, "no store"));
+    ObjectStore &store = *c_.store;
+    std::vector<ListedObject> trash;
+    if (Status s = listTimedAll(store, kTrashPrefix, trash); !s.ok()) return failed(s);
+    trash.erase(std::remove_if(trash.begin(), trash.end(), [](const ListedObject &o) { return o.key.empty() || o.key.back() == '/'; }), trash.end());
+    if (trash.empty()) {
+        if (c_.seenPath.empty()) seenMemory_.clear();
+        else if (!readSeenFile(c_.seenPath).empty()) writeSeenFile(c_.seenPath, {});   // nothing to remember
+        return r;
+    }
+    r.outcome = O::Done;
+    r.seen = trash.size();
+    auto svc = store.serviceTime();
+    if (!svc.ok()) return failed(svc.status);
+    const int64_t localNow = c_.localClock ? c_.localClock() : 0;
+
+    // First seen, on this computer's own clock: a key this computer has not seen is new now; a key that is gone is forgotten.
+    std::map<std::string, int64_t> seen = c_.seenPath.empty() ? seenMemory_ : readSeenFile(c_.seenPath);
+    std::map<std::string, int64_t> now;
+    for (const ListedObject &o : trash) {
+        auto it = seen.find(o.key);
+        now[o.key] = it == seen.end() ? localNow : it->second;
+    }
+    if (now != seen) {
+        if (c_.seenPath.empty()) seenMemory_ = now;
+        else if (!writeSeenFile(c_.seenPath, now)) r.log.push_back("state/trash-seen cannot be written: new keys wait again next time");
+    }
+
+    // Both clocks.
+    std::vector<const ListedObject *> old;
+    for (const ListedObject &o : trash) {
+        const bool service = o.modified != kNoTime && (__int128)svc.value - o.modified >= kTrashKeepSeconds;
+        const bool local = (__int128)localNow - now[o.key] >= kTrashKeepSeconds;
+        if (service && local) old.push_back(&o);
+        else ++r.young;
+    }
+    if (old.empty()) return r;
+
+    // Never a copy whose intent is not finished: a partly moved intent would look never-moved and be removed at once. An intent that cannot
+    // be read could be any of them: nothing is swept then.
+    auto intents = listIntents(store, c_.crypto, std::string(), nullptr);
+    if (!intents.ok()) return failed(intents.status);
+    if (intents.value.unreadable != 0) {
+        r.unfinished += old.size();
+        r.log.push_back("an intent cannot be read: nothing is swept");
+        return r;
+    }
+    std::vector<ListedObject> packList;
+    if (Status s = listTimedAll(store, kPackPrefix, packList); !s.ok()) return failed(s);
+    std::map<std::string, int64_t> packsNow;
+    for (const ListedObject &o : packList) packsNow[o.key] = o.modified;
+    std::map<std::string, bool> finished;   // by intent key
+    for (const ListedIntent &li : intents.value.intents) finished[intentKey(li.device, li.number)] = intentFinished(li.body, packsNow);
+    std::vector<const ListedObject *> cand;
+    for (const ListedObject *o : old) {
+        const std::string ik = intentKeyOfTrashKey(o->key);
+        auto it = ik.empty() ? finished.end() : finished.find(ik);   // no intent (or a pruned one, which was finished): nothing holds it
+        if (it != finished.end() && !it->second) { ++r.unfinished; r.log.push_back("its intent is not finished: " + o->key); continue; }
+        cand.push_back(o);
+    }
+    if (cand.empty()) return r;
+
+    // A fresh gather, holds included: the live pieces, and which of them a readable pack in packs/ holds.
+    GatherOptions go;
+    go.self = c_.self;
+    go.localNow = localNow;
+    go.listAfterWriteProven = c_.listAfterWriteProven;
+    auto in = gatherPlanInput(store, c_.crypto, go);
+    if (!in.ok()) return failed(in.status);
+    PlanResult pr = plan(in.value);
+    if (const Refused *ref = std::get_if<Refused>(&pr)) {
+        r.isRefused = true;
+        r.refused = *ref;
+        r.outcome = O::Refused;
+        r.kept += cand.size();
+        return r;
+    }
+    const std::set<Fingerprint> live = livePieces(in.value);
+    std::set<Fingerprint> readable;
+    std::map<std::string, const PlanPack *> inPack;
+    for (const PlanPack &p : in.value.packs) {
+        inPack[p.key] = &p;
+        if (!p.indexReadable) continue;
+        for (const auto &pc : p.pieces) readable.insert(pc.first);
+    }
+    std::map<std::string, std::vector<const ListedObject *>> byPack;
+    for (const ListedObject &o : trash) byPack[packKeyOfTrashKey(o.key)].push_back(&o);
+    std::set<std::string> never;   // the packs this sweep restored or could not judge: none of their copies is swept
+    for (const ListedObject *o : cand) {
+        const std::string packKey = packKeyOfTrashKey(o->key);
+        if (never.count(packKey)) continue;
+        auto there = inPack.find(packKey);
+        if (there != inPack.end() && there->second->indexReadable) continue;   // a readable copy is in packs/: the trash copy is spare
+        // packs/x is gone (or cannot be read): what did it hold? The index of any of its copies says (all are copies of one pack).
+        std::vector<PackEntry> entries;
+        std::string source;
+        for (const ListedObject *c : byPack[packKey]) {
+            auto idx = readPackIndex(store, c->key, c_.crypto);
+            if (idx.ok()) { entries = std::move(idx.value); source = c->key; break; }
+            if (!(idx.status.code == Status::NotFound || idx.status.code == Status::Corrupt)) return failed(idx.status);
+        }
+        if (source.empty()) {
+            never.insert(packKey);
+            r.log.push_back("no copy of " + packKey + " has an index that reads: kept");
+            continue;
+        }
+        bool lost = false;
+        for (const PackEntry &e : entries)
+            if (live.count(e.fp) && !readable.count(e.fp)) { lost = true; break; }
+        if (!lost) continue;
+        never.insert(packKey);
+        if (there != inPack.end()) {   // something is at packs/x that cannot be read: it is not written over
+            r.log.push_back(packKey + " holds a live piece, but what is at packs/x cannot be read: left alone, copies kept");
+            continue;
+        }
+        Status cp = store.copy(source, packKey);   // restore-before-empty
+        if (!cp.ok()) {
+            if (transient(cp)) return failed(cp);
+            r.log.push_back("restoring " + packKey + " failed: copies kept");
+            continue;
+        }
+        ++r.restored;
+        r.log.push_back("restored " + packKey + " from " + source + ": it holds a live piece with no readable copy in packs/");
+    }
+    for (const ListedObject *o : cand) {
+        if (never.count(packKeyOfTrashKey(o->key))) { ++r.kept; continue; }
+        if (c_.beforeRemove) c_.beforeRemove(o->key);
+        auto gone = removeTrashCopy(store, o->key, o->modified);   // lists the key again and compares its LastModified
+        if (!gone.ok()) return failed(gone.status);
+        if (gone.value) ++r.removed;
+        else { ++r.kept; r.log.push_back("changed or already gone: " + o->key); }
+    }
     return r;
 }
 

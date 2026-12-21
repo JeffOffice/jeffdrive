@@ -64,6 +64,7 @@ struct Analysis {
     std::vector<const PlanPack *> candidates;
     uint64_t candidateBytes = 0, heldBytes = 0, waitingBytes = 0, totalBytes = 0;
     std::string unreadHold;   // the key of the first fresh hold that names a version this read did not see ("" none)
+    std::unordered_set<Fingerprint, FpHash> live;   // every piece a live version names (holds included)
 };
 
 // Works out what is live and which packs hold none of it. It decides nothing about refusing.
@@ -113,7 +114,7 @@ Analysis analyze(const PlanInput &in) {
             else if (!folderIds.count(v) && a.unreadHold.empty()) a.unreadHold = h.key;   // never dropped: plan() refuses with it
         }
     }
-    std::unordered_set<Fingerprint, FpHash> live;
+    std::unordered_set<Fingerprint, FpHash> &live = a.live;
     for (const Ver &v : vers) {
         if (v.live()) {
             ++a.versionsKept;
@@ -323,6 +324,11 @@ PlanResult plan(const PlanInput &in) {
     for (const PlanPack *k : a.candidates) p.packs.push_back({k->key, k->modified, k->bytes});
     std::sort(p.packs.begin(), p.packs.end(), [](const PlanPackProof &x, const PlanPackProof &y) { return x.key < y.key; });
     return p;
+}
+
+std::set<Fingerprint> livePieces(const PlanInput &in) {
+    const Analysis a = analyze(in);
+    return std::set<Fingerprint>(a.live.begin(), a.live.end());
 }
 
 Figures dryRun(const PlanInput &in) {

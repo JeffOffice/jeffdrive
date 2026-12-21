@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <sstream>
 #include <thread>
@@ -1529,7 +1530,7 @@ TEST(cleaner_each_removal_of_packs_trash_and_intents_has_one_caller) {
     CHECK_EQ(packs, 1);
     CHECK_EQ(trash, 1);
     CHECK_EQ(intents, 1);
-    CHECK_EQ(trashCopies, 1);
+    CHECK_EQ(trashCopies, 2);   // the mover's copy to trash/, and the sweep's copy back to packs/ (restore-before-empty)
 }
 
 // ---- E2: holds first, a hold that names an unread version, and the 24 hour policy wait ----
@@ -1691,4 +1692,299 @@ TEST(cleaner_the_dry_run_still_shows_figures_under_a_young_policy) {
     CHECK(std::holds_alternative<Plan>(plan(in.value)));   // plan() does not know the wait either
     Cleaner c(w.config(w.self));
     CHECK(c.run().outcome == O::PolicyWait);
+}
+
+// ---- E3: the trash sweep (3.4) ----
+
+namespace {
+using SO = SweepReport::Outcome;
+
+SweepConfig sweepConfig(World &w, const DeviceId &who, const std::string &seenPath = std::string()) {
+    SweepConfig c;
+    c.store = &w.mem;
+    c.crypto = w.crypto();
+    c.self = who;
+    c.localClock = [&w] { return w.local; };
+    c.seenPath = seenPath;
+    return c;
+}
+
+// A whole sweep by the cleaner: every dead pack is in trash/ (one copy each) and out of packs/, and the intent is finished.
+void trashAll(World &w) {
+    Cleaner c(w.config(w.self));
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CHECK(c.run().outcome == O::Executed);
+    w.expectSwept();
+}
+
+size_t trashCount(World &w) {
+    size_t n = 0;
+    for (const auto &kv : w.mem.objects)
+        if (kv.first.compare(0, 6, "trash/") == 0) ++n;
+    return n;
+}
+
+void thirteenAndFourteenDays(bool encrypted) {
+    World w(3, encrypted);
+    trashAll(w);
+    Sweeper s(sweepConfig(w, dev(1)));
+    SweepReport r = s.run();   // first sight of each key
+    CHECK(r.outcome == SO::Done && r.seen == 3 && r.removed == 0);
+    w.advance(13 * kDay);
+    r = s.run();
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(r.young, size_t(3));
+    CHECK_EQ(trashCount(w), size_t(3));
+    w.advance(kDay - 1);
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(1);
+    r = s.run();
+    CHECK_EQ(r.removed, size_t(3));
+    CHECK_EQ(trashCount(w), size_t(0));
+    for (const std::string &k : w.live) CHECK(w.inPacks(k));
+    CHECK(s.run().outcome == SO::Idle);
+    for (const std::string &k : w.dead) CHECK(!w.inPacks(k));   // nothing was restored: no piece of them is live
+}
+}  // namespace
+
+TEST(sweep_13_days_no_and_14_days_yes) { thirteenAndFourteenDays(false); }
+TEST(sweep_on_an_encrypted_drive) { thirteenAndFourteenDays(true); }
+
+// (The two clocks differ by under an hour in these: a service whose time is further from this computer's is refused by the plan anyway.)
+TEST(sweep_a_slow_local_clock_does_not_sweep) {
+    World w(3);
+    trashAll(w);
+    Sweeper s(sweepConfig(w, dev(1)));
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.svc += 14 * kDay;           // the service says 14 days
+    w.local += 14 * kDay - 1800;  // this computer's own clock is half an hour short of 14
+    w.clock = w.svc;
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.local += 1799;
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.local += 1;
+    CHECK_EQ(s.run().removed, size_t(3));
+}
+
+TEST(sweep_a_service_one_second_short_of_14_days_does_not_sweep) {
+    World w(3);
+    trashAll(w);
+    Sweeper s(sweepConfig(w, dev(1)));
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.svc += 14 * kDay - 1;
+    w.local += 14 * kDay;   // this computer's clock is past 14 days; the service's is not
+    w.clock = w.svc;
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.svc += 1;
+    w.clock = w.svc;
+    CHECK_EQ(s.run().removed, size_t(3));
+}
+
+TEST(sweep_a_key_seen_later_starts_its_own_14_days) {
+    World w(3);
+    trashAll(w);
+    Sweeper s(sweepConfig(w, dev(1)));
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(13 * kDay);
+    // A new key for the first pack (an old object, as a service that stored it long ago would say): its first sight is now.
+    const std::string later = trashKeyFor(w.dead[0], intentKey(w.self, 1), 7, 0x77);
+    CHECK(w.mem.put(later, w.original[w.dead[0]]).ok());
+    w.mem.setModified(later, kNow - 100 * kDay);
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(kDay);
+    SweepReport r = s.run();
+    CHECK_EQ(r.removed, size_t(3));            // the three first keys
+    CHECK(w.mem.objects.count(later) == 1);    // the new key has been seen for one day
+    w.advance(13 * kDay);
+    CHECK_EQ(s.run().removed, size_t(1));
+    CHECK_EQ(trashCount(w), size_t(0));
+}
+
+TEST(sweep_remembers_when_it_first_saw_a_key_in_state_trash_seen) {
+    World w(3);
+    trashAll(w);
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("jd_sweep_seen_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const std::string file = (dir / "state" / "trash-seen").string();
+    {
+        Sweeper s(sweepConfig(w, dev(1), file));
+        CHECK_EQ(s.run().removed, size_t(0));
+    }
+    w.advance(14 * kDay);
+    {
+        Sweeper restarted(sweepConfig(w, dev(1), file));   // a new run of the program reads what the old one wrote
+        CHECK_EQ(restarted.run().removed, size_t(3));
+    }
+    // A file that is damaged, or missing, means every key is new again.
+    World v(3);
+    trashAll(v);
+    {
+        Sweeper s(sweepConfig(v, dev(1), file));
+        CHECK_EQ(s.run().removed, size_t(0));
+    }
+    { std::ofstream f(file, std::ios::trunc); f << "garbage\n\xff\x01"; }
+    v.advance(14 * kDay);
+    {
+        Sweeper s(sweepConfig(v, dev(1), file));
+        CHECK_EQ(s.run().removed, size_t(0));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(sweep_with_nothing_in_trash_makes_one_listing) {
+    World w(3);
+    CountingStore counted(w.mem);
+    SweepConfig c = sweepConfig(w, dev(1));
+    c.store = &counted;
+    Sweeper s(c);
+    CHECK(s.run().outcome == SO::Idle);
+    CHECK_EQ(counted.total(), 1);
+}
+
+TEST(sweep_a_live_piece_without_a_copy_restores_the_pack_and_keeps_its_copies) {
+    for (bool encrypted : {false, true}) {
+        World w(3, encrypted);
+        trashAll(w);
+        // A file now names a piece of the first dead pack: the pack is gone from packs/, and nothing else holds that piece.
+        const std::string x = w.dead[0];
+        w.put("revived", w.madeDead[x], VersionId(), w.svc, {});
+        Sweeper s(sweepConfig(w, dev(1)));
+        CHECK_EQ(s.run().removed, size_t(0));
+        w.advance(14 * kDay);
+        const SweepReport r = s.run();
+        CHECK_EQ(r.restored, size_t(1));
+        CHECK_EQ(r.removed, size_t(2));        // the other two packs have no live piece
+        CHECK(w.inPacks(x));
+        CHECK(w.mem.objects[x] == w.original[x]);
+        CHECK_EQ(w.trashOf(x).size(), size_t(1));   // never swept in this run
+        bool logged = false;
+        for (const std::string &l : r.log) logged = logged || l.find("restored " + x) != std::string::npos;
+        CHECK(logged);
+        CHECK(!w.inPacks(w.dead[1]) && !w.inPacks(w.dead[2]));
+        // The restored pack keeps its name blocked for a writer while its intent exists (and so does the copy in trash/).
+        {
+            GcGuard g(w.mem, w.crypto());
+            auto b = g.nameBlocked(x);
+            CHECK(b.ok() && b.value);
+        }
+        for (const std::string &k : w.trashOf(x)) w.mem.objects.erase(k);   // the intent alone
+        {
+            GcGuard g(w.mem, w.crypto());
+            auto b = g.nameBlocked(x);
+            CHECK(b.ok() && b.value);
+        }
+        CHECK(w.intents() >= 1);
+    }
+}
+
+TEST(sweep_a_copy_of_an_unfinished_intent_is_never_swept) {
+    World w(3);
+    CleanerConfig cfg = w.config(w.self);
+    int removes = 0;
+    cfg.hooks.stopAfterRemove = [&] { return ++removes == 1; };
+    Cleaner c(cfg);
+    CHECK(c.run().outcome == O::IntentWritten);
+    w.advance(8 * kDay);
+    CHECK(c.run().outcome == O::Stopped);   // one pack is in trash/ only; the other two are in packs/ and named by the intent
+    CHECK_EQ(trashCount(w), size_t(1));
+    Sweeper s(sweepConfig(w, dev(1)));
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(20 * kDay);
+    SweepReport r = s.run();
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(r.unfinished, size_t(1));
+    CHECK_EQ(trashCount(w), size_t(1));
+    // The intent is finished when the cleaner has moved the rest: then the copy may go.
+    Cleaner again(w.config(w.self));
+    CHECK(again.run().outcome == O::Executed);
+    CHECK_EQ(trashCount(w), size_t(3));
+    r = s.run();
+    CHECK_EQ(r.removed, size_t(1));            // the old copy only: the two new ones have been seen for no time
+    CHECK_EQ(trashCount(w), size_t(2));
+}
+
+TEST(sweep_nothing_is_swept_while_an_intent_cannot_be_read) {
+    World w(3);
+    trashAll(w);
+    Sweeper s(sweepConfig(w, dev(1)));
+    CHECK_EQ(s.run().removed, size_t(0));
+    CHECK(w.mem.put(intentKey(dev(9), 1), Bytes{1, 2, 3}).ok());
+    w.advance(14 * kDay);
+    SweepReport r = s.run();
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(trashCount(w), size_t(3));
+}
+
+TEST(sweep_two_computers_each_wait_on_their_own_clock) {
+    World w(3);
+    trashAll(w);
+    Sweeper a(sweepConfig(w, dev(1)));
+    CHECK_EQ(a.run().removed, size_t(0));
+    w.advance(10 * kDay);
+    Sweeper b(sweepConfig(w, dev(2)));   // another computer: it first sees the keys now
+    CHECK_EQ(b.run().removed, size_t(0));
+    w.advance(4 * kDay);
+    CHECK_EQ(b.run().removed, size_t(0));   // 14 days on the service, only 4 on this computer
+    CHECK_EQ(a.run().removed, size_t(3));
+    SweepReport rb = b.run();               // nothing is left: no error, nothing to do
+    CHECK(rb.outcome == SO::Idle && rb.removed == 0);
+}
+
+TEST(sweep_two_computers_at_once_the_second_finds_each_key_gone) {
+    World w(3);
+    trashAll(w);
+    SweepReport rd;
+    int calls = 0;
+    Sweeper d(sweepConfig(w, dev(2)));
+    SweepConfig cc = sweepConfig(w, dev(1));
+    cc.beforeRemove = [&](const std::string &) {
+        if (++calls == 1) rd = d.run();   // d sweeps everything between c's judgement and c's first removal
+    };
+    Sweeper c(cc);
+    CHECK_EQ(c.run().removed + d.run().removed, size_t(0));
+    w.advance(14 * kDay);
+    const SweepReport rc = c.run();
+    CHECK_EQ(rd.removed, size_t(3));
+    CHECK_EQ(rc.removed, size_t(0));
+    CHECK(rc.outcome == SO::Done);
+    CHECK_EQ(trashCount(w), size_t(0));
+}
+
+TEST(sweep_a_copy_put_again_after_the_listing_is_caught_by_the_relist) {
+    World w(3);
+    trashAll(w);
+    const std::string target = w.trashOf(w.dead[0])[0];
+    bool armed = false;
+    SweepConfig cfg = sweepConfig(w, dev(1));
+    cfg.beforeRemove = [&](const std::string &key) {
+        if (armed && key == target) CHECK(w.mem.put(target, w.original[w.dead[0]]).ok());   // the same key, written again: a new LastModified
+    };
+    Sweeper s(cfg);
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(14 * kDay);
+    armed = true;
+    const SweepReport r = s.run();
+    CHECK(w.mem.objects.count(target) == 1);   // changed after it was judged: left alone
+    CHECK_EQ(r.removed, size_t(2));
+    CHECK_EQ(r.kept, size_t(1));
+}
+
+TEST(sweep_a_copy_made_after_the_listing_is_never_named) {
+    World w(3);
+    trashAll(w);
+    const std::string fresh = trashKeyFor(w.dead[1], intentKey(dev(2), 5), 1, 0x99);
+    bool armed = false;
+    SweepConfig cfg = sweepConfig(w, dev(1));
+    cfg.beforeRemove = [&](const std::string &) {
+        if (armed) { armed = false; CHECK(w.mem.put(fresh, w.original[w.dead[1]]).ok()); }   // another cleaner's copy, a key no listing had
+    };
+    Sweeper s(cfg);
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(14 * kDay);
+    armed = true;
+    const SweepReport r = s.run();
+    CHECK_EQ(r.removed, size_t(3));
+    CHECK(w.mem.objects.count(fresh) == 1);
 }
