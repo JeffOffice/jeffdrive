@@ -1194,6 +1194,24 @@ TEST(export_prefers_packs_when_a_pack_is_in_both_and_never_reads_trash) {
     CHECK_EQ(trashReads(s.r), size_t(0));   // nothing was missing: trash/ was not even looked into
 }
 
+// When both hold a pack, packs/ is read first and trash/ is not looked into: a trash copy whose bytes are damaged changes nothing, and is not asked for.
+TEST(export_reads_packs_before_trash_when_both_hold_a_pack_even_if_the_copy_is_damaged) {
+    for (const char *secret : {"", "pw"}) {
+        SmallDrive s(std::string("exp_trash_first") + (*secret ? "_enc" : ""), secret);
+        moveToTrash(s.r, true);
+        size_t damaged = 0;
+        for (auto &kv : s.r.mem.objects)
+            if (kv.first.compare(0, 6, "trash/") == 0) { kv.second[0] ^= 0x55; ++damaged; }
+        CHECK(damaged > 0);
+        ExportResult x = s.exportIt("out");
+        CHECK(x.ok());
+        CHECK_EQ(x.failed, uint64_t(0));
+        CHECK_EQ(x.writesRefused, uint64_t(0));
+        CHECK(treeOf(s.r.dest("out")) == s.want);
+        CHECK_EQ(trashReads(s.r), size_t(0));
+    }
+}
+
 TEST(export_retries_a_known_piece_from_trash_when_its_pack_is_moved_mid_export) {
     for (const char *secret : {"", "pw"}) {
         SmallDrive s(std::string("exp_trash_mid") + (*secret ? "_enc" : ""), secret);
