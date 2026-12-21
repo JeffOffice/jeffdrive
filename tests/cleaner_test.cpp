@@ -1879,6 +1879,99 @@ TEST(sweep_a_live_piece_without_a_copy_restores_the_pack_and_keeps_its_copies) {
     }
 }
 
+// A pack whose index reads but whose one piece has a flipped byte: only reading the piece (the fingerprint) shows it.
+namespace {
+Bytes bodyDamaged(Bytes whole) {
+    whole[0] ^= 0x55;
+    return whole;
+}
+}  // namespace
+
+TEST(sweep_a_pack_in_packs_with_a_readable_index_but_a_damaged_body_is_no_copy) {
+    for (bool encrypted : {false, true}) {
+        World w(3, encrypted);
+        trashAll(w);
+        const std::string x = w.dead[0];
+        w.put("revived", w.madeDead[x], VersionId(), w.svc, {});
+        CHECK(w.mem.put(x, bodyDamaged(w.original[x])).ok());
+        const Bytes damaged = w.mem.objects[x];
+        Sweeper s(sweepConfig(w, dev(1)));
+        CHECK_EQ(s.run().removed, size_t(0));
+        w.advance(14 * kDay);
+        const SweepReport r = s.run();
+        CHECK_EQ(r.removed, size_t(2));                 // the other two packs have no live piece
+        CHECK_EQ(w.trashOf(x).size(), size_t(1));       // the copy is kept: packs/x is no copy of the live piece
+        CHECK(w.mem.objects[x] == damaged);             // and nothing is written over what is there
+    }
+}
+
+TEST(sweep_restores_from_the_copy_that_reads_and_a_second_run_keeps_it) {
+    for (bool encrypted : {false, true}) {
+        World w(3, encrypted);
+        trashAll(w);
+        const std::string x = w.dead[0];
+        w.put("revived", w.madeDead[x], VersionId(), w.svc, {});
+        for (const std::string &k : w.trashOf(x)) w.mem.objects.erase(k);
+        const std::string ik = intentKey(dev(8), 1);
+        CHECK(w.mem.put(trashKeyFor(x, ik, 1, 0x1111), bodyDamaged(w.original[x])).ok());   // sorts first, its index reads
+        CHECK(w.mem.put(trashKeyFor(x, ik, 1, 0x2222), w.original[x]).ok());
+        Sweeper s(sweepConfig(w, dev(1)));
+        CHECK_EQ(s.run().removed, size_t(0));
+        w.advance(14 * kDay);
+        SweepReport r = s.run();
+        CHECK_EQ(r.restored, size_t(1));
+        CHECK(w.mem.objects[x] == w.original[x]);       // the copy that verified, not the first one
+        r = s.run();                                    // now packs/x reads: both copies are spare
+        CHECK_EQ(r.restored, size_t(0));
+        CHECK_EQ(w.trashOf(x).size(), size_t(0));
+        CHECK(w.mem.objects[x] == w.original[x]);
+    }
+}
+
+TEST(sweep_a_hold_written_after_the_gather_stops_the_removals) {
+    World w(3);
+    trashAll(w);
+    Sweeper s(sweepConfig(w, dev(1)));
+    CHECK_EQ(s.run().removed, size_t(0));
+    w.advance(14 * kDay);
+    const int base = w.mem.holdLists;
+    bool wrote = false;
+    w.mem.afterHoldList = [&](int n) {
+        if (n == base + 1 && !wrote) { wrote = true; writeHold(w, dev(3), w.v1s); }   // the gather's listing is done; the removals are next
+    };
+    const SweepReport r = s.run();
+    CHECK(wrote);
+    CHECK_EQ(r.removed, size_t(0));
+    CHECK_EQ(trashCount(w), size_t(3));
+    bool logged = false;
+    for (const std::string &l : r.log) logged = logged || l.find("a new or changed hold") != std::string::npos;
+    CHECK(logged);
+}
+
+TEST(sweep_a_trash_seen_file_of_another_computer_counts_as_empty) {
+    World w(3);
+    trashAll(w);
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("jd_sweep_other_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const std::string file = (dir / "state" / "trash-seen").string();
+    {
+        Sweeper s(sweepConfig(w, dev(1), file));
+        CHECK_EQ(s.run().removed, size_t(0));
+    }
+    w.advance(14 * kDay);
+    {
+        Sweeper copied(sweepConfig(w, dev(2), file));   // the profile was copied to another computer: the first sight was not its own
+        CHECK_EQ(copied.run().removed, size_t(0));
+    }
+    w.advance(14 * kDay);
+    {
+        Sweeper later(sweepConfig(w, dev(2), file));
+        CHECK_EQ(later.run().removed, size_t(3));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 TEST(sweep_a_copy_of_an_unfinished_intent_is_never_swept) {
     World w(3);
     CleanerConfig cfg = w.config(w.self);
