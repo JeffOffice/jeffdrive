@@ -859,6 +859,38 @@ TEST(gcguard_after_check_heals_from_a_per_attempt_copy) { healFromCopies("gcguar
 TEST(gcguard_after_check_heals_from_a_per_attempt_copy_sealed) { healFromCopies("gcguard_after_attempt_s", true, false); }
 TEST(gcguard_after_check_passes_over_a_damaged_copy_and_takes_the_next) { healFromCopies("gcguard_after_attempt_d", false, true); }
 
+// The heal tries packs/x first: a pack that is still there (or read fine) makes no request into trash/, and a drive no cleaner has touched
+// sees the requests it always saw.
+TEST(gcguard_after_check_heals_from_packs_without_listing_trash) {
+    for (bool sealed : {false, true}) {
+        ReuseRig q(sealed ? "gcguard_after_notrash_s" : "gcguard_after_notrash", sealed);
+        const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+        q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); return false; };
+        q.r.mem.listed.clear();
+        auto p = q.r.d->publish();
+        CHECK(p.ok());
+        CHECK(p.value.piecesHealed >= want.size());
+        checkHealed(q, want);
+        for (const std::string &l : q.r.mem.listed) CHECK(!(l.size() > 6 && l.compare(0, 6, "trash/") == 0));   // (the guard's own listing of trash/ is the whole prefix; a listing of one pack's copies is not)
+    }
+}
+
+TEST(gcguard_after_check_falls_back_to_trash_when_the_pack_in_packs_is_damaged) {
+    ReuseRig q("gcguard_after_damaged");
+    const std::set<Fingerprint> want = piecesOf(q.r.mem, q.old, q.r.dc());
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        CHECK(q.r.mem.put(trashKeyFor(q.old, intentKey(dev(8), 1), 1, 0xabc), q.r.mem.objects[q.old]).ok());
+        q.r.mem.objects[q.old][0] ^= 0x55;   // the index still reads, the bytes of the first piece do not hash to its name
+        return false;
+    };
+    auto p = q.r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.piecesUnhealed, uint64_t(0));
+    CHECK(p.value.piecesHealed >= want.size());
+    checkHealed(q, want);
+}
+
 TEST(gcguard_after_check_with_bytes_nowhere_is_an_error_and_gc_pending_stays) {
     ReuseRig q("gcguard_after_lost");
     q.r.d->hooks.stopAfterAppend = [&]() {

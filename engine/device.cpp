@@ -1819,16 +1819,19 @@ Status Device::settleGcPending(PublishSummary *sum) {
             Bytes got;
             bool have = false;
             for (const PieceLocation &loc : where) {
+                // packs/x first: a drive no cleaner has touched makes the requests it always made. Only when that fails (the pack was moved
+                // aside, or its bytes are damaged) are the cleaner's per-attempt copies listed and tried.
+                Result<Bytes> r = readPiece(*store_, loc, fp, crypto());
+                if (r.ok()) { got = std::move(r.value); have = true; break; }
+                if (r.status.code != Status::NotFound && r.status.code != Status::Corrupt) return r.status;   // (not known: nothing is decided)
                 Result<std::vector<std::string>> copies = trashCopiesOf(*store_, loc.packKey);
                 if (!copies.ok()) return copies.status;
-                std::vector<std::string> keys{loc.packKey};
-                keys.insert(keys.end(), copies.value.begin(), copies.value.end());
-                for (const std::string &key : keys) {
+                for (const std::string &key : copies.value) {
                     PieceLocation at = loc;
                     at.packKey = key;
-                    Result<Bytes> r = readPiece(*store_, at, fp, crypto());
+                    r = readPiece(*store_, at, fp, crypto());
                     if (r.ok()) { got = std::move(r.value); have = true; break; }
-                    if (r.status.code != Status::NotFound && r.status.code != Status::Corrupt) return r.status;   // (not known: nothing is decided)
+                    if (r.status.code != Status::NotFound && r.status.code != Status::Corrupt) return r.status;
                 }
                 if (have) break;
             }
