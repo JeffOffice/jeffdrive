@@ -969,11 +969,47 @@ TEST(gcguard_suspend_a_drive_with_no_policy_sees_one_read_after_a_gap_and_none_w
     writeFile(r.root / "g", randomBytes(60, 300000));
     CHECK(r.d->publish().ok());
     const size_t after = r.policyLists();
-    CHECK(after > base);   // the one read
+    CHECK_EQ(after, base + 1);   // the one read: one LIST of policy/ on a drive with no policy
     clk.sleepFor(3600 * 1000);
     writeFile(r.root / "h", randomBytes(61, 300000));
     CHECK(r.d->publish().ok());
     CHECK_EQ(r.policyLists(), after);
+}
+
+// A sleep in the middle of a walk (after the packs, before the first append) while another computer writes a policy: nothing is
+// appended, and the next walk runs guarded.
+TEST(gcguard_suspend_a_sleep_in_the_middle_of_a_walk_appends_nothing_when_a_policy_appeared) {
+    SuspendClock clk;
+    Rig r("gcguard_suspend_mid");
+    const Bytes x = randomBytes(46, 3000000);
+    writeFile(r.root / "x.bin", x);
+    CHECK(r.d->publish().ok());
+    r.restart();
+    r.d->hooks.monotonicMs = nullptr;
+    CHECK(r.d->open().ok());
+    const std::string old = *r.packs().begin();
+    const size_t batchesBefore = r.batches();
+    writeFile(r.root / "y.bin", withTail(x, 47));
+    r.d->hooks.stopAfterPacks = [&]() {
+        clk.sleepFor(int64_t(8) * 24 * 3600 * 1000);
+        r.writePolicyOnly();
+        r.intentNaming(old);   // and the cleaner has taken the pack
+        return false;
+    };
+    auto p = r.d->publish();
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK(p.value.guardHit);
+    CHECK_EQ(r.batches(), batchesBefore);
+    r.d->hooks.stopAfterPacks = nullptr;
+    p = r.d->publish();                              // guarded now: the before-check holds the pack back
+    CHECK(p.ok());
+    CHECK(p.value.guardHit);
+    CHECK_EQ(p.value.batchesWritten, uint64_t(0));
+    CHECK_EQ(r.batches(), batchesBefore);
+    p = r.d->publish();                              // and the pieces are stored again
+    CHECK(p.ok());
+    CHECK_EQ(p.value.batchesWritten, uint64_t(1));
 }
 
 // (b) A sleep between the before-check and the append (seconds on the system's old clock, 61+ s on this one) redoes the before-check.

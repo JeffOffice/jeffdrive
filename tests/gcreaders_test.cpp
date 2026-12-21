@@ -355,7 +355,7 @@ TEST(readers_an_answer_expires_so_an_intent_written_mid_walk_is_seen) {
     CHECK_EQ(DeviceReaderAccess::packThere(*o.a.dev, o.pack, ask), 1);
     o.w.intentNaming({o.pack});
     CHECK_EQ(DeviceReaderAccess::packThere(*o.a.dev, o.pack, ask), 1);   // within the minute: the cached answer
-    ask.since -= kPackAskMaxAge + std::chrono::seconds(1);
+    ask.since -= (kPackAskMaxAge + std::chrono::seconds(1)) / std::chrono::milliseconds(1);
     CHECK_EQ(DeviceReaderAccess::packThere(*o.a.dev, o.pack, ask), 2);   // older: asked again, with a guard that reads gc/ again
 }
 
@@ -369,7 +369,7 @@ TEST(readers_a_restore_sized_walk_sees_a_pack_trashed_after_its_first_file) {
     CHECK(first.ok() && !first.value.items.empty());
     CHECK(first.value.items[0].available == Availability::Yes);
     o.w.toTrash(o.pack);
-    ask.since -= kPackAskMaxAge + std::chrono::seconds(1);
+    ask.since -= (kPackAskMaxAge + std::chrono::seconds(1)) / std::chrono::milliseconds(1);
     auto later = h.versions("x.bin", 0, 10, &ask);
     CHECK(later.ok() && !later.value.items.empty());
     CHECK(later.value.items[0].available == Availability::No);
