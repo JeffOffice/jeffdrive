@@ -3642,7 +3642,10 @@ std::set<std::string> Device::ownRemovedPaths() {
     }
     if (!r.present) return out;
     for (const std::string &p : r.paths) {
-        if (fileFacts(folder_ / fs::u8path(p)).kind == FileFacts::Missing) {
+        const FileFacts::Kind k = fileFacts(folder_ / fs::u8path(p)).kind;
+        if (k == FileFacts::Missing || k == FileFacts::Folder) {
+            // A folder where a removed file stood is not the file back: a restore stopped after its removals may have made it for
+            // the files it puts next (sim seed 34410). Any real file inside it is still found by the empty-folder check.
             out.insert(p);
         } else {  // a listed path is there again (a pull, or the person): the restore's removals are over, and it answers nothing
             dropOwnRemoval();

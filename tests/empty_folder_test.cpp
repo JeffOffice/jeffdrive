@@ -1535,6 +1535,24 @@ TEST(empty_fix_an_own_removal_record_goes_when_a_listed_path_is_back) {
     CHECK_EQ(deletesIn(p.w.mem), size_t(0));
 }
 
+// A folder where a removed file stood is not the file back (sim seed 34410: a restore stopped after its removals had made a folder
+// in place of a removed file): after a restart the record still answers, so the restore's removals are journalled, not held.
+TEST(empty_fix_a_folder_where_a_removed_file_stood_keeps_the_own_removal_record) {
+    Pair p("empty_g3_folder");
+    History h(*p.a.dev);
+    ApplyOptions ao;
+    ao.removeNewer = true;
+    CHECK(h.applyAsOf(kBeforeEverything, "", ao).status.ok());
+    CHECK(p.a.restoreRecordFile());
+    CHECK(filesOf(p.a.root).empty());
+    fs::create_directory(p.a.root / "a.txt");
+    p.a.restart();
+    auto r = p.a.dev->publish();
+    CHECK(r.ok());
+    CHECK(!r.value.held);
+    CHECK(deletesIn(p.w.mem) > size_t(0));
+}
+
 // A publish that holds the folder uses the record for nothing, and removes it.
 TEST(empty_fix_a_held_publish_removes_the_own_removal_record) {
     Pair p("empty_g3_held");
