@@ -4042,6 +4042,111 @@ struct Sim {
         if (all) ++nHydrateAll;
         checkHydrateAll(d, ask, all);
     }
+    // ---- online-only S4e: `retire-identity`, `block-folder`, `unsure-delete`, and check 6 (unsure-period). The last batch of a computer, a Free nobody
+    // else has read, is damaged, and its state folder from just before the free is put back (a snapshot that never saw it and lists the file): the program
+    // retires its identity, the unsure marker is written, and the freed file must not be deleted (check 5 judges that at once). With `block-folder` the
+    // folder of a freed file is denied during the first walk: the marker stays pending on it, a delete elsewhere (`unsure-delete`) goes out at once, and
+    // when the folder reads again the file is swept, never deleted. Check 6: the marker is gone once every blocked folder was walked.
+    uint64_t nRetire = 0, nBlockFolder = 0, nUnsureDelete = 0, nUnsureEnded = 0;
+    void retireIdentityStep(Dev &d) {
+        uint64_t seq = 0;
+        if (!freeAllowed(d) || d.indexDeleted) return;
+        if (!lastIsFreeBatch(d, seq)) {  // a complete free first (the step is rare otherwise: it needs a Free as the newest own batch)
+            forceStage = 3;
+            freeStep(d);
+            forceStage = -1;
+            if (!lastIsFreeBatch(d, seq)) return;
+        }
+        const DeviceId id = d.freeId;
+        if (othersHaveRead(d, id, seq)) return;
+        if (d.dev && !(d.dev->id() == id)) return;
+        const fs::path backup = opt.dir / d.name / "prefree";
+        if (readFile(backup / "device") != readFile(d.state / "device")) return;  // (another identity since: the old state folder must not come back)
+        // A freed path of this computer under a folder with another file in it, for the block.
+        std::string blockedDir;
+        if (chance(50)) {
+            auto log = freedLog.find(d.idx);
+            if (log != freedLog.end())
+                for (const auto &kv : log->second)
+                    if (!parentOf(kv.first).empty()) { blockedDir = kv.first.substr(0, kv.first.find('/')); break; }
+        }
+        d.dev.reset();
+        d.checkKnown = true;
+        // A gap, not a damaged object (the sim's own reads refuse a damaged journal): the Free batch is gone and a later batch of the same computer, with a
+        // Free of a path nobody has, stands after it. Readers stop at the gap; the program's gap test finds it.
+        mem.objects.erase(journalKey(id, seq));
+        {
+            JournalReader reader(truth, cr());
+            uint64_t lamport = 0;
+            for (const DeviceId &x : reader.devices().value) {
+                if (junkIds.count(x)) continue;
+                for (const Batch &b : reader.readAfter(x, 0).value) lamport = std::max(lamport, b.lamport);
+            }
+            JournalWriter w(*d.store, id, d.name, seq + 1, lamport, cr());
+            if (!w.append({}, kClockBase + int64_t(step) * 1000, {}, {FreeRecord{"zz-no-such-path"}}).ok()) fail("unsure-period", "", "the simulator could not write the later batch", 1u << d.idx);
+        }
+        ++truthEpoch;
+        auto lower = [&](std::map<DeviceId, uint64_t> &m) { auto it = m.find(id); if (it != m.end() && it->second >= seq) it->second = seq - 1; };
+        lower(lostDeleteSeq);
+        lower(vanishSeq);
+        lower(offSeq);
+        d.lostFreeBatch = true;
+        d.lastFreeSeq = 0;
+        std::error_code ec;
+        fs::remove_all(d.state, ec);
+        copyDir(backup, d.state);
+        d.stateLost = true;
+        ++nRetire;
+        logDev(d, "its last batch (a Free) is gone behind a later one and its state folder from just before the free is put back (retire-identity)");
+        if (!blockedDir.empty() && fileFacts(d.root / blockedDir).kind == FileFacts::Folder) {
+            const auto open = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec;
+            fs::permissions(d.root / blockedDir, fs::perms::none, ec);
+            std::error_code probe;
+            fs::directory_iterator test(d.root / blockedDir, probe);
+            if (probe) {  // denied for real (a program that ignores permissions is not tested here)
+                ++nBlockFolder;
+                logDev(d, "the folder " + blockedDir + " is denied during the first walk (block-folder)");
+                net(d, 's', Fault::None);
+                if (!d.dev) makeDevice(d);
+                if (d.dev && !d.down) {
+                    (void)d.dev->publish();
+                    if (!d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File)
+                        fail("unsure-period", blockedDir, "unsure-period: " + d.name + " retired its identity, and the folder " + blockedDir + " is denied, but no unsure marker stands", 1u << d.idx);
+                    // unsure-delete: a published file elsewhere that a person deletes goes out as a Delete at once, never swept.
+                    DriveState ds;
+                    readAll(ds);
+                    const State drive = ds.state();
+                    std::vector<std::string> others;
+                    for (const auto &kv : drive.files)
+                        if (!under(kv.first, blockedDir) && d.ledger.count(kv.first) == 0 && !isTempName(kv.first) && !isLeft(d, kv.first) && fileFacts(d.root / kv.first).kind == FileFacts::File &&
+                            !freedLog[d.idx].count(kv.first))
+                            others.push_back(kv.first);
+                    if (!others.empty() && !d.dev->held()) {
+                        const std::string p = pick(others);
+                        const auto was = filesAt(d, p);
+                        fs::remove(d.root / p, ec);
+                        ledgerErase(d, p);
+                        logUserDeleted(d, was, "delete");
+                        logDev(d, "deletes " + p + " while the unsure marker stands (unsure-delete)");
+                        ++nUnsureDelete;
+                        (void)d.dev->publish();
+                        DriveState after;
+                        readAll(after);
+                        if (!d.dev->held() && after.state().files.count(p) && fileFacts(d.state / "unsure").kind == FileFacts::File && !skipped("unsure-period"))
+                            fail("unsure-period", p, "unsure-period: " + p + " is outside every blocked folder and a person deleted it on " + d.name + " while the unsure marker stood, but the drive still has it after a walk", 1u << d.idx);
+                    }
+                }
+            }
+            fs::permissions(d.root / blockedDir, open, ec);
+        }
+        afterLoss(d);
+        if (d.dev && !d.down && !d.offline && !d.dev->held() && fileFacts(d.state / "unsure").kind == FileFacts::File && !skipped("unsure-period")) {
+            afterLoss(d);  // (one more pass: a walk that was cut short by a fault or a pause is not the engine's fault)
+            if (fileFacts(d.state / "unsure").kind == FileFacts::File && !d.dev->held())
+                fail("unsure-period", "", "unsure-period: " + d.name + " walked every folder twice after its identity was retired, and the unsure marker still stands", 1u << d.idx);
+        }
+        ++nUnsureEnded;
+    }
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
@@ -4055,6 +4160,7 @@ struct Sim {
         else if (r < 83) loseStateStep(d);
         else if (r < 91) loseSnapshotStep(d);
         else if (r < 110) hydrateStep(d);
+        else if (r < 122) retireIdentityStep(d);
         else return false;
         return true;
     }
@@ -7050,7 +7156,8 @@ RunResult run(const Options &options) {
             << " arrivals in off folders judged, " << sim.nRestoreOnlineHeld << " restore steps held, index reconcile: " << sim.nFree << " frees ("
             << sim.nFreeCut << " cut short), " << sim.nLoseLast << " last batches lost, " << sim.nPrefeature << " state folders put back to before the feature, "
             << sim.nDeleteIndex << " index files removed, " << sim.nLoseState << " state folders lost, " << sim.nLoseSnapshot << " snapshots lost, "
-            << sim.nFreedChecked << " freed files checked";
+            << sim.nFreedChecked << " freed files checked, unsure rule: " << sim.nRetire << " retires (" << sim.nBlockFolder << " with a denied folder, "
+            << sim.nUnsureDelete << " deletes while it stood, " << sim.nUnsureEnded << " ended)";
     if (o.retention) sum << sim.retentionSummary();
     if (o.stateLoss) sum << std::dec << ", state-loss: " << sim.nStateLoss << " steps, notices answered " << sim.nNoticeDelete << " delete here / " << sim.nNoticeKeep << " keep (" << sim.nNoticeFiles << " files)";
     res.summary = sum.str();
