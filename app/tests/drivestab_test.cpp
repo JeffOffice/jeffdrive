@@ -299,6 +299,34 @@ private Q_SLOTS:
         v.now = QDateTime(QDate(2026, 12, 17), QTime(9, 0));   // the drive's own time, not this computer's
         return v;
     }
+    // What this computer's last cleanup did, and a wait for the setting that was just changed.
+    void theCleanupLineShowsTheLastRunAndAPolicyWait()
+    {
+        jd::DriveConfig d;
+        d.folder = "/home/me/Drive";
+        d.endpoint = "https://s3.garage.example:3900";
+        d.bucket = "b";
+        jd::DrivesTab tab(d);
+        tab.resize(700, 500);
+        tab.show();
+        auto *note = tab.findChild<QLabel *>("cleanupNote");
+        QVERIFY(note);
+        jd::CleanupView v;
+        v.known = true;
+        v.figuresKnown = true;
+        v.listProven = true;
+        v.lastRun = QDateTime(QDate(2026, 12, 20), QTime(9, 0));
+        v.lastMoved = 14;
+        v.lastEmptied = 3;
+        tab.setCleanup(v);
+        QVERIFY2(note->text().contains("Last cleanup: "), qPrintable(note->text()));
+        QVERIFY2(note->text().contains("Moved 14 stored items to the trash on your drive and removed 3 from it for good."), qPrintable(note->text()));
+        QVERIFY(!note->text().contains("Nothing is removed yet."));
+        QVERIFY(!note->text().contains("less than a day ago"));
+        v.lastPolicyWait = true;
+        tab.setCleanup(v);
+        QVERIFY2(note->text().contains("Cleanup is waiting: the setting was changed less than a day ago."), qPrintable(note->text()));
+    }
     // The cleanup line under the setting: figures when every computer's records could be read, the pause with its way out when not.
     void theCleanupLineShowsTheFiguresOrThePauseAndItsWayOut()
     {

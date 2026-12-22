@@ -22,6 +22,7 @@
 #include "history.h"
 #include "memstore.h"
 #include "platform.h"
+#include "policy.h"
 #include "syncrunner.h"
 #include "watcher_internal.h"
 
@@ -2701,5 +2702,52 @@ TEST(runner_a_held_look_backs_off_and_starts_over_on_news) {
     a->runner->networkBack();
     CHECK(a->clock->awaitIdle());
     CHECK(untilTrue([&] { return a->st().publishPasses > before; }));
+    a->runner->stop();
+}
+
+namespace {
+// A drive whose setting is 30 days, read by a computer whose clock is a month on: cleanup is in effect.
+void cleanupRig(MemStore &bucket, Computer &c, int64_t &svc) {
+    bucket.serviceClock = [&svc] { return svc; };
+    DeviceId d{};
+    d[0] = 9;
+    CHECK(writePolicy(bucket, nullptr, d, 30).ok());
+    svc += 30 * 86400;
+    c.device->hooks.clock = [&svc] { return svc * 1000; };
+    c.device->setListAfterWriteProven(true);
+}
+int64_t lastCleanupRun(Computer &c) {
+    int64_t at = -1;
+    CHECK(c.runner->runTask([&](Device &dev) {
+        auto rep = dev.cleanupReport(true);
+        if (rep.ok()) at = rep.value.lastRunAt;
+    }) == TaskResult::Done);
+    return at;
+}
+}  // namespace
+
+TEST(runner_runs_the_cleanup_between_passes) {
+    MemStore bucket;
+    int64_t svc = 1800000000;
+    auto a = makeComputer("Alpha", bucket, "runner_cleanup");
+    cleanupRig(bucket, *a, svc);
+    writeFile(a->folder / "one.txt", body(1, 3000));
+    CHECK(startAndSettle(*a));
+    // (the runner looks at everything again after a pass, and the clock is idle only when it has: the cleanup has had its turn)
+    CHECK(lastCleanupRun(*a) > 0);
+    a->runner->stop();
+}
+
+TEST(runner_does_not_run_the_cleanup_while_it_may_not_sync) {
+    MemStore bucket;
+    int64_t svc = 1800000000;
+    MakeOptions mo;
+    mo.maySyncNow = [] { return false; };   // metered or on battery
+    auto a = makeComputer("Alpha", bucket, "runner_cleanup_held", mo);
+    cleanupRig(bucket, *a, svc);
+    writeFile(a->folder / "one.txt", body(1, 3000));
+    a->runner->start();
+    CHECK(a->clock->awaitIdle());
+    CHECK_EQ(lastCleanupRun(*a), int64_t(0));
     a->runner->stop();
 }

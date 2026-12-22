@@ -149,6 +149,7 @@ add_executable(drivetests
   tests/cleanread_test.cpp
   tests/gcguard_test.cpp
   tests/cleaner_test.cpp
+  tests/cleanrun_test.cpp
   tests/gcreaders_test.cpp
   tests/hold_test.cpp
   tests/servicetime_test.cpp
