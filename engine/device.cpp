@@ -812,9 +812,120 @@ OnlineList Device::onlineList(const std::string &folder, size_t limit) {
         if (!policyLost_ && it->second.conflictCopy && it->second.version.device == id_) continue;
         ++out.total;
         out.totalBytes += it->second.size;
-        if (out.files.size() < limit) out.files.push_back({path, it->second.size, it->second.mtimeMs, it->second.executable});
+        if (out.files.size() < limit) out.files.push_back({path, it->second.size, it->second.mtimeMs, it->second.executable, it->second.version});
     }
     return out;
+}
+
+bool Device::isOnlineOnly(const std::string &path) {
+    if (!drive_ || !oo() || policyLost_) return false;
+    const State &drive = currentState();
+    const auto it = drive.files.find(path);
+    if (it == drive.files.end() || snap_.files.count(path) || parked_.count(path)) return false;
+    if (leaveOut()->matchesPath(path)) return false;
+    if (policy_.ruleFor(path, false) != FolderRule::Off) return false;
+    return !(it->second.conflictCopy && it->second.version.device == id_);  // (the pull brings the computer's own conflict copy whatever its folder says)
+}
+
+Result<DeleteOnlineSummary> Device::deleteOnline(const std::vector<OnlineDelete> &files, const std::function<bool()> &stop) {
+    Result<DeleteOnlineSummary> r;
+    DeleteOnlineSummary &sum = r.value;
+    sum.results.assign(files.size(), OnlineDeleteResult::NotReached);
+    if (!opened_) {
+        if (Status st = open(); !st.ok()) { r.status = st; return r; }
+    }
+    if (!oo()) { sum.refused = "online-only files are not in use on this computer"; return r; }
+    if (policyLost_) { sum.refused = "this computer does not know which folders it keeps"; return r; }
+    if (held_) { sum.refused = "the folder is empty where files are recorded; nothing is removed from the drive until the person answers"; return r; }
+    killed_ = false;
+    ownDiverged_ = false;
+    // The versions asked about are the drive's as this computer last read them: read again just before, so that a head another computer
+    // changed since the list is seen now.
+    if (Status st = refresh(false, false); !st.ok()) { opened_ = false; r.status = st; return r; }
+    if (!ownVerified_) {
+        bool same = true;
+        if (Status st = verifyOwnJournal(same); !st.ok()) { opened_ = false; r.status = st; return r; }
+        if (!same) {
+            ownDiverged_ = cacheSuspect_ = dropSnapshot_ = true;
+            opened_ = false;
+            r.status = io("this computer's journal differs from its local cache");
+            return r;
+        }
+    }
+    HistoryOptions ho;
+    ho.packsExist = ho.searchPacks = true;
+    History asking(*this, ho);
+    PackAsk packThere;  // packs asked about in this call
+    std::vector<size_t> chunkAt;  // positions in `files` of the Deletes waiting to be written
+    std::vector<Change> chunk;
+    uint64_t chunkBytes = 0;
+    auto flush = [&]() -> Status {
+        if (chunk.empty()) return Status::good();
+        if (hooks.beforeDeleteOnlineBatch && hooks.beforeDeleteOnlineBatch()) { killed_ = true; return io("stopped before the batch (test)"); }
+        joinRoster();
+        const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
+        auto w = writer_->append(std::move(chunk), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + std::ptrdiff_t(announce)));
+        chunk.clear();
+        if (!w.ok()) {
+            for (size_t k : chunkAt) sum.results[k] = OnlineDeleteResult::Refused;
+            chunkAt.clear();
+            chunkBytes = 0;
+            if (w.status.code == Status::Exists) ownDiverged_ = cacheSuspect_ = true;
+            return w.status;
+        }
+        forgetAnnounced(w.value);
+        noteUnsaved(w.value);
+        fold(snap_, w.value);
+        dirty_ = true;
+        addToDrive(w.value);
+        readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
+        saveCache();
+        if (unannouncedDirty_) saveUnannounced();
+        for (size_t k : chunkAt) sum.results[k] = OnlineDeleteResult::Deleted;
+        sum.deleted += chunkAt.size();
+        sum.deletedBytes += chunkBytes;
+        chunkAt.clear();
+        chunkBytes = 0;
+        if (hooks.afterDeleteOnlineBatch && hooks.afterDeleteOnlineBatch()) { killed_ = true; return io("stopped after the batch (test)"); }
+        if (Status s = saveSnapshot(); !s.ok()) return s;
+        dirty_ = false;
+        return Status::good();
+    };
+    std::set<std::string> seen;
+    Status result = Status::good();
+    for (size_t i = 0; i < files.size() && result.ok(); ++i) {
+        if (stop && stop()) { sum.stopped = true; break; }
+        const OnlineDelete &f = files[i];
+        const State &drive = currentState();
+        const auto it = drive.files.find(f.path);
+        if (it == drive.files.end() || !seen.insert(f.path).second) { sum.results[i] = OnlineDeleteResult::NotOnlineOnly; continue; }
+        if (snap_.files.count(f.path)) { sum.results[i] = OnlineDeleteResult::HasEntry; continue; }
+        if (leaveOut()->matchesPath(f.path)) { sum.results[i] = OnlineDeleteResult::LeftOut; continue; }
+        if (!isOnlineOnly(f.path)) { sum.results[i] = OnlineDeleteResult::NotOnlineOnly; continue; }
+        if (!(it->second.version == f.version)) { sum.results[i] = OnlineDeleteResult::HeadMoved; continue; }
+        if (it->second.conflictCopy || drive_->liveHeads(f.path) > 1) { sum.results[i] = OnlineDeleteResult::Conflict; continue; }
+        // The bytes must be restorable from Deleted Files: every piece of the head is in a pack the bucket still has.
+        bool there = false;
+        {
+            auto page = asking.versions(f.path, 0, size_t(1) << 20, &packThere);
+            if (page.ok())
+                for (const VersionInfo &vi : page.value.items)
+                    if (vi.id == f.version) there = vi.available == Availability::Yes;
+        }
+        if (!there) { sum.results[i] = OnlineDeleteResult::PiecesMissing; continue; }
+        Change c;
+        c.kind = Change::Delete;
+        c.path = f.path;
+        c.base = f.version;
+        chunk.push_back(std::move(c));
+        chunkAt.push_back(i);
+        chunkBytes += it->second.size;
+        if (chunk.size() >= options_.changesPerBatch) result = flush();
+    }
+    if (result.ok()) result = flush();
+    if (!result.ok()) opened_ = false;
+    r.status = result;
+    return r;
 }
 
 Status Device::loadIdentity() {

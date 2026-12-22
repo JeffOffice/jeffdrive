@@ -119,6 +119,7 @@ struct OnlineFile {
     uint64_t size = 0;
     int64_t mtimeMs = 0;
     bool executable = false;
+    VersionId version;  // the drive's head as listed: what deleteOnline() is asked to remove
 };
 // What Device::onlineList() says: the first `limit` files by path (those under the folder asked about), and how many there are in all.
 struct OnlineList {
@@ -129,6 +130,33 @@ struct OnlineList {
     bool policyLost = false;
 };
 constexpr size_t kOnlineListDefaultLimit = 1000;
+
+// One file the person asked to remove from the drive while it is online-only here: the path and the version the person was shown
+// (OnlineFile lists the path; the version is the drive's head when it was listed).
+struct OnlineDelete {
+    std::string path;
+    VersionId version;
+};
+// What Device::deleteOnline() did with one path.
+enum class OnlineDeleteResult : uint8_t {
+    Deleted,        // a Delete based on the listed version is on the drive
+    NotOnlineOnly,  // not a file of the drive that is online-only here (not a drive file, its folder is kept, or a conflict copy of this computer's)
+    HasEntry,       // this computer has a record of it (it is, or was just, on the disk): not removed from here
+    LeftOut,        // the name is on the Leave Out list
+    HeadMoved,      // the drive's head is not the listed version (another computer changed it): skipped
+    Conflict,       // more than one version of the name is live: a Delete of one would bring another back
+    PiecesMissing,  // the head's pieces are not all in the bucket (or could not be asked about): removing it would lose it for good
+    Refused,        // the whole call was refused (see DeleteOnlineSummary::refused) or the batch could not be written
+    NotReached      // stopped before this one
+};
+struct DeleteOnlineSummary {
+    std::vector<OnlineDeleteResult> results;  // one for each asked path, in the order asked
+    uint64_t deleted = 0;
+    uint64_t deletedBytes = 0;
+    bool stopped = false;
+    // Why nothing was tried: the empty-folder hold stands, the policy is lost, or online-only files are not in use on this computer.
+    std::string refused;
+};
 
 // What pull() did.
 struct PullSummary {
@@ -393,6 +421,9 @@ public:
         std::function<bool()> stopAfterGroupDurable;
         // pull(), with oo(): the group's H lines are in the index (flushed), nothing renamed yet, and the placement record is not written. true: stop here, as if killed.
         std::function<bool()> afterHLine;
+        // deleteOnline(): the Deletes of one batch are chosen, none is written yet / the batch is durable, the snapshot is not yet. true: stop here, as if killed.
+        std::function<bool()> beforeDeleteOnlineBatch;
+        std::function<bool()> afterDeleteOnlineBatch;
         // pull(): true makes the group's durable step fail (the disk refused).
         std::function<bool()> failGroupSync;
         // pull(): replaces the system's answer about the room on the folder's disk.
@@ -693,6 +724,17 @@ public:
     // read from the disk or the bucket. Empty while oo() is false. With the policy lost it lists every drive file this computer has no record
     // of (none of them is brought here), and says so. Call it only from the thread that runs the passes, between passes (like knownFileCount).
     OnlineList onlineList(const std::string &folder = std::string(), size_t limit = kOnlineListDefaultLimit);
+    // True if `path` is an online-only file of the drive here: a drive file, no record on this computer, not parked, not left out, its folder
+    // off by the policy, and not this computer's own conflict copy. False while oo() is false and while the policy is lost (nothing is known
+    // then). From memory, like onlineList(): the app asks it before share ("download it first"). Same thread rule as onlineList().
+    bool isOnlineOnly(const std::string &path);
+    // "Remove from the drive": a journal Delete for each listed online-only file, based on the version the person was shown (the caller passes
+    // the versions it listed; a head that has changed since is skipped, not deleted). The Delete is an ordinary one: the version stays in
+    // Deleted Files for the drive's retention (retention().effectiveDays is what the label shows). Before each, the head's pieces are asked
+    // about (a file that could not be brought back is not removed). Written `changesPerBatch` at a time; `stop` is asked between batches and
+    // the rest is NotReached. Refused (nothing written, the reason in `refused`) while the empty-folder hold stands, when the policy is lost,
+    // and when oo() is false; allowed while the unsure marker stands (no file is read here). Call it from the thread that runs the passes.
+    Result<DeleteOnlineSummary> deleteOnline(const std::vector<OnlineDelete> &files, const std::function<bool()> &stop = nullptr);
 
     // The empty-folder guard. Call these only from the thread that runs the passes, between passes.
     // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded file is back
