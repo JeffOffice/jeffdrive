@@ -4240,7 +4240,12 @@ struct Sim {
             }
             bool took = false;
             for (const auto &c : cands) {
-                for (const auto &shape : renameShapes(c.first, c.second)) {
+                auto shapes = renameShapes(c.first, c.second);
+                // A folder inside the renamed one that left it while other files stayed behind (another computer's files that this one had not
+                // seen move): the pair is named for that inner folder, and the engine's new rule says which.
+                for (const auto &kv : engine.byFolder)
+                    if (!m.byFolder.count(kv.first) && under(kv.first, c.second)) shapes.push_back({c.first + kv.first.substr(c.second.size()), kv.first});
+                for (const auto &shape : shapes) {
                     const Policy t = modelFollow(m, shape.first, shape.second);
                     if (samePolicy(t, m) || !followsChange(m, t, engine)) continue;
                     m = t;
