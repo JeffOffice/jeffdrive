@@ -89,6 +89,14 @@ void leavesNothing(FakeS3 &fake)
 class BucketCheckTests : public QObject {
     Q_OBJECT
 private Q_SLOTS:
+    void theEnginesAnswerForCleanupReachesTheOutcome()
+    {
+        FakeS3 fake;
+        fake.dateHeader = "Fri, 24 May 2013 00:00:03 GMT";   // the fake's clock plus 3 seconds: LastModified is in step
+        const BucketOutcome o = runIt(fake);
+        QVERIFY(o.usable);
+        QVERIFY(o.cleanupAvailable);
+    }
     void aWorkingBucketPassesAndIsLeftEmpty()
     {
         FakeS3 fake;
@@ -97,7 +105,7 @@ private Q_SLOTS:
         QVERIFY(!o.cancelled);
         QVERIFY(!o.warning);
         QCOMPARE(o.headline, QString("This bucket works with JeffDrive"));
-        QVERIFY(o.cleanupAvailable);   // (the engine's answer for cleanup reaches the outcome)
+        QVERIFY(!o.cleanupAvailable);   // (no service time to compare with: cleanup is not offered)
         QCOMPARE(o.groups.size(), 3);
         QCOMPARE(o.groups[0].text, QString("The keys are accepted"));
         QCOMPARE(o.groups[1].text, QString("Files can be written, read back, and deleted"));

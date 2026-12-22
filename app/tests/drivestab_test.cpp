@@ -386,7 +386,7 @@ private Q_SLOTS:
         QVERIFY(note->isVisibleTo(&tab));
         QVERIFY2(note->text().startsWith("Can be freed now: "), qPrintable(note->text()));
         QVERIFY(note->text().contains("Held by pieces still in use: "));
-        QVERIFY(note->text().contains("Nothing is removed yet."));
+        QVERIFY(note->text().contains("This computer has not run a cleanup yet."));
         QVERIFY(!paused->isVisibleTo(&tab) && !retire->isVisibleTo(&tab));
         // Paused: no figures, the computer and the day named, and the way out asks first (Cancel, then the action).
         jd::CleanupView p;
