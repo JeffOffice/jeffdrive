@@ -4128,7 +4128,7 @@ struct Sim {
                     std::vector<std::string> others;
                     for (const auto &kv : drive.files)
                         if (!under(kv.first, blockedDir) && d.ledger.count(kv.first) == 0 && !isTempName(kv.first) && !isLeft(d, kv.first) && !kv.second.conflictCopy && fileFacts(d.root / kv.first).kind == FileFacts::File &&
-                            !freedLog[d.idx].count(kv.first))
+                            !freedLog[d.idx].count(kv.first) && keyOfBytes(readFile(d.root / kv.first)) == keyOfRecipe(kv.second.recipe()))  // (the disk holds the drive's version: a delete of an older one rightly loses to a newer put)
                             others.push_back(kv.first);
                     if (!others.empty() && !d.dev->held()) {
                         const std::string p = pick(others);
