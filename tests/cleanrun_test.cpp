@@ -63,6 +63,18 @@ public:
     std::function<void(const std::string &prefix)> onList;
     std::function<void()> onTail;
     bool failLists = false;   // the bucket does not answer a listing
+    bool failPlainLists = false;   // ... a plain key listing (what the list check uses)
+    bool lagPlainLists = false;    // a plain listing leaves out the newest key (a service that does not list a new file right away)
+    Result<std::vector<std::string>> list(const std::string &prefix, const std::string &after, size_t limit) override {
+        auto r = MemStore::list(prefix, after, limit);
+        if (failPlainLists) {
+            r.status = Status::error(Status::Unavailable, "no answer");
+            r.value.clear();
+        } else if (lagPlainLists && prefix.find("jeffdrive-test-") != std::string::npos && !r.value.empty()) {
+            r.value.pop_back();
+        }
+        return r;
+    }
     Status copy(const std::string &from, const std::string &to) override {
         if (onCopy) onCopy();
         return MemStore::copy(from, to);
@@ -96,7 +108,8 @@ struct Rig {
     };
     std::vector<Pc> pcs;
     // `days`: the drive's setting (0: no policy at all).
-    Rig(const std::string &name, int n, uint64_t days) : base(fs::path(JD_TEST_TMP) / name) {
+    // `answered`: the bucket test's list-after-write result is saved (the app's setup did it); false: a drive from before, with no answer.
+    Rig(const std::string &name, int n, uint64_t days, bool answered = true) : base(fs::path(JD_TEST_TMP) / name) {
         std::error_code ec;
         fs::remove_all(base, ec);
         mem.serviceClock = [this] { return svc; };
@@ -115,7 +128,7 @@ struct Rig {
             p.d.reset(new Device(*p.store, p.root, p.state, o));
             p.d->hooks.clock = [this] { return svc * 1000; };
             p.d->hooks.monotonicMs = [this] { return mono; };
-            p.d->setListAfterWriteProven(true);
+            if (answered) p.d->setListAfterWriteProven(true);
         }
     }
     ~Rig() {
@@ -747,4 +760,150 @@ TEST(cleanrun_the_bucket_tests_result_is_kept_across_restarts_and_set_from_anoth
     CHECK(saveListAfterWriteProven(r.pcs[0].state, false));
     Device off(r.mem, r.pcs[0].root, r.pcs[0].state, o);
     CHECK(!off.cleanupReport().value.listProven);
+}
+
+// ---- E4c: a drive with no saved list-after-write answer gets one without setup
+
+namespace {
+size_t testObjects(Rig &r) { return r.count("jeffdrive-test-"); }
+}  // namespace
+
+TEST(cleanrun_a_drive_with_no_answer_and_a_shorter_retention_gets_one_once_and_it_is_kept) {
+    Rig r("cleanrun_probe_once", 1, 30, false);
+    r.files(0, 1);
+    r.syncAll();
+    CHECK(r.d(0).retention().ok());
+    CHECK(!r.d(0).listAfterWriteAnswered());
+    CHECK(!fs::exists(r.pcs[0].state / "list-proven"));
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());
+    CHECK(r.d(0).listAfterWriteAnswered());
+    CHECK(r.d(0).cleanupReport().value.listProven);
+    CHECK(fs::exists(r.pcs[0].state / "list-proven"));
+    CHECK_EQ(testObjects(r), size_t(0));   // removed again, where it was written
+    // once: no further test objects are written
+    CountingStore &c = *r.pcs[0].store;
+    const int puts = c.puts;
+    for (int i = 0; i < 3; ++i) {
+        r.advance(7 * kHour);
+        CHECK(r.d(0).runCleanup().ok());
+    }
+    CHECK_EQ(int(c.puts), puts);
+    Device::Options o;
+    o.displayName = "pc0";
+    Device later(r.mem, r.pcs[0].root, r.pcs[0].state, o);   // kept across a restart
+    CHECK(later.listAfterWriteAnswered());
+    CHECK(later.cleanupReport().value.listProven);
+}
+
+TEST(cleanrun_a_retention_chosen_later_triggers_the_probe_even_while_it_waits_its_days) {
+    Rig r("cleanrun_probe_chosen", 1, 0, false);
+    r.files(0, 1);
+    r.syncAll();
+    CHECK(r.d(0).retention().ok());
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());
+    CHECK(!r.d(0).listAfterWriteAnswered());   // no policy: nothing asked
+    CHECK(r.d(0).setRetention(30, kForeverDays).ok());   // (it takes effect in 7 days)
+    CHECK(r.d(0).retention().ok());   // (the app reads it back at once)
+    CHECK(r.d(0).runCleanup().ok());
+    CHECK(r.d(0).listAfterWriteAnswered());
+    CHECK(r.d(0).cleanupReport().value.listProven);
+}
+
+TEST(cleanrun_with_retention_forever_the_probe_makes_no_request) {
+    for (uint64_t days : {uint64_t(0), kForeverDays}) {
+        Rig r("cleanrun_probe_forever_" + std::to_string(days == 0 ? 0 : 1), 1, days, false);
+        CHECK(r.d(0).retention().ok());
+        r.files(0, 1);
+        r.syncAll();
+        CountingStore &c = *r.pcs[0].store;
+        const int before = c.total();
+        for (int i = 0; i < 4; ++i) {
+            r.advance(7 * kHour);
+            CHECK(r.d(0).runCleanup().ok());
+            CHECK(r.d(0).probeListIfNeeded().ok());
+        }
+        CHECK_EQ(c.total() - before, 0);
+        CHECK(!r.d(0).listAfterWriteAnswered());
+        CHECK(!fs::exists(r.pcs[0].state / "list-proven"));
+    }
+}
+
+TEST(cleanrun_a_probe_that_fails_on_the_network_saves_nothing_and_backs_off_1_2_4_minutes) {
+    Rig r("cleanrun_probe_backoff", 1, 30, false);
+    r.files(0, 1);
+    r.syncAll();
+    CHECK(r.d(0).retention().ok());
+    CountingStore &c = *r.pcs[0].store;
+    r.mem.failPlainLists = true;
+    auto ran = [&] {
+        const int before = c.puts;
+        CHECK(r.d(0).probeListIfNeeded().ok());
+        return c.puts > before;
+    };
+    CHECK(ran());
+    for (int wait : {1, 2, 4, 8}) {   // minutes
+        r.advance(wait * 60 - 1);
+        CHECK(!ran());
+        r.advance(1);
+        CHECK(ran());
+    }
+    for (int i = 0; i < 12; ++i) {   // never longer than 6 hours
+        r.advance(6 * kHour);
+        CHECK(ran());
+    }
+    CHECK(!r.d(0).listAfterWriteAnswered());   // a network error is never an answer
+    CHECK(!fs::exists(r.pcs[0].state / "list-proven"));
+    r.mem.failPlainLists = false;
+    r.advance(6 * kHour);
+    CHECK(ran());
+    CHECK(r.d(0).listAfterWriteAnswered());
+    CHECK(r.d(0).cleanupReport().value.listProven);
+    CHECK_EQ(testObjects(r), size_t(0));
+}
+
+TEST(cleanrun_a_listing_that_lagged_is_saved_as_not_proven_and_not_tried_again) {
+    Rig r("cleanrun_probe_lagged", 1, 30, false);
+    r.files(0, 1);
+    r.syncAll();
+    CHECK(r.d(0).retention().ok());
+    r.mem.lagPlainLists = true;
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());
+    CHECK(r.d(0).listAfterWriteAnswered());
+    auto rep = r.d(0).cleanupReport();
+    CHECK(!rep.value.listProven);
+    CHECK(rep.value.listAnswered);
+    CHECK(fs::exists(r.pcs[0].state / "list-proven"));
+    CHECK_EQ(testObjects(r), size_t(0));
+    CountingStore &c = *r.pcs[0].store;
+    const int puts = c.puts;
+    r.mem.lagPlainLists = false;
+    for (int i = 0; i < 3; ++i) {
+        r.advance(7 * kHour);
+        CHECK(r.d(0).runCleanup().ok());
+    }
+    CHECK_EQ(int(c.puts), puts);
+    CHECK(!r.d(0).cleanupReport().value.listProven);
+}
+
+TEST(cleanrun_the_refusal_sentence_is_kept_across_restarts) {
+    Rig r("cleanrun_refusal_reason", 2, 30);
+    r.aged();
+    std::string damaged;
+    for (const auto &kv : r.mem.objects)
+        if (kv.first.compare(0, 8, "journal/") == 0 && kv.first.find(toHex(r.d(1).id())) != std::string::npos) damaged = kv.first;
+    CHECK(!damaged.empty());
+    r.mem.objects[damaged] = randomBytes(3, 200);
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());
+    const std::string said = r.d(0).cleanupReport(true).value.refusal.reason;
+    CHECK(!said.empty());
+    CHECK_EQ(r.d(0).cleanupReport(true).value.lastRefusal.reason, said);
+    Device::Options o;
+    o.displayName = "pc0";
+    Device later(r.mem, r.pcs[0].root, r.pcs[0].state, o);
+    r.mem.objects.erase(damaged);   // (the plan is not refused any more: only the kept sentence is left)
+    CHECK_EQ(later.cleanupReport(true).value.lastRefusal.reason, said);
 }

@@ -49,7 +49,9 @@ struct CleanupView {
     bool canRetire = false;           // "This computer is gone for good" may be offered for `device` (its records truly cannot be read, or it never stamped)
     bool aboutThisComputer = false;   // `device` is this computer itself: it cannot mark itself as gone
     bool listProven = false;          // the bucket passed the list check: only then are the figures "can be freed now"
+    bool listAnswered = false;        // the bucket's list check has an answer: not proven then means the service lagged (cleanup is off)
     QString reason;                   // the refusal in plain words, from the engine
+    QString lastReason;               // the engine's own sentence for why the last run did not go on (empty: not kept, a run from an older build)
     QDateTime lastRun;                // the last cleanup this computer ran (invalid: none yet)
     quint64 lastMoved = 0;            // ... what it moved to the drive's trash
     quint64 lastEmptied = 0;          // ... and what it removed from there for good

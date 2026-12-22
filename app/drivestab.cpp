@@ -336,12 +336,16 @@ void DrivesTab::setCleanup(const CleanupView &view)
         return;
     }
     QStringList lines;
+    // The bucket's list check was run and the service lagged: cleanup stays off, and the figures do not promise anything.
+    if (view.listAnswered && !view.listProven) lines << say("Cleanup is off: this storage service does not show new items in its list right away.");
     if (view.figuresKnown) {
         const QString freed = QLocale().formattedDataSize(qint64(view.freeableBytes), 1);
         const QString held = QLocale().formattedDataSize(qint64(view.heldBytes), 1);
         // Until the bucket has passed the list check nothing can be freed at all, so the figure does not say it can.
-        lines << (view.listProven ? say("Can be freed now: %1. Held by pieces still in use: %2.").arg(freed, held)
-                                  : say("Could be freed once this bucket passes the list check: %1. Held by pieces still in use: %2.").arg(freed, held));
+        if (view.listProven)
+            lines << say("Can be freed now: %1. Held by pieces still in use: %2.").arg(freed, held);
+        else if (!view.listAnswered)
+            lines << say("Could be freed once this bucket passes the list check: %1. Held by pieces still in use: %2.").arg(freed, held);
         if (view.lastRun.isValid() && view.lastOutcome != CleanupView::LastRun::None) {
             const QString day = dayText(view.lastRun);
             using LR = CleanupView::LastRun;
@@ -350,7 +354,8 @@ void DrivesTab::setCleanup(const CleanupView &view)
             else if (view.lastOutcome == LR::Waiting)
                 lines << say("Last cleanup on this computer: %1. It is waiting for the safety days to pass.").arg(day);
             else if (view.lastOutcome == LR::Refused)
-                lines << say("Last cleanup on this computer: %1. It did not go on, because something on your drive needs attention.").arg(day);
+                lines << (view.lastReason.isEmpty() ? say("Last cleanup on this computer: %1. It did not go on, because something on your drive needs attention.").arg(day)
+                                                    : say("Last cleanup on this computer: %1. It did not go on. %2").arg(day, view.lastReason));
             else if (view.lastOutcome == LR::Failed)
                 lines << say("Last cleanup on this computer: %1. It could not finish and will try again.").arg(day);
             else

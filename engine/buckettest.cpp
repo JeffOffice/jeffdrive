@@ -141,6 +141,31 @@ Bytes patternRange(uint64_t offset, size_t n) {
     return b;
 }
 
+
+// list-after-write: ten times, store a file, list at once, and every file stored so far must be in the list. The keys written are added to `written`.
+struct ListRounds {
+    enum End { Held, Lagged, NoStore, Failed } end = Held;   // Lagged: the listing answered and missed a file; Failed: a request did not
+    int round = 0;
+    Status status;   // the failed list request, when end is Failed
+};
+ListRounds listAfterWriteRounds(ObjectStore &st, const std::string &P, std::vector<std::string> &written) {
+    ListRounds r;
+    std::vector<std::string> want;
+    for (int round = 0; round < kListRounds; ++round) {
+        const std::string name = "late/x" + std::to_string(round);
+        written.push_back(P + name);
+        if (!st.put(P + name, patternRange(uint64_t(8 + round), 10)).ok()) { r.end = ListRounds::NoStore; return r; }
+        want.push_back(P + name);
+        auto got = st.list(P + "late/", "", 50);
+        if (got.ok() && got.value == want) continue;
+        r.round = round;
+        r.status = got.status;
+        r.end = got.ok() ? ListRounds::Lagged : ListRounds::Failed;
+        return r;
+    }
+    return r;
+}
+
 struct Run {
     BucketTestOptions &o;
     std::unique_ptr<S3Store> store;
@@ -491,18 +516,11 @@ BucketReport testBucket(BucketTestOptions options) {
         return run.fromStatus(got.status, "This service may show old data right after a file changes, so a change on one computer can reach another computer later than it should. Everything else will work.", false);
     });
     run.check("list_after_write", false, [&] {
-        // Ten times: store a file, list at once, and every file stored so far must be in the list.
-        std::vector<std::string> want;
-        for (int round = 0; round < kListRounds; ++round) {
-            const std::string name = "late/x" + std::to_string(round);
-            if (!run.put(name, patternRange(uint64_t(8 + round), 10)).ok()) return skipped(noStore);
-            want.push_back(P + name);
-            auto got = st.list(P + "late/", "", 50);
-            if (got.ok() && got.value == want) continue;
-            return run.fromStatus(got.status, "This service does not always list a new file right away (it missed one in round " + std::to_string(round + 1) +
-                                  " of " + std::to_string(kListRounds) + "), so a new file can reach another computer later than it should, and JeffDrive's cleanup will not run on this bucket. Everything else will work.", false);
-        }
-        return passed("Lists a new file right after it is stored, " + std::to_string(kListRounds) + " times in a row.");
+        const ListRounds lr = listAfterWriteRounds(st, P, run.written);
+        if (lr.end == ListRounds::Held) return passed("Lists a new file right after it is stored, " + std::to_string(kListRounds) + " times in a row.");
+        if (lr.end == ListRounds::NoStore) return skipped(noStore);
+        return run.fromStatus(lr.status, "This service does not always list a new file right away (it missed one in round " + std::to_string(lr.round + 1) +
+                              " of " + std::to_string(kListRounds) + "), so a new file can reach another computer later than it should, and JeffDrive's cleanup will not run on this bucket. Everything else will work.", false);
     });
     run.check("conditional_put", false, [&] {
         run.written.push_back(P + "cond");
@@ -594,6 +612,20 @@ BucketReport testBucket(BucketTestOptions options) {
     }
     finish();
     return rep;
+}
+
+ListProbe probeListAfterWrite(ObjectStore &store, int64_t nowSeconds) {
+    uint8_t rnd[8];
+    randombytes_buf(rnd, sizeof rnd);
+    const std::string P = kTestName + stampOf(nowSeconds) + "-" + hexOf(rnd, sizeof rnd) + "/";
+    std::vector<std::string> written;
+    const ListRounds lr = listAfterWriteRounds(store, P, written);
+    for (auto it = written.rbegin(); it != written.rend(); ++it) (void)store.remove(*it);
+    switch (lr.end) {
+    case ListRounds::Held: return ListProbe::Proven;
+    case ListRounds::Lagged: return ListProbe::NotProven;
+    default: return ListProbe::Unknown;
+    }
 }
 
 std::vector<std::string> reportLines(const BucketReport &r) {

@@ -350,6 +350,42 @@ private Q_SLOTS:
             QVERIFY2(!note->text().contains("Moved 0"), qPrintable(note->text()));
         }
     }
+    // E4c: the Refused line says the engine's own reason, and a service that lagged says cleanup is off.
+    void theRefusedLineSaysTheEnginesReasonAndALaggedServiceSaysCleanupIsOff()
+    {
+        jd::DriveConfig d;
+        d.folder = "/home/me/Drive";
+        d.endpoint = "https://s3.garage.example:3900";
+        d.bucket = "b";
+        jd::DrivesTab tab(d);
+        tab.resize(700, 500);
+        tab.show();
+        auto *note = tab.findChild<QLabel *>("cleanupNote");
+        QVERIFY(note);
+        jd::CleanupView v;
+        v.known = true;
+        v.figuresKnown = true;
+        v.listProven = true;
+        v.lastRun = QDateTime(QDate(2026, 12, 20), QTime(9, 0));
+        v.lastOutcome = jd::CleanupView::LastRun::Refused;
+        v.lastReason = "The cleanup notes in the bucket cannot be read, so cleanup waits.";
+        tab.setCleanup(v);
+        QVERIFY2(note->text().contains("It did not go on. The cleanup notes in the bucket cannot be read, so cleanup waits."), qPrintable(note->text()));
+        QVERIFY2(!note->text().contains("needs attention"), qPrintable(note->text()));
+        v.lastOutcome = jd::CleanupView::LastRun::Done;
+        tab.setCleanup(v);
+        QVERIFY(!note->text().contains("cannot be read"));
+        QVERIFY(!note->text().contains("Cleanup is off"));
+        v.listProven = false;
+        v.listAnswered = true;
+        tab.setCleanup(v);
+        QVERIFY2(note->text().contains("Cleanup is off: this storage service does not show new items in its list right away."), qPrintable(note->text()));
+        QVERIFY2(!note->text().contains("once this bucket passes"), qPrintable(note->text()));
+        v.listAnswered = false;   // no answer yet: the older words
+        tab.setCleanup(v);
+        QVERIFY(!note->text().contains("Cleanup is off"));
+        QVERIFY(note->text().contains("once this bucket passes the list check"));
+    }
     // The cleanup line under the setting: figures when every computer's records could be read, the pause with its way out when not.
     void theCleanupLineShowsTheFiguresOrThePauseAndItsWayOut()
     {

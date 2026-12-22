@@ -19,6 +19,7 @@
 #include "history.h"
 #include "nameclash.h"
 #include "cleanread.h"
+#include "buckettest.h"
 #include "protocol.h"
 #include "platform.h"
 
@@ -339,6 +340,7 @@ constexpr int64_t kGapAskMs = 60 * 1000;  // the service's time is asked at most
 constexpr int64_t kPolicyRefreshAwakeMs = int64_t(6) * 3600 * 1000;  // as the runner's: a walk after a longer gap reads policy/ first
 constexpr int64_t kCleanupEveryMs = int64_t(6) * 3600 * 1000;   // runCleanup: at most this often (suspend-inclusive clock)
 constexpr int64_t kCleanupRetryMs = 60 * 1000;                  // after a failure
+constexpr size_t kMaxReasonBytes = 400;   // the refusal sentence kept in state/cleanup-last (the engine's own run about 100 bytes)
 // What "nothing changed since a run that found nothing to do" is worth: a plan also changes with time alone (a version ages past the
 // retention), so the mark is not trusted past this (this computer's own clock, seconds).
 constexpr int64_t kCleanupIdleMaxSeconds = int64_t(24) * 3600;
@@ -418,7 +420,10 @@ Device::Device(ObjectStore &store, fs::path folder, fs::path stateFolder, Option
     {   // what the bucket test showed, kept by the app's setup (state/list-proven)
         Bytes raw;
         if (readWhole(state_ / "list-proven", raw) && raw.size() == 8 + 1 + 32 && checksumOk(raw) && std::memcmp(raw.data(), kListProvenMagic, 8) == 0)
+        {
             listProven_ = raw[8] == 1;
+            listAnswered_ = true;
+        }
     }
     if (options_.changesPerBatch == 0) options_.changesPerBatch = 1;
     if (options_.changesPerBatch > kMaxChangesPerBatch) options_.changesPerBatch = kMaxChangesPerBatch;
@@ -447,7 +452,27 @@ bool saveListAfterWriteProven(const fs::path &stateFolder, bool proven) {
 
 void Device::setListAfterWriteProven(bool proven) {
     listProven_ = proven;
+    listAnswered_ = true;
     (void)jd::saveListAfterWriteProven(state_, proven);
+}
+
+Status Device::probeListIfNeeded() {
+    if (!opened_ || !drive_ || !policyKnown_ || listAnswered_.load()) return Status::good();
+    if (retentionState(policyEntries_, clockMs() / 1000, policyUnreadable_).chosenDays == kForeverDays) return Status::good();
+    const int64_t mono = monoNowMs();
+    if (listProbeAtMs_ >= 0 && mono < listProbeAtMs_) return Status::good();
+    switch (probeListAfterWrite(*store_, clockMs() / 1000)) {
+    case ListProbe::Proven: setListAfterWriteProven(true); break;
+    case ListProbe::NotProven: setListAfterWriteProven(false); break;
+    case ListProbe::Unknown: {   // a request failed: not an answer
+        ++listProbeRetries_;
+        int64_t wait = kCleanupRetryMs;
+        for (int i = 1; i < listProbeRetries_ && wait < kCleanupEveryMs; ++i) wait *= 2;
+        listProbeAtMs_ = mono + std::min(wait, kCleanupEveryMs);
+        break;
+    }
+    }
+    return Status::good();
 }
 
 void Device::setLeaveOut(const std::vector<std::string> &patterns) {
@@ -3006,6 +3031,7 @@ Result<Device::CleanupReport> Device::cleanupReport(bool listAfterWriteProven) {
         r.value.lastUnchanged = last.lastUnchanged;
     }
     r.value.listProven = listAfterWriteProven || listProven_.load();
+    r.value.listAnswered = listAnswered_.load();
     r.value.figures = dryRun(in.value);
     const PlanResult p = plan(in.value);
     if (const Refused *x = std::get_if<Refused>(&p)) {
@@ -3095,7 +3121,7 @@ void Device::loadCleanupLast() {
     if (cleanupLastLoaded_) return;
     cleanupLastLoaded_ = true;
     Bytes raw;
-    if (!readWhole(state_ / "cleanup-last", raw) || raw.size() != 8 + 9 * 8 + 32 || !checksumOk(raw) || std::memcmp(raw.data(), kCleanLastMagic, 8) != 0) return;
+    if (!readWhole(state_ / "cleanup-last", raw) || raw.size() < 8 + 9 * 8 + 32 || !checksumOk(raw) || std::memcmp(raw.data(), kCleanLastMagic, 8) != 0) return;
     size_t at = 8;
     auto u64 = [&] {
         uint64_t v = 0;
@@ -3118,6 +3144,12 @@ void Device::loadCleanupLast() {
     c.lastPolicyWait = c.lastOutcome == CleanupReport::LastRun::PolicyWait;
     c.lastRefused = c.lastOutcome == CleanupReport::LastRun::Refused;
     if (c.lastRefused) c.lastRefusal.why = static_cast<Why>(why);
+    if (raw.size() > 8 + 9 * 8 + 32) {   // (a file from before the sentence was kept ends here)
+        if (raw.size() < 8 + 9 * 8 + 8 + 32) return;
+        const uint64_t n = u64();
+        if (n > kMaxReasonBytes || at + n + 32 != raw.size()) return;
+        if (c.lastRefused) c.lastRefusal.reason.assign(raw.begin() + long(at), raw.begin() + long(at + n));
+    }
     cleanupLast_ = c;
 }
 
@@ -3133,6 +3165,9 @@ void Device::saveCleanupLast() {
     put64(o, c.lastRestored);
     put64(o, c.lastUnchanged ? 1 : 0);
     put64(o, uint64_t(c.lastRefusal.why));
+    const std::string reason = c.lastOutcome == CleanupReport::LastRun::Refused ? c.lastRefusal.reason.substr(0, kMaxReasonBytes) : std::string();
+    put64(o, reason.size());   // the refusal's own sentence, so the report says it after a restart too
+    o.insert(o.end(), reason.begin(), reason.end());
     std::error_code ec;
     fs::create_directories(state_, ec);
     (void)writeAtomic(state_ / "cleanup-last", withChecksum(std::move(o)));
@@ -3140,6 +3175,7 @@ void Device::saveCleanupLast() {
 
 Status Device::runCleanup() {
     if (!opened_ || !drive_ || !gcSeen_ || !policyKnown_) return Status::good();
+    (void)probeListIfNeeded();
     // The setting in effect, from the last read of policy/ and this computer's clock (the plan itself uses the service's time): Forever, or a
     // policy that cannot be read, and nothing is done and nothing asked.
     if (retentionState(policyEntries_, clockMs() / 1000, policyUnreadable_).effectiveDays == kForeverDays) return Status::good();

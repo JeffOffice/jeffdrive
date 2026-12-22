@@ -53,6 +53,11 @@ struct BucketTestOptions {
 
 BucketReport testBucket(BucketTestOptions options);
 
+// Only the list-after-write part of the test, on the drive's own store (keys under its own area): the same ten rounds, the same test names, and the
+// same removal. Proven and NotProven are answers; Unknown is a request that failed (a network error: never an answer), so it is tried again later.
+enum class ListProbe { Proven, NotProven, Unknown };
+ListProbe probeListAfterWrite(ObjectStore &store, int64_t nowSeconds);
+
 // The report as plain lines, one for the summary and one per check.
 std::vector<std::string> reportLines(const BucketReport &report);
 

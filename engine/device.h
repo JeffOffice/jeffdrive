@@ -526,6 +526,7 @@ public:
         size_t planPacks = 0;   // when not refused: the packs a plan would take
         bool aboutThisComputer = false;   // the refusal names this computer (its own records), which cannot mark itself as gone
         bool listProven = false;          // the list-after-write result that was passed in (the figures say "could be freed" until it is)
+        bool listAnswered = false;        // an answer is saved (listProven false then means the bucket lagged: cleanup is off for good)
         // The last cleanup this computer ran (runCleanup; nothing before the first one): when (seconds, this computer's clock), what it moved
         // to trash/, what it emptied from there, and why it did not go on, when it did not.
         int64_t lastRunAt = 0;
@@ -552,6 +553,12 @@ public:
     // from any thread. Kept in state/list-proven, and read again when the Device is made. The app writes it with saveListAfterWriteProven
     // when the setup's bucket test ends, before any Device exists for the drive.
     void setListAfterWriteProven(bool proven);
+    bool listAfterWriteAnswered() const { return listAnswered_.load(); }
+    // A drive with no saved answer and a retention shorter than Forever (chosen, even while it waits its 7 days) gets its answer here, without
+    // setup: the list-after-write part of the bucket test (buckettest.h probeListAfterWrite) runs once, on the drive's own store, and the result is
+    // saved. A failed probe (a request that did not answer) saves nothing and is tried again after 1 minute, then 2, 4, and so on up to 6 hours.
+    // With retention Forever, a policy that cannot be read, or an answer already saved, no request is made. runCleanup calls this first.
+    Status probeListIfNeeded();
     // O4, "This computer is gone for good": writes retired/<id> for another computer, with the number of the last batch of its journal that
     // can be read now (the cleanup stops waiting for it, and for its stamp). BadArgument for this computer itself. Removes nothing.
     Status retireComputer(const DeviceId &other);
@@ -908,6 +915,9 @@ private:
     size_t policyUnreadable_ = 0;
     bool policyKnown_ = false;
     std::atomic<bool> listProven_{false};
+    std::atomic<bool> listAnswered_{false};   // state/list-proven holds an answer (proven or not)
+    int64_t listProbeAtMs_ = -1;              // monoNowMs() before which a failed probe is not tried again; -1: now
+    int listProbeRetries_ = 0;
     bool cleanerProven_ = false;
     std::unique_ptr<Cleaner> cleaner_;
     std::unique_ptr<PackIndexCache> packCache_;
