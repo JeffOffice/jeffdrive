@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "cleanplan.h"
+#include "cleanread.h"
 #include "drivecrypto.h"
 #include "gcguard.h"
 #include "policy.h"
@@ -58,6 +59,7 @@ struct CleanerConfig {
     std::function<uint64_t()> readIntentCounter;
     std::function<bool(uint64_t)> writeIntentCounter;
     size_t maxPacksPerIntent = kMaxIntentPacks;
+    PackIndexCache *packCache = nullptr;     // the gathers read an index only for a pack this has not seen (cleanread.h); none: every index
     CleanerHooks hooks;
 };
 
@@ -157,6 +159,8 @@ struct SweepConfig {
     // `state/trash-seen` of this computer: when it first saw each trash key. Empty: kept in the Sweeper only (a test). A file that is
     // missing or cannot be read means every key is new (the safe way: another 14 days).
     std::string seenPath;
+    PackIndexCache *packCache = nullptr;     // as CleanerConfig::packCache
+    std::function<bool()> stop;              // true: stop before the next copy is removed (the program is stopping)
     // A test's hook, called right before a copy is removed (after the sweep judged it).
     std::function<void(const std::string &trashKey)> beforeRemove;
 };
@@ -178,6 +182,7 @@ struct SweepReport {
     size_t kept = 0;           // kept for another reason (a restored pack, an index that cannot be read, a changed key)
     size_t restored = 0;       // packs copied back to packs/
     size_t removed = 0;
+    bool stopped = false;      // `stop` said so
     std::vector<std::string> log;
 };
 

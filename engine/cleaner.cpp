@@ -296,6 +296,7 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
         go.self = c_.self;
         go.localNow = localNow();
         go.listAfterWriteProven = c_.listAfterWriteProven;
+        go.packCache = c_.packCache;
         auto in = gatherPlanInput(store, c_.crypto, go);
         if (!in.ok()) { r.status = in.status; return Exec::Failed; }
         PlanResult pr = plan(in.value);
@@ -345,6 +346,7 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     go.self = c_.self;
     go.localNow = localNow();
     go.listAfterWriteProven = c_.listAfterWriteProven;
+    go.packCache = c_.packCache;
     auto in = gatherPlanInput(store, c_.crypto, go);   // S1
     if (!in.ok()) { r.status = in.status; return Exec::Failed; }
     PlanResult pr = plan(in.value);
@@ -608,6 +610,7 @@ SweepReport Sweeper::run() {
     go.self = c_.self;
     go.localNow = localNow;
     go.listAfterWriteProven = c_.listAfterWriteProven;
+    go.packCache = c_.packCache;
     auto in = gatherPlanInput(store, c_.crypto, go);
     if (!in.ok()) return failed(in.status);
     PlanResult pr = plan(in.value);
@@ -742,6 +745,7 @@ SweepReport Sweeper::run() {
     for (const ListedObject *o : cand) {
         if (never.count(packKeyOfTrashKey(o->key))) { ++r.kept; continue; }
         if (holdsChanged) { ++r.kept; continue; }
+        if (c_.stop && c_.stop()) { r.stopped = true; return r; }
         // A hold written since the gather could make a piece of this copy live: the holds are listed again before each removal.
         auto at = store.serviceTime();
         if (!at.ok()) return failed(at.status);

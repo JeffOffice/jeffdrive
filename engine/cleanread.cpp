@@ -1,6 +1,11 @@
 #include "cleanread.h"
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include "fingerprint.h"
 #include "hold.h"
 #include "pack.h"
 #include "roster.h"
@@ -24,7 +29,135 @@ Status listTimedAll(ObjectStore &store, const std::string &prefix, std::vector<L
 // The bucket did not answer (the call is retried later); anything else that is an error is an answer: the object cannot be read.
 bool answered(const Status &s) { return s.code != Status::Unavailable && s.code != Status::IoError && s.code != Status::Paused; }
 
+const char kCacheMagic[8] = {'J', 'D', 'P', 'I', 'C', 'H', 0x01, '\n'};
+
+void put64(Bytes &o, uint64_t v) {
+    for (int i = 0; i < 8; ++i) o.push_back(uint8_t(v >> (8 * i)));
+}
+
 }  // namespace
+
+PackIndexCache::PackIndexCache(std::string path, uint64_t maxBytes) : path_(std::move(path)), max_(maxBytes) { load(); }
+
+void PackIndexCache::load() {
+    if (path_.empty()) return;
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) return;
+    Bytes raw;
+    try {
+        raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    } catch (const std::exception &) {
+        return;
+    }
+    if (raw.size() < 8 + 8 + 32 || raw.size() > max_ + 4096 || std::memcmp(raw.data(), kCacheMagic, 8) != 0) return;
+    const Fingerprint sum = fingerprint(raw.data(), raw.size() - 32);
+    if (std::memcmp(sum.data(), raw.data() + raw.size() - 32, 32) != 0) return;
+    size_t at = 8;
+    const size_t end = raw.size() - 32;
+    auto u64 = [&](uint64_t &v) {
+        if (end - at < 8) return false;
+        v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(raw[at + size_t(i)]) << (8 * i);
+        at += 8;
+        return true;
+    };
+    uint64_t n = 0;
+    if (!u64(n)) return;
+    std::map<std::string, Entry> got;
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        uint64_t klen = 0, mod = 0, bytes = 0, count = 0;
+        if (!u64(klen) || klen == 0 || klen > 200 || end - at < klen) return;
+        std::string key(reinterpret_cast<const char *>(&raw[at]), size_t(klen));
+        at += size_t(klen);
+        if (!u64(mod) || !u64(bytes) || !u64(count) || count > (end - at) / 36) return;
+        Entry e;
+        e.modified = int64_t(mod);
+        e.bytes = bytes;
+        for (uint64_t k = 0; k < count; ++k) {
+            Fingerprint fp;
+            std::memcpy(fp.data(), &raw[at], 32);
+            at += 32;
+            uint32_t len = 0;
+            for (int b = 0; b < 4; ++b) len |= uint32_t(raw[at + size_t(b)]) << (8 * b);
+            at += 4;
+            e.pieces.push_back({fp, len});
+        }
+        total += cost(key, e);
+        got.emplace(std::move(key), std::move(e));
+    }
+    if (at != end || total > max_) return;
+    entries_ = std::move(got);
+    bytes_ = total;
+}
+
+bool PackIndexCache::lookup(const std::string &key, int64_t modified, uint64_t bytes, Pieces &out) {
+    std::lock_guard<std::mutex> lock(m_);
+    auto it = entries_.find(key);
+    if (modified == kNoTime || it == entries_.end() || it->second.modified != modified || it->second.bytes != bytes) {
+        ++misses_;
+        return false;
+    }
+    ++hits_;
+    out = it->second.pieces;
+    return true;
+}
+
+void PackIndexCache::add(const std::string &key, int64_t modified, uint64_t bytes, const Pieces &pieces) {
+    if (modified == kNoTime) return;
+    std::lock_guard<std::mutex> lock(m_);
+    Entry e;
+    e.modified = modified;
+    e.bytes = bytes;
+    e.pieces = pieces;
+    auto old = entries_.find(key);
+    const uint64_t oldCost = old == entries_.end() ? 0 : cost(key, old->second);
+    if (bytes_ - oldCost + cost(key, e) > max_) return;
+    bytes_ = bytes_ - oldCost + cost(key, e);
+    entries_[key] = std::move(e);
+    dirty_ = true;
+}
+
+bool PackIndexCache::finish(const std::map<std::string, int64_t> &present) {
+    std::lock_guard<std::mutex> lock(m_);
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (present.count(it->first)) { ++it; continue; }
+        bytes_ -= cost(it->first, it->second);
+        it = entries_.erase(it);
+        dirty_ = true;
+    }
+    if (!dirty_ || path_.empty()) return true;
+    Bytes o(kCacheMagic, kCacheMagic + 8);
+    put64(o, entries_.size());
+    for (const auto &kv : entries_) {
+        put64(o, kv.first.size());
+        o.insert(o.end(), kv.first.begin(), kv.first.end());
+        put64(o, uint64_t(kv.second.modified));
+        put64(o, kv.second.bytes);
+        put64(o, kv.second.pieces.size());
+        for (const auto &pc : kv.second.pieces) {
+            o.insert(o.end(), pc.first.begin(), pc.first.end());
+            for (int b = 0; b < 4; ++b) o.push_back(uint8_t(pc.second >> (8 * b)));
+        }
+    }
+    const Fingerprint sum = fingerprint(o.data(), o.size());
+    o.insert(o.end(), sum.begin(), sum.end());
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dest(path_);
+    if (dest.has_parent_path()) fs::create_directories(dest.parent_path(), ec);
+    const std::string tmp = path_ + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(o.data()), std::streamsize(o.size()));
+        out.flush();
+        if (!out) return false;
+    }
+    fs::rename(tmp, dest, ec);
+    if (ec) return false;
+    dirty_ = false;
+    return true;
+}
 
 bool parseIntentKey(const std::string &key, DeviceId &device, uint64_t &number) {
     const std::string p = kIntentPrefix;
@@ -201,6 +334,11 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
                 continue;
             }
             p.bytes = tail.value.objectSize;
+            if (options.packCache && options.packCache->lookup(o.key, o.modified, p.bytes, p.pieces)) {   // an index read before for this very pack
+                p.indexReadable = true;
+                in.packs.push_back(std::move(p));
+                continue;
+            }
             PackTrailer tr;
             if (parseTrailer(tail.value.bytes, tail.value.objectSize, tr, crypto).ok()) {
                 auto idx = store.getRange(o.key, tr.indexOffset, tr.indexBytes);
@@ -209,9 +347,15 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
                 if (idx.ok() && parseIndex(idx.value, tr, entries, crypto).ok() && !entries.empty()) {
                     p.indexReadable = true;
                     for (const PackEntry &e : entries) p.pieces.push_back({e.fp, e.length});
+                    if (options.packCache) options.packCache->add(o.key, o.modified, p.bytes, p.pieces);
                 }
             }
             in.packs.push_back(std::move(p));
+        }
+        if (options.packCache) {
+            std::map<std::string, int64_t> present;
+            for (const ListedObject &o : keys) present[o.key] = o.modified;
+            options.packCache->finish(present);
         }
     }
     return r;
