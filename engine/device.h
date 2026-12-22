@@ -45,6 +45,7 @@ struct PublishSummary {
     uint64_t filesScanned = 0;
     uint64_t piecesHealed = 0;  // reused pieces whose pack was taken after the batch named them: stored again from the bucket (the after-check)
     uint64_t piecesUnhealed = 0;  // the same, and no copy could be read: the publish says so as an error
+    uint64_t piecesDamaged = 0;  // pieces of a held pack that nothing here needs and that cannot be read: logged, never a refusal
     bool guardHit = false;  // the cleanup guard's before-check found a reused piece's pack taken: nothing was journaled, the pieces are marked bad
     uint64_t filesStored = 0;  // read through the cutter (new or changed on disk)
     uint64_t filesRechecked = 0;  // read again only to compare with the record (nothing uploaded)
@@ -911,6 +912,9 @@ private:
     // bucket. Nothing is read, listed, or written unless gcSeen_: a policy shorter than Forever has been seen by this computer.
     void loadGcPending();
     Status saveGcPending();
+    Status saveGcNeeded();
+    void dropGcNeededIfIdle();
+    std::set<Fingerprint> neededFromHeads() const;
     void noteRetention(const RetentionState &s);
     Status seePolicy();   // one read of policy/ (a LIST and the policy objects), noted for the guard
     Status ensurePolicyFresh();
@@ -1135,6 +1139,10 @@ private:
     std::vector<std::pair<std::string, VersionId>> keepCandidates_;
     std::vector<Fingerprint> unannounced_;
     std::set<std::string> gcPending_;  // pack keys
+    // The pieces a put reused from packs it wrote into gcPending_ (state/gc-needed, written before the batch that names them): what the
+    // after-check must keep readable. gcNeededAll_: the record is missing or damaged while a pack is pending, so every piece counts.
+    std::set<Fingerprint> gcNeeded_;
+    bool gcNeededAll_ = false;
     bool gcSeen_ = false;
     std::atomic<uint64_t> holdSerial_{0};   // the number of the next object of a hold (hold.h)
     std::vector<std::string> pendingPacks_;

@@ -896,6 +896,8 @@ TEST(gcguard_after_check_with_bytes_nowhere_is_an_error_and_gc_pending_stays) {
     q.r.d->hooks.stopAfterAppend = [&]() {
         q.r.intentNaming(q.old);
         CHECK(q.r.mem.remove(q.old).ok());   // gone, and no copy in trash/
+        writeFile(q.r.root / "x.bin", randomBytes(77, 3000000));   // and no file here holds the bytes any more
+        writeFile(q.r.root / "y.bin", randomBytes(78, 3000000));
         return false;
     };
     auto p = q.r.d->publish();
@@ -903,6 +905,88 @@ TEST(gcguard_after_check_with_bytes_nowhere_is_an_error_and_gc_pending_stays) {
     CHECK(p.value.piecesUnhealed > 0);
     CHECK(q.r.gcPendingSize() > uint64_t(8 + 8 + 8 + 32));   // the pack stays written down
     CHECK_EQ(q.r.packs().size(), size_t(0));         // nothing was stored from nowhere
+}
+
+// FIX R6a: only what this computer needs from a held pack must be readable.
+namespace {
+// Flips a byte inside the piece `fp` of pack `key`.
+void rotPiece(ReuseRig &q, const std::string &key, const Fingerprint &fp) {
+    auto e = readPackIndex(q.r.mem, key, q.r.dc());
+    CHECK(e.ok());
+    for (const PackEntry &x : e.value)
+        if (x.fp == fp) { q.r.mem.objects[key][size_t(x.offset)] ^= 0x55; return; }
+    CHECK(false);
+}
+}  // namespace
+
+TEST(gcguard_after_check_a_rotted_dead_piece_with_an_intent_does_not_refuse_the_publish) {
+    for (bool sealed : {false, true}) {
+        ReuseRig q(sealed ? "gcguard_after_dead_s" : "gcguard_after_dead", sealed);
+        // y.bin is only the start of x.bin, and x.bin is removed: what y does not use of the old pack is dead.
+        Bytes head(q.x.begin(), q.x.begin() + 1000000);
+        writeFile(q.r.root / "y.bin", head);
+        std::error_code ec;
+        fs::remove(q.r.root / "x.bin", ec);
+        Result<Recipe> yr = cutRecipe(q.r.root / "y.bin", q.r.dc());
+        CHECK(yr.ok());
+        std::set<Fingerprint> used;
+        for (const RecipePiece &pc : yr.value.pieces) used.insert(pc.fp);
+        Fingerprint dead{};
+        bool found = false;
+        for (const Fingerprint &fp : piecesOf(q.r.mem, q.old, q.r.dc()))
+            if (!used.count(fp)) { dead = fp; found = true; break; }
+        CHECK(found);
+        q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); rotPiece(q, q.old, dead); return false; };
+        auto p = q.r.d->publish();
+        CHECK(p.ok());
+        CHECK_EQ(p.value.batchesWritten, uint64_t(1));
+        CHECK_EQ(p.value.piecesUnhealed, uint64_t(0));
+        CHECK(p.value.piecesDamaged >= 1);   // the damage is reported
+        CHECK_EQ(q.r.gcPendingSize(), uint64_t(8 + 8 + 8 + 32));   // the pack is let go
+        CHECK(q.r.d->publish().ok());
+    }
+}
+
+TEST(gcguard_after_check_a_rotted_needed_piece_is_healed_from_the_unchanged_local_file) {
+    for (bool sealed : {false, true}) {
+        ReuseRig q(sealed ? "gcguard_after_disk_s" : "gcguard_after_disk", sealed);
+        Result<Recipe> xr = cutRecipe(q.r.root / "x.bin", q.r.dc());
+        CHECK(xr.ok());
+        const Fingerprint first = xr.value.pieces[0].fp;
+        q.r.d->hooks.stopAfterAppend = [&]() { q.r.intentNaming(q.old); rotPiece(q, q.old, first); return false; };
+        auto p = q.r.d->publish();
+        CHECK(p.ok());
+        CHECK_EQ(p.value.piecesUnhealed, uint64_t(0));
+        CHECK(p.value.piecesHealed >= 1);
+        std::set<std::string> others = q.r.packs();
+        others.erase(q.old);
+        bool inNew = false;
+        for (const std::string &k : others) inNew = inNew || piecesOf(q.r.mem, k, q.r.dc()).count(first) != 0;
+        CHECK(inNew);
+        CHECK_EQ(q.r.gcPendingSize(), uint64_t(8 + 8 + 8 + 32));
+    }
+}
+
+TEST(gcguard_after_check_a_rotted_needed_piece_and_a_changed_local_file_is_refused_naming_the_file) {
+    ReuseRig q("gcguard_after_changed");
+    Result<Recipe> xr = cutRecipe(q.r.root / "x.bin", q.r.dc());
+    CHECK(xr.ok());
+    const Fingerprint first = xr.value.pieces[0].fp;
+    q.r.d->hooks.stopAfterAppend = [&]() {
+        q.r.intentNaming(q.old);
+        rotPiece(q, q.old, first);
+        Bytes changed = q.x;
+        for (size_t i = 0; i < 64; ++i) changed[i] ^= 0xff;   // the first piece's bytes on the disk are not what was published
+        writeFile(q.r.root / "x.bin", changed);
+        writeFile(q.r.root / "y.bin", changed);
+        return false;
+    };
+    auto p = q.r.d->publish();
+    CHECK(!p.ok());
+    CHECK_EQ(int(p.status.code), int(Status::Corrupt));
+    CHECK(p.status.message.find("x.bin") != std::string::npos || p.status.message.find("y.bin") != std::string::npos);
+    CHECK(p.value.piecesUnhealed > 0);
+    CHECK(q.r.gcPendingSize() > uint64_t(8 + 8 + 8 + 32));   // the pack stays written down
 }
 
 TEST(gcguard_after_check_a_pack_that_stays_free_heals_nothing) {
@@ -1205,6 +1289,8 @@ TEST(gcguard_r1_bytes_nowhere_keeps_erroring_and_the_pack_stays_pending) {
     q.r.d->hooks.stopAfterAppend = [&]() {
         q.r.intentNaming(q.old);
         CHECK(q.r.mem.remove(q.old).ok());
+        writeFile(q.r.root / "x.bin", randomBytes(77, 3000000));   // and no file here holds the bytes any more
+        writeFile(q.r.root / "y.bin", randomBytes(78, 3000000));
         return false;
     };
     CHECK(!q.r.d->publish().ok());
