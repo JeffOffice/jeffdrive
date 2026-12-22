@@ -17,8 +17,11 @@
 #include <tuple>
 #include <thread>
 #include "checkpoint.h"
+#include "cleaner.h"
 #include "cleanplan.h"
 #include "cleanread.h"
+#include "gcguard.h"
+#include "hold.h"
 #include "cutter.h"
 #include "device.h"
 #include "drivestate.h"
@@ -32,6 +35,13 @@
 #include "pack.h"
 #include "pieceindex.h"
 #include "platform.h"
+
+namespace jd {
+// The simulator only: what a Device keeps private and the cleaner's side of it needs (settling the computer's own writer state, taking a hold).
+struct DeviceReaderAccess {
+    static std::unique_ptr<HoldKeeper> makeHold(Device &d) { return d.makeHold(); }
+};
+}  // namespace jd
 
 namespace jdsim {
 
@@ -127,6 +137,9 @@ public:
     // Retention runs: the store passes on the service's LastModified and Date (the default of an ObjectStore answers with no times and the
     // computer's own clock, which is what every other run keeps).
     bool passTimes = false;
+    // Retention runs: called with the key before a removal under packs/ or trash/ is carried out (the judgement of the removal: see judgeRemoval in
+    // sim.cpp). It may throw (a lost piece fails the run); it changes no request, count, or result.
+    std::function<void(const std::string &)> beforeRemove;
     Result<std::vector<ListedObject>> listTimed(const std::string &p, const std::string &s, size_t n) override {
         if (!passTimes) return ObjectStore::listTimed(p, s, n);
         int a = before();
@@ -223,6 +236,7 @@ public:
         int a = before();
         ++removes;
         if (a == 1) return bad<Status>();
+        if (beforeRemove && (k.compare(0, 6, "packs/") == 0 || k.compare(0, 6, "trash/") == 0)) beforeRemove(k);
         Status s = inner_.remove(k);
         if (a == 2) return bad<Status>();
         after();
@@ -877,15 +891,13 @@ struct Dev {
     uint64_t spareN = 0;           // spare names made so far
     uint64_t newIds = 0;           // new identities given (lose-state)
     // Retention runs (Options::retention). `clockSkew`: this computer's own clock is the service's true time plus this (seconds; one computer of
-    // a run is up to a year off). `cleaner`: the steps of its cleanup, which a power cut does not undo (the intent is in the bucket in the real
-    // thing): phase 0 idle; 1 intent written, waiting; 2 wait passed, re-plan; 3 removing the packs of `todo` one at a time.
+    // a run is up to a year off). `cleaner`, `sweeper`: the engine's own mover and trash sweep of this computer (engine/cleaner.h); their state is
+    // in the bucket, so a power cut only loses the objects (made again at the next step). `cleanerActive`: it has written an intent.
     int64_t clockSkew = 0;
-    struct Cleaner {
-        int phase = 0;
-        IntentRecord intent;
-        std::vector<std::string> todo;
-        std::map<DeviceId, uint64_t> freshBatch;  // every computer's last batch of the plan that chose `todo` (the mover re-asserts against it)
-    } cleaner;
+    std::unique_ptr<jd::Cleaner> cleaner;
+    std::unique_ptr<jd::Sweeper> sweeper;
+    bool cleanerActive = false;
+    bool inHook = false;   // the Device is in the middle of a publish (a hook of it is running): its own writer state is not settled
 };
 
 const char *kHooks[] = {"afterStore", "stopAfterBatch", "stopBeforeSnapshot", "beforeRename",
@@ -1255,17 +1267,17 @@ struct Sim {
             }
             return false;
         };
-        d.dev->hooks.afterStore = [this, hit](const std::string &) {
+        d.dev->hooks.afterStore = [this, hit, dp](const std::string &) {
             if (hit("afterStore")) throw PowerCut();
-            if (opt.retention && opt.pretendDelete) interleaveCleaner();  // (another computer's cleaner may take a step while this one publishes)
+            if (opt.retention && opt.pretendDelete) interleaveAtPublish(*dp);  // (a cleaner may take a step while this one publishes)
         };
         d.dev->hooks.beforeRename = [hit](const std::string &) { if (hit("beforeRename")) throw PowerCut(); };
         d.dev->hooks.stopAfterBatch = [hit](size_t) { return hit("stopAfterBatch"); };
         d.dev->hooks.stopBeforeSnapshot = [hit]() { return hit("stopBeforeSnapshot"); };
         if (opt.retention && opt.pretendDelete) {
             // (the writer's half, slice D2: a cleaner may take a step between a put's choice of a reused piece and its checks, and between the batches and the after-check)
-            d.dev->hooks.stopBeforeGuard = [this]() { interleaveCleaner(); return false; };
-            d.dev->hooks.stopAfterAppend = [this]() { interleaveCleaner(); return false; };
+            d.dev->hooks.stopBeforeGuard = [this, dp]() { interleaveAtPublish(*dp); return false; };
+            d.dev->hooks.stopAfterAppend = [this, dp]() { interleaveAtPublish(*dp); return false; };
         }
         d.dev->hooks.afterDiskChange = [this, hit, dp](const std::string &path) {
             if (!hit("afterDiskChange")) return false;
@@ -6623,9 +6635,10 @@ struct Sim {
     std::vector<PolicyAt> policyLog;  // every setting the drive was given, with the LastModified of its object (none yet: Forever)
     std::set<std::string> policySeen;
     bool inInterleave = false;
+    std::unique_ptr<SimStore> cleanStore;
     // counters
     uint64_t nJumps = 0, nEpisodes = 0, nPolicySet = 0, nOfflineLong = 0, nCleanSteps = 0, nCleanPlans = 0, nCleanPlanPacks = 0, nCleanBytes = 0, nCleanVoid = 0,
-             nCleanDeleted = 0, nCleanSkipped = 0, nInterleaved = 0, nNlpSettles = 0, nNlpHeadPieces = 0, nNlpVersionPieces = 0, nNlpHoldPieces = 0, nNlpUnann = 0, nNlpUnknown = 0, nNlpGrown = 0;
+             nCleanDeleted = 0, nCleanSkipped = 0, nCleanCopied = 0, nCleanIntents = 0, nCleanPruned = 0, nCleanPolicyWait = 0, nCleanNotSettled = 0, nCleanChanged = 0, nCleanKilled = 0, nSwept = 0, nSweepRestored = 0, nRestoreHolds = 0, nInterleaved = 0, nNlpSettles = 0, nNlpHeadPieces = 0, nNlpVersionPieces = 0, nNlpHoldPieces = 0, nNlpUnann = 0, nNlpUnknown = 0, nNlpGrown = 0;
     std::map<std::string, uint64_t> nCleanRefused;
     std::set<std::pair<std::string, Fingerprint>> nlpGood;  // (pack, piece) read back whole once
     struct SimHold {  // a restore or export hold (R8): the sim keeps its own until the engine writes them
@@ -6633,6 +6646,8 @@ struct Sim {
         int64_t renewedAt = 0;
     };
     std::vector<SimHold> simHolds;
+    std::vector<std::pair<std::unique_ptr<HoldKeeper>, SimHold>> heldRestores;   // holds a sim restore has taken through a Device, and what the oracle is told of them
+    int cleanDepth = 0;
     // F2 3: the clock of the service does not jump all the time. A jump is taken at most once in 100 to 300 steps, and of the jumps of 20 days or
     // more (which make every old version old at once, so that plan() refuses the sweep as too large) a run takes few: the rest are 8 days. Else
     // a run would never see a cleaner remove a pack. Returns the seconds the clock may move now (0: not now).
@@ -6660,6 +6675,15 @@ struct Sim {
         if (opt.pretendDelete) bigJumpsLeft = 1;
         mem.modifiedClock = [this]() { return svcNow(); };
         mem.serviceClock = [this]() { return svcDate(); };
+        // The store of every cleaner and sweeper of the run: no faults armed. A removal under packs/ or trash/ through any store of the run is
+        // judged here, at the service's true time of that moment, before the object goes (F2 1+2).
+        cleanStore.reset(new SimStore(mem));
+        cleanStore->passTimes = true;
+        cleanStore->beforeRemove = [this](const std::string &k) {
+            judgeRemoval(k);
+            for (auto it = nlpGood.begin(); it != nlpGood.end();) it = it->first == k ? nlpGood.erase(it) : std::next(it);
+        };
+        for (auto &dp : devs) dp->store->beforeRemove = cleanStore->beforeRemove;
         badClock = int(rnd(devs.size()));
         for (auto &dp : devs) {
             dp->store->passTimes = true;
@@ -6752,95 +6776,100 @@ struct Sim {
         logDev(d, "retention: keep for " + (days == kForeverDays ? std::string("ever") : std::to_string(days) + " days") + (s.ok() ? "" : " (not written: " + s.message + ")"));
     }
 
-    // ---- the cleaner: R4 as steps of a computer, each of which other computers' steps can come between. Until the engine has its mover it only
-    // calls plan() and records what it would remove; with Options::pretendDelete it takes the protocol through and removes the packs.
-    bool cleanerPlan(Dev &d, PlanResult &out) {
-        GatherOptions go;
-        go.self = d.id;
-        go.localNow = localNow(d);
-        go.listAfterWriteProven = true;
-        auto in = gatherPlanInput(mem, cr(), go);
-        if (!in.ok()) { ++nCleanRefused["(gather failed)"]; return false; }
-        out = plan(in.value);
-        if (const Refused *ref = std::get_if<Refused>(&out))
-            if (ref->why == Why::OverTheCap) { const Figures f = dryRun(in.value); logDev(d, "cleaner: refused as too large: " + std::to_string(f.freeableBytes) + " of " + std::to_string(f.totalPackBytes) + " bytes (" + std::to_string(f.freeablePacks) + " packs), effective retention " + std::to_string(f.effectiveDays) + " days, now +" + std::to_string((svcNow() - kSvcBase) / 86400) + " days"); }
+    // ---- the cleaner: the engine's own (engine/cleaner.h), run on the bucket of the sim at the clocks of the sim. A step of a computer is one run() of its
+    // Cleaner and then one run() of its Sweeper (trash after 14 days). A kill (a hook answers true) and the steps of other computers, and a hold taken
+    // by a restore, come between the engine's own steps through CleanerHooks. Every removal goes through SimStore::remove, which judges it (no-lost-piece).
+    // With the plant of one of the rules (Options::plant no-lost-piece-hold, -holdorder, -settle, -policy, -copy, -sweep) that one rule is turned off.
+    bool ruleDropped(const char *rule) {
+        const std::string &p = opt.plant;
+        const char *want = p == "no-lost-piece-hold" ? "hold-recheck" : p == "no-lost-piece-holdorder" ? "hold-order" : p == "no-lost-piece-policy" ? "policy-wait"
+                         : p == "no-lost-piece-copy" ? "trash-copy" : p == "no-lost-piece-sweep" ? "liveness" : nullptr;
+        if (!want || std::strcmp(want, rule) != 0) return false;
+        plantFired = true;
         return true;
+    }
+    // S2: this computer's own writer state is settled (the after-check done, nothing announced is missing). A computer in the middle of a publish
+    // cannot say so. The plant no-lost-piece-settle leaves S2 out.
+    bool settleOwn(Dev &d) {
+        if (opt.plant == "no-lost-piece-settle") { plantFired = true; return true; }
+        if (d.inHook || d.down || d.offline) return false;
+        // Read from the computer's state folder, so that no Device is made, opened, or healed here (the runner does that, slice E4b): settled
+        // when nothing is announced-missing and no pack is pending in state/gc-pending (8 magic, u64 flag, u64 count, 32 bytes each, a checksum).
+        if (!unannouncedOf(d).empty()) return false;
+        std::ifstream in(d.state / "gc-pending", std::ios::binary);
+        if (!in) return true;
+        const Bytes raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (raw.size() < 24 + 32) return false;   // damaged: not known to be empty
+        uint64_t n = 0;
+        for (int i = 0; i < 8; ++i) n |= uint64_t(raw[16 + size_t(i)]) << (8 * i);
+        return n == 0;
+    }
+    std::function<bool()> cleanerHook(Dev &d) {
+        Dev *dp = &d;
+        return [this, dp]() {
+            interleaveAtCleaner(*dp);
+            return chance(3);   // (the computer dies here)
+        };
+    }
+    void makeCleaner(Dev &d) {
+        Dev *dp = &d;
+        CleanerConfig c;
+        c.store = cleanStore.get();
+        c.crypto = cr();
+        c.self = d.id;
+        c.localClock = [this, dp]() { return localNow(*dp); };
+        c.listAfterWriteProven = true;
+        c.settleOwn = [this, dp]() { return settleOwn(*dp); };
+        c.hooks.stopAfterIntent = c.hooks.stopAfterCopy = c.hooks.stopAfterVerify = c.hooks.stopAfterRemove = c.hooks.stopAfterLook = c.hooks.stopAfterRecheck = cleanerHook(d);
+        c.hooks.dropRule = [this](const char *rule) { return ruleDropped(rule); };
+        d.cleaner.reset(new jd::Cleaner(std::move(c)));
+    }
+    void makeSweeper(Dev &d) {
+        Dev *dp = &d;
+        SweepConfig c;
+        c.store = cleanStore.get();
+        c.crypto = cr();
+        c.self = d.id;
+        c.localClock = [this, dp]() { return localNow(*dp); };
+        c.listAfterWriteProven = true;
+        c.seenPath = (d.state / "trash-seen").string();
+        c.beforeRemove = [this, dp](const std::string &) { interleaveAtCleaner(*dp); };
+        c.dropRule = [this](const char *rule) { return ruleDropped(rule); };
+        d.sweeper.reset(new jd::Sweeper(std::move(c)));
     }
     void cleanerStep(Dev &d) {
         const uint64_t deletedBefore = nCleanDeleted;
+        ++cleanDepth;
         cleanerStepInner(d);
+        if (--cleanDepth == 0) releaseHolds();
         if (writerStub() && nCleanDeleted != deletedBefore) forgetRemovedPacks();
     }
     void cleanerStepInner(Dev &d) {
+        using O = CleanerReport::Outcome;
         ++nCleanSteps;
-        Dev::Cleaner &c = d.cleaner;
-        if (c.phase == 0) {
-            PlanResult r;
-            if (!cleanerPlan(d, r)) return;
-            if (const Refused *ref = std::get_if<Refused>(&r)) {
-                ++nCleanRefused[whyName(ref->why)];
-                return;
-            }
-            const Plan &p = std::get<Plan>(r);
-            ++nCleanPlans;
-            nCleanPlanPacks += p.packs.size();
-            nCleanBytes += p.freeBytes;
-            if (!opt.pretendDelete || p.packs.empty()) return;
-            c.intent = IntentRecord();
-            c.intent.serviceAt = p.serviceNow;
-            c.intent.localAt = p.localNow;
-            c.intent.effectiveDays = p.effectiveDays;
-            c.intent.packs = p.packs;
-            c.intent.lastBatch = p.lastBatch;
-            c.phase = 1;
-            logDev(d, "cleaner: intent for " + std::to_string(p.packs.size()) + " packs");
-        } else if (c.phase == 1) {
-            if (waitPassed(c.intent, svcDate(), localNow(d))) c.phase = 2;
-        } else if (c.phase == 2) {
-            PlanResult r;
-            if (!cleanerPlan(d, r)) return;
-            c.phase = 0;
-            if (const Refused *ref = std::get_if<Refused>(&r)) {
-                ++nCleanRefused[whyName(ref->why)];
-                return;
-            }
-            // R4 step 4 (this models slice E's intended rule, NOT today's engine rule deletableAfterWait, which voids the intent when any
-            // journal grew): the deletable set is the intersection of the intent's packs and the fresh plan, and the intent is void when the
-            // effective retention has grown (R3) or the wait has not passed on both clocks.
-            const Plan &fresh = std::get<Plan>(r);
-            if (waitPassed(c.intent, fresh.serviceNow, fresh.localNow) && fresh.effectiveDays <= c.intent.effectiveDays)
-                for (const PlanPackProof &want : c.intent.packs)
-                    for (const PlanPackProof &have : fresh.packs)
-                        if (have.key == want.key && have.modified == want.modified) { c.todo.push_back(want.key); break; }
-            if (c.todo.empty()) { ++nCleanVoid; return; }
-            c.freshBatch = fresh.lastBatch;
-            c.phase = 3;
-            logDev(d, "cleaner: removing " + std::to_string(c.todo.size()) + " packs");
-        }
-        if (c.phase == 3) {
-            // The mover (R2): one pack after the other, each re-asserted just before it is removed. A power cut may stop it between two packs;
-            // the next step carries on (and re-asserts again).
-            while (!c.todo.empty()) {
-                const std::string key = c.todo.back();
-                c.todo.pop_back();
-                // It is there, with the LastModified the plan saw, and no computer's journal ends anywhere but where the fresh plan read it.
-                const auto at = mem.modified.find(key);
-                bool ok = mem.objects.count(key) && at != mem.modified.end();
-                for (const PlanPackProof &pp : c.intent.packs)
-                    if (pp.key == key && (!ok || pp.modified != at->second)) ok = false;
-                JournalReader reader(mem, cr());
-                for (const auto &kv : c.freshBatch)
-                    if (ok && reader.highestSequence(kv.first).value != kv.second) ok = false;
-                if (!ok) ++nCleanSkipped;
-                else {
-                    removePack(key);
-                    ++nCleanDeleted;
-                    logDev(d, "cleaner: removed " + key.substr(0, 18));
-                }
-                if (!c.todo.empty() && chance(6)) return;  // (a power cut between two packs)
-            }
-            c.phase = 0;
-        }
+        if (!opt.pretendDelete || d.down || !cleanStore) return;   // (without pretendDelete nothing is removed: the step only looked)
+        if (!d.cleaner) makeCleaner(d);
+        const CleanerReport r = d.cleaner->run();
+        nCleanDeleted += r.removed;
+        nCleanCopied += r.copied;
+        nCleanSkipped += r.skipped;
+        nCleanVoid += r.voided + r.intentsDropped;
+        nCleanIntents += r.intentsWritten;
+        nCleanPruned += r.pruned;
+        if (r.outcome == O::Refused) ++nCleanRefused[whyName(r.refused.why)];
+        else if (r.outcome == O::Failed) ++nCleanRefused["(store failed)"];
+        else if (r.outcome == O::PolicyWait) ++nCleanPolicyWait;
+        else if (r.outcome == O::NotSettled) ++nCleanNotSettled;
+        else if (r.outcome == O::Changed) ++nCleanChanged;
+        d.cleanerActive = r.outcome == O::IntentWritten || r.outcome == O::Waiting || r.outcome == O::Executed || r.outcome == O::Changed || r.outcome == O::Stopped;
+        if (r.intentsWritten) logDev(d, "cleaner: " + std::to_string(r.intentsWritten) + " intents written");
+        if (r.removed) logDev(d, "cleaner: removed " + std::to_string(r.removed) + " packs (" + std::to_string(r.copied) + " copied to trash/)");
+        if (r.outcome == O::Stopped) { d.cleaner.reset(); ++nCleanKilled; return; }   // (the computer died: its program starts again)
+        if (!d.sweeper) makeSweeper(d);
+        const SweepReport w = d.sweeper->run();
+        nSwept += w.removed;
+        nSweepRestored += w.restored;
+        if (w.removed || w.restored) logDev(d, "sweep: " + std::to_string(w.removed) + " trash copies removed, " + std::to_string(w.restored) + " packs restored");
     }
     // The stand-in for the writer's half (R6, slice D), until D exists. A computer's piece index, in memory and in its cache folder, never forgets a
     // pack that is gone from the bucket, so a put of the same bytes later reuses a piece of it and journals a batch that names a pack that is no more
@@ -6856,29 +6885,94 @@ struct Sim {
             dp->checkKnown = true;
         }
     }
-    // The only way a pack leaves the bucket in the sim (the cleaner, and the plants). It is judged first, here, at the service's TRUE time of this
-    // moment and before any sync: a later jump of the clock, or a piece put into the bucket again from a disk, excuses nothing (R11, F2 1+2).
-    void removePack(const std::string &key) {
-        judgeRemoval(key);
-        if (opt.pretendDelete) {   // the mover (R2) copies a pack to trash/ before it removes it: a writer heals from there
-            const auto o = mem.objects.find(key);
-            if (o != mem.objects.end() && key.compare(0, 6, "packs/") == 0) { mem.objects["trash/" + key.substr(6)] = o->second; mem.modified["trash/" + key.substr(6)] = svcNow(); }
-        }
-        mem.objects.erase(key);
-        mem.modified.erase(key);
-        for (auto it = nlpGood.begin(); it != nlpGood.end();) it = it->first == key ? nlpGood.erase(it) : std::next(it);
-    }
-    // At a hook of a computer's publish another computer's cleaner (or its own, as a thread of the program would) may take its next step.
-    void interleaveCleaner() {
+    // The plants remove a pack here; the judgement is in SimStore::remove, so it is the same one as for the engine's own removals.
+    void removePack(const std::string &key) { cleanStore->remove(key); }
+    // At a hook of a computer's publish a cleaner (another computer's, or its own as a thread of the program would) may take its next step.
+    void interleaveAtPublish(Dev &d) {
         if (inInterleave || writerStub() || !chance(10)) return;
         std::vector<Dev *> c;
         for (auto &dp : devs)
-            if (!dp->down && !dp->offline && dp->cleaner.phase >= 1) c.push_back(dp.get());
-        if (c.empty()) return;
+            if (!dp->down && !dp->offline && (dp->cleanerActive || dp.get() == &d)) c.push_back(dp.get());
         inInterleave = true;
+        d.inHook = true;
         ++nInterleaved;
         cleanerStep(*pick(c));
+        d.inHook = false;
         inInterleave = false;
+    }
+    // At a hook of the engine's cleaner (between its steps): another computer's cleaner or sweeper takes a step, or a restore takes a hold.
+    void interleaveAtCleaner(Dev &self) {
+        if (inInterleave || writerStub() || !chance(opt.plant.empty() ? 10 : 25)) return;
+        inInterleave = true;
+        ++nInterleaved;
+        if (rnd(3) == 0) {
+            std::vector<Dev *> c;
+            for (auto &dp : devs)
+                if (dp.get() != &self && !dp->down && !dp->offline) c.push_back(dp.get());
+            if (!c.empty()) cleanerStep(*pick(c));
+        } else {
+            takeRestoreHold();
+        }
+        inInterleave = false;
+    }
+    // The versions that put a piece held by the pack `packKey` (what a restore of one of their files will read).
+    std::vector<VersionId> versionsHolding(const std::string &packKey) {
+        std::vector<VersionId> out;
+        auto idx = readPackIndex(mem, packKey, cr());
+        if (!idx.ok()) return out;
+        std::set<Fingerprint> pieces;
+        for (const PackEntry &e : idx.value) pieces.insert(e.fp);
+        JournalReader reader(truth, cr());
+        auto ids = reader.devices();
+        if (!ids.ok()) return out;
+        for (const DeviceId &id : ids.value) {
+            auto got = reader.readAfter(id, 0);
+            if (!got.ok()) continue;
+            for (const Batch &b : got.value)
+                for (size_t i = 0; i < b.changes.size() && out.size() < 40; ++i) {
+                    if (b.changes[i].kind != Change::Put) continue;
+                    for (const RecipePiece &p : b.changes[i].recipe.pieces)
+                        if (pieces.count(p.fp)) { out.push_back(VersionId{b.device, b.sequence, uint32_t(i)}); break; }
+                }
+        }
+        return out;
+    }
+    // A restore that is on its way takes a hold (R8) through a computer's Device, on versions that a pack the cleaners are about to remove holds
+    // the pieces of (else any pack). The hold stays until the cleaner step that was running when it began is over (releaseHolds).
+    void takeRestoreHold() {
+        if (heldRestores.size() >= 2) return;
+        std::vector<Dev *> c;
+        for (auto &dp : devs)
+            if (!dp->down && !dp->offline && !dp->inHook) c.push_back(dp.get());
+        if (c.empty()) return;
+        Dev &h = *pick(c);
+        std::vector<std::string> packs;
+        auto intents = listIntents(*cleanStore, cr(), std::string(), nullptr);
+        if (intents.ok()) for (const ListedIntent &li : intents.value.intents) for (const IntentPack &p : li.body.packs) if (mem.objects.count(packKeyOfName(p.name))) packs.push_back(packKeyOfName(p.name));
+        if (packs.empty()) for (const auto &kv : mem.objects) if (kv.first.compare(0, 6, kPackPrefix) == 0) packs.push_back(kv.first);
+        if (packs.empty()) return;
+        const std::vector<VersionId> versions = versionsHolding(pick(packs));
+        if (versions.empty()) return;
+        if (!h.dev) makeDevice(h);
+        h.store->arm(0, false, 0);
+        if (!h.dev->open().ok()) return;
+        std::unique_ptr<HoldKeeper> keeper = DeviceReaderAccess::makeHold(*h.dev);
+        if (!keeper) return;   // no cleanup is in play on this drive yet for that computer: a restore writes no hold then
+        if (!keeper->begin(versions).ok()) return;
+        ++nRestoreHolds;
+        SimHold sh;
+        sh.versions = versions;
+        sh.renewedAt = svcNow();
+        heldRestores.push_back({std::move(keeper), sh});
+        simHolds.clear();
+        for (const auto &hr : heldRestores) simHolds.push_back(hr.second);
+        logDev(h, "restore: a hold on " + std::to_string(versions.size()) + " versions");
+    }
+    void releaseHolds() {
+        if (heldRestores.empty()) return;
+        for (auto &hr : heldRestores) hr.first->finish();
+        heldRestores.clear();
+        simHolds.clear();
     }
 
     // ---- the promise no-lost-piece (R11). At every settle every piece that something still needs is readable from packs/ (trash/ does not count):
@@ -7056,11 +7150,13 @@ struct Sim {
     // index cannot be read is not removable at all (R2: what it names is unknown, so it counts as live). A piece that nothing needs but whose last
     // readable copy goes is remembered: rot elsewhere excuses it no longer (checkNoLostPiece).
     void judgeRemoval(const std::string &key) {
-        if (!opt.retention || skipped("no-lost-piece") || !mem.objects.count(key) || key.compare(0, 6, kPackPrefix) != 0) return;
+        const bool trash = key.compare(0, 6, kTrashPrefix) == 0;   // a copy in trash/: the pieces it holds must have a readable copy in packs/ (or be needed by nothing)
+        if (!opt.retention || skipped("no-lost-piece") || !mem.objects.count(key) || (key.compare(0, 6, kPackPrefix) != 0 && !trash)) return;
         Scope prof("judgeRemoval");
         ++nRemovalJudged;
-        const std::string when = "was in the pack " + key.substr(6, 12) + ", which was removed from the bucket at that moment (judged at the service's true time of the removal, " + std::to_string(svcNow() - kSvcBase) + " s after the start, before any sync)";
+        const std::string when = "was in the " + std::string(trash ? "trash copy " : "pack ") + key.substr(6, 12) + ", which was removed from the bucket at that moment (judged at the service's true time of the removal, " + std::to_string(svcNow() - kSvcBase) + " s after the start, before any sync)";
         auto idx = readPackIndex(mem, key, cr());
+        if (!idx.ok() && trash) return;   // a damaged copy in trash/ holds nothing anyone can read
         if (!idx.ok())
             fail("no-lost-piece", "", "no-lost-piece: the pack " + key.substr(6, 12) + " was removed from the bucket and its index cannot be read: what it names is unknown and counts as live (R2: such a pack is not removable)");
         std::vector<Batch> batches;
@@ -7073,17 +7169,25 @@ struct Sim {
         unknownWhy.rank = 0;
         for (const PackEntry &e : idx.value) {
             ++nRemovalPieces;
-            removedFrom[e.fp] = {key.substr(6, 12), svcNow()};
+            if (!trash) removedFrom[e.fp] = {key.substr(6, 12), svcNow()};
             const auto l = live.find(e.fp);
             const NlpWhy *why = l != live.end() ? &l->second : unknown ? &unknownWhy : nullptr;
             bool other = false, self = false;
-            for (const PieceLocation &w : index.locations(e.fp)) {
+            for (const PieceLocation &w : index.locations(e.fp)) {   // (packs/ only)
                 if (!nlpReadable(w, e.fp)) continue;
                 if (w.packKey == key) self = true;
                 else other = true;
             }
+            if (trash) {
+                PieceLocation here;
+                here.packKey = key;
+                here.offset = e.offset;
+                here.length = e.length;
+                self = nlpReadable(here, e.fp);
+            }
             if (other || !self) continue;
             if (why) failLost(*why, e.fp, when);
+            if (trash) continue;   // (nothing needed it, and it was no longer in packs/: the pack's own removal took its last copy from there)
             removedLastCopy[e.fp] = svcNow();
             lost.insert(e.fp);  // (the old checks allow it to be unreadable, as for a rotted piece nobody holds: nothing needed it when the cleaner took it)
         }
@@ -7193,9 +7297,9 @@ struct Sim {
         plantWhy = want == 0 ? "no pack holds the only copy of a head's piece" : "no pack holds only pieces that only a version in retention needs";
         return std::string();
     }
-    // Plant (c): not a fault. On the quiet drive, the cleaner of a computer with a right clock is taken through R4 with the service's clock
-    // moved to the first moment at which plan() chooses a pack, then over the wait, and the packs the fresh plan and the intent both name are
-    // removed. no-lost-piece must still hold.
+    // Plant (c): not a fault. On the quiet drive, the engine's cleaner of a computer with a right clock is taken through its steps with the service's
+    // clock moved to the first moment at which it writes an intent, then over the wait, and what it removes is judged as every removal is. no-lost-piece
+    // must still hold.
     std::string plantPlanDelete() {
         Dev *c = nullptr;
         for (auto &dp : devs)
@@ -7210,44 +7314,31 @@ struct Sim {
         int taken = 0;
         for (int64_t dj : fromJournals) { if (++taken > 24) break; tries.push_back(dj); }
         std::sort(tries.begin(), tries.end());
-        std::string last = "no moment gave a plan with a pack";
+        std::string last = "no moment gave an intent";
         const int64_t base = svcJump;
+        using O = CleanerReport::Outcome;
         for (int64_t dj : tries) {
-            // Probe the moment, and the moment after the wait, without moving the clock for good: the first at which both plans choose a pack
-            // that stands (a plan refused as too large at the first moment of a burst of old packs is no moment to take).
             svcJump = base + dj;
-            PlanResult r;
-            const bool ok = cleanerPlan(*c, r);
-            const Plan *p = ok ? std::get_if<Plan>(&r) : nullptr;
-            if (!p || p->packs.empty()) {
-                if (ok) { if (const Refused *ref = std::get_if<Refused>(&r)) last = std::string("plan refused: ") + whyName(ref->why); else last = "plan chose no pack"; }
-                if (ok && std::holds_alternative<Refused>(r) && std::get<Refused>(r).why != Why::OverTheCap && dj == 0) break;  // not a matter of time
+            makeCleaner(*c);   // (a program that starts again at each moment)
+            const CleanerReport r1 = c->cleaner->run();
+            if (r1.outcome != O::IntentWritten) {
+                last = std::string("the cleaner did not write an intent (outcome ") + std::to_string(int(r1.outcome)) + (r1.isRefused ? std::string(", refused: ") + whyName(r1.refused.why) : std::string()) + ")";
+                if (r1.isRefused && r1.refused.why != Why::OverTheCap && dj == 0) break;  // not a matter of time
                 continue;
             }
-            IntentRecord in;
-            in.serviceAt = p->serviceNow;
-            in.localAt = p->localNow;
-            in.effectiveDays = p->effectiveDays;
-            in.packs = p->packs;
-            in.lastBatch = p->lastBatch;
-            // The wait D, on every clock at once. On a drive that has aged this much the plan after it is often refused as too large (more
-            // is old than one sweep may take): then what is removed is what the first plan chose, with no wait (nobody writes on a quiet drive).
-            std::vector<std::string> go;
-            std::string how = "after the wait";
+            // The wait, on every clock at once; then the cleaner works through its intents (a long drive has several).
             svcJump = base + dj + kCleanWaitSeconds + 3600;
-            PlanResult r2;
-            const bool ok2 = cleanerPlan(*c, r2);
-            const Plan *p2 = ok2 ? std::get_if<Plan>(&r2) : nullptr;
-            if (p2) go = deletableAfterWait(in, *p2);
-            if (go.empty()) {
-                how = std::string("with no wait (the plan after it ") + (!ok2 ? "failed to gather" : p2 ? "held none of them" : std::string("was refused: ") + whyName(std::get<Refused>(r2).why)) + ")";
-                svcJump = base + dj;
-                for (const PlanPackProof &pp : p->packs) go.push_back(pp.key);
+            size_t removed = 0, copied = 0;
+            std::string how;
+            for (int run = 0; run < 8; ++run) {
+                const CleanerReport r2 = c->cleaner->run();
+                removed += r2.removed;
+                copied += r2.copied;
+                how = std::string("outcome ") + std::to_string(int(r2.outcome));
+                if (r2.outcome != O::Executed) break;
             }
-            uint64_t bytes = 0;
             plantFired = true;
-            for (const std::string &k : go) { const auto o = mem.objects.find(k); if (o != mem.objects.end()) bytes += o->second.size(); removePack(k); }
-            return "plan() chose " + std::to_string(p->packs.size()) + " packs after moving the service's clock " + std::to_string(dj / 86400) + " days on; " + std::to_string(go.size()) + " (" + std::to_string(bytes) + " bytes) were removed " + how;
+            return "the cleaner wrote " + std::to_string(r1.intentsWritten) + " intents after the service's clock moved " + std::to_string(dj / 86400) + " days on, and after the wait removed " + std::to_string(removed) + " packs (" + std::to_string(copied) + " copied to trash/; " + how + ")";
         }
         svcJump = base;
         plantWhy = last;
@@ -7256,10 +7347,10 @@ struct Sim {
     std::string retentionSummary() const {
         std::ostringstream o;
         o << ", retention: " << nJumps << " jumps of the service's clock, " << nEpisodes << " clock episodes, " << nPolicySet << " settings written, " << nOfflineLong
-          << " computers off past the wait, cleaner " << nCleanSteps << " steps (" << nCleanPlans << " plans choosing " << nCleanPlanPacks << " packs, " << nCleanBytes << " bytes; refused:";
+          << " computers off past the wait, cleaner " << nCleanSteps << " steps (" << nCleanIntents << " intents written, " << nCleanPolicyWait << " waits for a young policy, " << nCleanNotSettled << " not settled, " << nCleanChanged << " last looks that saw a change, " << nCleanKilled << " kills; refused:";
         if (nCleanRefused.empty()) o << " never";
         for (const auto &kv : nCleanRefused) o << " " << kv.first << " " << kv.second;
-        o << "), " << nCleanDeleted << " packs pretend-removed (" << nCleanVoid << " intents voided, " << nCleanSkipped << " skipped, " << nInterleaved << " steps at a hook), no-lost-piece judged "
+        o << "), " << nCleanDeleted << " packs pretend-removed (" << nCleanCopied << " copied to trash/, " << nCleanVoid << " intents voided, " << nCleanSkipped << " skipped, " << nCleanPruned << " intents pruned, " << nInterleaved << " steps at a hook, " << nRestoreHolds << " restore holds), " << nSwept << " trash copies swept (" << nSweepRestored << " packs restored from trash/), no-lost-piece judged "
           << nNlpSettles << " settles and " << nRemovalJudged << " removals (" << nRemovalPieces << " pieces of removed packs, " << nNlpUnknown << " settles with a batch that cannot be read, " << nNlpGrown << " pieces needed only since a longer retention and taken earlier) (" << nNlpHeadPieces << " head pieces, " << nNlpVersionPieces << " version pieces, " << nNlpHoldPieces << " hold pieces, " << nNlpUnann << " unannounced packs)";
         return o.str();
     }
@@ -7425,6 +7516,8 @@ RunResult run(const Options &options) {
     Options o = options;
     o.devices = std::max(2, std::min(5, o.devices));
     if (o.plant.compare(0, 13, "no-lost-piece") == 0) o.retention = true;  // their target is a drive that has a retention
+    for (const char *n : {"no-lost-piece-hold", "no-lost-piece-holdorder", "no-lost-piece-settle", "no-lost-piece-policy", "no-lost-piece-copy", "no-lost-piece-sweep"})
+        if (o.plant == n) o.pretendDelete = o.noWriterStub = true;  // these turn off one rule of the engine's cleaner, which runs only then (with the writer's own half, not a stand-in)
     // F2 3: half of the seeds of a run that deletes are free of the faults that leave a damaged batch, a gap, or a damaged roster entry in the bucket
     // for good (plan() refuses the whole drive for those and nothing is ever removed); the others keep every fault.
     if (o.retention && o.pretendDelete && o.seed % 2 == 0)
@@ -7459,7 +7552,19 @@ RunResult run(const Options &options) {
         std::ostringstream out;
         out << "FAILED seed=" << o.seed << " devices=" << o.devices << " step=" << sim.step << " check=" << f.check;
         if (!f.path.empty()) out << " path=" << f.path;
-        out << "\n  " << f.detail << "\n  last 40 steps";
+        out << "\n  " << f.detail;
+        if (f.check == "no-lost-piece") {   // the plants that turn off one rule of the engine's cleaner say which one
+            static const std::pair<const char *, const char *> rules[] = {
+                {"no-lost-piece-hold", "the cleaner did not list the holds again after its gather (last look and before each removal)"},
+                {"no-lost-piece-holdorder", "the cleaner read the holds after the journals and dropped a held version the journals did not show"},
+                {"no-lost-piece-settle", "the cleaner did not settle its own computer's writer state before it wrote an intent"},
+                {"no-lost-piece-policy", "the cleaner did not wait 24 hours after a new policy"},
+                {"no-lost-piece-copy", "the cleaner removed a pack without a copy in trash/"},
+                {"no-lost-piece-sweep", "the sweep did not restore a pack that holds a live piece with no readable copy in packs/"}};
+            for (const auto &rl : rules)
+                if (o.plant == rl.first) out << "\n  plant " << o.plant << ": the rule turned off: " << rl.second;
+        }
+        out << "\n  last 40 steps";
         std::vector<const Sim::Line *> show;
         for (auto it = sim.lines.rbegin(); it != sim.lines.rend() && show.size() < 40; ++it)
             if (it->devices & f.devices) show.push_back(&*it);

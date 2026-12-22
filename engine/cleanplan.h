@@ -198,9 +198,5 @@ struct IntentRecord {
 // True only when BOTH clocks say D has passed since the intent (a clock that went back, or one that jumped forward alone, does not
 // shorten the wait).
 bool waitPassed(const IntentRecord &intent, int64_t serviceNow, int64_t localNow);
-// The packs a mover may take after the wait: those in the intent AND in a fresh plan made under no longer a retention than the intent
-// (a retention that grew voids the intent), with the same LastModified, once the wait has passed on the clocks the FRESH plan was made
-// with (never a clock the caller passes), and only when every computer's journal still ends where the intent saw it. Empty otherwise.
-std::vector<std::string> deletableAfterWait(const IntentRecord &intent, const Plan &fresh);
 
 }  // namespace jd

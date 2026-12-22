@@ -355,16 +355,4 @@ bool waitPassed(const IntentRecord &intent, int64_t serviceNow, int64_t localNow
     return (__int128)serviceNow - intent.serviceAt >= kCleanWaitSeconds && (__int128)localNow - intent.localAt >= kCleanWaitSeconds;
 }
 
-std::vector<std::string> deletableAfterWait(const IntentRecord &intent, const Plan &fresh) {
-    std::vector<std::string> out;
-    if (!waitPassed(intent, fresh.serviceNow, fresh.localNow)) return out;
-    if (fresh.lastBatch != intent.lastBatch) return out;   // a journal grew (or shrank, or a computer came or went) since the intent
-    if (fresh.effectiveDays > intent.effectiveDays) return out;   // the retention grew: the intent is void
-    for (const PlanPackProof &want : intent.packs)
-        for (const PlanPackProof &have : fresh.packs)
-            if (have.key == want.key && have.modified == want.modified) { out.push_back(want.key); break; }
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
 }  // namespace jd

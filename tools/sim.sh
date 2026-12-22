@@ -18,7 +18,8 @@
 #              policy, damage the policy file, or start its program again with the option off. Checks: settings (pin, policy), off-is-today. Without it every computer is off.
 #   --retention  the retention-cleanup model (docs: tests/sim/sim.h Options::retention): the service's clock and the computers' clocks, jumps of days, a policy that changes, a
 #              cleaner step that calls plan() and records what it would remove, and the check no-lost-piece at every settle
-#   --pretend-delete  (with --retention) the cleaner really removes what plan() chose; a test of the checks; the run set FAILS if no pack was removed over the whole set (half of the seeds run free of the faults that make plan() refuse the drive)
+#   --pretend-delete  (with --retention) runs the engine's REAL cleaner and trash sweep (engine/cleaner.h) on the simulated bucket, with its intents, waits, trash copies and removals,
+#                     and judges every removal under packs/ and trash/ with no-lost-piece. The name is old and stays: the cleaner is no longer a pretend one. The run set FAILS if no pack was removed over the whole set (half of the seeds run free of the faults that make plan() refuse the drive)
 #   --no-writer-stub  (with --pretend-delete) leave out the stand-in for the writer's half (slice D): after a removal the computers' pack indexes are no longer cleared, so a put
 #              that reuses a piece of a removed pack loses it, and no-lost-piece finds that (expected to fail until D is built)
 #   --state-loss  the fault step state-loss (a computer loses its snapshot and state, its files stay) and a computer with no executable flag; the promise no-comeback judges them (off by default: the default mix draws nothing for it)
@@ -64,6 +65,7 @@ if [ "$1" = "--run-one" ]; then
         grep -o 'R3b=[0-9]* R3c=[0-9]* R3d=[0-9]* R3e=[0-9]*' "$out/$seed.log" | tail -n 1 >"$out/$seed.r3"
         # (the retention runs) the packs the pretend cleaner removed, and how many removals were judged, for the totals line
         grep -o '[0-9]* packs pretend-removed' "$out/$seed.log" | tail -n 1 | grep -o '^[0-9]*' >"$out/$seed.del"
+        grep -o '[0-9]* trash copies swept' "$out/$seed.log" | tail -n 1 | grep -o '^[0-9]*' >"$out/$seed.swept"
         grep -o 'settles and [0-9]* removals' "$out/$seed.log" | tail -n 1 | grep -o '[0-9]* removals' | grep -o '^[0-9]*' >"$out/$seed.judged"
         rm -rf "$out/$seed" "$out/$seed.log"
         echo "ok" >"$out/$seed.result"
@@ -140,7 +142,7 @@ if [ -n "$replay" ]; then
     [ "$same" -eq 4 ]
     exit $?
 fi
-rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3 "$root"/build/sim/*.del "$root"/build/sim/*.judged
+rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3 "$root"/build/sim/*.del "$root"/build/sim/*.judged "$root"/build/sim/*.swept
 export JD_SIM_ARGS="$crypt$loss $nofault $fchoice"
 export JD_SIM_STEPS="$steps" JD_SIM_LIMIT="$limit" JD_SIM_SWAPS="$swaps"
 seq "$first" $((first + seeds - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-one {}
@@ -155,14 +157,15 @@ secs=$(( $(date +%s) - start ))
 r3=$(cat "$root"/build/sim/*.r3 2>/dev/null | sed 's/R3[bcde]=//g' | awk '{b+=$1; c+=$2; d+=$3; e+=$4; n++} END {if (n) printf "Leave Out cases exercised: R3b=%d R3c=%d R3d=%d R3e=%d over %d seeds\n", b, c, d, e, n}')
 removed=$(cat "$root"/build/sim/*.del 2>/dev/null | awk '{n+=$1} END {print n+0}')
 judged=$(cat "$root"/build/sim/*.judged 2>/dev/null | awk '{n+=$1} END {print n+0}')
-rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3 "$root"/build/sim/*.del "$root"/build/sim/*.judged
+swept=$(cat "$root"/build/sim/*.swept 2>/dev/null | awk '{n+=$1} END {print n+0}')
+rm -f "$root"/build/sim/*.result "$root"/build/sim/*.r3 "$root"/build/sim/*.del "$root"/build/sim/*.judged "$root"/build/sim/*.swept
 if [ "$done_count" -lt "$seeds" ]; then
     echo "sim: only $done_count of $seeds seeds reported"
     failed=$((failed + seeds - done_count))
 fi
 [ -z "$r3" ] || echo "$r3"
 if [ -n "$pretend" ]; then
-    echo "pretend-delete: $removed packs removed over the set ($judged removals judged by no-lost-piece)"
+    echo "pretend-delete: $removed packs removed and $swept trash copies swept over the set ($judged removals judged by no-lost-piece)"
     # F2 3: a gate that deletes nothing proves nothing.
     if [ "$failed" -eq 0 ] && [ "$removed" -eq 0 ]; then
         echo "sim: GATE FAILED: --pretend-delete removed 0 packs over the set, so no-lost-piece judged no removal"

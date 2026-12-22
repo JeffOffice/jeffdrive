@@ -886,43 +886,17 @@ TEST(cleanplan_a_policy_changed_during_the_wait_voids_or_shortens_nothing_it_mus
     CHECK(!refused(first));
     if (refused(first)) return;
     CHECK_EQ(planOf(first).effectiveDays, uint64_t(30));
-    IntentRecord intent;
-    intent.serviceAt = kNow;
-    intent.localAt = kNow;
-    intent.effectiveDays = planOf(first).effectiveDays;
-    intent.packs = planOf(first).packs;
-    intent.lastBatch = planOf(first).lastBatch;
-    // Eight days later nothing changed: the pack is deletable.
+    // Eight days later nothing changed: the pack is in the plan again, with the same LastModified.
     Scene later = s;
     later.in.serviceNow = later.in.localNow = kNow + 8 * kDay;
     PlanResult fresh = plan(later.in);
     CHECK(!refused(fresh));
-    CHECK(deletableAfterWait(intent, planOf(fresh)) == std::vector<std::string>({packKeyOf(0)}));
-    // Not before the wait is over: a plan made on day 6 (S1: the clocks are the fresh plan's own, there is no clock to pass in) and the
-    // very plan the intent came from (made at the intent's own time) are both too early.
-    Scene early = s;
-    early.in.serviceNow = early.in.localNow = kNow + 6 * kDay;
-    CHECK(deletableAfterWait(intent, planOf(plan(early.in))).empty());
-    CHECK(deletableAfterWait(intent, planOf(first)).empty());
-    // A journal that grew since the intent (a computer wrote another batch, or a new one came): the intent is void.
-    Plan grew = planOf(fresh);
-    grew.lastBatch[devOf(1)] += 1;
-    CHECK(deletableAfterWait(intent, grew).empty());
-    Plan newcomer = planOf(fresh);
-    newcomer.lastBatch[devOf(9)] = 1;
-    CHECK(deletableAfterWait(intent, newcomer).empty());
-    // On day 2 the person chose Forever: that takes effect at once, so the fresh plan is empty and so is the intersection.
+    CHECK(keysOf(fresh) == std::set<std::string>({packKeyOf(0)}));
+    // On day 2 the person chose Forever: that takes effect at once, so the fresh plan is empty.
     later.in.policies.push_back(Scene::policy(2, kForeverDays, kNow + 2 * kDay));
     fresh = plan(later.in);
     CHECK(!refused(fresh));
     CHECK(keysOf(fresh).empty());
-    CHECK(deletableAfterWait(intent, planOf(fresh)).empty());
-    // A longer retention in the fresh plan voids the intent even if the pack is still in it (365 days: the pack is 250 days old, kept; so
-    // build the case where it would still be in the plan: a plan made under a longer retention that still holds the pack).
-    Plan grown = planOf(first);
-    grown.effectiveDays = 365;
-    grown.serviceNow = grown.localNow = kNow + 8 * kDay;
-    CHECK(deletableAfterWait(intent, grown).empty());
     // A shorter retention chosen during the wait takes effect 7 days after it was chosen, never before: 30 -> 7 chosen on day 1 leaves the
     // effective retention at 30 for 7 days.
     Scene shorter = s;
@@ -931,11 +905,6 @@ TEST(cleanplan_a_policy_changed_during_the_wait_voids_or_shortens_nothing_it_mus
     CHECK_EQ(planOf(plan(shorter.in)).effectiveDays, uint64_t(30));
     shorter.in.serviceNow = shorter.in.localNow = kNow + 8 * kDay + 1;
     CHECK_EQ(planOf(plan(shorter.in)).effectiveDays, uint64_t(7));
-    // The pack changed under the same name (a different LastModified): it is skipped.
-    Plan moved = planOf(first);
-    moved.packs[0].modified += 1;
-    moved.serviceNow = moved.localNow = kNow + 8 * kDay;
-    CHECK(deletableAfterWait(intent, moved).empty());
 }
 
 TEST(cleanplan_forever_and_new_packs_and_unannounced_packs_are_never_planned) {
