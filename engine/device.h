@@ -891,6 +891,8 @@ private:
     void writeStampAtOpen();
     Status refresh(bool findNew, bool ownToo, bool roster = true);
     Status refreshInner(bool findNew, bool ownToo, bool roster);
+    // The policy file and the pin, in the first-use order; no check of the option (setPolicy checks it).
+    Status writeFolderPolicy(const FolderPolicy &policy);
     void settleProbation(bool asked);
     void readRoster();  // never fails: the roster is a hint
     void joinRoster();

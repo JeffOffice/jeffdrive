@@ -37,6 +37,24 @@ FolderRule FolderPolicy::ruleFor(const std::string &path, bool isFolder) const {
     return defaultRule;
 }
 
+bool FolderPolicy::hasRuleAtOrAbove(const std::string &folder) const {
+    if (byFolder.empty()) return false;
+    if (byFolder.count(folder)) return true;
+    for (size_t at = folder.rfind('/'); at != std::string::npos && at > 0; at = folder.rfind('/', at - 1))
+        if (byFolder.count(folder.substr(0, at))) return true;
+    return false;
+}
+
+FolderPolicy FolderPolicy::withRuleMoved(const std::string &from, const std::string &to, bool keepOld) const {
+    FolderPolicy p = *this;
+    auto it = p.byFolder.find(from);
+    if (it == p.byFolder.end() || from == to || hasRuleAtOrAbove(to)) return p;
+    const FolderRule r = it->second;
+    if (!keepOld) p.byFolder.erase(it);
+    p.byFolder[to] = r;
+    return p;
+}
+
 bool FolderPolicy::valid() const {
     if (byFolder.size() > kPolicyMaxRules) return false;
     for (const auto &kv : byFolder)

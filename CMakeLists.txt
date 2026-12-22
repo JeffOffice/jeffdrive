@@ -68,6 +68,7 @@ add_library(driveengine STATIC
   engine/leaveout.cpp
   engine/nameclash.cpp
   engine/pack.cpp
+  engine/renamepair.cpp
   engine/pieceindex.cpp
   engine/pollschedule.cpp
   engine/ratelimit.cpp
@@ -176,6 +177,7 @@ add_executable(drivetests
   tests/platform_test.cpp
   tests/leaveout_test.cpp
   tests/folderpolicy_test.cpp
+  tests/rename_pair_test.cpp
   tests/freedindex_test.cpp
   tests/free_fold_test.cpp
   tests/index_reconcile_test.cpp

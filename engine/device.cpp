@@ -752,7 +752,11 @@ Status Device::setPolicy(const FolderPolicy &p) {
     if (!p.valid()) return Status::error(Status::BadArgument, "the folder policy is not valid");
     if (!opened_)
         if (Status st = open(); !st.ok()) return st;
-    // The first-use order (design 4.2): the policy, then the pin, and only then anything that acts on the policy.
+    return writeFolderPolicy(p);
+}
+
+// The first-use order (design 4.2): the policy, then the pin, and only then anything that acts on the policy.
+Status Device::writeFolderPolicy(const FolderPolicy &p) {
     const Bytes raw = p.encode();
     if (Status st = writeAtomic(state_ / "policy", raw); !st.ok()) return st;
     ooLatched_ = true;

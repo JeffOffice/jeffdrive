@@ -44,6 +44,12 @@ public:
     // strictly increasing order, a last sha256 line that is right, and nothing after it.
     static bool decode(const Bytes &raw, FolderPolicy &out);
 
+    // True if a rule line sits at `folder` itself or at a folder above it (the rule a folder's own place would give it).
+    bool hasRuleAtOrAbove(const std::string &folder) const;
+    // A folder renamed from `from` to `to` (design 7, "Effect"): a rule exactly at `from` is added at `to` and, unless `keepOld`, dropped from
+    // `from`. Rules below `from` and rules above are untouched. Without a rule at `from`, or with one already at or above `to`, the same policy.
+    FolderPolicy withRuleMoved(const std::string &from, const std::string &to, bool keepOld = false) const;
+
     bool operator==(const FolderPolicy &o) const { return defaultRule == o.defaultRule && byFolder == o.byFolder; }
     bool operator!=(const FolderPolicy &o) const { return !(*this == o); }
 };
