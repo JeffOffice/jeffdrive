@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sstream>
 #include "check.h"
+#include "cleaner.h"
 #include "cleanread.h"
 #include "drivekey.h"
 #include "hold.h"
@@ -433,5 +434,31 @@ TEST(cleanread_no_engine_code_removes_a_pack_or_copies_to_trash) {
                                 line.find("inner_.copy(from, to)") == std::string::npos;  // (the device's counting wrapper passes a call on)
             if (copies && std::string(file) != "buckettest.cpp") jdtest::fail(__FILE__, __LINE__, std::string(file) + ":" + std::to_string(n) + " copies an object: " + line);
         }
+    }
+}
+
+TEST(cleanread_the_hook_between_the_journals_and_the_holds_is_null_in_the_product) {
+    CHECK(!GatherOptions().afterJournals);
+    CHECK(!CleanerHooks().afterJournals);
+    // Only the cleaner passes it on, and nothing of a product sets it.
+    for (const char *file : {"device.cpp", "syncrunner.cpp", "cleanread.cpp"}) {
+        const std::string src = readSource(file);
+        CHECK(src.size() > 100);
+        if (std::string(file) != "cleanread.cpp" && src.find("afterJournals") != std::string::npos) jdtest::fail(__FILE__, __LINE__, std::string(file) + " names afterJournals");
+    }
+}
+
+TEST(cleanread_the_hook_between_the_journals_and_the_holds_is_called_once_in_either_order) {
+    for (bool holdsLast : {false, true}) {
+        Healthy d;
+        int calls = 0;
+        GatherOptions o;
+        o.self = dev(1);
+        o.localNow = kNow;
+        o.listAfterWriteProven = true;
+        o.holdsAfterJournals = holdsLast;
+        o.afterJournals = [&] { ++calls; };
+        CHECK(gatherPlanInput(d.mem, nullptr, o).ok());
+        CHECK_EQ(calls, 1);
     }
 }

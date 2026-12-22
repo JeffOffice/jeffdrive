@@ -69,6 +69,9 @@ struct GatherOptions {
     // A test of the simulator's checks, never set by a product: read the holds after the journals and drop from each hold a version no batch
     // read shows (the rule "holds first" turned off).
     bool holdsAfterJournals = false;
+    // A test of the simulator's checks, never set by a product (null): called once the journals are read and before gc/hold/ is read (with the
+    // holds read first it is called at the same place, after them), so a test can write a hold at that moment.
+    std::function<void()> afterJournals;
 };
 
 // "gc/intent/<32 hex>-<number>": false for any other key.

@@ -49,6 +49,7 @@ struct CleanerHooks {
     // after the gather (S6, and before each removal); "policy-wait": the 24 hour rule; "trash-copy": a pack is removed with no copy in trash/;
     // "hold-order": the holds are read after the journals and a held version the journals do not show is dropped.
     std::function<bool(const char *rule)> dropRule;
+    std::function<void()> afterJournals;   // a test of the simulator's checks (GatherOptions::afterJournals), null in a product
 };
 
 struct CleanerConfig {

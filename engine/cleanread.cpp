@@ -320,6 +320,7 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
         }
         in.devices.push_back(std::move(d));
     }
+    if (options.afterJournals) options.afterJournals();
     if (options.holdsAfterJournals) {   // a test of the checks: the old order, and a held version no batch read shows is dropped
         if (!readHolds()) return r;
         std::set<std::pair<DeviceId, uint64_t>> read;

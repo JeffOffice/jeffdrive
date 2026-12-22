@@ -302,6 +302,7 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
         go.packCache = c_.packCache;
         go.stop = c_.stop;
         go.holdsAfterJournals = dropped("hold-order");
+    go.afterJournals = c_.hooks.afterJournals;
         auto in = gatherPlanInput(store, c_.crypto, go);
         if (!in.ok()) { r.status = in.status; return Exec::Failed; }
         PlanResult pr = plan(in.value);
@@ -354,6 +355,7 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     go.packCache = c_.packCache;
     go.stop = c_.stop;
     go.holdsAfterJournals = dropped("hold-order");
+    go.afterJournals = c_.hooks.afterJournals;
     auto in = gatherPlanInput(store, c_.crypto, go);   // S1
     if (!in.ok()) { r.status = in.status; return Exec::Failed; }
     PlanResult pr = plan(in.value);
