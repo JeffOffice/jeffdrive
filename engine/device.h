@@ -1012,6 +1012,7 @@ private:
     bool unsureCovers(const std::string &path) const;
     Status advanceUnsureMark(const std::vector<std::string> &blocked);
     Status gapTest();
+    bool freedCovered(const std::string &path, int64_t sinceMs);
     std::atomic<bool> ooSettle_{false};   // ooSeen_ was set and settleOo() has not run since
     mutable std::atomic<bool> ooLatched_{false};  // oo() was true once
     mutable std::atomic<bool> ooAbsent_{false};   // the last look at the files of oo() found none (cleared by open(), a new identity, a retired id)

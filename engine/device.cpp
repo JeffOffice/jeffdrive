@@ -2895,6 +2895,17 @@ Status Device::gapTest() {
     }
 }
 
+// A batch of this computer's own (any id of its) with a Free record for `path`, written at or after `sinceMs`.
+bool Device::freedCovered(const std::string &path, int64_t sinceMs) {
+    for (const auto &b : drive_->batches()) {
+        if (b->freed.empty() || b->timeMs < sinceMs) continue;
+        if (b->device != id_ && !retiredIds().count(toHex(b->device))) continue;
+        for (const FreeRecord &f : b->freed)
+            if (f.path == path) return true;
+    }
+    return false;
+}
+
 Status Device::reconcileIndex() {
     if (!oo()) return Status::good();
     std::vector<DeviceId> ids{id_};
@@ -2907,13 +2918,26 @@ Status Device::reconcileIndex() {
         const FreedIndexRead idx = readFreedIndex(freedIndexPath(folder_, d));
         if (!idx.readable) continue;
         std::map<std::string, char> newest;  // the newest line that names the path as a path of the drive
-        for (const SpareLine &l : idx.lines)
-            if (l.kind != 'R') newest[l.path] = l.kind;
+        std::map<std::string, int64_t> freedAt;  // when the newest F line of the path was written
+        for (const SpareLine &l : idx.lines) {
+            if (l.kind == 'R') continue;
+            newest[l.path] = l.kind;
+            if (l.kind == 'F') freedAt[l.path] = l.atMs;
+        }
         for (const auto &kv : newest) {
             if (kv.second != 'F' && kv.second != 'M' && kv.second != 'D') continue;  // a later H or C: the file came back
-            auto e = snap_.files.find(kv.first);
-            if (e == snap_.files.end()) continue;
             if (!left->empty() && left->matchesPath(kv.first)) continue;
+            auto e = snap_.files.find(kv.first);
+            if (e == snap_.files.end()) {
+                // No entry: the Free batch is there, or the entry was erased and saved and the batch was never written (a stop between
+                // the two, or the folder held). The drive's own view tells: a drive file that no Free record of this computer's
+                // (written after the F line) covers is a lost Free, swept again. Re-derived, so a rewound state folder cannot lose it.
+                if (!currentState().files.count(kv.first)) continue;
+                if (fileFacts(folder_ / fs::u8path(kv.first)).kind != FileFacts::Missing) continue;
+                if (freedCovered(kv.first, freedAt.count(kv.first) ? freedAt[kv.first] : INT64_MIN)) continue;
+                sweepFree_.insert(kv.first);
+                continue;
+            }
             if (fileFacts(folder_ / fs::u8path(kv.first)).kind != FileFacts::Missing) continue;  // a file, or not known to be gone (blocked)
             snap_.files.erase(e);
             sweepFree_.insert(kv.first);
