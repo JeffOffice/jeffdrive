@@ -1311,6 +1311,8 @@ struct Sim {
             d.dev->hooks.afterPinRaise = [hit]() { if (hit("afterPinRaise")) throw PowerCut(); };
             d.dev->hooks.afterSweepBatch = [hit]() { if (hit("afterSweepBatch")) throw PowerCut(); };
             d.dev->hooks.afterHLine = [hit]() { return hit("afterHLine"); };
+            d.dev->hooks.beforeDeleteOnlineBatch = [hit]() { return hit("beforeDeleteOnlineBatch"); };
+            d.dev->hooks.afterDeleteOnlineBatch = [hit]() { return hit("afterDeleteOnlineBatch"); };
             auto before = d.dev->observer.applied;
             d.dev->observer.applied = [dp, before](const std::string &path, Device::Note kind, const std::string &by, const std::string &copyOf, uint64_t size, int64_t mtime) {
                 if (!dp->policySet) dp->appliedBeforePolicy = true;
@@ -2291,6 +2293,8 @@ struct Sim {
     bool faultFired(Dev &d) { return d.store->failed || d.store->cut || d.hookFired; }
 
     std::vector<std::string> hydrateAsk;  // the paths of the hydrate step now running (net kind 'h')
+    std::vector<OnlineDelete> deleteAsk;  // the files of the delete-online step now running (net kind 'x')
+    DeleteOnlineSummary deletedOnline;    // what it said
     PullSummary hydrated;                 // what its hydrate said
     // One network step of one computer: 's' sync, 'p' publish, 'g' pull, 'h' hydrate (the paths in hydrateAsk).
     // `fault` plans one fault into it.
@@ -2301,7 +2305,7 @@ struct Sim {
         d.hookFired = false;
         d.store->arm(0, false, 0);
         for (auto it = d.refused.begin(); it != d.refused.end();) it = --it->second <= 0 ? d.refused.erase(it) : std::next(it);
-        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : kind == 'h' ? "hydrates " + std::to_string(hydrateAsk.size()) + " file(s)" : "pulls";
+        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : kind == 'h' ? "hydrates " + std::to_string(hydrateAsk.size()) + " file(s)" : kind == 'x' ? "removes " + std::to_string(deleteAsk.size()) + " online-only file(s) from the drive" : "pulls";
         if (fault == Fault::Connection) {
             ++nConn;
             int k = 1 + int(rnd(1 + rnd(40)));
@@ -2404,8 +2408,19 @@ struct Sim {
             } else failure = "pull: " + g.status.message;
             checkLedger(d, "right after a pull");
         };
+        auto doDeleteOnline = [&]() {
+            Result<DeleteOnlineSummary> g;
+            {
+                InDevice scope(*this, d);
+                g = d.dev->deleteOnline(deleteAsk);
+            }
+            deletedOnline = g.value;
+            syncId(d);
+            if (!g.ok()) failure = "delete-online: " + g.status.message;
+        };
         try {
-            if (kind == 's') { doPublish(); if (failure.empty()) doPull(); }
+            if (kind == 'x') doDeleteOnline();
+            else if (kind == 's') { doPublish(); if (failure.empty()) doPull(); }
             else if (kind == 'r') { doPull(); if (failure.empty()) doPublish(); }
             else if (kind == 'p') doPublish();
             else doPull();  // ('g', and 'h': the pull of a hydrate)
@@ -4458,6 +4473,72 @@ struct Sim {
         }
     }
 
+    // ---- online-only S7a: "remove from the drive" (design 4.8, C9). A person picks online-only files of this computer and removes them from the drive;
+    // the program journals a Delete of each, based on the version it listed. A person's act: check 1 is told (userDeleted, "delete-online"), and a freed
+    // file removed so is no lost Free (check 5). Killed at the batch (before, after) now and then. Nothing here runs, and no random number is drawn for it,
+    // on a computer that is off.
+    uint64_t nDeleteOnline = 0, nDeleteOnlineFiles = 0, nDeleteOnlineKilled = 0;
+    void deleteOnlineStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted) return;
+        if (!d.dev) makeDevice(d);
+        syncClean(d);
+        if (d.down || !d.dev || d.dev->held() || fileFacts(d.state / "unsure").kind == FileFacts::File) return;
+        DriveState ds;
+        readAll(ds);
+        const State drive = ds.state();
+        const std::set<std::string> online = oracleOnline(d, drive, scanVisible(d));
+        std::vector<std::string> cands;
+        for (const std::string &p : online)
+            if (pathFault(p) == PathFault::None && !isTempName(p) && !isProgramCopyName(p) && !isLeft(d, p) && !d.ledger.count(p)) cands.push_back(p);
+        if (cands.empty()) return;
+        const OnlineList listed = d.dev->onlineList(std::string(), size_t(-1));
+        std::map<std::string, VersionId> versionOf;
+        for (const OnlineFile &f : listed.files) versionOf[f.path] = f.version;
+        const size_t n = 1 + size_t(rnd(std::min<size_t>(3, cands.size())));
+        std::set<std::string> chosen;
+        while (chosen.size() < n) chosen.insert(pick(cands));
+        deleteAsk.clear();
+        std::map<std::string, std::string> keyOf;
+        for (const std::string &p : chosen) {
+            const auto v = versionOf.find(p);
+            const auto f = drive.files.find(p);
+            if (v == versionOf.end() || f == drive.files.end()) continue;
+            deleteAsk.push_back({p, v->second});
+            keyOf[p] = keyOfRecipe(f->second.recipe());
+        }
+        if (deleteAsk.empty()) return;
+        const uint64_t mode = rnd(6);  // 0: killed before the batch; 1: killed after it; else clean
+        if (mode == 0) { d.cutHook = "beforeDeleteOnlineBatch"; d.cutCount = 1; }
+        else if (mode == 1) { d.cutHook = "afterDeleteOnlineBatch"; d.cutCount = 1; }
+        const DeviceId idBefore = d.id;
+        uint64_t seqBefore = 0;
+        {
+            JournalReader reader(truth, cr());
+            auto top = reader.highestSequence(idBefore);
+            if (top.ok()) seqBefore = top.value;
+        }
+        ++nDeleteOnline;
+        deletedOnline = DeleteOnlineSummary();
+        net(d, 'x', Fault::None);
+        // The Deletes now in this computer's own journal are the ones the person asked for: they are what check 1 is told about (the summary of a call
+        // that was cut off is lost, the journal is not).
+        JournalReader reader(truth, cr());
+        std::string said;
+        for (const Batch &b : reader.readAfter(idBefore, seqBefore).value)
+            for (const Change &c : b.changes) {
+                if (c.kind != Change::Delete || c.base.none()) continue;
+                const auto k = keyOf.find(c.path);
+                if (k == keyOf.end()) continue;
+                userDeleted[d.idx][c.path] = "delete-online";
+                removedKeys.insert({c.path, k->second});
+                freedLog[d.idx].erase(c.path);
+                goneSinceSettle.push_back(c.path);  // (a plan step: the vanish check accounts for the file)
+                said += (said.empty() ? "" : " ") + c.path;
+                ++nDeleteOnlineFiles;
+            }
+        if (mode < 2 && d.hookFired) ++nDeleteOnlineKilled;
+        logDev(d, "removed from the drive: " + (said.empty() ? std::string("nothing") : said) + (deletedOnline.refused.empty() ? "" : ", refused: " + deletedOnline.refused));
+    }
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
@@ -4474,6 +4555,7 @@ struct Sim {
         else if (r < 122) retireIdentityStep(d);
         else if (r < 160) folderRenameStep(d);
         else if (r < 172) renameNegativeStep(d);
+        else if (r < 184) deleteOnlineStep(d);
         else return false;
         return true;
     }
