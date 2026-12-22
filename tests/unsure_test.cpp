@@ -364,7 +364,6 @@ void writeFreedLines(const fs::path &root, const DeviceId &id, const std::string
 // is not in the count; the person's Delete All then deletes what the person deleted, and the freed file stays on the drive.
 TEST(unsure_delete_all_under_a_marker_leaves_a_freed_file_on_the_drive) {
     Rig r("unsure_deleteall", {"x.txt", "y.txt", "z.txt"});
-    writeFreedLines(r.a->root, r.id, "x.txt", 1700000100000);
     r.a->restart();
     CHECK(r.a->dev->open().ok());
     for (const char *f : {"x.txt", "y.txt", "z.txt"}) fs::remove(r.a->root / f);
@@ -378,6 +377,7 @@ TEST(unsure_delete_all_under_a_marker_leaves_a_freed_file_on_the_drive) {
     CHECK(r.a->dev->open().ok());
     CHECK(fs::exists(r.a->state / "unsure"));
     CHECK(r.a->dev->holdId() != 0);
+    writeFreedLines(r.a->root, r.id, "x.txt", 1700000100000);  // (the entry is there: the index is read at the walk, as a retire hands entries back)
     uint64_t n = 0;
     CHECK(r.a->dev->emptyNow(n));
     CHECK_EQ(n, uint64_t(2));  // y.txt and z.txt: the freed file is not counted
