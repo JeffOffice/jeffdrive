@@ -5184,6 +5184,14 @@ struct Sim {
                     const std::string &P = fk.first;
                     const auto f = drive.files.find(P);
                     if ( f == drive.files.end() || fileFacts(dp->root / P).kind != FileFacts::Missing) continue;
+                    {   // (a path the check no longer holds as freed: a person wrote it since, or a pull or a rule brought it back)
+                        bool touched = false;
+                        const auto uw = userWrote[dp->idx].find(P);
+                        if (uw != userWrote[dp->idx].end())
+                            for (const Wrote &w : uw->second) touched = touched || w.tick > fk.second.tick;
+                        const auto ar = arrived[dp->idx].find(P);
+                        if (touched || (ar != arrived[dp->idx].end() && ar->second > fk.second.tick)) continue;
+                    }
                     if (what == "records-lost") {
                         JournalReader reader(truth, cr());
                         const DeviceId id = dp->dev ? dp->dev->id() : dp->id;
