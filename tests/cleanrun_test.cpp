@@ -7,6 +7,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <thread>
 #include "check.h"
 #include "cleanread.h"
 #include "device.h"
@@ -60,13 +61,24 @@ class Spy : public MemStore {
 public:
     std::function<void()> onCopy;
     std::function<void(const std::string &prefix)> onList;
+    std::function<void()> onTail;
+    bool failLists = false;   // the bucket does not answer a listing
     Status copy(const std::string &from, const std::string &to) override {
         if (onCopy) onCopy();
         return MemStore::copy(from, to);
     }
     Result<std::vector<ListedObject>> listTimed(const std::string &prefix, const std::string &after, size_t limit) override {
         if (onList) onList(prefix);
+        if (failLists) {
+            Result<std::vector<ListedObject>> r;
+            r.status = Status::error(Status::Unavailable, "no answer");
+            return r;
+        }
         return MemStore::listTimed(prefix, after, limit);
+    }
+    Result<Tail> getTail(const std::string &key, uint64_t length) override {
+        if (onTail) onTail();
+        return MemStore::getTail(key, length);
     }
 };
 
@@ -367,8 +379,8 @@ TEST(cleanrun_a_stop_during_a_run_leaves_every_pack_in_a_place_and_the_next_run_
     // Stopped after the first copy: it is in trash/, the pack is still in packs/ (the removal did not come), nothing else was touched.
     CHECK_EQ(r.count("trash/"), size_t(1));
     CHECK_EQ(r.count("packs/"), packsBefore);
-    // Stopped: the run did not count as done, so it goes on at once (the pause flag is clear again, as a pass or a task clears it).
-    r.d(0).clearPause();
+    // Stopped: the run did not count as done, so it goes on at once. The pause flag is not left set (runCleanup clears what it found set).
+    CHECK(!r.d(0).pauseRequested());
     r.mem.onCopy = nullptr;
     CHECK(r.d(0).runCleanup().ok());
     CHECK(r.count("packs/") < packsBefore);
@@ -488,4 +500,251 @@ TEST(cleanrun_two_computers_that_both_clean_one_drive_lose_nothing) {
     Device again(r.mem, r.base / "fresh2" / "folder", r.base / "fresh2" / "state", o);
     CHECK(again.sync().ok());
     for (int f = 0; f < kFiles; ++f) CHECK(readFile(r.base / "fresh2" / "folder" / ("f" + std::to_string(f) + ".bin")) == randomBytes(2000 + uint64_t(f), 6000));
+}
+
+// ---- the review's musts
+
+TEST(cleanrun_a_cache_hit_still_reads_the_trailer_and_a_trailer_that_differs_is_a_miss) {
+    Rig r("cleanrun_cache_trailer", 1, 30);
+    r.aged();
+    GatherOptions go;
+    go.self = r.d(0).id();
+    go.localNow = r.svc;
+    go.listAfterWriteProven = true;
+    PackIndexCache cache((r.base / "cache-trailer").string());
+    go.packCache = &cache;
+    auto first = gatherPlanInput(r.mem, nullptr, go);
+    CHECK(first.ok());
+    const size_t packs = first.value.packs.size();
+    CHECK(packs > 2);
+    // A pack whose trailer is damaged in place (same key, same size, same LastModified): the entry matches by key, time and size, and
+    // only the trailer shows it. It must not be taken from the cache.
+    const std::string key = first.value.packs[0].key;
+    r.mem.objects[key][r.mem.objects[key].size() - 1] ^= 0x55;   // the last byte of the magic
+    PackIndexCache again((r.base / "cache-trailer").string());
+    go.packCache = &again;
+    auto second = gatherPlanInput(r.mem, nullptr, go);
+    CHECK(second.ok());
+    CHECK_EQ(second.value.packs.size(), packs);
+    CHECK(!second.value.packs[0].indexReadable);
+    CHECK_EQ(again.hits(), uint64_t(packs - 1));
+    for (size_t i = 1; i < packs; ++i) CHECK(second.value.packs[i].indexReadable);
+    // An entry that says the index lies elsewhere, or whose pieces were changed after they were kept, is a miss too.
+    const auto &pk = first.value.packs[1];
+    PackIndexCache hand;
+    PackIndexCache::Pieces got;
+    hand.add(pk.key, pk.modified, pk.bytes, 100, 200, pk.pieces);
+    CHECK(hand.lookup(pk.key, pk.modified, pk.bytes, 100, 200, got));
+    CHECK(got == pk.pieces);
+    CHECK(!hand.lookup(pk.key, pk.modified, pk.bytes, 101, 200, got));
+    CHECK(!hand.lookup(pk.key, pk.modified, pk.bytes, 100, 201, got));
+}
+
+TEST(cleanrun_a_failure_is_tried_again_after_1_2_4_minutes_up_to_the_interval) {
+    Rig r("cleanrun_backoff", 1, 30);
+    r.aged();
+    CountingStore &c = *r.pcs[0].store;
+    r.mem.failLists = true;
+    auto ran = [&] {
+        const int before = c.total();
+        (void)r.d(0).runCleanup();
+        return c.total() > before;
+    };
+    CHECK(ran());
+    CHECK_EQ(r.d(0).cleanupRetries(), 1);
+    for (int wait : {1, 2, 4, 8}) {   // minutes
+        r.advance(wait * 60 - 1);
+        CHECK(!ran());
+        r.advance(1);
+        CHECK(ran());
+    }
+    CHECK_EQ(r.d(0).cleanupRetries(), 5);
+    // Never longer than the interval between runs.
+    for (int i = 0; i < 12; ++i) {
+        r.advance(6 * kHour);
+        CHECK(ran());
+    }
+    // The bucket answers again: a run, and the count starts over.
+    r.mem.failLists = false;
+    r.advance(6 * kHour);
+    CHECK(r.d(0).runCleanup().ok());
+    CHECK_EQ(r.d(0).cleanupRetries(), 0);
+}
+
+TEST(cleanrun_a_stop_ends_the_idle_lists_the_gather_and_the_sweep_at_once) {
+    // The idle precheck: a stop asked during the listing of packs/ means policy/ is not listed.
+    {
+        Rig r("cleanrun_stop_idle", 1, 30);
+        r.aged();
+        int policyLists = 0;
+        bool asked = false;
+        r.mem.onList = [&](const std::string &prefix) {
+            if (prefix == "packs/" && !asked) { asked = true; r.d(0).requestPause(); }
+            if (prefix == "policy/" && asked) ++policyLists;
+        };
+        CHECK(r.d(0).runCleanup().ok());
+        CHECK(asked);
+        CHECK_EQ(policyLists, 0);
+        CHECK(!r.d(0).pauseRequested());
+        r.mem.onList = nullptr;
+        r.advance(1);
+        CHECK(r.d(0).runCleanup().ok());   // went on at once
+        CHECK_EQ(r.count("gc/intent/"), size_t(1));
+    }
+    // The gather: a stop asked at the first pack's tail means no other pack is read.
+    {
+        Rig r("cleanrun_stop_gather", 1, 30);
+        r.aged();
+        int tails = 0;
+        bool asked = false;
+        r.mem.onTail = [&] {
+            ++tails;
+            if (!asked) { asked = true; r.d(0).requestPause(); }
+        };
+        CHECK(r.d(0).runCleanup().ok());
+        CHECK(asked);
+        CHECK(tails <= 1);
+        CHECK_EQ(r.count("gc/intent/"), size_t(0));
+    }
+    // gatherPlanInput itself: a stop that is already asked ends it with Paused before anything is read.
+    {
+        Rig r("cleanrun_stop_unit", 1, 30);
+        r.aged();
+        GatherOptions go;
+        go.self = r.d(0).id();
+        go.localNow = r.svc;
+        go.listAfterWriteProven = true;
+        int asked = 0;
+        go.stop = [&] { return ++asked > 3; };
+        CountingStore c(r.mem);
+        auto got = gatherPlanInput(c, nullptr, go);
+        CHECK(!got.ok());
+        CHECK_EQ(int(got.status.code), int(Status::Paused));
+        CHECK_EQ(c.tails, 0);
+    }
+}
+
+TEST(cleanrun_the_pause_flag_is_left_as_found_so_the_next_pass_is_not_wasted) {
+    Rig r("cleanrun_pause_flag", 1, 30);
+    r.aged();
+    CHECK(r.d(0).runCleanup().ok());
+    r.advance(8 * kDay);
+    r.mem.onCopy = [&] { r.d(0).requestPause(); };
+    CHECK(r.d(0).runCleanup().ok());
+    r.mem.onCopy = nullptr;
+    CHECK(!r.d(0).pauseRequested());
+    writeFile(r.pcs[0].root / "after.bin", randomBytes(31, 4000));
+    auto sum = r.d(0).sync();
+    CHECK(sum.ok());
+    CHECK(!sum.value.published.paused);   // a stale flag would have stopped this pass before it began
+    // A flag that was set before the call is not this call's to clear.
+    r.d(0).requestPause();
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());
+    CHECK(r.d(0).pauseRequested());
+    r.d(0).clearPause();
+}
+
+TEST(cleanrun_the_last_run_is_kept_across_restarts_and_a_look_that_finds_no_change_is_not_a_run) {
+    Rig r("cleanrun_last_kept", 1, 30);
+    r.aged();
+    CHECK(r.d(0).runCleanup().ok());
+    r.advance(8 * kDay);
+    CHECK(r.d(0).runCleanup().ok());
+    auto rep = r.d(0).cleanupReport(true);
+    CHECK(rep.value.lastMoved > 0);
+    CHECK(rep.value.lastOutcome == Device::CleanupReport::LastRun::Done);
+    const int64_t at = rep.value.lastRunAt;
+    const size_t moved = rep.value.lastMoved;
+    // A new Device on the same state folder (the program started again) reports the same run.
+    {
+        Device::Options o;
+        o.displayName = "pc0";
+        Device again(r.mem, r.pcs[0].root, r.pcs[0].state, o);
+        again.hooks.clock = [&] { return r.svc * 1000; };
+        auto got = again.cleanupReport(true);
+        CHECK(got.ok());
+        CHECK_EQ(got.value.lastRunAt, at);
+        CHECK_EQ(got.value.lastMoved, moved);
+        CHECK(got.value.lastOutcome == Device::CleanupReport::LastRun::Done);
+    }
+    // To an empty plan, then a look that finds nothing changed: the run's numbers stay, only "checked at" moves.
+    r.advance(15 * kDay);
+    CHECK(r.d(0).runCleanup().ok());
+    r.advance(15 * kDay);
+    CHECK(r.d(0).runCleanup().ok());
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());   // the empty plan: the mark
+    const auto idle = r.d(0).cleanupReport(true).value;
+    r.advance(7 * kHour);
+    CHECK(r.d(0).runCleanup().ok());   // the look
+    const auto look = r.d(0).cleanupReport(true).value;
+    CHECK(look.lastUnchanged);
+    CHECK_EQ(look.lastRunAt, idle.lastRunAt);
+    CHECK(look.lastRunAt > 0);
+    CHECK(look.lastCheckedAt > idle.lastCheckedAt);
+    CHECK_EQ(look.lastEmptied, idle.lastEmptied);
+    CHECK(look.lastOutcome == Device::CleanupReport::LastRun::Done);
+}
+
+TEST(cleanrun_a_failed_waiting_or_refused_run_says_which_it_was) {
+    using LR = Device::CleanupReport::LastRun;
+    {   // waiting: an intent was written and the days have not passed
+        Rig r("cleanrun_outcome_waiting", 1, 30);
+        r.aged();
+        CHECK(r.d(0).runCleanup().ok());
+        r.advance(7 * kHour);
+        CHECK(r.d(0).runCleanup().ok());
+        CHECK(r.d(0).cleanupReport(true).value.lastOutcome == LR::Waiting);
+    }
+    {   // failed
+        Rig r("cleanrun_outcome_failed", 1, 30);
+        r.aged();
+        r.mem.failLists = true;
+        CHECK(!r.d(0).runCleanup().ok());
+        auto rep = r.d(0).cleanupReport(true);
+        r.mem.failLists = false;
+        rep = r.d(0).cleanupReport(true);
+        CHECK(rep.value.lastOutcome == LR::Failed);
+        CHECK(rep.value.lastRunAt != 0);
+    }
+}
+
+TEST(cleanrun_the_report_reads_the_pack_cache) {
+    Rig r("cleanrun_report_cache", 1, 30);
+    r.aged();
+    CountingStore &c = *r.pcs[0].store;
+    const size_t packs = r.count("packs/");
+    CHECK(packs > 2);
+    c.ranges = 0;
+    CHECK(r.d(0).cleanupReport(true).ok());   // reads every index, and keeps them
+    const int first = c.ranges;
+    CHECK(first >= int(packs));
+    CHECK(fs::exists(r.pcs[0].state / "cache" / "clean-packs"));
+    c.ranges = 0;
+    CHECK(r.d(0).cleanupReport(true).ok());
+    CHECK(c.ranges <= first - int(packs));   // no pack's index again
+}
+
+TEST(cleanrun_the_bucket_tests_result_is_kept_across_restarts_and_set_from_another_thread) {
+    Rig r("cleanrun_proven", 1, 30);
+    r.aged();
+    r.d(0).setListAfterWriteProven(false);
+    CHECK(!r.d(0).cleanupReport().value.listProven);
+    {
+        Device::Options o;
+        o.displayName = "pc0";
+        Device nd(r.mem, r.pcs[0].root, r.pcs[0].state, o);
+        CHECK(!nd.cleanupReport().value.listProven);
+        std::thread t([&] { nd.setListAfterWriteProven(true); });   // (the app's thread)
+        t.join();
+        CHECK(nd.cleanupReport().value.listProven);
+    }
+    Device::Options o;
+    o.displayName = "pc0";
+    Device later(r.mem, r.pcs[0].root, r.pcs[0].state, o);
+    CHECK(later.cleanupReport().value.listProven);   // kept
+    CHECK(saveListAfterWriteProven(r.pcs[0].state, false));
+    Device off(r.mem, r.pcs[0].root, r.pcs[0].state, o);
+    CHECK(!off.cleanupReport().value.listProven);
 }

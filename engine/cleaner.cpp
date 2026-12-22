@@ -297,6 +297,7 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
         go.localNow = localNow();
         go.listAfterWriteProven = c_.listAfterWriteProven;
         go.packCache = c_.packCache;
+        go.stop = c_.stop;
         auto in = gatherPlanInput(store, c_.crypto, go);
         if (!in.ok()) { r.status = in.status; return Exec::Failed; }
         PlanResult pr = plan(in.value);
@@ -347,6 +348,7 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     go.localNow = localNow();
     go.listAfterWriteProven = c_.listAfterWriteProven;
     go.packCache = c_.packCache;
+    go.stop = c_.stop;
     auto in = gatherPlanInput(store, c_.crypto, go);   // S1
     if (!in.ok()) { r.status = in.status; return Exec::Failed; }
     PlanResult pr = plan(in.value);
@@ -611,6 +613,7 @@ SweepReport Sweeper::run() {
     go.localNow = localNow;
     go.listAfterWriteProven = c_.listAfterWriteProven;
     go.packCache = c_.packCache;
+    go.stop = c_.stop;
     auto in = gatherPlanInput(store, c_.crypto, go);
     if (!in.ok()) return failed(in.status);
     PlanResult pr = plan(in.value);

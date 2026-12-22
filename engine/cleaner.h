@@ -60,6 +60,7 @@ struct CleanerConfig {
     std::function<bool(uint64_t)> writeIntentCounter;
     size_t maxPacksPerIntent = kMaxIntentPacks;
     PackIndexCache *packCache = nullptr;     // the gathers read an index only for a pack this has not seen (cleanread.h); none: every index
+    std::function<bool()> stop;              // true: the gathers end at once (their status is Paused); the program is stopping
     CleanerHooks hooks;
 };
 

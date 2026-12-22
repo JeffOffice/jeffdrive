@@ -2751,3 +2751,42 @@ TEST(runner_does_not_run_the_cleanup_while_it_may_not_sync) {
     CHECK_EQ(lastCleanupRun(*a), int64_t(0));
     a->runner->stop();
 }
+
+namespace {
+// A bucket that counts the listings of packs/ (the cleanup's first reads) and holds the first pack put until it is told to go on.
+class PackSpy : public MemStore {
+public:
+    std::atomic<int> packLists{0};
+    std::atomic<bool> inPut{false}, armed{false};
+    std::function<bool()> goOn;
+    Result<std::vector<ListedObject>> listTimed(const std::string &prefix, const std::string &after, size_t limit) override {
+        if (prefix == "packs/") ++packLists;
+        return MemStore::listTimed(prefix, after, limit);
+    }
+    Status put(const std::string &key, const Bytes &data) override {
+        if (key.compare(0, 6, "packs/") == 0 && armed.exchange(false)) {
+            inPut = true;
+            for (int i = 0; i < 20000 && !goOn(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return MemStore::put(key, data);
+    }
+};
+}  // namespace
+
+TEST(runner_a_task_queued_during_a_pass_goes_before_the_cleanup) {
+    PackSpy bucket;
+    int64_t svc = 1800000000;
+    auto a = makeComputer("Alpha", bucket, "runner_task_before_cleanup");
+    cleanupRig(bucket, *a, svc);
+    // The task is queued while a pass runs: the pass is asked to stop and ends, and the stop is gone when the cleanup would begin.
+    bucket.goOn = [&] { return a->device->pauseRequested(); };
+    bucket.armed = true;
+    writeFile(a->folder / "one.txt", body(1, 3000));
+    a->runner->start();
+    CHECK(untilTrue([&] { return bucket.inPut.load(); }));
+    int listsAtTask = -1;
+    CHECK(a->runner->runTask([&](Device &) { listsAtTask = bucket.packLists; }) == TaskResult::Done);
+    CHECK_EQ(listsAtTask, 0);   // the cleanup has not read the drive: the task came first
+    CHECK(a->clock->awaitIdle());
+    a->runner->stop();
+}

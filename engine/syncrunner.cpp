@@ -982,7 +982,12 @@ void SyncRunner::refreshPolicy(int64_t now) {
 // The cleanup of old versions (device.h runCleanup): between passes, on this thread, so never during a walk; a stop or pause reaches it
 // through requestPause like a pass. Nothing is asked unless the drive has a policy shorter than Forever; at most every 6 hours.
 void SyncRunner::runCleanup() {
-    if (!enterDevice()) return;
+    {   // A task that was queued before this point asked for no pause (nothing was in the device); it goes first, and the cleanup waits.
+        // One queued from here on finds inDevice_ set, under the same lock, and pauses the cleanup.
+        std::lock_guard<std::mutex> lock(m_);
+        if (stop_ || paused_ || !tasks_.empty()) return;
+        inDevice_ = true;
+    }
     (void)device_->runCleanup();   // (a failure is tried again in a minute; nothing here is a problem to show)
     leaveDevice();
 }

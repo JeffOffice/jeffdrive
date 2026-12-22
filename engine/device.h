@@ -23,6 +23,7 @@
 #include "drivestate.h"
 #include "journal.h"
 #include "leaveout.h"
+#include "listproven.h"
 #include "checkpoint.h"
 #include "cleanplan.h"
 #include "cleaner.h"
@@ -531,18 +532,26 @@ public:
         size_t lastMoved = 0, lastEmptied = 0, lastPruned = 0, lastRestored = 0;
         bool lastPolicyWait = false;      // the setting was changed less than 24 hours ago: nothing was written or removed
         bool lastRefused = false;
-        Refused lastRefusal;
-        bool lastUnchanged = false;       // nothing had changed since a run that found nothing to do: the drive was not read
+        Refused lastRefusal;              // (only `why` is kept across runs of the program)
+        bool lastUnchanged = false;       // the latest look found nothing changed since a run that found nothing to do: the drive was not read
+        int64_t lastCheckedAt = 0;        // the latest look (a run, or the lists that showed nothing changed), this computer's clock
+        // How the last real run ended. A look that found nothing changed is not a run: it moves lastCheckedAt only. Kept in state/cleanup-last.
+        enum class LastRun { None, Done, PolicyWait, Refused, Waiting, Failed };
+        LastRun lastOutcome = LastRun::None;
     };
     Result<CleanupReport> cleanupReport(bool listAfterWriteProven = false);
     // The sync runner's call, between passes beside refreshPolicy: this computer cleans the drive's old versions (cleaner.h: the Cleaner, then
     // the trash Sweeper). Any computer may. Does nothing, and makes no request, unless a policy shorter than Forever has been seen and is in
     // effect; runs at most every 6 hours of suspend-inclusive time; skips the read of the drive while nothing changed since a run that found
-    // nothing to do (at most 24 hours); stops at the next step when requestPause() is called. Failures are tried again in a minute.
+    // nothing to do (at most 24 hours); stops at the next step (a page of a listing, a pack, a copy) when requestPause() is called, and
+    // leaves the pause flag as it found it. A failure is tried again after 1 minute, then 2, 4, and so on up to the 6 hours.
     Status runCleanup();
-    // What the bucket test showed (list-after-write held, buckettest.h cleanupAvailable): cleanup plans nothing until it is true. Not kept
-    // across runs of the program: the app says it after each test of the bucket.
-    void setListAfterWriteProven(bool proven) { listProven_ = proven; }
+    // How many failures in a row runCleanup has had since its last run that did not fail.
+    int cleanupRetries() const { return cleanupRetries_; }
+    // What the bucket test showed (list-after-write held, buckettest.h cleanupAvailable): cleanup plans nothing until it is true. Callable
+    // from any thread. Kept in state/list-proven, and read again when the Device is made. The app writes it with saveListAfterWriteProven
+    // when the setup's bucket test ends, before any Device exists for the drive.
+    void setListAfterWriteProven(bool proven);
     // O4, "This computer is gone for good": writes retired/<id> for another computer, with the number of the last batch of its journal that
     // can be read now (the cleanup stops waiting for it, and for its stamp). BadArgument for this computer itself. Removes nothing.
     Status retireComputer(const DeviceId &other);
@@ -554,6 +563,7 @@ public:
     // The history queries (history.h) read these before and after to say what a query cost.
     // Forgets a request to stop that no pass or restore has answered (called by the runner after it has run a task).
     void clearPause() { pause_ = false; }
+    bool pauseRequested() const { return pause_.load(); }
     void clearCurrentFile() { progress_.setCurrentFile(std::string()); }
     uint64_t storeRequestCount() const;
     uint64_t storeBytesDownloaded() const;
@@ -897,11 +907,17 @@ private:
     std::vector<PolicyEntry> policyEntries_;   // what the last read of policy/ showed (runCleanup's gate; no request)
     size_t policyUnreadable_ = 0;
     bool policyKnown_ = false;
-    bool listProven_ = false, cleanerProven_ = false;
+    std::atomic<bool> listProven_{false};
+    bool cleanerProven_ = false;
     std::unique_ptr<Cleaner> cleaner_;
     std::unique_ptr<PackIndexCache> packCache_;
     int64_t cleanupAtMs_ = -1;                 // monoNowMs() at the last run of runCleanup; -1: none
     CleanupReport cleanupLast_;                // the last-run fields only
+    bool cleanupLastLoaded_ = false;
+    int cleanupRetries_ = 0;
+    void loadCleanupLast();
+    void saveCleanupLast();
+    PackIndexCache *packCache();
     Status cleanupIdleFingerprint(Fingerprint &fp);
     bool cleanupIdleMarked(const Fingerprint &fp);
     void cleanupIdleMark(const Fingerprint &fp);

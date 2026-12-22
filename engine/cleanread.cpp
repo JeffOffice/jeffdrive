@@ -15,9 +15,10 @@ namespace jd {
 namespace {
 
 // Every key under `prefix` with its LastModified, paged.
-Status listTimedAll(ObjectStore &store, const std::string &prefix, std::vector<ListedObject> &out) {
+Status listTimedAll(ObjectStore &store, const std::string &prefix, std::vector<ListedObject> &out, const std::function<bool()> &stop = nullptr) {
     std::string cursor;
     for (;;) {
+        if (stop && stop()) return Status::error(Status::Paused, "stopped");
         auto l = store.listTimed(prefix, cursor, 1000);
         if (!l.ok()) return l.status;
         if (l.value.empty()) return Status::good();
@@ -29,7 +30,7 @@ Status listTimedAll(ObjectStore &store, const std::string &prefix, std::vector<L
 // The bucket did not answer (the call is retried later); anything else that is an error is an answer: the object cannot be read.
 bool answered(const Status &s) { return s.code != Status::Unavailable && s.code != Status::IoError && s.code != Status::Paused; }
 
-const char kCacheMagic[8] = {'J', 'D', 'P', 'I', 'C', 'H', 0x01, '\n'};
+const char kCacheMagic[8] = {'J', 'D', 'P', 'I', 'C', 'H', 0x02, '\n'};
 
 void put64(Bytes &o, uint64_t v) {
     for (int i = 0; i < 8; ++i) o.push_back(uint8_t(v >> (8 * i)));
@@ -66,14 +67,18 @@ void PackIndexCache::load() {
     std::map<std::string, Entry> got;
     uint64_t total = 0;
     for (uint64_t i = 0; i < n; ++i) {
-        uint64_t klen = 0, mod = 0, bytes = 0, count = 0;
+        uint64_t klen = 0, mod = 0, bytes = 0, count = 0, ioff = 0, ilen = 0;
         if (!u64(klen) || klen == 0 || klen > 200 || end - at < klen) return;
         std::string key(reinterpret_cast<const char *>(&raw[at]), size_t(klen));
         at += size_t(klen);
-        if (!u64(mod) || !u64(bytes) || !u64(count) || count > (end - at) / 36) return;
+        if (!u64(mod) || !u64(bytes) || !u64(ioff) || !u64(ilen) || !u64(count) || end - at < 32 || count > (end - at - 32) / 36) return;
         Entry e;
         e.modified = int64_t(mod);
         e.bytes = bytes;
+        e.indexOffset = ioff;
+        e.indexBytes = ilen;
+        std::memcpy(e.hash.data(), &raw[at], 32);
+        at += 32;
         for (uint64_t k = 0; k < count; ++k) {
             Fingerprint fp;
             std::memcpy(fp.data(), &raw[at], 32);
@@ -83,6 +88,7 @@ void PackIndexCache::load() {
             at += 4;
             e.pieces.push_back({fp, len});
         }
+        if (hashOf(e.pieces) != e.hash) return;
         total += cost(key, e);
         got.emplace(std::move(key), std::move(e));
     }
@@ -91,10 +97,21 @@ void PackIndexCache::load() {
     bytes_ = total;
 }
 
-bool PackIndexCache::lookup(const std::string &key, int64_t modified, uint64_t bytes, Pieces &out) {
+Fingerprint PackIndexCache::hashOf(const Pieces &pieces) {
+    Bytes b;
+    b.reserve(pieces.size() * 36);
+    for (const auto &pc : pieces) {
+        b.insert(b.end(), pc.first.begin(), pc.first.end());
+        for (int i = 0; i < 4; ++i) b.push_back(uint8_t(pc.second >> (8 * i)));
+    }
+    return fingerprint(b.data(), b.size());
+}
+
+bool PackIndexCache::lookup(const std::string &key, int64_t modified, uint64_t bytes, uint64_t indexOffset, uint64_t indexBytes, Pieces &out) {
     std::lock_guard<std::mutex> lock(m_);
     auto it = entries_.find(key);
-    if (modified == kNoTime || it == entries_.end() || it->second.modified != modified || it->second.bytes != bytes) {
+    if (modified == kNoTime || it == entries_.end() || it->second.modified != modified || it->second.bytes != bytes ||
+        it->second.indexOffset != indexOffset || it->second.indexBytes != indexBytes || hashOf(it->second.pieces) != it->second.hash) {
         ++misses_;
         return false;
     }
@@ -103,13 +120,16 @@ bool PackIndexCache::lookup(const std::string &key, int64_t modified, uint64_t b
     return true;
 }
 
-void PackIndexCache::add(const std::string &key, int64_t modified, uint64_t bytes, const Pieces &pieces) {
+void PackIndexCache::add(const std::string &key, int64_t modified, uint64_t bytes, uint64_t indexOffset, uint64_t indexBytes, const Pieces &pieces) {
     if (modified == kNoTime) return;
     std::lock_guard<std::mutex> lock(m_);
     Entry e;
     e.modified = modified;
     e.bytes = bytes;
+    e.indexOffset = indexOffset;
+    e.indexBytes = indexBytes;
     e.pieces = pieces;
+    e.hash = hashOf(pieces);
     auto old = entries_.find(key);
     const uint64_t oldCost = old == entries_.end() ? 0 : cost(key, old->second);
     if (bytes_ - oldCost + cost(key, e) > max_) return;
@@ -134,7 +154,10 @@ bool PackIndexCache::finish(const std::map<std::string, int64_t> &present) {
         o.insert(o.end(), kv.first.begin(), kv.first.end());
         put64(o, uint64_t(kv.second.modified));
         put64(o, kv.second.bytes);
+        put64(o, kv.second.indexOffset);
+        put64(o, kv.second.indexBytes);
         put64(o, kv.second.pieces.size());
+        o.insert(o.end(), kv.second.hash.begin(), kv.second.hash.end());
         for (const auto &pc : kv.second.pieces) {
             o.insert(o.end(), pc.first.begin(), pc.first.end());
             for (int b = 0; b < 4; ++b) o.push_back(uint8_t(pc.second >> (8 * b)));
@@ -189,13 +212,14 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
     // a hold names is in the journals read below; a hold read after them could name one they do not show (plan() then refuses).
     {
         std::vector<ListedObject> keys;
-        Status s = listTimedAll(store, kHoldPrefix, keys);
+        Status s = listTimedAll(store, kHoldPrefix, keys, options.stop);
         if (!s.ok()) {
             if (!answered(s)) { r.status = s; return r; }
             in.gcReadable = false;
         }
         for (const ListedObject &o : keys) {
             if (!o.key.empty() && o.key.back() == '/') continue;
+            if (options.stop && options.stop()) { r.status = Status::error(Status::Paused, "stopped"); return r; }
             // A hold not renewed for 24 hours of service time is stale and ignored. A fresh one is read: the versions it names are live. One
             // that cannot be read (damaged, sealed with another key, a key of no hold's shape) may name anything, so it stops the plan.
             const bool fresh = o.modified == kNoTime || !now.ok() || now.value - o.modified <= kHoldStaleSeconds;
@@ -237,13 +261,14 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
     for (const auto &kv : side.value.stamps) all.insert(kv.first);
     for (const auto &kv : side.value.retired) all.insert(kv.first);
     for (const DeviceId &id : all) {
+        if (options.stop && options.stop()) { r.status = Status::error(Status::Paused, "stopped"); return r; }
         PlanDevice d;
         d.id = id;
         d.inRoster = side.value.roster.count(id) != 0;
         if (auto s = side.value.stamps.find(id); s != side.value.stamps.end()) d.stampSequence = s->second;
         if (auto t = side.value.retired.find(id); t != side.value.retired.end()) d.retired = t->second;
         std::vector<ListedObject> keys;
-        if (Status s = listTimedAll(store, journalPrefix(id), keys); !s.ok()) { r.status = s; return r; }
+        if (Status s = listTimedAll(store, journalPrefix(id), keys, options.stop); !s.ok()) { r.status = s; return r; }
         std::map<uint64_t, int64_t> modified;
         for (const ListedObject &o : keys) {
             DeviceId kd;
@@ -302,7 +327,7 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
     // ---- gc/: intents and holds
     {
         std::vector<ListedObject> keys;
-        Status s = listTimedAll(store, kIntentPrefix, keys);
+        Status s = listTimedAll(store, kIntentPrefix, keys, options.stop);
         if (!s.ok()) {
             if (!answered(s)) { r.status = s; return r; }
             in.gcReadable = false;
@@ -319,10 +344,11 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
     // ---- the packs
     {
         std::vector<ListedObject> keys;
-        if (Status s = listTimedAll(store, kPackPrefix, keys); !s.ok()) { r.status = s; return r; }
+        if (Status s = listTimedAll(store, kPackPrefix, keys, options.stop); !s.ok()) { r.status = s; return r; }
         for (const ListedObject &o : keys) {
             Fingerprint name;
             if (!packNameOfKey(o.key, name)) continue;
+            if (options.stop && options.stop()) { r.status = Status::error(Status::Paused, "stopped"); return r; }
             PlanPack p;
             p.key = o.key;
             p.modified = o.modified;
@@ -334,20 +360,23 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
                 continue;
             }
             p.bytes = tail.value.objectSize;
-            if (options.packCache && options.packCache->lookup(o.key, o.modified, p.bytes, p.pieces)) {   // an index read before for this very pack
-                p.indexReadable = true;
-                in.packs.push_back(std::move(p));
-                continue;
-            }
             PackTrailer tr;
             if (parseTrailer(tail.value.bytes, tail.value.objectSize, tr, crypto).ok()) {
+                // The trailer just read must say what it said when the index was kept; anything else is read again.
+                if (options.packCache && options.packCache->lookup(o.key, o.modified, p.bytes, tr.indexOffset, tr.indexBytes, p.pieces) &&
+                    p.pieces.size() == tr.count) {
+                    p.indexReadable = true;
+                    in.packs.push_back(std::move(p));
+                    continue;
+                }
+                p.pieces.clear();
                 auto idx = store.getRange(o.key, tr.indexOffset, tr.indexBytes);
                 if (!idx.ok() && idx.status.code != Status::NotFound && idx.status.code != Status::Corrupt) { r.status = idx.status; return r; }
                 std::vector<PackEntry> entries;
                 if (idx.ok() && parseIndex(idx.value, tr, entries, crypto).ok() && !entries.empty()) {
                     p.indexReadable = true;
                     for (const PackEntry &e : entries) p.pieces.push_back({e.fp, e.length});
-                    if (options.packCache) options.packCache->add(o.key, o.modified, p.bytes, p.pieces);
+                    if (options.packCache) options.packCache->add(o.key, o.modified, p.bytes, tr.indexOffset, tr.indexBytes, p.pieces);
                 }
             }
             in.packs.push_back(std::move(p));
