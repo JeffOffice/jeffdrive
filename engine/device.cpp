@@ -337,6 +337,12 @@ const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
 const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
 constexpr int64_t kGapAskMs = 60 * 1000;  // the service's time is asked at most this often by the gap rule (local monotonic time)
 constexpr int64_t kPolicyRefreshAwakeMs = int64_t(6) * 3600 * 1000;  // as the runner's: a walk after a longer gap reads policy/ first
+constexpr int64_t kCleanupEveryMs = int64_t(6) * 3600 * 1000;   // runCleanup: at most this often (suspend-inclusive clock)
+constexpr int64_t kCleanupRetryMs = 60 * 1000;                  // after a failure
+// What "nothing changed since a run that found nothing to do" is worth: a plan also changes with time alone (a version ages past the
+// retention), so the mark is not trusted past this (this computer's own clock, seconds).
+constexpr int64_t kCleanupIdleMaxSeconds = int64_t(24) * 3600;
+const char kCleanIdleMagic[8] = {'J', 'D', 'C', 'L', 'I', 'D', 0x01, '\n'};
 constexpr int64_t kGapSeconds = 600;  // the gap rule (R6): more than 10 minutes of service time between two requests
 const char kGcPendMagic[8] = {'J', 'D', 'G', 'C', 'P', 'N', 0x01, '\n'};
 constexpr int kMaxSegments = 16;  // more files than this for one computer are joined into one
@@ -1585,6 +1591,9 @@ void Device::noteRetention(const RetentionState &s) {
 Status Device::seePolicy() {
     auto set = readPolicies(*store_, crypto());
     if (!set.ok()) return set.status;
+    policyEntries_ = set.value.entries;
+    policyUnreadable_ = set.value.unreadable;
+    policyKnown_ = true;
     bool shorter = set.value.unreadable > 0;
     for (const PolicyEntry &e : set.value.entries) shorter = shorter || e.days != kForeverDays;
     if (shorter && !gcSeen_) {
@@ -2941,6 +2950,9 @@ Result<RetentionState> Device::retention() {
     // A policy that cannot be read does not fail the call: the state says so (Forever is in effect, nothing is shortened) and a
     // change of the setting is still possible.
     r.value = retentionState(set.value.entries, now.value, set.value.unreadable);
+    policyEntries_ = set.value.entries;
+    policyUnreadable_ = set.value.unreadable;
+    policyKnown_ = true;
     noteRetention(r.value);
     return r;
 }
@@ -2954,10 +2966,22 @@ Result<Device::CleanupReport> Device::cleanupReport(bool listAfterWriteProven) {
     GatherOptions o;
     o.self = id_;
     o.localNow = clockMs() / 1000;
-    o.listAfterWriteProven = listAfterWriteProven;
+    o.listAfterWriteProven = listAfterWriteProven || listProven_;
     auto in = gatherPlanInput(*store_, crypto(), o);
     if (!in.ok()) { r.status = in.status; return r; }
-    r.value.listProven = listAfterWriteProven;
+    {   // (the last run's fields)
+        CleanupReport &last = cleanupLast_;
+        r.value.lastRunAt = last.lastRunAt;
+        r.value.lastMoved = last.lastMoved;
+        r.value.lastEmptied = last.lastEmptied;
+        r.value.lastPruned = last.lastPruned;
+        r.value.lastRestored = last.lastRestored;
+        r.value.lastPolicyWait = last.lastPolicyWait;
+        r.value.lastRefused = last.lastRefused;
+        r.value.lastRefusal = last.lastRefusal;
+        r.value.lastUnchanged = last.lastUnchanged;
+    }
+    r.value.listProven = listAfterWriteProven || listProven_;
     r.value.figures = dryRun(in.value);
     const PlanResult p = plan(in.value);
     if (const Refused *x = std::get_if<Refused>(&p)) {
@@ -2968,6 +2992,162 @@ Result<Device::CleanupReport> Device::cleanupReport(bool listAfterWriteProven) {
         r.value.planPacks = std::get<Plan>(p).packs.size();
     }
     return r;
+}
+
+// ---- the cleanup run (cleaner.h): the sync runner's call
+
+namespace {
+std::string readSmall(const fs::path &p) {
+    Bytes raw;
+    if (!readWhole(p, raw) || raw.size() > 64) return std::string();
+    return std::string(raw.begin(), raw.end());
+}
+}  // namespace
+
+uint64_t Device::readIntentCounter() const {
+    const std::string t = readSmall(state_ / "intent-counter");
+    if (t.empty() || t.size() > 19 || t.find_first_not_of("0123456789") != std::string::npos) return 0;   // (the bucket and trash/ say the rest)
+    return std::stoull(t);
+}
+
+bool Device::writeIntentCounter(uint64_t n) {
+    std::error_code ec;
+    fs::create_directories(state_, ec);
+    const std::string t = std::to_string(n);
+    return writeAtomic(state_ / "intent-counter", Bytes(t.begin(), t.end())).ok();
+}
+
+// A hash of what the next run would read first: every journal key, every pack key, every policy key, each with its LastModified. Lists only
+// (a page per 1000 keys and one more to end each listing).
+Status Device::cleanupIdleFingerprint(Fingerprint &fp) {
+    Bytes all;
+    for (const char *prefix : {"journal/", "packs/", "policy/"}) {
+        all.insert(all.end(), prefix, prefix + std::strlen(prefix));
+        std::string cursor;
+        for (;;) {
+            auto l = store_->listTimed(prefix, cursor, 1000);
+            if (!l.ok()) return l.status;
+            if (l.value.empty()) break;
+            for (const ListedObject &o : l.value) {
+                all.insert(all.end(), o.key.begin(), o.key.end());
+                put64(all, uint64_t(o.modified));
+            }
+            cursor = l.value.back().key;
+        }
+        all.push_back(0);
+    }
+    fp = fingerprint(all.data(), all.size());
+    return Status::good();
+}
+
+bool Device::cleanupIdleMarked(const Fingerprint &fp) {
+    Bytes raw;
+    if (!readWhole(state_ / "cleanup-idle", raw) || raw.size() != 8 + 8 + 32 + 32 || !checksumOk(raw) || std::memcmp(raw.data(), kCleanIdleMagic, 8) != 0)
+        return false;
+    int64_t at = 0;
+    for (int i = 0; i < 8; ++i) at |= int64_t(raw[8 + size_t(i)]) << (8 * i);
+    const int64_t now = clockMs() / 1000;
+    if (now < at || now - at > kCleanupIdleMaxSeconds) return false;
+    return std::memcmp(raw.data() + 16, fp.data(), 32) == 0;
+}
+
+void Device::cleanupIdleMark(const Fingerprint &fp) {
+    Bytes o(kCleanIdleMagic, kCleanIdleMagic + 8);
+    put64(o, uint64_t(clockMs() / 1000));
+    o.insert(o.end(), fp.begin(), fp.end());
+    std::error_code ec;
+    fs::create_directories(state_, ec);
+    (void)writeAtomic(state_ / "cleanup-idle", withChecksum(std::move(o)));
+}
+
+Status Device::runCleanup() {
+    if (!opened_ || !drive_ || !gcSeen_ || !policyKnown_) return Status::good();
+    // The setting in effect, from the last read of policy/ and this computer's clock (the plan itself uses the service's time): Forever, or a
+    // policy that cannot be read, and nothing is done and nothing asked.
+    if (retentionState(policyEntries_, clockMs() / 1000, policyUnreadable_).effectiveDays == kForeverDays) return Status::good();
+    // Until the bucket test has shown list-after-write, every plan is refused (ListNotProven; the person's check says so): nothing is read.
+    if (!listProven_ || pause_.load()) return Status::good();
+    const int64_t mono = monoNowMs();
+    if (cleanupAtMs_ >= 0 && mono >= cleanupAtMs_ && mono - cleanupAtMs_ < kCleanupEveryMs) return Status::good();
+    const int64_t before = cleanupAtMs_;
+    cleanupAtMs_ = mono;
+    CleanupReport last;
+    last.lastRunAt = clockMs() / 1000;
+    auto stopped = [&] {
+        cleanupAtMs_ = before;   // not finished: the next cycle goes on
+        return Status::good();
+    };
+    auto failed = [&](const Status &s) {
+        cleanupAtMs_ = mono - kCleanupEveryMs + kCleanupRetryMs;
+        cleanupLast_ = last;
+        return s;
+    };
+
+    Fingerprint fp{};
+    if (Status s = cleanupIdleFingerprint(fp); !s.ok()) return failed(s);
+    if (cleanupIdleMarked(fp)) {
+        last.lastUnchanged = true;
+        cleanupLast_ = last;
+        return Status::good();
+    }
+    if (pause_.load()) return stopped();
+
+    if (!packCache_) packCache_.reset(new PackIndexCache((state_ / "cache" / "clean-packs").string()));
+    if (!cleaner_ || cleanerProven_ != listProven_) {
+        cleanerProven_ = listProven_;
+        CleanerConfig cc;
+        cc.listAfterWriteProven = listProven_;
+        cc.store = store_.get();
+        cc.crypto = crypto();
+        cc.self = id_;
+        cc.localClock = [this] { return clockMs() / 1000; };
+        cc.settleOwn = [this] {
+            if (!settleGcPending(nullptr).ok()) return false;
+            return gcPending_.empty() && unannounced_.empty();
+        };
+        cc.readIntentCounter = [this] { return readIntentCounter(); };
+        cc.writeIntentCounter = [this](uint64_t n) { return writeIntentCounter(n); };
+        cc.packCache = packCache_.get();
+        auto stop = [this] { return pause_.load(); };
+        cc.hooks.stopAfterIntent = cc.hooks.stopAfterCopy = cc.hooks.stopAfterVerify = cc.hooks.stopAfterRemove = stop;
+        cc.hooks.stopAfterLook = cc.hooks.stopAfterRecheck = stop;
+        cleaner_.reset(new Cleaner(std::move(cc)));
+    }
+    const CleanerReport cr = cleaner_->run();
+    using CO = CleanerReport::Outcome;
+    last.lastMoved = cr.removed;
+    last.lastPruned = cr.pruned;
+    last.lastPolicyWait = cr.outcome == CO::PolicyWait;
+    last.lastRefused = cr.outcome == CO::Refused && cr.isRefused;
+    last.lastRefusal = cr.refused;
+    if (cr.outcome == CO::Stopped || pause_.load()) {
+        cleanupLast_ = last;
+        return stopped();
+    }
+    if (cr.outcome == CO::Failed) return failed(cr.status);
+
+    SweepConfig sc;
+    sc.store = store_.get();
+    sc.crypto = crypto();
+    sc.self = id_;
+    sc.localClock = [this] { return clockMs() / 1000; };
+    sc.listAfterWriteProven = listProven_;
+    sc.seenPath = (state_ / "trash-seen").string();
+    sc.packCache = packCache_.get();
+    sc.stop = [this] { return pause_.load(); };
+    Sweeper sweeper(std::move(sc));
+    const SweepReport sr = sweeper.run();
+    last.lastEmptied = sr.removed;
+    last.lastRestored = sr.restored;
+    if (sr.outcome == SweepReport::Outcome::Refused && sr.isRefused && !last.lastRefused) {
+        last.lastRefused = true;
+        last.lastRefusal = sr.refused;
+    }
+    cleanupLast_ = last;
+    if (sr.stopped || pause_.load()) return stopped();
+    if (sr.outcome == SweepReport::Outcome::Failed) return failed(sr.status);
+    if (cr.outcome == CO::Idle && sr.outcome == SweepReport::Outcome::Idle) cleanupIdleMark(fp);
+    return Status::good();
 }
 
 Status Device::retireComputer(const DeviceId &other) {

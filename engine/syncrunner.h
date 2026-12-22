@@ -249,6 +249,7 @@ private:
     void fullSync(int64_t now);
     void doPublish(int64_t now);
     void refreshPolicy(int64_t now);
+    void runCleanup();
     void doPoll(int64_t now);
     bool hydrateAsked();
     std::vector<std::string> takeHydrate();

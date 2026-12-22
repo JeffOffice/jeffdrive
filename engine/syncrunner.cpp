@@ -979,6 +979,14 @@ void SyncRunner::refreshPolicy(int64_t now) {
     leaveDevice();
 }
 
+// The cleanup of old versions (device.h runCleanup): between passes, on this thread, so never during a walk; a stop or pause reaches it
+// through requestPause like a pass. Nothing is asked unless the drive has a policy shorter than Forever; at most every 6 hours.
+void SyncRunner::runCleanup() {
+    if (!enterDevice()) return;
+    (void)device_->runCleanup();   // (a failure is tried again in a minute; nothing here is a problem to show)
+    leaveDevice();
+}
+
 void SyncRunner::doPoll(int64_t now) {
     if (!enterDevice()) return;
     Result<PollSummary> r = device_->poll(sched_.findDevicesDue(now));
@@ -1399,6 +1407,7 @@ void SyncRunner::loop() {
             }
             // The policy is read again when the last read is more than 6 hours old (the guard against cleanup needs it); a fresh read costs nothing.
             guarded([&] { refreshPolicy(now); });
+            guarded([&] { runCleanup(); });
             if (fullScan_) {
                 guarded([&] { fullSync(now); });
                 acted = true;

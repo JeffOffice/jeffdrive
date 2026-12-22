@@ -25,6 +25,8 @@
 #include "leaveout.h"
 #include "checkpoint.h"
 #include "cleanplan.h"
+#include "cleaner.h"
+#include "cleanread.h"
 #include "pieceindex.h"
 #include "platform.h"
 #include "policy.h"
@@ -523,8 +525,24 @@ public:
         size_t planPacks = 0;   // when not refused: the packs a plan would take
         bool aboutThisComputer = false;   // the refusal names this computer (its own records), which cannot mark itself as gone
         bool listProven = false;          // the list-after-write result that was passed in (the figures say "could be freed" until it is)
+        // The last cleanup this computer ran (runCleanup; nothing before the first one): when (seconds, this computer's clock), what it moved
+        // to trash/, what it emptied from there, and why it did not go on, when it did not.
+        int64_t lastRunAt = 0;
+        size_t lastMoved = 0, lastEmptied = 0, lastPruned = 0, lastRestored = 0;
+        bool lastPolicyWait = false;      // the setting was changed less than 24 hours ago: nothing was written or removed
+        bool lastRefused = false;
+        Refused lastRefusal;
+        bool lastUnchanged = false;       // nothing had changed since a run that found nothing to do: the drive was not read
     };
     Result<CleanupReport> cleanupReport(bool listAfterWriteProven = false);
+    // The sync runner's call, between passes beside refreshPolicy: this computer cleans the drive's old versions (cleaner.h: the Cleaner, then
+    // the trash Sweeper). Any computer may. Does nothing, and makes no request, unless a policy shorter than Forever has been seen and is in
+    // effect; runs at most every 6 hours of suspend-inclusive time; skips the read of the drive while nothing changed since a run that found
+    // nothing to do (at most 24 hours); stops at the next step when requestPause() is called. Failures are tried again in a minute.
+    Status runCleanup();
+    // What the bucket test showed (list-after-write held, buckettest.h cleanupAvailable): cleanup plans nothing until it is true. Not kept
+    // across runs of the program: the app says it after each test of the bucket.
+    void setListAfterWriteProven(bool proven) { listProven_ = proven; }
     // O4, "This computer is gone for good": writes retired/<id> for another computer, with the number of the last batch of its journal that
     // can be read now (the cleanup stops waiting for it, and for its stamp). BadArgument for this computer itself. Removes nothing.
     Status retireComputer(const DeviceId &other);
@@ -876,6 +894,19 @@ private:
     Status ensurePolicyFresh();
     int64_t policyReadAwakeMs_ = -1;   // the suspend-inclusive clock (monoNowMs) at the last good read of policy/; -1: none yet
     int64_t policyReadMs_ = -1;   // the runner's clock at the last read; -1: open() read it, no time taken yet
+    std::vector<PolicyEntry> policyEntries_;   // what the last read of policy/ showed (runCleanup's gate; no request)
+    size_t policyUnreadable_ = 0;
+    bool policyKnown_ = false;
+    bool listProven_ = false, cleanerProven_ = false;
+    std::unique_ptr<Cleaner> cleaner_;
+    std::unique_ptr<PackIndexCache> packCache_;
+    int64_t cleanupAtMs_ = -1;                 // monoNowMs() at the last run of runCleanup; -1: none
+    CleanupReport cleanupLast_;                // the last-run fields only
+    Status cleanupIdleFingerprint(Fingerprint &fp);
+    bool cleanupIdleMarked(const Fingerprint &fp);
+    void cleanupIdleMark(const Fingerprint &fp);
+    uint64_t readIntentCounter() const;
+    bool writeIntentCounter(uint64_t n);
     Status guardReused(FileStore &fstore, bool journals, bool &hit);
     Status settleGcPending(PublishSummary *sum);
     Status announceOwnPacks();
