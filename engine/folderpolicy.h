@@ -46,9 +46,13 @@ public:
 
     // True if a rule line sits at `folder` itself or at a folder above it (the rule a folder's own place would give it).
     bool hasRuleAtOrAbove(const std::string &folder) const;
-    // A folder renamed from `from` to `to` (design 7, "Effect"): a rule exactly at `from` is added at `to` and, unless `keepOld`, dropped from
-    // `from`. Rules below `from` and rules above are untouched. Without a rule at `from`, or with one already at or above `to`, the same policy.
+    // A folder renamed from `from` to `to` (design 7, "Effect"; the lead's amendment of Dec 22): the rule at `from` and every rule below it are
+    // added under `to` (`from/x` becomes `to/x`) and, unless `keepOld`, dropped from where they were. A rule already at or above `to` makes it
+    // the same policy, and so does having no rule at or below `from`; a rule that already sits under `to` stays as it is.
     FolderPolicy withRuleMoved(const std::string &from, const std::string &to, bool keepOld = false) const;
+    // withRuleMoved, and for another computer's rename (C4): a folder kept only by a rule above `from` (none at `from`) that arrives at a place
+    // nothing keeps gets a keep rule at `to`. Nothing changes if `to` has a rule at or above it.
+    FolderPolicy withRenameFollowed(const std::string &from, const std::string &to, bool keepOld = false) const;
 
     bool operator==(const FolderPolicy &o) const { return defaultRule == o.defaultRule && byFolder == o.byFolder; }
     bool operator!=(const FolderPolicy &o) const { return !(*this == o); }

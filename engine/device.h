@@ -420,6 +420,8 @@ public:
         std::function<void()> afterUnsureMarker;
         // publish(): the sweep's Free batch is written (and the snapshot saved), and the marker is not updated yet. A test may throw here.
         std::function<void()> afterSweepBatch;
+        // refresh(): a followed folder rename has been written to the policy, and the cache is not saved yet. A test may throw here.
+        std::function<void()> afterRulePair;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
@@ -891,6 +893,9 @@ private:
     void writeStampAtOpen();
     Status refresh(bool findNew, bool ownToo, bool roster = true);
     Status refreshInner(bool findNew, bool ownToo, bool roster);
+    // Design 7: the folder renames other computers made in what refreshInner read (refreshNew_) move this computer's rules. Writes the
+    // policy only under oo() with the option on and the policy readable; a failure leaves refreshNew_ for the next refresh.
+    Status followRenames(bool firstRead);
     // The policy file and the pin, in the first-use order; no check of the option (setPolicy checks it).
     Status writeFolderPolicy(const FolderPolicy &policy);
     void settleProbation(bool asked);
@@ -1046,6 +1051,9 @@ private:
     std::map<DeviceId, uint64_t> readSeq_;  // the last batch read of each device
     ProbeMemory probeMemory_;      // what a 403 on a missing batch means in this bucket
     uint64_t batchesReadOfOthers_ = 0;  // running counts, for poll()
+    // Other computers' batches refreshInner added to drive_ and followRenames has not looked at yet (device, sequence); not filled by the cache replay.
+    std::vector<std::pair<DeviceId, uint64_t>> refreshNew_;
+    bool readingFirst_ = false;  // the drive was empty when the refresh that has not yet finished began: a first read pairs nothing
     uint64_t devicesFound_ = 0;
     uint64_t rosterNext_ = 1;        // the roster number to ask for next (roster.h)
     bool rosterHasSelf_ = false;

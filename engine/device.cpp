@@ -18,6 +18,7 @@
 #include "asidename.h"
 #include "history.h"
 #include "nameclash.h"
+#include "renamepair.h"
 #include "cleanread.h"
 #include "buckettest.h"
 #include "protocol.h"
@@ -2803,6 +2804,7 @@ Status Device::open() {
     checkpointBatchesLoaded_ = checkpointsRejected_ = 0;
     if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
+    refreshNew_.clear();  // (what an earlier try left: the cache and the bucket are read again below)
     if (Status st = refresh(true, true); !st.ok()) return st;
     if (ooSettle_)  // a Free record was read from the journals: the pin and the policy are looked at again
         if (Status st = settleOo(); !st.ok()) return st;
@@ -3295,9 +3297,19 @@ Status Device::flushSweepFree() {
 }
 
 Status Device::refresh(bool findNew, bool ownToo, bool roster) {
+    readingFirst_ = readingFirst_ || drive_->batchCount() == 0;  // C13: no batch at all when this refresh began
     Status st = refreshInner(findNew, ownToo, roster);
     settleProbation(roster && st.ok());
-    saveCache();  // what was read before a failure is as good as the rest
+    bool saveIt = true;
+    if (st.ok()) {
+        const bool first = readingFirst_;
+        readingFirst_ = false;
+        if (Status f = followRenames(first); !f.ok()) {
+            st = f;
+            saveIt = false;  // the policy was not written: the cache stays as it was, and the pairing runs again
+        }
+    }
+    if (saveIt) saveCache();  // what was read before a failure is as good as the rest
     if (st.ok() && ooSettle_) st = settleOo();  // a Free record of this computer's own was read now, not at open: the same step as there
     return st;
 }
@@ -3759,6 +3771,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
                 auto got = rd->readAfter(d, seq, 256, &damagedKey);
                 const size_t n = got.value.size();
                 for (Batch &b : got.value) {
+                    const uint64_t batchSeq = b.sequence;
                     seq = std::max(seq, b.sequence);
                     writer_->observe(b.lamport);
                     if (d != id_) ++batchesReadOfOthers_;
@@ -3774,7 +3787,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
                                 if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
                         }
                     }
-                    addToDrive(std::move(b));
+                    if (addToDrive(std::move(b)) && d != id_) refreshNew_.push_back({d, batchSeq});
                 }
                 if (!got.ok()) {
                     if (damagedKey.empty()) return got.status;  // the store failed
@@ -3797,6 +3810,39 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
             }
         }
     }
+    return Status::good();
+}
+
+Status Device::followRenames(bool firstRead) {
+    if (refreshNew_.empty()) return Status::good();
+    if (firstRead || !options_.folderChoice || !oo() || policyLost_) {
+        refreshNew_.clear();
+        return Status::good();
+    }
+    std::set<std::pair<DeviceId, uint64_t>> wanted(refreshNew_.begin(), refreshNew_.end());
+    std::set<DeviceId> devices;
+    for (const auto &w : wanted) devices.insert(w.first);
+    std::vector<std::shared_ptr<const Batch>> fresh, earlier;
+    const auto &all = drive_->batches();
+    for (size_t i = all.size(), seen = 0; i > 0 && seen < kRenamePairScanBatches; --i, ++seen) {
+        const auto &b = all[i - 1];
+        if (wanted.count({b->device, b->sequence})) fresh.push_back(b);
+        else if (devices.count(b->device)) earlier.push_back(b);
+    }
+    const State &state = currentState();
+    const std::vector<RenamePair> pairs = findRenamePairs(fresh, earlier, state, *drive_, false);
+    FolderPolicy next = policy_;
+    for (const RenamePair &p : pairs) {
+        // C3: the old folder's rules stay if the drive still has files under it (pairing says none do; this is the lead's rule, kept in case)
+        auto at = state.files.lower_bound(p.from + "/");
+        const bool keepOld = at != state.files.end() && at->first.size() > p.from.size() && at->first.compare(0, p.from.size() + 1, p.from + "/") == 0;
+        next = next.withRenameFollowed(p.from, p.to, keepOld);  // C4 in it; a pair seen before changes nothing
+    }
+    if (next != policy_ && next.valid()) {
+        if (Status st = writeFolderPolicy(next); !st.ok()) return st;
+        if (hooks.afterRulePair) hooks.afterRulePair();
+    }
+    refreshNew_.clear();
     return Status::good();
 }
 

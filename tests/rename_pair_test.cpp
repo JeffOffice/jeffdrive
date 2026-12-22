@@ -285,9 +285,9 @@ TEST(folderpolicy_withRuleMoved_adds_the_new_folder_and_drops_the_old_one) {
     FolderPolicy q = p.withRuleMoved("Docs", "Papers");
     CHECK(q.byFolder.count("Papers") && q.byFolder.at("Papers") == FolderRule::Keep);
     CHECK(!q.byFolder.count("Docs"));
-    CHECK(q.byFolder.count("Docs/Sub") && q.byFolder.count("Pics"));  // the others stay
+    CHECK(q.byFolder.count("Papers/Sub") && !q.byFolder.count("Docs/Sub") && q.byFolder.count("Pics"));  // the rules below move too; the others stay
     FolderPolicy c = p.withRuleMoved("Docs", "Papers", true);
-    CHECK(c.byFolder.count("Docs") && c.byFolder.count("Papers"));
+    CHECK(c.byFolder.count("Docs") && c.byFolder.count("Papers") && c.byFolder.count("Docs/Sub") && c.byFolder.count("Papers/Sub"));
     // no rule at the old folder, or one already at or above the new one: nothing changes
     CHECK(p.withRuleMoved("Nope", "Papers") == p);
     CHECK(p.withRuleMoved("Docs", "Pics/Inner") == p);

@@ -47,11 +47,25 @@ bool FolderPolicy::hasRuleAtOrAbove(const std::string &folder) const {
 
 FolderPolicy FolderPolicy::withRuleMoved(const std::string &from, const std::string &to, bool keepOld) const {
     FolderPolicy p = *this;
-    auto it = p.byFolder.find(from);
-    if (it == p.byFolder.end() || from == to || hasRuleAtOrAbove(to)) return p;
-    const FolderRule r = it->second;
-    if (!keepOld) p.byFolder.erase(it);
-    p.byFolder[to] = r;
+    if (from == to || hasRuleAtOrAbove(to)) return p;
+    // The rule at `from` and every rule below it, in the order of the map (a path and what is below it are next to each other).
+    std::vector<std::pair<std::string, FolderRule>> moving;
+    for (auto it = byFolder.lower_bound(from); it != byFolder.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
+        const std::string &k = it->first;
+        if (k == from || k[from.size()] == '/') moving.push_back(*it);  // (not "Docs2" or "Docs-old": same prefix, other folders)
+    }
+    for (const auto &m : moving) {
+        if (!keepOld) p.byFolder.erase(m.first);
+        p.byFolder.emplace(to + m.first.substr(from.size()), m.second);  // a rule already below `to` stays
+    }
+    return p;
+}
+
+FolderPolicy FolderPolicy::withRenameFollowed(const std::string &from, const std::string &to, bool keepOld) const {
+    FolderPolicy p = withRuleMoved(from, to, keepOld);
+    // R7-5 for another computer's rename: a folder kept only by an enclosing rule, arriving where nothing keeps it, is kept at its new name.
+    if (from != to && !hasRuleAtOrAbove(to) && !byFolder.count(from) && ruleFor(from, true) == FolderRule::Keep && ruleFor(to, true) == FolderRule::Off)
+        p.byFolder[to] = FolderRule::Keep;
     return p;
 }
 
