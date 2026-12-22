@@ -4069,7 +4069,7 @@ struct Sim {
             auto log = freedLog.find(d.idx);
             if (log != freedLog.end())
                 for (const auto &kv : log->second)
-                    if (!parentOf(kv.first).empty()) { blockedDir = kv.first.substr(0, kv.first.find('/')); break; }
+                    if (!parentOf(kv.first).empty() && !isLeft(d, kv.first.substr(0, kv.first.find('/')))) { blockedDir = kv.first.substr(0, kv.first.find('/')); break; }
         }
         d.dev.reset();
         d.checkKnown = true;
@@ -4119,7 +4119,7 @@ struct Sim {
                     const State drive = ds.state();
                     std::vector<std::string> others;
                     for (const auto &kv : drive.files)
-                        if (!under(kv.first, blockedDir) && d.ledger.count(kv.first) == 0 && !isTempName(kv.first) && !isLeft(d, kv.first) && fileFacts(d.root / kv.first).kind == FileFacts::File &&
+                        if (!under(kv.first, blockedDir) && d.ledger.count(kv.first) == 0 && !isTempName(kv.first) && !isLeft(d, kv.first) && !kv.second.conflictCopy && fileFacts(d.root / kv.first).kind == FileFacts::File &&
                             !freedLog[d.idx].count(kv.first))
                             others.push_back(kv.first);
                     if (!others.empty() && !d.dev->held()) {

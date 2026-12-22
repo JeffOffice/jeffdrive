@@ -199,6 +199,28 @@ TEST(unsure_u1_a_damaged_last_batch_with_a_free_sweeps_and_never_deletes) {
     CHECK_EQ(deletesOf(r.mem, "z.txt"), size_t(1));
 }
 
+// A freed file under a folder that is Left Out while the identity is retired: the first walk never reads the folder. Once the Leave Out is
+// removed, the file that is not there must not be taken for a person's delete. (Covered by retireIdentity: the entries of the lost part are
+// rewritten unverified, and a gone unverified entry is erased, never deleted: goneFate.)
+TEST(unsure_a_left_out_folder_keeps_the_freed_file_from_a_delete_when_it_is_read_again) {
+    Rig r("unsure_leftout", {"docs/x.txt", "y.txt"});
+    const uint64_t seq = writeOwnBatch(r.mem, r.id, {"docs/x.txt"});
+    CHECK(r.mem.put(journalKey(r.id, seq), Bytes{'j', 'u', 'n', 'k'}).ok());
+    fs::remove_all(r.a->root / "docs");
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    r.a->dev->setLeaveOut({"docs"});
+    CHECK(r.a->dev->publish().ok());
+    CHECK(r.a->dev->publish().ok());
+    const bool markerStands = fs::exists(r.a->state / "unsure");
+    r.a->dev->setLeaveOut({});
+    CHECK(r.a->dev->publish().ok());
+    CHECK(r.a->dev->publish().ok());
+    CHECK(!markerStands);  // (the walks never read the folder, and it was not blocked: the marker is gone, the entry is not swept)
+    CHECK_EQ(deletesOf(r.mem, "docs/x.txt"), size_t(0));
+    CHECK(driveHas(r.mem, "docs/x.txt"));
+}
+
 // A wholly freed folder: not held (not taken for an emptied disk), not deleted, and a pull is not refused.
 TEST(unsure_a_wholly_freed_folder_is_neither_held_nor_deleted_and_pull_is_not_refused) {
     Rig r("unsure_empty", {"docs/x.txt"});
