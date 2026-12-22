@@ -878,6 +878,15 @@ Status Device::retireIdentity(const std::string &damagedKey) {
     }
     // What the entries say about the files is no evidence from here on (they may name the lost part): written first.
     if (Status st = setDoubtAll(); !st.ok()) return st;
+    // U1 (design 8): the snapshot never saw some own batch (a list that fails counts), so a Free may be in the lost part. The marker is written
+    // before state/retired, and an existing marker is never put back to "first".
+    if (oo() && unsureMark_ == UnsureMark::None) {
+        auto l = store_->list(journalPrefix(old), l0_ == 0 ? std::string() : journalKey(old, l0_), 1);
+        if (!l.ok() || !l.value.empty()) {
+            if (Status st = writeUnsureMark(UnsureMark::First, {}); !st.ok()) return st;
+            if (hooks.afterUnsureMarker) hooks.afterUnsureMarker();
+        }
+    }
     const State &known = currentState();
     std::set<std::string> retired = retiredIds();
     retired.insert(toHex(old));
@@ -2585,6 +2594,7 @@ Status Device::open() {
     loadSnapshot();
     l0_ = snap_.lastSequence;  // (0 for a snapshot that is lost or dropped)
     loadDoubt();
+    loadUnsureMark();
     if (snapshotLost_ && doubtSnapSeen_) {
         // A snapshot stood while this doubt window was open, and now none does: the paths this program put or pulled in the window were
         // settled against records that are gone, and a person or the drive may have changed them since. They are in doubt again.
@@ -2628,6 +2638,7 @@ Status Device::open() {
     if (ooSettle_)  // a Free record was read from the journals: the pin and the policy are looked at again
         if (Status st = settleOo(); !st.ok()) return st;
     if (Status st = reconcileIndex(); !st.ok()) return st;
+    if (Status st = gapTest(); !st.ok()) return st;
     if (auto own = damaged_.find(id_); own == damaged_.end()) {
         writer_.reset(new JournalWriter(*store_, id_, name_, std::max(snap_.lastSequence, readSeq_[id_]) + 1,
                                         std::max(snap_.lamport, drive_->maxLamport()), crypto()));
@@ -2766,6 +2777,122 @@ void Device::writeStampAtOpen() {
     Status st = writeStamp(*store_, crypto(), id_, end);
     if (!st.ok() && st.code != Status::AccessRefused)
         std::fprintf(stderr, "JeffDrive: the stamp object was not written (tried again at the next start): %s\n", st.message.c_str());
+}
+
+// The unsure marker (design 8): "JDUNSURE 1", "first" or "pending", then one "path <p>" line for each pending prefix. A marker that cannot be
+// read is "first" (the safe side: nothing is deleted for a missing file until a walk has run to its end).
+void Device::loadUnsureMark() {
+    unsureMark_ = UnsureMark::None;
+    unsurePaths_.clear();
+    Bytes raw;
+    if (!readWhole(state_ / "unsure", raw)) return;
+    unsureMark_ = UnsureMark::First;
+    const std::string text(raw.begin(), raw.end());
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < text.size();) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        lines.push_back(text.substr(at, end - at));
+        at = end + 1;
+    }
+    if (lines.size() < 2 || lines[0] != "JDUNSURE 1") return;
+    if (lines[1] == "pending") {
+        unsureMark_ = UnsureMark::Pending;
+        for (size_t i = 2; i < lines.size(); ++i)
+            if (lines[i].compare(0, 5, "path ") == 0) unsurePaths_.insert(lines[i].substr(5));
+    } else if (lines[1] != "first") {
+        return;
+    }
+}
+
+Status Device::writeUnsureMark(UnsureMark m, const std::set<std::string> &paths) {
+    std::error_code ec;
+    if (m == UnsureMark::None) {
+        fs::remove(state_ / "unsure", ec);
+        unsureMark_ = UnsureMark::None;
+        unsurePaths_.clear();
+        return Status::good();
+    }
+    std::string text = std::string("JDUNSURE 1\n") + (m == UnsureMark::First ? "first\n" : "pending\n");
+    if (m == UnsureMark::Pending)
+        for (const std::string &p : paths) text += "path " + p + "\n";
+    if (Status st = writeAtomic(state_ / "unsure", Bytes(text.begin(), text.end())); !st.ok()) return st;
+    unsureMark_ = m;
+    unsurePaths_ = paths;
+    return Status::good();
+}
+
+// Does the marker say that a missing file at `path` is swept, not deleted?
+bool Device::unsureCovers(const std::string &path) const {
+    if (unsureMark_ == UnsureMark::First) return true;
+    for (const std::string &p : unsurePaths_)
+        if (p.empty() || (path.compare(0, p.size(), p) == 0 && (path.size() == p.size() || path[p.size()] == '/'))) return true;
+    return false;
+}
+
+// The end of a walk that ran to its end: the first walk turns "first" into the prefixes it could not read; later walks keep only the
+// pending prefixes that are still unreadable (or the unreadable part of one). Nothing left: the marker is gone.
+Status Device::advanceUnsureMark(const std::vector<std::string> &blocked) {
+    std::set<std::string> next;
+    auto under = [](const std::string &path, const std::string &prefix) {
+        return prefix.empty() || (path.compare(0, prefix.size(), prefix) == 0 && (path.size() == prefix.size() || path[prefix.size()] == '/'));
+    };
+    if (unsureMark_ == UnsureMark::First) {
+        for (const std::string &b : blocked) next.insert(b);
+    } else {
+        for (const std::string &p : unsurePaths_)
+            for (const std::string &b : blocked) {
+                if (under(p, b)) next.insert(p);
+                else if (under(b, p)) next.insert(b);
+            }
+    }
+    constexpr size_t kMaxUnsurePaths = 1000;  // (a walk that blocks more than this is a folder that cannot be read at all)
+    for (const std::string &p : next)
+        if (p.find('\n') != std::string::npos) { next = std::set<std::string>{std::string()}; break; }
+    if (next.size() > kMaxUnsurePaths) next = std::set<std::string>{std::string()};
+    if (next.empty()) return writeUnsureMark(UnsureMark::None, next);
+    if (unsureMark_ == UnsureMark::Pending && next == unsurePaths_) return Status::good();
+    return writeUnsureMark(UnsureMark::Pending, next);
+}
+
+// Design 8, the gap test: no batch is missing in the middle of this computer's own journal. M is the newest own batch the snapshot or the
+// bucket reads showed; one list after it. A later key with no readable batch M+1 is a gap, and is handled as a damaged batch (a retire).
+// A list or a read that fails fails the open (nothing fires on a network blip).
+Status Device::gapTest() {
+    if (!oo() || damaged_.count(id_)) return Status::good();
+    JournalReader strict(*store_, crypto());
+    for (;;) {
+        const uint64_t m = std::max(l0_, readSeq_[id_]);
+        auto l = store_->list(journalPrefix(id_), m == 0 ? std::string() : journalKey(id_, m), 1);
+        if (!l.ok()) return l.status;
+        if (l.value.empty()) return Status::good();
+        std::string damagedKey;
+        auto got = strict.readAfter(id_, m, 256, &damagedKey);
+        for (Batch &b : got.value) {  // a bucket that listed late: folded as refresh does
+            readSeq_[id_] = std::max(readSeq_[id_], b.sequence);
+            writer_->observe(b.lamport);
+            noteUnsaved(b);
+            noteAnnounced(b);
+            noteFreed(b);
+            forgetAnnounced(b);
+            if (b.sequence > snap_.lastSequence) {
+                fold(snap_, b, true);
+                dirty_ = true;
+                for (const Change &c : b.changes)
+                    if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
+            }
+            addToDrive(std::move(b));
+        }
+        if (!got.ok()) {
+            if (damagedKey.empty()) return got.status;
+            damaged_[id_] = damagedKey;
+            return Status::good();
+        }
+        if (got.value.empty()) {  // listed after M, and M+1 is not there: a gap
+            damaged_[id_] = journalKey(id_, m + 1);
+            return Status::good();
+        }
+    }
 }
 
 Status Device::reconcileIndex() {
@@ -4105,6 +4232,14 @@ bool Device::emptyNow(uint64_t &wouldDelete) {
     std::string found;
     std::vector<std::string> unlistable;
     if (firstFile(found, &unlistable) != 0) return false;
+    // While the unsure marker stands the next walk sweeps what is missing, it does not delete it: nothing is in question (design 8, C5).
+    if (unsureActive()) {
+        if (unsureMark_ == UnsureMark::First) return false;
+        for (const std::string &p : unsurePaths_) {
+            if (p.empty()) return false;
+            unlistable.push_back(p);
+        }
+    }
     wouldDelete = wouldDeleteCount(currentState(), {}, unlistable);
     if (wouldDelete == 0) return false;
     // A restore's own removals, waiting for their publish, are the person's act: no hold, when they are all there is to delete.
@@ -4408,6 +4543,23 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // folder left in its place. Nothing is journaled and nothing from this walk is kept (no scanner is told the files are gone, no
     // doubt marker shrinks, no seen state is saved). A listing that failed (`blocked`) is not "no file", except a subfolder the
     // system would not list (`unlistable`): it is no evidence of files, and the files recorded under it are not counted as gone.
+    auto isBlocked = [&](const std::string &path) {
+        for (const std::string &b : blocked)
+            if (b.empty() || (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/'))) return true;  // "" is the top folder: all of it
+        return false;
+    };
+    // The unsure sweep (design 8): while the marker stands, a recorded file that is not there and not blocked is swept (its entry is erased and
+    // its path goes in a Free batch at the end of the walk), never deleted. Before the guard below, so that a folder whose files were all freed
+    // is not taken for an emptied disk (the entries are already gone). Not in a held walk, and not against a Delete All or a restore's removal.
+    if (!heldWalk && !deleteAllInForce && unsureActive()) {
+        for (auto it = snap_.files.begin(); it != snap_.files.end();) {
+            const std::string &p = it->first;
+            if (seenFiles.count(p) || seenOther.count(p) || leaveOut.count(p) || isBlocked(p) || parked_.count(p) || own.count(p) || !unsureCovers(p)) { ++it; continue; }
+            sweepFree_.insert(p);
+            it = snap_.files.erase(it);
+            dirty_ = true;
+        }
+    }
     bool driveRead = false;  // the drive was read for the guard: the read below is not made again
     std::string anyFile;  // (a left-out name or one the path rules refuse is a file too: the walk did not count it)
     std::vector<std::string> unlistableNow;
@@ -4428,11 +4580,6 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         if (dirs.count(*it)) { it = snap_.unverifiedFolders.erase(it); dirty_ = true; }
         else ++it;
     }
-    auto isBlocked = [&](const std::string &path) {
-        for (const std::string &b : blocked)
-            if (b.empty() || (path.compare(0, b.size(), b) == 0 && (path.size() == b.size() || path[b.size()] == '/'))) return true;  // "" is the top folder: all of it
-        return false;
-    };
     // What the snapshot has and the disk no longer shows may be gone.
     std::vector<std::string> goneFiles, goneFolders, newLeaves;
     for (const auto &kv : snap_.files)
@@ -5094,6 +5241,15 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         }
     }
     endHold();
+    if (oo() && !sweepFree_.empty()) {  // the unsure sweep's Free batch, then the snapshot (both inside), then the marker
+        if (Status s = flushSweepFree(); !s.ok()) return s;
+        if (hooks.afterSweepBatch) hooks.afterSweepBatch();
+    }
+    if (unsureActive()) {
+        if (sweepFree_.empty()) {
+            if (Status s = advanceUnsureMark(blocked); !s.ok()) return s;
+        }
+    }
     stoppedRestore_ = false;  // (the folder was not emptied: the stopped restore is not why anything is asked)
     finishUnsureReport(unsureNow);
     finishChoiceReport(std::move(awaitNow), std::move(awaitInfoNow), doubtSkipped);

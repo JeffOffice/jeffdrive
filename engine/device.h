@@ -415,6 +415,10 @@ public:
         std::function<void()> afterPolicyWrite;
         // The pin file has just been raised to 2 (by setPolicy() or by open(): the re-raise). A test may throw here, as a power cut.
         std::function<void()> afterPinRaise;
+        // retireIdentity(): the unsure marker is written, and state/retired is not. A test may throw here, as a power cut.
+        std::function<void()> afterUnsureMarker;
+        // publish(): the sweep's Free batch is written (and the snapshot saved), and the marker is not updated yet. A test may throw here.
+        std::function<void()> afterSweepBatch;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
@@ -715,6 +719,7 @@ private:
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
     friend struct DeviceHydrateAccess;  // tests: the snapshot's entries
     friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
+    friend struct DeviceUnsureAccess;  // tests: the snapshot's entries, the sweep queue, a saved snapshot
     friend struct DeviceReaderAccess;  // tests: the readers that trust History (forgetMissingPacks, piecesInAnnouncedPacks), the index, the snapshot
     friend class History;  // history.h: asks about old versions and brings them back (reads and writes only what pull() may)
     void beginProgress(int phase) {
@@ -996,7 +1001,17 @@ private:
     std::atomic<bool> ooSeen_{false};     // a batch with Free records of this computer's own id or a retired one was read
     uint64_t l0_ = 0;                     // the sequence of this computer's own newest batch the snapshot had seen when it was loaded (0: none or lost)
     bool identityMinted_ = false;         // the last loadIdentity() made a new id because state/device was missing
-    std::set<std::string> sweepFree_;     // paths whose entry the index reconcile erased, and no Free batch says so yet
+    std::set<std::string> sweepFree_;     // paths whose entry the index reconcile or the unsure sweep erased, and no Free batch says so yet
+    // The unsure marker (state/unsure, design 8): between a retire that lost a part of this computer's own journal and the walks that follow it.
+    enum class UnsureMark { None, First, Pending };
+    UnsureMark unsureMark_ = UnsureMark::None;
+    std::set<std::string> unsurePaths_;   // Pending: the prefixes a walk could not read
+    void loadUnsureMark();
+    Status writeUnsureMark(UnsureMark m, const std::set<std::string> &paths);
+    bool unsureActive() const { return unsureMark_ != UnsureMark::None && oo(); }
+    bool unsureCovers(const std::string &path) const;
+    Status advanceUnsureMark(const std::vector<std::string> &blocked);
+    Status gapTest();
     std::atomic<bool> ooSettle_{false};   // ooSeen_ was set and settleOo() has not run since
     mutable std::atomic<bool> ooLatched_{false};  // oo() was true once
     mutable std::atomic<bool> ooAbsent_{false};   // the last look at the files of oo() found none (cleared by open(), a new identity, a retired id)
