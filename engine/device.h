@@ -1143,6 +1143,7 @@ private:
     // after-check must keep readable. gcNeededAll_: the record is missing or damaged while a pack is pending, so every piece counts.
     std::set<Fingerprint> gcNeeded_;
     bool gcNeededAll_ = false;
+    bool gcNeededDirty_ = false, gcPendingDirty_ = false;   // a save failed (or the record is to be written): the next walk saves before any batch
     bool gcSeen_ = false;
     std::atomic<uint64_t> holdSerial_{0};   // the number of the next object of a hold (hold.h)
     std::vector<std::string> pendingPacks_;

@@ -349,7 +349,7 @@ const char kCleanLastMagic[8] = {'J', 'D', 'C', 'L', 'L', 'S', 0x01, '\n'};
 const char kListProvenMagic[8] = {'J', 'D', 'L', 'P', 'R', 'V', 0x01, '\n'};
 constexpr int64_t kGapSeconds = 600;  // the gap rule (R6): more than 10 minutes of service time between two requests
 const char kGcPendMagic[8] = {'J', 'D', 'G', 'C', 'P', 'N', 0x01, '\n'};
-const char kGcNeedMagic[8] = {'J', 'D', 'G', 'C', 'N', 'D', 0x01, '\n'};
+const char kGcNeedMagic[8] = {'J', 'D', 'G', 'C', 'N', 'D', 0x02, '\n'};
 constexpr int kMaxSegments = 16;  // more files than this for one computer are joined into one
 
 Bytes withChecksum(Bytes body) {
@@ -1637,11 +1637,12 @@ void Device::loadGcPending() {
     gcNeededAll_ = false;
     if (gcPending_.empty()) return;
     Bytes nraw;
-    constexpr size_t kNHead = 8 + 8;
+    constexpr size_t kNHead = 8 + 8 + 8;
     bool ok = readWhole(state_ / "gc-needed", nraw) && nraw.size() >= kNHead + kSum && checksumOk(nraw) &&
               std::memcmp(nraw.data(), kGcNeedMagic, 8) == 0;
     if (ok) {
         In nin{nraw, 8};
+        const uint64_t flags = nin.u64();
         const uint64_t cnt = nin.u64();
         ok = !nin.bad && cnt <= (nraw.size() - kNHead - kSum) / 32 && nraw.size() == kNHead + cnt * 32 + kSum;
         for (uint64_t i = 0; ok && i < cnt; ++i) {
@@ -1650,20 +1651,25 @@ void Device::loadGcPending() {
             nin.at += 32;
             gcNeeded_.insert(f);
         }
+        if (ok && (flags & 1) != 0) gcNeededAll_ = true;   // the marker: every piece counts until nothing is pending
     }
     if (!ok) {
         gcNeeded_.clear();
         gcNeededAll_ = true;
+        gcNeededDirty_ = true;   // the marker is written at the next walk, so a later reuse cannot leave a partial record behind
     }
 }
 
 Status Device::saveGcNeeded() {
     Bytes o(kGcNeedMagic, kGcNeedMagic + 8);
+    put64(o, gcNeededAll_ ? 1 : 0);   // (while the marker stands the record is never a partial set)
     put64(o, gcNeeded_.size());
     for (const Fingerprint &f : gcNeeded_) o.insert(o.end(), f.begin(), f.end());
     std::error_code ec;
     fs::create_directories(state_, ec);
-    return writeAtomic(state_ / "gc-needed", withChecksum(std::move(o)));
+    Status st = writeAtomic(state_ / "gc-needed", withChecksum(std::move(o)));
+    gcNeededDirty_ = !st.ok();
+    return st;
 }
 
 // Nothing is pending any more: the record of what was needed goes with it.
@@ -1672,15 +1678,17 @@ void Device::dropGcNeededIfIdle() {
     const bool had = !gcNeeded_.empty() || gcNeededAll_;
     gcNeeded_.clear();
     gcNeededAll_ = false;
+    gcNeededDirty_ = false;
     std::error_code ec;
     if (had || fs::exists(state_ / "gc-needed", ec)) fs::remove(state_ / "gc-needed", ec);
 }
 
-// The pieces of the current heads this computer published.
+// The pieces of the current heads this computer published, under its own id or one it gave up.
 std::set<Fingerprint> Device::neededFromHeads() const {
     std::set<Fingerprint> out;
+    const std::set<std::string> retired = retiredIds();
     for (const auto &kv : snap_.files) {
-        if (kv.second.conflictCopy || kv.second.version.device != id_) continue;
+        if (kv.second.conflictCopy || (kv.second.version.device != id_ && retired.count(toHex(kv.second.version.device)) == 0)) continue;
         for (const RecipePiece &p : kv.second.recipe.pieces) out.insert(p.fp);
     }
     return out;
@@ -1697,7 +1705,9 @@ Status Device::saveGcPending() {
     }
     std::error_code ec;
     fs::create_directories(state_, ec);
-    return writeAtomic(state_ / "gc-pending", withChecksum(std::move(o)));
+    Status st = writeAtomic(state_ / "gc-pending", withChecksum(std::move(o)));
+    gcPendingDirty_ = !st.ok();
+    return st;
 }
 
 void Device::noteRetention(const RetentionState &s) {
@@ -1774,9 +1784,12 @@ Status Device::guardReused(FileStore &fstore, bool journals, bool &hit) {
         }
         if (!keys.empty()) neededAdded = gcNeeded_.insert(fp).second || neededAdded;
     }
-    if (neededAdded)   // (before the pack is written down: a pack pending always has its record)
+    // A save that failed earlier is made again now, before any batch, even when nothing here is new.
+    gcNeededDirty_ = gcNeededDirty_ || neededAdded;
+    gcPendingDirty_ = gcPendingDirty_ || added;
+    if (gcNeededDirty_)   // (before the pack is written down: a pack pending always has its record)
         if (Status s = saveGcNeeded(); !s.ok()) return s;
-    if (added)
+    if (gcPendingDirty_)
         if (Status s = saveGcPending(); !s.ok()) return s;
     return runGcGuard(hit, &thisWalk);
 }
@@ -1949,36 +1962,37 @@ Status Device::settleGcPending(PublishSummary *sum) {
         return needed.count(fp) != 0;
     };
     // The local file that holds a needed piece, if its bytes still hash to the piece's name (the third source, after packs/ and trash/).
-    std::map<Fingerprint, std::vector<std::pair<std::string, uint64_t>>> inFiles;
+    struct At { std::string path; uint64_t offset; uint32_t length; };
+    std::map<Fingerprint, std::vector<At>> inFiles;
     bool filesBuilt = false;
-    auto filesOf = [&](const Fingerprint &fp) -> const std::vector<std::pair<std::string, uint64_t>> & {
+    auto filesOf = [&](const Fingerprint &fp) -> const std::vector<At> & {
         if (!filesBuilt) {
             for (const auto &kv : snap_.files) {
-                if (kv.second.conflictCopy) continue;
+                if (kv.second.conflictCopy || kv.second.unverified || sweepFree_.count(kv.first)) continue;   // (online-only and freed files have no bytes here)
                 uint64_t off = 0;
                 for (const RecipePiece &p : kv.second.recipe.pieces) {
-                    inFiles[p.fp].emplace_back(kv.first, off);
+                    inFiles[p.fp].push_back(At{kv.first, off, p.length});
                     off += p.length;
                 }
             }
             filesBuilt = true;
         }
-        static const std::vector<std::pair<std::string, uint64_t>> none;
+        static const std::vector<At> none;
         auto it = inFiles.find(fp);
         return it == inFiles.end() ? none : it->second;
     };
     auto fromDisk = [&](const Fingerprint &fp, Bytes &out) {
-        for (const auto &f : filesOf(fp)) {
-            uint32_t len = 0;
-            const Entry &e = snap_.files.at(f.first);
-            for (const RecipePiece &p : e.recipe.pieces)
-                if (p.fp == fp) { len = p.length; break; }
-            std::ifstream in(folder_ / fs::u8path(f.first), std::ios::binary);
+        for (const At &f : filesOf(fp)) {
+            // Only an ordinary file that is here: a link, a placeholder, or a file that is not there is never read, and nothing is hydrated.
+            const fs::path disk = folder_ / fs::u8path(f.path);
+            const FileFacts facts = fileFacts(disk);
+            if (facts.kind != FileFacts::File || facts.size < f.offset + f.length) continue;
+            std::ifstream in(disk, std::ios::binary);
             if (!in) continue;
-            in.seekg(std::streamoff(f.second));
-            Bytes buf(len);
-            in.read(reinterpret_cast<char *>(buf.data()), std::streamsize(len));
-            if (size_t(in.gcount()) != len || pieceFingerprint(crypto(), buf.data(), buf.size()) != fp) continue;
+            in.seekg(std::streamoff(f.offset));
+            Bytes buf(f.length);
+            in.read(reinterpret_cast<char *>(buf.data()), std::streamsize(f.length));
+            if (size_t(in.gcount()) != f.length || pieceFingerprint(crypto(), buf.data(), buf.size()) != fp) continue;
             out = std::move(buf);
             return true;
         }
@@ -2061,6 +2075,20 @@ Status Device::settleGcPending(PublishSummary *sum) {
         if (done && gcPending_.erase(kv.first)) changed = true;
     }
     if (changed) (void)saveGcPending();
+    if (!gcPending_.empty() && !gcNeededAll_) {   // the record keeps only pieces of a pack that is still pending
+        std::set<Fingerprint> keep;
+        bool known = true;
+        for (const std::string &k : gcPending_) {
+            auto it = inPack.find(k);
+            if (it == inPack.end() || it->second.empty()) { known = false; break; }   // (a pack whose pieces are not known keeps everything)
+            keep.insert(it->second.begin(), it->second.end());
+        }
+        if (known) {
+            const size_t before = gcNeeded_.size();
+            for (auto it = gcNeeded_.begin(); it != gcNeeded_.end();) it = keep.count(*it) ? std::next(it) : gcNeeded_.erase(it);
+            if (gcNeeded_.size() != before) (void)saveGcNeeded();
+        }
+    }
     dropGcNeededIfIdle();
     if (!lost.empty()) {
         if (sum) sum->piecesUnhealed += lost.size();
@@ -2068,7 +2096,7 @@ Status Device::settleGcPending(PublishSummary *sum) {
         std::set<std::string> named;
         for (const Fingerprint &fp : lost)
             for (const auto &f : filesOf(fp))
-                if (named.insert(f.first).second && named.size() <= 3) files += (files.empty() ? "" : ", ") + std::string("\"") + f.first + "\"";
+                if (named.insert(f.path).second && named.size() <= 3) files += (files.empty() ? "" : ", ") + std::string("\"") + f.path + "\"";
         const std::string why = std::to_string(lost.size()) + " pieces named by batches of this computer are in a pack a cleaner took, and no copy of them can be read from the bucket" +
                                 (files.empty() ? std::string() : "; the file " + files + " changed on this computer or is gone, so it cannot be mended from the disk");
         // (a needed piece that no file here holds any more was named by an older version of a file)
