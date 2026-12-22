@@ -1292,6 +1292,7 @@ struct Sim {
                 if (hit("afterPolicyWrite")) throw PowerCut();
             };
             d.dev->hooks.afterPinRaise = [hit]() { if (hit("afterPinRaise")) throw PowerCut(); };
+            d.dev->hooks.afterSweepBatch = [hit]() { if (hit("afterSweepBatch")) throw PowerCut(); };
             d.dev->hooks.afterHLine = [hit]() { return hit("afterHLine"); };
             auto before = d.dev->observer.applied;
             d.dev->observer.applied = [dp, before](const std::string &path, Device::Note kind, const std::string &by, const std::string &copyOf, uint64_t size, int64_t mtime) {
@@ -4138,6 +4139,11 @@ struct Sim {
                 }
             }
             fs::permissions(d.root / blockedDir, open, ec);
+        }
+        if (step % 3 == 0 && d.dev && !d.down && !d.offline) {  // power is lost between the sweep's Free batch and the marker's update (no random number is drawn)
+            d.cutHook = "afterSweepBatch";
+            d.cutCount = 1;
+            logDev(d, "the next walk loses power after its sweep batch (afterSweepBatch)");
         }
         afterLoss(d);
         if (d.dev && !d.down && !d.offline && !d.dev->held() && fileFacts(d.state / "unsure").kind == FileFacts::File && !skipped("unsure-period")) {
