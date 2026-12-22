@@ -322,7 +322,7 @@ QString DrivesTab::waitingText(int why)
     }
 }
 
-// Shows what the check found. Cleanup removes nothing yet, and the line says so.
+// Shows what the check found, and what this computer's last cleanup did.
 void DrivesTab::setCleanup(const CleanupView &view)
 {
     m_cleanup = view;
@@ -342,7 +342,12 @@ void DrivesTab::setCleanup(const CleanupView &view)
         // Until the bucket has passed the list check nothing can be freed at all, so the figure does not say it can.
         lines << (view.listProven ? say("Can be freed now: %1. Held by pieces still in use: %2.").arg(freed, held)
                                   : say("Could be freed once this bucket passes the list check: %1. Held by pieces still in use: %2.").arg(freed, held));
-        lines << say("Nothing is removed yet.");
+        if (view.lastRun.isValid())
+            lines << say("Last cleanup: %1. Moved %2 stored items to the trash on your drive and removed %3 from it for good.")
+                         .arg(dayText(view.lastRun)).arg(view.lastMoved).arg(view.lastEmptied);
+        else
+            lines << say("Nothing is removed yet.");
+        if (view.lastPolicyWait) lines << say("Cleanup is waiting: the setting was changed less than a day ago.");
     }
     QString about;   // the sentence about one computer (or the drive's list), with its way out
     if (view.refused) {

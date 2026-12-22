@@ -50,6 +50,10 @@ struct CleanupView {
     bool aboutThisComputer = false;   // `device` is this computer itself: it cannot mark itself as gone
     bool listProven = false;          // the bucket passed the list check: only then are the figures "can be freed now"
     QString reason;                   // the refusal in plain words, from the engine
+    QDateTime lastRun;                // the last cleanup this computer ran (invalid: none yet)
+    quint64 lastMoved = 0;            // ... what it moved to the drive's trash
+    quint64 lastEmptied = 0;          // ... and what it removed from there for good
+    bool lastPolicyWait = false;      // ... or why it did not go on: the setting was changed less than a day ago
 };
 
 class RetentionModel : public QObject {
