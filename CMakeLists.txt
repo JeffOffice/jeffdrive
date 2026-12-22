@@ -179,6 +179,7 @@ add_executable(drivetests
   tests/freedindex_test.cpp
   tests/free_fold_test.cpp
   tests/index_reconcile_test.cpp
+  tests/unsure_test.cpp
   tests/hydrate_test.cpp
   tests/online_pull_test.cpp
   tests/nameclash_test.cpp
