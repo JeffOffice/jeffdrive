@@ -169,7 +169,7 @@ bool Cleaner::lastLook(const ListedIntent &li, const Plan &plan, const PlanInput
         r.log.push_back("last look: the retention grew or policy/ cannot be read");
         return false;
     }
-    if (policyTooYoung(pol.value.entries, now.value)) {   // S6 too: a policy written during the sweep
+    if (policyWait(pol.value.entries, now.value)) {   // S6 too: a policy written during the sweep
         r.log.push_back("last look: a policy is less than 24 hours old");
         return false;
     }
@@ -213,6 +213,8 @@ bool holdsMatch(ObjectStore &store, const PlanInput &in, int64_t serviceNow, std
 }  // namespace
 
 bool Cleaner::holdsUnchanged(const PlanInput &in, int64_t serviceNow, CleanerReport &r, bool &failed) {
+    failed = false;
+    if (dropped("hold-recheck")) return true;
     return holdsMatch(*c_.store, in, serviceNow, r.log, r.status, failed);
 }
 
@@ -234,8 +236,9 @@ Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<Inten
         if (!tail.ok()) { r.status = tail.status; return Exec::Failed; }
         if (tail.value.objectSize != p.bytes) { ++r.skipped; r.log.push_back("size changed: " + packKey); continue; }
         // S7.2: a trash key no one has written (per intent, per attempt, and a random nonce, so no two runs ever write one key).
+        const bool noCopy = dropped("trash-copy");
         const std::string trashKey = trashKeyFor(packKey, intent, 1, randomNonce());
-        Status cp = store.copy(packKey, trashKey);
+        Status cp = noCopy ? Status::good() : store.copy(packKey, trashKey);
         if (!cp.ok()) {
             if (transient(cp)) { r.status = cp; return Exec::Failed; }
             ++r.skipped;
@@ -245,7 +248,7 @@ Cleaner::Exec Cleaner::movePacks(const ListedIntent &li, const std::vector<Inten
         ++r.copied;
         if (c_.hooks.stopAfterCopy && c_.hooks.stopAfterCopy()) return Exec::Stopped;
         // S7.3: the copy is there, as long as the record says, and ends in the same bytes (the trailer and the index) as the pack.
-        auto check = store.getTail(trashKey, kCleanVerifyTailBytes);
+        auto check = noCopy ? tail : store.getTail(trashKey, kCleanVerifyTailBytes);
         if (!check.ok() && transient(check.status)) { r.status = check.status; return Exec::Failed; }
         if (!check.ok() || check.value.objectSize != p.bytes || check.value.bytes != tail.value.bytes) { ++r.skipped; r.log.push_back("copy did not verify: " + packKey); continue; }
         ++r.verified;
@@ -298,6 +301,7 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
         go.listAfterWriteProven = c_.listAfterWriteProven;
         go.packCache = c_.packCache;
         go.stop = c_.stop;
+        go.holdsAfterJournals = dropped("hold-order");
         auto in = gatherPlanInput(store, c_.crypto, go);
         if (!in.ok()) { r.status = in.status; return Exec::Failed; }
         PlanResult pr = plan(in.value);
@@ -307,7 +311,7 @@ Cleaner::Exec Cleaner::execute(const ListedIntent &li, CleanerReport &r) {
             return Exec::Refused;
         }
         const Plan &p = std::get<Plan>(pr);
-        if (policyTooYoung(in.value.policies, in.value.serviceNow)) {   // S5
+        if (policyWait(in.value.policies, in.value.serviceNow)) {   // S5
             r.log.push_back("a policy is less than 24 hours old: nothing is removed yet");
             return Exec::PolicyWait;
         }
@@ -349,6 +353,7 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     go.listAfterWriteProven = c_.listAfterWriteProven;
     go.packCache = c_.packCache;
     go.stop = c_.stop;
+    go.holdsAfterJournals = dropped("hold-order");
     auto in = gatherPlanInput(store, c_.crypto, go);   // S1
     if (!in.ok()) { r.status = in.status; return Exec::Failed; }
     PlanResult pr = plan(in.value);
@@ -359,7 +364,7 @@ Cleaner::Exec Cleaner::writeIntents(CleanerReport &r) {
     }
     const Plan &p = std::get<Plan>(pr);
     if (p.packs.empty()) return Exec::Spent;
-    if (policyTooYoung(in.value.policies, in.value.serviceNow)) {   // S1: after plan(), so the figures of the dry run stay
+    if (policyWait(in.value.policies, in.value.serviceNow)) {   // S1: after plan(), so the figures of the dry run stay
         r.log.push_back("a policy is less than 24 hours old: no intent yet");
         r.outcome = CleanerReport::Outcome::PolicyWait;
         return Exec::Spent;
@@ -707,7 +712,7 @@ SweepReport Sweeper::run() {
             if (stop) return failed(failedStatus);
             lacking.push_back(fp);
         }
-        if (lacking.empty()) continue;
+        if (lacking.empty() || (c_.dropRule && c_.dropRule("liveness"))) continue;
         never.insert(packKey);
         if (there != inPack.end()) {   // something is at packs/x that cannot be read in full: it is not written over
             r.log.push_back(packKey + " holds a live piece, but what is at packs/x cannot be read: left alone, copies kept");

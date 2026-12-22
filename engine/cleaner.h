@@ -45,6 +45,10 @@ struct CleanerHooks {
     std::function<bool()> stopAfterIntent, stopAfterCopy, stopAfterVerify, stopAfterRemove;
     std::function<bool()> stopAfterLook;      // S6 passed, before the batch's first pack
     std::function<bool()> stopAfterRecheck;   // between S7.4 and S7.5: the second look at packs/x is done, the removal is not
+    // A test of the simulator's checks, never set by a product: true turns the named rule off. "hold-recheck": the holds are not listed again
+    // after the gather (S6, and before each removal); "policy-wait": the 24 hour rule; "trash-copy": a pack is removed with no copy in trash/;
+    // "hold-order": the holds are read after the journals and a held version the journals do not show is dropped.
+    std::function<bool(const char *rule)> dropRule;
 };
 
 struct CleanerConfig {
@@ -128,6 +132,8 @@ private:
     bool lastLook(const ListedIntent &li, const Plan &plan, const PlanInput &in, CleanerReport &r, bool &failed);
     // One LIST of gc/hold/: true when every fresh hold is one the plan read (same key, same LastModified).
     bool holdsUnchanged(const PlanInput &in, int64_t serviceNow, CleanerReport &r, bool &failed);
+    bool dropped(const char *rule) const { return c_.hooks.dropRule && c_.hooks.dropRule(rule); }
+    bool policyWait(const std::vector<PolicyEntry> &policies, int64_t serviceNow) const { return !dropped("policy-wait") && policyTooYoung(policies, serviceNow); }
     // An intent whose S5 intersection is empty: removed at once when it moved nothing, else it counts as finished.
     Exec emptyIntersection(const ListedIntent &li, CleanerReport &r);
     Exec writeIntents(CleanerReport &r);
@@ -164,6 +170,8 @@ struct SweepConfig {
     std::function<bool()> stop;              // true: stop before the next copy is removed (the program is stopping)
     // A test's hook, called right before a copy is removed (after the sweep judged it).
     std::function<void(const std::string &trashKey)> beforeRemove;
+    // A test of the simulator's checks, never set by a product: true for "liveness" turns off the restore-before-empty check.
+    std::function<bool(const char *rule)> dropRule;
 };
 
 struct SweepReport {

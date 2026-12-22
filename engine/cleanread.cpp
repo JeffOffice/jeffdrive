@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include "fingerprint.h"
 #include "hold.h"
 #include "pack.h"
@@ -210,16 +211,16 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
 
     // ---- gc/hold/: BEFORE the journals. A restore or export writes its hold after it has read the versions it names, so every version
     // a hold names is in the journals read below; a hold read after them could name one they do not show (plan() then refuses).
-    {
+    auto readHolds = [&]() -> bool {
         std::vector<ListedObject> keys;
         Status s = listTimedAll(store, kHoldPrefix, keys, options.stop);
         if (!s.ok()) {
-            if (!answered(s)) { r.status = s; return r; }
+            if (!answered(s)) { r.status = s; return false; }
             in.gcReadable = false;
         }
         for (const ListedObject &o : keys) {
             if (!o.key.empty() && o.key.back() == '/') continue;
-            if (options.stop && options.stop()) { r.status = Status::error(Status::Paused, "stopped"); return r; }
+            if (options.stop && options.stop()) { r.status = Status::error(Status::Paused, "stopped"); return false; }
             // A hold not renewed for 24 hours of service time is stale and ignored. A fresh one is read: the versions it names are live. One
             // that cannot be read (damaged, sealed with another key, a key of no hold's shape) may name anything, so it stops the plan.
             const bool fresh = o.modified == kNoTime || !now.ok() || now.value - o.modified <= kHoldStaleSeconds;
@@ -233,7 +234,7 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
             auto got = store.getRange(o.key, 0, kMaxHoldBytes + 1);
             if (got.status.code == Status::NotFound) continue;   // listed, and removed since: its restore or export is over
             if (!got.ok()) {
-                if (!answered(got.status)) { r.status = got.status; return r; }
+                if (!answered(got.status)) { r.status = got.status; return false; }
                 in.holdsReadable = false;
                 continue;
             }
@@ -243,7 +244,9 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
             h.versions = std::move(body.value.versions);
             in.holds.push_back(std::move(h));
         }
-    }
+        return true;
+    };
+    if (!options.holdsAfterJournals && !readHolds()) return r;
 
     // ---- the computers
     JournalReader reader(store, crypto);
@@ -316,6 +319,14 @@ Result<PlanInput> gatherPlanInput(ObjectStore &store, const DriveCrypto *crypto,
             }
         }
         in.devices.push_back(std::move(d));
+    }
+    if (options.holdsAfterJournals) {   // a test of the checks: the old order, and a held version no batch read shows is dropped
+        if (!readHolds()) return r;
+        std::set<std::pair<DeviceId, uint64_t>> read;
+        for (const PlanDevice &d : in.devices)
+            for (const PlanBatch &b : d.batches) read.insert({d.id, b.batch.sequence});
+        for (PlanHold &h : in.holds)
+            h.versions.erase(std::remove_if(h.versions.begin(), h.versions.end(), [&](const VersionId &v) { return read.count({v.device, v.sequence}) == 0; }), h.versions.end());
     }
 
     // ---- the policies

@@ -66,6 +66,9 @@ struct GatherOptions {
     PackIndexCache *packCache = nullptr;   // when set, an index already read for the same pack (key, LastModified, size) is not read again
     // Asked between pages of a listing, between computers' journals and between packs: true ends the gather at once, with Status::Paused.
     std::function<bool()> stop;
+    // A test of the simulator's checks, never set by a product: read the holds after the journals and drop from each hold a version no batch
+    // read shows (the rule "holds first" turned off).
+    bool holdsAfterJournals = false;
 };
 
 // "gc/intent/<32 hex>-<number>": false for any other key.
