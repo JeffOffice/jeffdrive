@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <unistd.h>
 #include "check.h"
 #include "device.h"
@@ -16,6 +17,8 @@ namespace jd {
 struct DeviceUnsureAccess {
     static bool hasEntry(Device &d, const std::string &p) { return d.snap_.files.count(p) != 0; }
     static size_t queued(Device &d) { return d.sweepFree_.size(); }
+    static size_t retiredReads(Device &d) { return d.retiredReads_; }
+    static void reconcile(Device &d) { (void)d.reconcileIndex(); }
     // The state a stop between "entry erased, snapshot saved" and "Free batch written" leaves.
     static void eraseAndSave(Device &d, const std::string &p) {
         d.snap_.files.erase(p);
@@ -50,6 +53,38 @@ void writeFile(const fs::path &p, const std::string &text) {
     }
     setModifiedTime(p, 1700000000000LL + int64_t(++counter) * 1000 + 123);
 }
+
+// A memory store with three faults a test can switch on: a refused read of one key, a failing read or list, and the failing of one journal write.
+struct FaultStore : MemStore {
+    std::string refuseKey, failReadKey, failListAfter;
+    int failJournalPut = 0;  // the nth journal write from now fails (0: none)
+    int journalPuts = 0;
+    Result<Bytes> getRange(const std::string &key, uint64_t offset, uint64_t length) override {
+        if (!refuseKey.empty() && key == refuseKey) {
+            Result<Bytes> r;
+            r.status = Status::error(Status::AccessRefused, "refused (test)");
+            return r;
+        }
+        if (!failReadKey.empty() && key == failReadKey) {
+            Result<Bytes> r;
+            r.status = Status::error(Status::IoError, "cannot read (test)");
+            return r;
+        }
+        return MemStore::getRange(key, offset, length);
+    }
+    Result<std::vector<std::string>> list(const std::string &prefix, const std::string &startAfter, size_t limit) override {
+        if (!failListAfter.empty() && startAfter == failListAfter) {
+            Result<std::vector<std::string>> r;
+            r.status = Status::error(Status::IoError, "cannot list (test)");
+            return r;
+        }
+        return MemStore::list(prefix, startAfter, limit);
+    }
+    Status putIfAbsent(const std::string &key, const Bytes &data) override {
+        if (failJournalPut > 0 && key.compare(0, 8, "journal/") == 0 && --failJournalPut == 0) return Status::error(Status::IoError, "cannot write (test)");
+        return MemStore::putIfAbsent(key, data);
+    }
+};
 
 struct Node {
     fs::path root, state;
@@ -117,7 +152,7 @@ uint64_t writeOwnBatch(ObjectStore &mem, const DeviceId &id, const std::vector<s
 // The feature in use (a policy, pin 2) with the files synced; the state folder is a copy taken now, the Free batch comes after it.
 struct Rig {
     fs::path base;
-    MemStore mem;
+    FaultStore mem;
     std::unique_ptr<Node> a;
     DeviceId id{};
     explicit Rig(const std::string &name, const std::vector<std::string> &files) : base(freshDir(name)) {
@@ -248,8 +283,8 @@ TEST(unsure_a_blocked_folder_stays_pending_and_is_swept_when_it_can_be_read) {
     CHECK_EQ(freesOf(r.mem, r.a->dev->id()).size(), size_t(2));
 }
 
-// An existing marker is never put back to "first": a second retire keeps the pending list.
-TEST(unsure_an_existing_marker_is_kept_by_a_second_retire) {
+// A retire while a "pending" marker stands widens it back to "first" (the new lost part may hold Frees the pending walks never read past).
+TEST(unsure_a_second_retire_widens_a_pending_marker_to_first) {
     Rig r("unsure_keep", {"d/x.txt", "y.txt"});
     {
         std::ofstream o(r.a->state / "unsure", std::ios::binary | std::ios::trunc);
@@ -260,7 +295,7 @@ TEST(unsure_an_existing_marker_is_kept_by_a_second_retire) {
     r.a->restart();
     CHECK(r.a->dev->open().ok());
     CHECK(r.a->dev->id() != r.id);
-    CHECK_EQ(readState(r.a->state, "unsure"), std::string("JDUNSURE 1\npending\npath d\n"));
+    CHECK_EQ(readState(r.a->state, "unsure"), std::string("JDUNSURE 1\nfirst\n"));
 }
 
 // The S4d residual: the entry was erased and the snapshot saved, and the Free batch never written. The drive still lists the file: it is swept
@@ -302,4 +337,272 @@ TEST(unsure_a_free_lost_after_the_snapshot_was_saved_is_swept_again) {
     r.a->restart();
     CHECK(r.a->dev->open().ok());
     CHECK_EQ(DeviceUnsureAccess::queued(*r.a->dev), size_t(0));  // the Free is in the journal now
+}
+
+// Index lines as a freeing writes them: the plan line, then the move's line (the Free batch comes between them).
+void writeFreedLines(const fs::path &root, const DeviceId &id, const std::string &path, int64_t at, uint64_t seq = 1) {
+    std::vector<SpareLine> lines;
+    for (char k : {'F', 'M'}) {
+        SpareLine l;
+        l.kind = k;
+        l.atMs = at + (k == 'F' ? 1000 : 2000);
+        l.path = path;
+        l.version.device = id;
+        l.version.sequence = seq;
+        l.spare = "s01020304-1.x";
+        l.recipeKey = std::string(64, 'c');
+        l.size = 10;
+        l.mtimeMs = 1700000000000;
+        l.changeNs = 5;
+        l.inode = 77;
+        lines.push_back(l);
+    }
+    CHECK(appendFreedIndex(root, id, lines).ok());
+}
+
+// MUST A: a hold that is already on when the marker is written. The freed file (a Free the lost part held) is swept before the hold is judged and
+// is not in the count; the person's Delete All then deletes what the person deleted, and the freed file stays on the drive.
+TEST(unsure_delete_all_under_a_marker_leaves_a_freed_file_on_the_drive) {
+    Rig r("unsure_deleteall", {"x.txt", "y.txt", "z.txt"});
+    writeFreedLines(r.a->root, r.id, "x.txt", 1700000100000);
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    for (const char *f : {"x.txt", "y.txt", "z.txt"}) fs::remove(r.a->root / f);
+    auto first = r.a->dev->publish();
+    CHECK(first.ok());
+    CHECK(first.value.held);  // the folder is empty and the marker is not there yet: held
+    r.a->dev.reset();
+    const uint64_t seq = writeOwnBatch(r.mem, r.id, {"x.txt"});
+    CHECK(r.mem.put(journalKey(r.id, seq), Bytes{'j', 'u', 'n', 'k'}).ok());
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    CHECK(fs::exists(r.a->state / "unsure"));
+    CHECK(r.a->dev->holdId() != 0);
+    uint64_t n = 0;
+    CHECK(r.a->dev->emptyNow(n));
+    CHECK_EQ(n, uint64_t(2));  // y.txt and z.txt: the freed file is not counted
+    auto held = r.a->dev->publish();
+    CHECK(held.ok());
+    CHECK(held.value.held);
+    CHECK_EQ(held.value.heldFiles, uint64_t(2));
+    CHECK(r.a->dev->recordDeleteAll(held.value.heldFiles, held.value.holdId).ok());
+    CHECK(r.a->dev->publish().ok());
+    CHECK_EQ(deletesOf(r.mem, "x.txt"), size_t(0));
+    CHECK(driveHas(r.mem, "x.txt"));
+    CHECK_EQ(deletesOf(r.mem, "y.txt"), size_t(1));  // the person's own deletes go out
+    CHECK_EQ(deletesOf(r.mem, "z.txt"), size_t(1));
+}
+
+// MUST B: the ordinary snapshot save of a walk comes before the sweep's Free batch. The batch cannot be written (a failing store): the saved snapshot
+// still holds the swept entry, so the next start finds the file again and writes the Free. With the entry erased and saved, the Free was lost.
+TEST(unsure_a_snapshot_saved_before_the_free_batch_keeps_the_swept_entry) {
+    Rig r("unsure_order", {"x.txt", "y.txt"});
+    {
+        std::ofstream o(r.a->state / "unsure", std::ios::binary | std::ios::trunc);
+        o << "JDUNSURE 1\nfirst\n";
+    }
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    fs::remove(r.a->root / "x.txt");
+    writeFile(r.a->root / "n.txt", "new\n");
+    r.mem.failJournalPut = 2;  // the put of n.txt is the first batch, the sweep's Free batch the second
+    CHECK(!r.a->dev->publish().ok());
+    CHECK(fs::exists(r.a->state / "unsure"));
+    r.mem.failJournalPut = 0;
+    r.a->dev.reset();
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    CHECK(DeviceUnsureAccess::hasEntry(*r.a->dev, "x.txt") || DeviceUnsureAccess::queued(*r.a->dev) == 1);
+    CHECK(r.a->dev->publish().ok());
+    CHECK_EQ(deletesOf(r.mem, "x.txt"), size_t(0));
+    CHECK(driveHas(r.mem, "x.txt"));
+    size_t frees = 0;
+    for (const std::string &p : freesOf(r.mem, r.a->dev->id())) frees += p == "x.txt";
+    CHECK_EQ(frees, size_t(1));
+    CHECK(!fs::exists(r.a->state / "unsure"));
+}
+
+// MUST B, the other order: a stop after the Free batch and the snapshot, before the marker is updated. The marker stands, and nothing is swept twice.
+TEST(unsure_a_stop_after_the_sweep_batch_leaves_the_marker_and_no_second_free) {
+    Rig r("unsure_afterbatch", {"x.txt", "y.txt"});
+    {
+        std::ofstream o(r.a->state / "unsure", std::ios::binary | std::ios::trunc);
+        o << "JDUNSURE 1\nfirst\n";
+    }
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    fs::remove(r.a->root / "x.txt");
+    r.a->dev->hooks.afterSweepBatch = [] { throw std::runtime_error("power cut (test)"); };
+    bool threw = false;
+    try {
+        (void)r.a->dev->publish();
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(fs::exists(r.a->state / "unsure"));
+    r.a->dev.reset();
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    CHECK(r.a->dev->publish().ok());
+    CHECK(!fs::exists(r.a->state / "unsure"));
+    CHECK_EQ(deletesOf(r.mem, "x.txt"), size_t(0));
+    size_t frees = 0;
+    for (const std::string &p : freesOf(r.mem, r.a->dev->id())) frees += p == "x.txt";
+    CHECK_EQ(frees, size_t(1));
+}
+
+// MUST C: a read of batch M+1 that is refused is not "missing": no gap, no retire. A read or a list that fails fails the open, with its reason.
+TEST(unsure_a_refused_read_is_not_a_gap_and_a_failed_one_fails_the_open) {
+    {
+        Rig r("unsure_refused", {"x.txt"});
+        const uint64_t seq = writeOwnBatch(r.mem, r.id, {"other.txt"}, 1);  // M+2: batch M+1 is missing
+        r.mem.refuseKey = journalKey(r.id, seq - 1);
+        r.a->restart();
+        CHECK(r.a->dev->open().ok());
+        CHECK(r.a->dev->id() == r.id);
+        CHECK(!fs::exists(r.a->state / "unsure"));
+    }
+    {
+        Rig r("unsure_failread", {"x.txt"});
+        const uint64_t seq = writeOwnBatch(r.mem, r.id, {"other.txt"}, 1);
+        r.mem.failReadKey = journalKey(r.id, seq - 1);
+        r.a->restart();
+        const Status st = r.a->dev->open();
+        CHECK(!st.ok());
+        CHECK(st.message.find("cannot read") != std::string::npos);
+        CHECK(r.a->dev->id() == r.id);
+    }
+    {
+        Rig r("unsure_faillist", {"x.txt"});
+        writeOwnBatch(r.mem, r.id, {"other.txt"}, 1);
+        const uint64_t m = r.mem.list(journalPrefix(r.id), "", 1).value.size();
+        (void)m;
+        r.mem.failListAfter = journalKey(r.id, 1);
+        r.a->restart();
+        const Status st = r.a->dev->open();
+        CHECK(!st.ok());
+        CHECK(st.message.find("cannot list") != std::string::npos);
+        CHECK(r.a->dev->id() == r.id);
+    }
+}
+
+// MUST E: the re-derived Free set is built once per open: state/retired is read once however many freed paths and foreign Free batches there are.
+TEST(unsure_the_free_set_is_built_once_per_open) {
+    auto reads = [&](int paths, int foreignBatches, const std::string &name) {
+        std::vector<std::string> files;
+        for (int i = 0; i < paths; ++i) files.push_back("f" + std::to_string(i) + ".txt");
+        Rig r(name, files);
+        for (const std::string &f : files) {
+            writeFreedLines(r.a->root, r.id, f, 1700000100000);
+            fs::remove(r.a->root / f);
+        }
+        const DeviceId other = [] { DeviceId d{}; d[0] = 0x7e; d[1] = 0x11; return d; }();
+        {
+            JournalWriter w(r.mem, other, "B", 1, 5);
+            for (int i = 0; i < foreignBatches; ++i) CHECK(w.append({}, 1700000100000 + i, {}, {FreeRecord{"zz" + std::to_string(i) + ".txt"}}).ok());
+        }
+        r.a->restart();
+        CHECK(r.a->dev->open().ok());
+        for (const std::string &f : files) DeviceUnsureAccess::eraseAndSave(*r.a->dev, f);
+        const size_t before = DeviceUnsureAccess::retiredReads(*r.a->dev);
+        DeviceUnsureAccess::reconcile(*r.a->dev);
+        return DeviceUnsureAccess::retiredReads(*r.a->dev) - before;
+    };
+    const size_t small = reads(2, 1, "unsure_reads_small");
+    const size_t large = reads(24, 12, "unsure_reads_large");
+    CHECK_EQ(small, large);
+    CHECK(large <= 2);
+}
+
+// MUST F: whether a Free is already written is not judged by clocks. The index says the file was freed in the year 2100 (a clock that stepped back
+// since); the batch exists, and is not asked for again. A Free that was lost is re-derived once, and its own record then covers the line.
+TEST(unsure_a_stepped_back_clock_does_not_ask_for_a_free_twice) {
+    const int64_t future = 4102444800000LL;
+    {
+        Rig r("unsure_clock_covered", {"x.txt", "y.txt"});
+        writeFreedLines(r.a->root, r.id, "x.txt", future);
+        writeOwnBatch(r.mem, r.id, {"x.txt"});  // the Free batch, stamped long before the index line
+        fs::remove(r.a->root / "x.txt");
+        r.a->restart();
+        CHECK(r.a->dev->open().ok());
+        DeviceUnsureAccess::eraseAndSave(*r.a->dev, "x.txt");
+        r.a->dev.reset();
+        r.a->restart();
+        CHECK(r.a->dev->open().ok());
+        CHECK_EQ(DeviceUnsureAccess::queued(*r.a->dev), size_t(0));
+    }
+    {
+        Rig r("unsure_clock_lost", {"x.txt", "y.txt"});
+        writeFreedLines(r.a->root, r.id, "x.txt", future);
+        fs::remove(r.a->root / "x.txt");
+        r.a->restart();
+        CHECK(r.a->dev->open().ok());
+        DeviceUnsureAccess::eraseAndSave(*r.a->dev, "x.txt");
+        r.a->dev.reset();
+        for (int round = 0; round < 3; ++round) {
+            r.a->restart();
+            CHECK(r.a->dev->open().ok());
+            CHECK(r.a->dev->publish().ok());
+            r.a->dev.reset();
+        }
+        size_t frees = 0;
+        for (const std::string &p : freesOf(r.mem, r.id)) frees += p == "x.txt";
+        CHECK_EQ(frees, size_t(1));
+    }
+}
+
+// A held walk does not move the marker on.
+TEST(unsure_a_held_walk_does_not_advance_the_marker) {
+    Rig r("unsure_heldwalk", {"x.txt", "y.txt"});
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    fs::remove(r.a->root / "x.txt");
+    fs::remove(r.a->root / "y.txt");
+    CHECK(r.a->dev->publish().value.held);
+    r.a->dev.reset();
+    {
+        std::ofstream o(r.a->state / "unsure", std::ios::binary | std::ios::trunc);
+        o << "JDUNSURE 1\nfirst\n";
+    }
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    auto p = r.a->dev->publish();
+    CHECK(p.ok());
+    CHECK_EQ(readState(r.a->state, "unsure"), std::string("JDUNSURE 1\nfirst\n"));
+    CHECK_EQ(deletesOf(r.mem, "x.txt"), size_t(0));
+}
+
+// emptyNow while the marker stands: a "first" marker means nothing is in question (the walk sweeps); a "pending" one leaves out the paths it covers
+// and counts the rest.
+TEST(unsure_empty_now_with_a_first_and_a_pending_marker) {
+    Rig r("unsure_emptynow", {"d/x.txt", "e/f.txt"});
+    auto setMarker = [&](const std::string &text) {
+        std::ofstream o(r.a->state / "unsure", std::ios::binary | std::ios::trunc);
+        o << text;
+    };
+    setMarker("JDUNSURE 1\nfirst\n");
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    fs::remove_all(r.a->root / "d");
+    fs::remove_all(r.a->root / "e");
+    uint64_t n = 7;
+    CHECK(!r.a->dev->emptyNow(n));
+    r.a->dev.reset();
+    setMarker("JDUNSURE 1\npending\npath d\n");
+    r.a->restart();
+    CHECK(r.a->dev->open().ok());
+    n = 0;
+    CHECK(r.a->dev->emptyNow(n));
+    CHECK_EQ(n, uint64_t(1));  // e/f.txt only
+    Rig q("unsure_emptynow2", {"d/x.txt", "e/f.txt"});
+    {
+        std::ofstream o(q.a->state / "unsure", std::ios::binary | std::ios::trunc);
+        o << "JDUNSURE 1\npending\npath d\npath e\n";
+    }
+    q.a->restart();
+    CHECK(q.a->dev->open().ok());
+    fs::remove_all(q.a->root / "d");
+    fs::remove_all(q.a->root / "e");
+    CHECK(!q.a->dev->emptyNow(n));  // every recorded file is under a path the marker leaves to the next walk
 }
