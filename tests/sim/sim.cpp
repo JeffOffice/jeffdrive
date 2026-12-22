@@ -2471,7 +2471,12 @@ struct Sim {
         DeviceId idBefore{};
         uint64_t seqBefore = 0;   // this computer's own journal position right after its settling sync
         if (checked) {
-            syncClean(d);
+            // The settling sync walks again while its publish says work was held back (a guard hit: nothing was journaled), at most 4
+            // passes, as the runner would; otherwise work left from before the list changed is journaled after it and judged here.
+            for (int pass = 0; pass < 4; ++pass) {
+                syncClean(d);
+                if (d.down || !lastGuardHit) break;
+            }
             DriveState ds;
             readAll(ds);
             for (const auto &kv : ds.state().files) driveBefore[kv.first] = keyOfRecipe(kv.second.recipe());
@@ -5875,6 +5880,7 @@ struct Sim {
         }
     }
     uint64_t trashed = 0;
+    bool lastGuardHit = false;   // syncClean's last publish found a reused piece's pack taken and journaled nothing
     uint64_t syncClean(Dev &d) {
         Scope prof("syncClean");
         if (!d.dev) makeDevice(*&d);
@@ -5909,6 +5915,7 @@ struct Sim {
         nWaits += g.value.waiting;
         nR3d += g.value.foldersKept;
         checkLedger(d, "while settling");
+        lastGuardHit = p.value.guardHit;
         return p.value.batchesWritten + p.value.guardHit + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
                g.value.foldersMade + g.value.foldersRemoved;
     }
