@@ -4274,8 +4274,11 @@ struct Sim {
         explainRulePair(d, fromEngine(f));
     }
     // `folder-rename` (S5b): a person renames a whole folder, the computer publishes it as it stands, and another computer reads it.
-    Dev *otherOn(Dev &d) {
+    Dev *otherOn(Dev &d, const std::string &ruledFor = std::string()) {
         if (devs.size() < 2) return nullptr;
+        if (!ruledFor.empty())  // a computer with a rule at that folder reads first: it is the one that has something to move
+            for (auto &op : devs)
+                if (op->idx != d.idx && op->onCapable && op->folderChoice && !op->down && !op->offline && op->policySet && !op->policyRotted && op->policy.byFolder.count(ruledFor)) return op.get();
         for (size_t k = 1; k < devs.size(); ++k) {
             Dev &o = *devs[(size_t(d.idx) + k + size_t(step) % (devs.size() - 1)) % devs.size()];
             if (o.idx != d.idx && o.onCapable && !o.down && !o.offline) return &o;
@@ -4295,7 +4298,11 @@ struct Sim {
         if (d.down || !d.dev) return;
         const auto dirs = visibleDirs(d);
         if (dirs.empty()) return;
-        const std::string from = pick(dirs), to = join(parentOf(from), chance(50) ? nm("m" + std::to_string(rnd(3))) : leafOf(pick(folderNames)));
+        std::vector<std::string> ruled;  // folders another computer's policy has a rule for (so that a followed rename has something to move)
+        for (const std::string &f : dirs)
+            for (const auto &op : devs)
+                if (op->idx != d.idx && op->onCapable && op->policySet && !op->policyRotted && op->policy.byFolder.count(f)) { ruled.push_back(f); break; }
+        const std::string from = pick(!ruled.empty() && step % 2 == 0 ? ruled : dirs), to = join(parentOf(from), chance(50) ? nm("m" + std::to_string(rnd(3))) : leafOf(pick(folderNames)));
         if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
         const auto was = filesAt(d, from);
         if (was.empty()) return;
@@ -4310,7 +4317,7 @@ struct Sim {
         ++nRenameLogged;
         ++nRenameStep;
         net(d, 'p', Fault::None);
-        if (Dev *o = otherOn(d)) net(*o, 'g', Fault::None);
+        if (Dev *o = otherOn(d, from)) net(*o, 'g', Fault::None);
     }
     // `rename-negative` (S5b): changes that look a little like a rename and are not: files moved into a folder that has files, a delete beside a
     // put of the same bytes under another name, a copy and then a delete. No rule may move for any of them.
@@ -4398,8 +4405,8 @@ struct Sim {
         else if (r < 91) loseSnapshotStep(d);
         else if (r < 110) hydrateStep(d);
         else if (r < 122) retireIdentityStep(d);
-        else if (r < 134) folderRenameStep(d);
-        else if (r < 142) renameNegativeStep(d);
+        else if (r < 160) folderRenameStep(d);
+        else if (r < 172) renameNegativeStep(d);
         else return false;
         return true;
     }
