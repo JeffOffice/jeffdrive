@@ -4342,9 +4342,18 @@ struct Sim {
             ledgerErase(d, p);
             logUserDeleted(d, was, "delete");
         };
+        // (a publish that was skipped leaves the folder unpublished, and the next one then shows what follows as a rename: the step needs them on the drive)
+        auto onDrive = [&](const std::vector<std::string> &paths) {
+            DriveState now;
+            readAll(now);
+            const State st = now.state();
+            for (const std::string &p : paths)
+                if (!st.files.count(p)) return false;
+            return true;
+        };
         if (how == 0) {  // everything in `a` moves into another folder that has files of its own
             const std::string b = pick(names);
-            if (a == b) return;
+            if (a == b || !onDrive(top[a]) || !onDrive(top[b])) return;
             for (const std::string &p : top[a]) {
                 const std::string q = join(b, leafOf(p));
                 if (fileFacts(d.root / q).kind != FileFacts::Missing) continue;
@@ -4370,6 +4379,9 @@ struct Sim {
             for (const std::string &p : top[a]) (void)writeUser(d, join(n, leafOf(p)), readFile(d.root / p), false);
             net(d, 'p', Fault::None);
             if (d.down || !d.dev) return;
+            std::vector<std::string> copied;
+            for (const std::string &p : top[a]) copied.push_back(join(n, leafOf(p)));
+            if (!onDrive(copied)) return;  // the copy is not on the drive: deleting now would make the one batch look like a rename
             for (const std::string &p : top[a]) remove(p);
             logDev(d, "copies the files of " + a + " to " + n + ", publishes, and deletes the originals (rename-negative)");
         }
