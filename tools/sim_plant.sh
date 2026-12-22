@@ -25,7 +25,7 @@
 # Memory and time caps are those of tools/sim.sh (4G per run, 16G for the build, timeout -k 10).
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10
-plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back no-lost-piece-head no-lost-piece-version hydrate-all hydrate-all-missing no-lost-piece-jump"
+plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back no-lost-piece-head no-lost-piece-version hydrate-all hydrate-all-missing no-lost-piece-jump rename-followed rename-no-false-pair"
 
 if [ "$1" = "--run-one" ]; then
     # internal: one plant, tried on seed, seed+1, ... until it applies. Arguments: check seed steps limit mode tries
@@ -114,6 +114,8 @@ for c in $plants; do
         settings-policy-silent) want=settings; needle="does not say so" ;;
         settings-rule) want=settings; needle="works by another rule" ;;
         settings) needle="pin-one-way" ;;
+        rename-followed) needle="is not the rules the rename gives" ;;
+        rename-no-false-pair) needle="no rename of another computer explains" ;;
         state-online-list) want=state-online; needle="onlineList" ;;
         records-lost) want=records-lost-or-rewound; needle="journaled a Delete of it" ;;
         records-lost-back) want=records-lost-or-rewound; needle="is on its disk again" ;;

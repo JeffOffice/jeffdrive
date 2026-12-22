@@ -1286,6 +1286,10 @@ struct Sim {
             dp->hookFired = true;  // counts as a fault that fired
             return true;
         };
+        d.dev->hooks.afterRulePair = [this, dp, hit]() {
+            onRulePair(*dp);  // (the policy file is written: the model moves first, a power cut comes after)
+            if (hit("afterRulePair")) throw PowerCut();
+        };
         if (d.onCapable) {
             d.dev->hooks.afterPolicyWrite = [dp, hit]() {
                 dp->policyWritten = true;
@@ -2194,7 +2198,7 @@ struct Sim {
             if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
             const auto was = filesAt(d, from);
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "folder-rename-away"); logUserMoved(d, was, from, to); logDev(d, "renames folder " + from + " to " + to); }
+            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "folder-rename-away"); logUserMoved(d, was, from, to); logDev(d, "renames folder " + from + " to " + to); if (!was.empty()) { renameLog.push_back({d.idx, from, to}); ++nRenameLogged; } }
             return;
         }
         if (r < 61) {  // flip the executable flag
@@ -2304,6 +2308,10 @@ struct Sim {
         } else if (fault == Fault::Disk) {
             d.diskFail = true;
             what += " (the disk refuses a durable step)";
+        }
+        if (d.cutHook.empty() && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted && step % 3 == 0 && !renameLog.empty() && renameLog.back().dev != d.idx) {
+            d.cutHook = "afterRulePair";  // (no random number: a power cut after a followed rename's policy write, if this step follows one)
+            d.cutCount = 1;
         }
         logDev(d, what);
         bool lost = false;
@@ -4153,6 +4161,229 @@ struct Sim {
         }
         ++nUnsureEnded;
     }
+    // ---- online-only S5b: folder renames other computers made, followed by this computer's policy (design 7). The simulator's MODEL of the
+    // follow, kept apart from the engine: `renameLog` holds every folder rename a person made (computer, old and new name). When the engine's
+    // hook says a followed rename wrote the policy file, the rules are moved here the way the design says (the rule at the old folder and the
+    // ones below it, the old folder being the topmost one with no file left, C4's keep rule) and the engine's file must be exactly that.
+    struct RenameLogged { int dev; std::string from, to; };
+    std::vector<RenameLogged> renameLog;
+    std::set<int> renameFollowedBy;           // computers whose policy followed at least one rename
+    std::vector<std::string> renameBad;       // what check rename-no-false-pair found wrong (judged at the next check)
+    uint64_t nRenameLogged = 0, nRenameFollowed = 0, nRenameStep = 0, nRenameNegative = 0;
+    static bool samePolicy(const Policy &a, const Policy &b) { return a.defaultRule == b.defaultRule && a.byFolder == b.byFolder; }
+    static Policy fromEngine(const FolderPolicy &f) {
+        Policy p;
+        p.defaultRule = f.defaultRule == FolderRule::Keep ? Rule::Keep : Rule::Off;
+        for (const auto &kv : f.byFolder) p.byFolder[kv.first] = kv.second == FolderRule::Keep ? Rule::Keep : Rule::Off;
+        return p;
+    }
+    // The policy after the folder `from` became `to` on another computer: nothing if a rule sits at or above `to`; else the rules at and below
+    // `from` move to `to`; a folder kept only by a rule above it that arrives where nothing keeps it gets its own keep rule (C4).
+    static Policy modelFollow(const Policy &m, const std::string &from, const std::string &to) {
+        Policy p = m;
+        for (std::string f = to;; f = parentOf(f)) {
+            if (m.byFolder.count(f)) return p;
+            if (f.empty() || parentOf(f).empty()) break;
+        }
+        const bool own = m.byFolder.count(from) != 0;
+        const Rule effFrom = ruleOf(m, from, true), effTo = ruleOf(m, to, true);
+        for (const auto &kv : m.byFolder)
+            if (kv.first == from || under(kv.first, from)) {
+                p.byFolder.erase(kv.first);
+                p.byFolder.emplace(to + kv.first.substr(from.size()), kv.second);
+            }
+        if (!own && effFrom == Rule::Keep && effTo == Rule::Off) p.byFolder[to] = Rule::Keep;
+        return p;
+    }
+    // Every way the engine may have named the pair for a rename of `from` to `to`: the folder itself, and each folder above it that held
+    // nothing else on the drive (the same ending of both names), deepest first.
+    static std::vector<std::pair<std::string, std::string>> renameShapes(std::string from, std::string to) {
+        std::vector<std::pair<std::string, std::string>> out{{from, to}};
+        while (!parentOf(from).empty() && !parentOf(to).empty() && leafOf(from) == leafOf(to)) {
+            from = parentOf(from);
+            to = parentOf(to);
+            out.push_back({from, to});
+        }
+        return out;
+    }
+    // A rule differs from `a` to `b` at a folder: does `engine` have it as `b` does?
+    static bool followsChange(const Policy &a, const Policy &b, const Policy &engine) {
+        std::set<std::string> keys;
+        for (const auto &kv : a.byFolder) keys.insert(kv.first);
+        for (const auto &kv : b.byFolder) keys.insert(kv.first);
+        for (const std::string &k : keys) {
+            const auto x = a.byFolder.find(k), y = b.byFolder.find(k), z = engine.byFolder.find(k);
+            const bool changed = (x == a.byFolder.end()) != (y == b.byFolder.end()) || (x != a.byFolder.end() && x->second != y->second);
+            if (!changed) continue;
+            if ((y == b.byFolder.end()) != (z == engine.byFolder.end()) || (y != b.byFolder.end() && y->second != z->second)) return false;
+        }
+        return true;
+    }
+    // The engine wrote `engine` as the policy of `d` for followed renames. True (and the mirror moved) if logged renames of other computers
+    // explain exactly that; false (and a note for check rename-no-false-pair) if not.
+    bool explainRulePair(Dev &d, const Policy &engine) {
+        Policy m = d.policy;
+        size_t used = 0;
+        for (size_t i = 0; i < renameLog.size(); ++i) {
+            const RenameLogged &e = renameLog[i];
+            if (e.dev == d.idx) continue;
+            // The renames of one computer that a pair can join: a folder renamed and, soon after, the folder around it renamed (the pair is
+            // the first old name and the last new one).
+            std::vector<std::pair<std::string, std::string>> cands{{e.from, e.to}};
+            std::pair<std::string, std::string> cur{e.from, e.to};
+            for (size_t j = i; j-- > 0 && i - j <= 8;) {
+                const RenameLogged &x = renameLog[j];
+                if (x.dev != e.dev) continue;
+                if (x.to != cur.first && !under(x.to, cur.first)) continue;
+                cur = {x.from, cur.second + x.to.substr(cur.first.size())};
+                cands.push_back(cur);
+            }
+            bool took = false;
+            for (const auto &c : cands) {
+                for (const auto &shape : renameShapes(c.first, c.second)) {
+                    const Policy t = modelFollow(m, shape.first, shape.second);
+                    if (samePolicy(t, m) || !followsChange(m, t, engine)) continue;
+                    m = t;
+                    ++used;
+                    took = true;
+                    break;
+                }
+                if (took) break;
+            }
+        }
+        if (!samePolicy(m, engine)) {
+            std::string was, now, logged;
+            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const RenameLogged &e : renameLog) logged += " [" + std::to_string(e.dev) + ": " + e.from + " > " + e.to + "]";
+            renameBad.push_back(d.name + " wrote a folder policy for a followed rename that no rename of another computer explains (" + std::to_string(renameLog.size()) + " logged). Model before:" + was + " | engine wrote:" + now + " | log:" + logged);
+            return false;
+        }
+        d.policy = m;
+        if (used) renameFollowedBy.insert(d.idx);
+        nRenameFollowed += used;
+        return true;
+    }
+    void onRulePair(Dev &d) {
+        FolderPolicy f;
+        if (!d.onCapable || !d.folderChoice || d.policyRotted) {
+            renameBad.push_back(d.name + " edited its folder policy for a followed rename" + (d.folderChoice ? " with its policy lost" : " with the option off"));
+            return;
+        }
+        if (!FolderPolicy::decode(readFile(d.state / "policy"), f)) { renameBad.push_back(d.name + " wrote a policy file for a followed rename that does not decode"); return; }
+        explainRulePair(d, fromEngine(f));
+    }
+    // `folder-rename` (S5b): a person renames a whole folder, the computer publishes it as it stands, and another computer reads it.
+    Dev *otherOn(Dev &d) {
+        if (devs.size() < 2) return nullptr;
+        for (size_t k = 1; k < devs.size(); ++k) {
+            Dev &o = *devs[(size_t(d.idx) + k + size_t(step) % (devs.size() - 1)) % devs.size()];
+            if (o.idx != d.idx && o.onCapable && !o.down && !o.offline) return &o;
+        }
+        return nullptr;
+    }
+    std::vector<std::string> visibleDirs(Dev &d) {
+        std::vector<std::string> out;
+        for (const auto &kv : scan(d.root))
+            if (kv.second.dir && !isTempName(kv.first)) out.push_back(kv.first);
+        return out;
+    }
+    void folderRenameStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable) return;
+        if (!d.dev) makeDevice(d);
+        net(d, 'p', Fault::None);  // what is not published yet goes first: the drive holds the folder as it stands
+        if (d.down || !d.dev) return;
+        const auto dirs = visibleDirs(d);
+        if (dirs.empty()) return;
+        const std::string from = pick(dirs), to = join(parentOf(from), chance(50) ? nm("m" + std::to_string(rnd(3))) : leafOf(pick(folderNames)));
+        if (to == from || under(to, from) || fileFacts(d.root / to).kind != FileFacts::Missing) return;
+        const auto was = filesAt(d, from);
+        if (was.empty()) return;
+        std::error_code ec;
+        fs::rename(d.root / from, d.root / to, ec);
+        if (ec) return;
+        ledgerMove(d, from, to);
+        logUserDeleted(d, was, "folder-rename-away");
+        logUserMoved(d, was, from, to);
+        logDev(d, "renames folder " + from + " to " + to + " and publishes it (folder-rename)");
+        renameLog.push_back({d.idx, from, to});
+        ++nRenameLogged;
+        ++nRenameStep;
+        net(d, 'p', Fault::None);
+        if (Dev *o = otherOn(d)) net(*o, 'g', Fault::None);
+    }
+    // `rename-negative` (S5b): changes that look a little like a rename and are not: files moved into a folder that has files, a delete beside a
+    // put of the same bytes under another name, a copy and then a delete. No rule may move for any of them.
+    uint64_t negSeq = 0;
+    void renameNegativeStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable) return;
+        if (!d.dev) makeDevice(d);
+        net(d, 'p', Fault::None);
+        if (d.down || !d.dev) return;
+        std::map<std::string, std::vector<std::string>> top;  // folder -> its files directly in it
+        for (const auto &kv : scan(d.root))
+            if (!kv.second.dir && !isTempName(kv.first) && !isCopyName(kv.first) && !parentOf(kv.first).empty()) top[parentOf(kv.first)].push_back(kv.first);
+        if (top.empty()) return;
+        std::vector<std::string> names;
+        for (const auto &kv : top) names.push_back(kv.first);
+        const uint64_t how = rnd(3);
+        const std::string a = pick(names);
+        std::error_code ec;
+        auto remove = [&](const std::string &p) {
+            const auto was = filesAt(d, p);
+            fs::remove(d.root / p, ec);
+            ledgerErase(d, p);
+            logUserDeleted(d, was, "delete");
+        };
+        if (how == 0) {  // everything in `a` moves into another folder that has files of its own
+            const std::string b = pick(names);
+            if (a == b) return;
+            for (const std::string &p : top[a]) {
+                const std::string q = join(b, leafOf(p));
+                if (fileFacts(d.root / q).kind != FileFacts::Missing) continue;
+                const auto was = filesAt(d, p);
+                fs::rename(d.root / p, d.root / q, ec);
+                if (ec) continue;
+                ledgerMove(d, p, q);
+                logUserDeleted(d, was, "move-away");
+                logUserMoved(d, was, p, q);
+            }
+            logDev(d, "moves the files of " + a + " into " + b + " (rename-negative)");
+        } else if (how == 1) {  // a delete, and the same bytes under another name
+            const std::string p = pick(top[a]);
+            const Bytes b = readFile(d.root / p);
+            const std::string q = join(a, "neg-" + leafOf(p));
+            if (fileFacts(d.root / q).kind != FileFacts::Missing) return;
+            remove(p);
+            if (!writeUser(d, q, b, false)) return;
+            logDev(d, "deletes " + p + " and writes its bytes as " + q + " (rename-negative)");
+        } else {  // a copy of the folder's files, published, and then the files are deleted
+            const std::string n = join(parentOf(a), "cp" + std::to_string(++negSeq));
+            if (fileFacts(d.root / n).kind != FileFacts::Missing) return;
+            for (const std::string &p : top[a]) (void)writeUser(d, join(n, leafOf(p)), readFile(d.root / p), false);
+            net(d, 'p', Fault::None);
+            if (d.down || !d.dev) return;
+            for (const std::string &p : top[a]) remove(p);
+            logDev(d, "copies the files of " + a + " to " + n + ", publishes, and deletes the originals (rename-negative)");
+        }
+        ++nRenameNegative;
+        net(d, 'p', Fault::None);
+        if (Dev *o = otherOn(d)) net(*o, 'g', Fault::None);
+    }
+    // Checks 7a (rename-followed) and 8 (rename-no-false-pair), at a settle. 8: every policy write for a followed rename was explained by a
+    // rename a person made on another computer. 7a: a computer that followed has exactly the policy the model gives it, key by key (the old
+    // folder's rule is gone, the new one is there, the rules below moved), and not only rules that probe the same (check settings).
+    void checkRenames() {
+        Scope prof("checkRenames");
+        if (!renameBad.empty()) fail("rename-no-false-pair", "", "rename-no-false-pair: " + renameBad.front(), ~0u);
+        for (int idx : renameFollowedBy) {
+            Dev &d = *devs[size_t(idx)];
+            if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+            if (!(d.dev->folderPolicy() == toEngine(d.policy)))
+                fail("rename-followed", "", "rename-followed: " + d.name + " followed a folder rename and its policy is not the rules the rename gives (" + std::to_string(d.dev->folderPolicy().byFolder.size()) + " rule lines, the model has " + std::to_string(d.policy.byFolder.size()) + ")", 1u << d.idx);
+        }
+    }
+
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
@@ -4167,6 +4398,8 @@ struct Sim {
         else if (r < 91) loseSnapshotStep(d);
         else if (r < 110) hydrateStep(d);
         else if (r < 122) retireIdentityStep(d);
+        else if (r < 134) folderRenameStep(d);
+        else if (r < 142) renameNegativeStep(d);
         else return false;
         return true;
     }
@@ -5273,6 +5506,30 @@ struct Sim {
                 break;
             }
             if (did.empty()) plantWhy = "no computer has a policy and a pin of 2";
+        } else if (what == "rename-followed") {
+            // 7a: the model's policy of a computer that followed a rename gains a rule the engine's file does not have
+            for (int idx : renameFollowedBy) {
+                Dev &d = *devs[size_t(idx)];
+                if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+                d.policy.byFolder["planted-rule"] = Rule::Keep;
+                did = "a rule added to the model's policy of " + d.name + ", which followed a rename";
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer followed a rename";
+        } else if (what == "rename-no-false-pair") {
+            // 8: the engine's policy file of a computer gains a rule no rename explains, as a false pair would write it
+            for (auto &dp : devs) {
+                Dev &d = *dp;
+                if (!d.onCapable || !d.policySet || d.policyRotted || !d.folderChoice) continue;
+                Policy forged = d.policy;
+                forged.byFolder["planted-rule"] = Rule::Off;
+                const Policy keep = d.policy;
+                (void)explainRulePair(d, forged);
+                d.policy = keep;
+                did = "a policy write that no rename explains, offered to the model of " + d.name;
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer has a policy";
         } else if (what == "secrecy" && !encrypted) {
             plantWhy = "a plain drive keeps no names secret";
         } else if (what == "secrecy") {
@@ -6276,6 +6533,9 @@ struct Sim {
         plantAt("settings");
         for (const char *sub : {"settings-order", "settings-policy-lost", "settings-policy-silent", "settings-rule"}) plantAt(sub);
         checkSettings();
+        plantAt("rename-followed");
+        plantAt("rename-no-false-pair");
+        checkRenames();
         plantAt("records-lost");
         plantAt("records-lost-back");
         checkRecordsLost();
@@ -7114,7 +7374,7 @@ RunResult run(const Options &options) {
     // for good (plan() refuses the whole drive for those and nothing is ever removed); the others keep every fault.
     if (o.retention && o.pretendDelete && o.seed % 2 == 0)
         for (const char *n : {"junk", "moved", "plain-plant", "flip", "roster"}) o.off.insert(n);
-    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back" || o.plant == "hydrate-all" || o.plant == "hydrate-all-missing")
+    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back" || o.plant == "hydrate-all" || o.plant == "hydrate-all-missing" || o.plant == "rename-followed" || o.plant == "rename-no-false-pair")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
