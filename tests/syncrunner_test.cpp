@@ -145,7 +145,9 @@ public:
     bool start() override { return true; }
     void stop() override {}
     void service(int64_t) override {}
+    std::function<void()> onTake;   // a test holds the runner's thread here (before it enters the device)
     WatchChanges take() override {
+        if (onTake) onTake();
         std::lock_guard<std::mutex> lock(m_);
         return changes_.take();
     }
@@ -2753,40 +2755,49 @@ TEST(runner_does_not_run_the_cleanup_while_it_may_not_sync) {
 }
 
 namespace {
-// A bucket that counts the listings of packs/ (the cleanup's first reads) and holds the first pack put until it is told to go on.
+// A bucket that counts the listings of packs/ (the cleanup's first reads).
 class PackSpy : public MemStore {
 public:
     std::atomic<int> packLists{0};
-    std::atomic<bool> inPut{false}, armed{false};
-    std::function<bool()> goOn;
     Result<std::vector<ListedObject>> listTimed(const std::string &prefix, const std::string &after, size_t limit) override {
         if (prefix == "packs/") ++packLists;
         return MemStore::listTimed(prefix, after, limit);
     }
-    Status put(const std::string &key, const Bytes &data) override {
-        if (key.compare(0, 6, "packs/") == 0 && armed.exchange(false)) {
-            inPut = true;
-            for (int i = 0; i < 20000 && !goOn(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return MemStore::put(key, data);
+    Result<std::vector<std::string>> list(const std::string &prefix, const std::string &after, size_t limit) override {
+        if (prefix == "packs/") ++packLists;
+        return MemStore::list(prefix, after, limit);
     }
 };
 }  // namespace
 
-TEST(runner_a_task_queued_during_a_pass_goes_before_the_cleanup) {
+TEST(runner_a_task_queued_before_the_cleanup_begins_goes_first) {
     PackSpy bucket;
     int64_t svc = 1800000000;
     auto a = makeComputer("Alpha", bucket, "runner_task_before_cleanup");
     cleanupRig(bucket, *a, svc);
-    // The task is queued while a pass runs: the pass is asked to stop and ends, and the stop is gone when the cleanup would begin.
-    bucket.goOn = [&] { return a->device->pauseRequested(); };
-    bucket.armed = true;
+    std::atomic<int64_t> mono{0};
+    a->device->hooks.monotonicMs = [&] { return mono.load(); };
     writeFile(a->folder / "one.txt", body(1, 3000));
-    a->runner->start();
-    CHECK(untilTrue([&] { return bucket.inPut.load(); }));
+    CHECK(startAndSettle(*a));   // (the first cleanup has had its turn)
+    // The next is due. The runner's thread is held where the device is not entered: a task queued now makes no request to stop, and
+    // the cleanup would begin.
+    mono = 7 * 3600 * 1000;
+    std::atomic<bool> held{false}, release{false}, once{true};
+    a->manual->onTake = [&] {
+        if (!once.exchange(false)) return;
+        held = true;
+        for (int i = 0; i < 20000 && !release; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    a->manual->push("one.txt");
+    CHECK(untilTrue([&] { return held.load(); }));
+    const int listsBefore = bucket.packLists;
     int listsAtTask = -1;
-    CHECK(a->runner->runTask([&](Device &) { listsAtTask = bucket.packLists; }) == TaskResult::Done);
-    CHECK_EQ(listsAtTask, 0);   // the cleanup has not read the drive: the task came first
+    std::thread t([&] { CHECK(a->runner->runTask([&](Device &) { listsAtTask = bucket.packLists; }) == TaskResult::Done); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));   // the task is queued (as the tests above wait for a queued one)
+    release = true;
+    t.join();
+    CHECK_EQ(listsAtTask, listsBefore);   // the cleanup has not read the drive: the task came first
+    a->manual->onTake = nullptr;
     CHECK(a->clock->awaitIdle());
     a->runner->stop();
 }
