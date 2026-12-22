@@ -1012,7 +1012,16 @@ private:
     bool unsureCovers(const std::string &path) const;
     Status advanceUnsureMark(const std::vector<std::string> &blocked);
     Status gapTest();
-    bool freedCovered(const std::string &path, int64_t sinceMs);
+    // Entries the sweep took out of snap_ and whose Free batch is not written yet: a saved snapshot still holds them (a stop before the batch must
+    // find them again), and the batch's write drops them.
+    std::map<std::string, Entry> sweptEntries_;
+    std::map<std::string, Entry>::iterator sweepEntry(std::map<std::string, Entry>::iterator it);
+    void sweepEntry(const std::string &path);
+    std::vector<DeviceId> indexIds(const std::set<std::string> &retired) const;
+    std::set<std::string> freedIndexPaths();   // paths whose newest index line is F, M, or D (this computer's id first, then the retired ones)
+    std::set<std::string> unsureFreed();       // of those: with an entry, and covered by the unsure marker
+    void sweepUnsureFreed(const std::set<std::string> &leaveOut, const std::set<std::string> &own);
+    mutable size_t retiredReads_ = 0;          // tests: how many times state/retired was read
     std::atomic<bool> ooSettle_{false};   // ooSeen_ was set and settleOo() has not run since
     mutable std::atomic<bool> ooLatched_{false};  // oo() was true once
     mutable std::atomic<bool> ooAbsent_{false};   // the last look at the files of oo() found none (cleared by open(), a new identity, a retired id)

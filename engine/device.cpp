@@ -844,6 +844,7 @@ Status Device::saveIdentity(const DeviceId &id) {
 }
 
 std::set<std::string> Device::retiredIds() const {
+    ++retiredReads_;
     std::set<std::string> out;
     Bytes raw;
     if (!readWhole(state_ / "retired", raw)) return out;
@@ -879,10 +880,15 @@ Status Device::retireIdentity(const std::string &damagedKey) {
     // What the entries say about the files is no evidence from here on (they may name the lost part): written first.
     if (Status st = setDoubtAll(); !st.ok()) return st;
     // U1 (design 8): the snapshot never saw some own batch (a list that fails counts), so a Free may be in the lost part. The marker is written
-    // before state/retired, and an existing marker is never put back to "first".
-    if (oo() && unsureMark_ == UnsureMark::None) {
-        auto l = store_->list(journalPrefix(old), l0_ == 0 ? std::string() : journalKey(old, l0_), 1);
-        if (!l.ok() || !l.value.empty()) {
+    // before state/retired. A "first" marker stands as it is; a "pending" one is widened back to "first": this retire may have lost more Frees
+    // than the walks since the last one had read past.
+    if (oo()) {
+        bool fire = unsureMark_ == UnsureMark::Pending;
+        if (unsureMark_ == UnsureMark::None) {
+            auto l = store_->list(journalPrefix(old), l0_ == 0 ? std::string() : journalKey(old, l0_), 1);
+            fire = !l.ok() || !l.value.empty();
+        }
+        if (fire) {
             if (Status st = writeUnsureMark(UnsureMark::First, {}); !st.ok()) return st;
             if (hooks.afterUnsureMarker) hooks.afterUnsureMarker();
         }
@@ -1045,7 +1051,14 @@ bool Device::decodeSnapshot(const Bytes &raw, Snapshot &out) {
 }
 
 Status Device::saveSnapshot() {
-    const Bytes o = encodeSnapshot(snap_, hooks.oldSnapshotFormat);
+    Bytes o;
+    if (sweptEntries_.empty()) {
+        o = encodeSnapshot(snap_, hooks.oldSnapshotFormat);
+    } else {  // the sweep's entries stay in the saved snapshot until their Free batch is written (design 8: Free batch, snapshot, marker)
+        Snapshot withSwept = snap_;
+        for (const auto &kv : sweptEntries_) withSwept.files.emplace(kv.first, kv.second);
+        o = encodeSnapshot(withSwept, hooks.oldSnapshotFormat);
+    }
     if (Status st = writeSnapshotBytes(o); !st.ok()) return st;
     // An open doubt window learns that a snapshot stands now (the "?snap" line), written right after the snapshot.
     if (doubtOn_) (void)flushDoubt();
@@ -2860,8 +2873,9 @@ Status Device::advanceUnsureMark(const std::vector<std::string> &blocked) {
 // A list or a read that fails fails the open (nothing fires on a network blip).
 Status Device::gapTest() {
     if (!oo() || damaged_.count(id_)) return Status::good();
+    if (probeMemory_.forbiddenMeansMissing) return Status::good();  // a store that answers "refused" for a missing key: no key is known to be missing
     JournalReader strict(*store_, crypto());
-    for (;;) {
+    for (int round = 0; round < 8; ++round) {  // (a bucket that lists late shows its batches within a few reads)
         const uint64_t m = std::max(l0_, readSeq_[id_]);
         auto l = store_->list(journalPrefix(id_), m == 0 ? std::string() : journalKey(id_, m), 1);
         if (!l.ok()) return l.status;
@@ -2888,60 +2902,135 @@ Status Device::gapTest() {
             damaged_[id_] = damagedKey;
             return Status::good();
         }
-        if (got.value.empty()) {  // listed after M, and M+1 is not there: a gap
-            damaged_[id_] = journalKey(id_, m + 1);
-            return Status::good();
+        if (got.value.empty()) {  // listed after M, and the reader found no M+1: asked once more, to tell "not there" from "refused"
+            auto next = store_->getRange(journalKey(id_, m + 1), 0, 1);
+            if (next.status.code == Status::NotFound) {  // a gap
+                damaged_[id_] = journalKey(id_, m + 1);
+                return Status::good();
+            }
+            if (next.status.code == Status::AccessRefused) return Status::good();  // refused is not "missing" (nothing fires on it)
+            if (!next.ok()) return next.status;
+            // it is there now (a lagging bucket): read on
         }
     }
+    return Status::good();
 }
 
-// A batch of this computer's own (any id of its) with a Free record for `path`, written at or after `sinceMs`.
-bool Device::freedCovered(const std::string &path, int64_t sinceMs) {
-    for (const auto &b : drive_->batches()) {
-        if (b->freed.empty() || b->timeMs < sinceMs) continue;
-        if (b->device != id_ && !retiredIds().count(toHex(b->device))) continue;
-        for (const FreeRecord &f : b->freed)
-            if (f.path == path) return true;
+std::vector<DeviceId> Device::indexIds(const std::set<std::string> &retired) const {
+    std::vector<DeviceId> ids{id_};
+    for (const std::string &r : retired) {
+        DeviceId d;
+        if (deviceFromHex(r, d) && d != id_) ids.push_back(d);
     }
-    return false;
+    return ids;
+}
+
+// The paths whose newest index line is F, M, or D: freed (a later H or C line says the file came back). The first id that has a line for a path
+// decides, this computer's own id before the retired ones; no clock is read.
+std::set<std::string> Device::freedIndexPaths() {
+    std::map<std::string, char> newest;
+    for (const DeviceId &d : indexIds(retiredIds())) {
+        const FreedIndexRead idx = readFreedIndex(freedIndexPath(folder_, d));
+        if (!idx.readable) continue;
+        std::map<std::string, char> mine;
+        for (const SpareLine &l : idx.lines)
+            if (l.kind != 'R') mine[l.path] = l.kind;
+        for (const auto &kv : mine) newest.emplace(kv.first, kv.second);
+    }
+    std::set<std::string> out;
+    for (const auto &kv : newest)
+        if (kv.second == 'F' || kv.second == 'M' || kv.second == 'D') out.insert(kv.first);
+    return out;
+}
+
+std::map<std::string, Device::Entry>::iterator Device::sweepEntry(std::map<std::string, Entry>::iterator it) {
+    sweptEntries_.emplace(it->first, std::move(it->second));
+    sweepFree_.insert(it->first);
+    dirty_ = true;
+    return snap_.files.erase(it);
+}
+
+void Device::sweepEntry(const std::string &path) {
+    auto it = snap_.files.find(path);
+    if (it != snap_.files.end()) sweepEntry(it);
+}
+
+// While the unsure marker stands: the paths with an entry that an index line says are freed, and that the marker covers.
+std::set<std::string> Device::unsureFreed() {
+    std::set<std::string> out;
+    if (!unsureActive() || snap_.files.empty()) return out;
+    for (const std::string &p : freedIndexPaths())
+        if (snap_.files.count(p) && unsureCovers(p)) out.insert(p);
+    return out;
+}
+
+// A freed file that is not on the disk is swept before any hold is judged and in any walk, a held one and a Delete All's included: it is never a
+// Delete (a retire gives the entry back from the drive's view, and the drive still lists the file), and it is not part of what a prompt counts.
+void Device::sweepUnsureFreed(const std::set<std::string> &leaveOut, const std::set<std::string> &own) {
+    for (const std::string &p : unsureFreed()) {
+        if (leaveOut.count(p) || parked_.count(p) || own.count(p)) continue;
+        if (fileFacts(folder_ / fs::u8path(p)).kind != FileFacts::Missing) continue;  // there, or not known to be gone
+        sweepEntry(p);
+    }
 }
 
 Status Device::reconcileIndex() {
     if (!oo()) return Status::good();
-    std::vector<DeviceId> ids{id_};
-    for (const std::string &r : retiredIds()) {
-        DeviceId d;
-        if (deviceFromHex(r, d) && d != id_) ids.push_back(d);
-    }
+    const std::set<std::string> retired = retiredIds();  // (read once)
+    const std::vector<DeviceId> ids = indexIds(retired);
     const std::shared_ptr<const LeaveOutList> left = leaveOut();
+    std::vector<FreedIndexRead> reads;
+    // A freeing is one F line and then, once the Free batch is written, an M line; the batch comes between them. So a path has been freed as many
+    // times as it has F lines followed by an M or a D line (an F line the next line for the path does not follow with M or D was cancelled or never
+    // went on; the last line counts as it stands). Free records are counted over this computer's batches (the current id's and the retired ones')
+    // once. A path with fewer records than freeings has a lost Free. Order is never judged, so no clock: after a clock that stepped back the
+    // same Free is not asked for twice, and each F line asks for at most one.
+    std::map<std::string, uint32_t> freeings;
     for (const DeviceId &d : ids) {
-        const FreedIndexRead idx = readFreedIndex(freedIndexPath(folder_, d));
+        reads.push_back(readFreedIndex(freedIndexPath(folder_, d)));
+        const FreedIndexRead &idx = reads.back();
         if (!idx.readable) continue;
-        std::map<std::string, char> newest;  // the newest line that names the path as a path of the drive
-        std::map<std::string, int64_t> freedAt;  // when the newest F line of the path was written
+        std::map<std::string, char> last;
         for (const SpareLine &l : idx.lines) {
             if (l.kind == 'R') continue;
-            newest[l.path] = l.kind;
-            if (l.kind == 'F') freedAt[l.path] = l.atMs;
+            auto at = last.find(l.path);
+            if (at != last.end() && at->second == 'F' && (l.kind == 'M' || l.kind == 'D')) ++freeings[l.path];
+            last[l.path] = l.kind;
         }
+        for (const auto &kv : last)
+            if (kv.second == 'F') ++freeings[kv.first];
+    }
+    std::map<std::string, uint32_t> freesWritten;
+    std::set<std::string> idSet;
+    for (const DeviceId &d : ids) idSet.insert(toHex(d));
+    for (const auto &b : drive_->batches()) {
+        if (b->freed.empty() || !idSet.count(toHex(b->device))) continue;
+        for (const FreeRecord &f : b->freed) ++freesWritten[f.path];
+    }
+    for (size_t at = 0; at < ids.size(); ++at) {
+        const FreedIndexRead &idx = reads[at];
+        if (!idx.readable) continue;
+        std::map<std::string, char> newest;  // the newest line that names the path as a path of the drive
+        for (const SpareLine &l : idx.lines)
+            if (l.kind != 'R') newest[l.path] = l.kind;
         for (const auto &kv : newest) {
             if (kv.second != 'F' && kv.second != 'M' && kv.second != 'D') continue;  // a later H or C: the file came back
             if (!left->empty() && left->matchesPath(kv.first)) continue;
             auto e = snap_.files.find(kv.first);
             if (e == snap_.files.end()) {
                 // No entry: the Free batch is there, or the entry was erased and saved and the batch was never written (a stop between
-                // the two, or the folder held). The drive's own view tells: a drive file that no Free record of this computer's
-                // (written after the F line) covers is a lost Free, swept again. Re-derived, so a rewound state folder cannot lose it.
+                // the two, or the folder held). The drive's own view tells: a drive file with fewer Free records of this computer's than
+                // freeings is a lost Free, swept again. Re-derived, so a rewound state folder cannot lose it.
                 if (!currentState().files.count(kv.first)) continue;
                 if (fileFacts(folder_ / fs::u8path(kv.first)).kind != FileFacts::Missing) continue;
-                if (freedCovered(kv.first, freedAt.count(kv.first) ? freedAt[kv.first] : INT64_MIN)) continue;
+                const auto need = freeings.find(kv.first);
+                const auto have = freesWritten.find(kv.first);
+                if ((have == freesWritten.end() ? 0u : have->second) >= std::max<uint32_t>(1, need == freeings.end() ? 0u : need->second)) continue;
                 sweepFree_.insert(kv.first);
                 continue;
             }
             if (fileFacts(folder_ / fs::u8path(kv.first)).kind != FileFacts::Missing) continue;  // a file, or not known to be gone (blocked)
-            snap_.files.erase(e);
-            sweepFree_.insert(kv.first);
-            dirty_ = true;
+            sweepEntry(e);
         }
     }
     return Status::good();
@@ -3002,8 +3091,15 @@ Status Device::reconcileHydrated() {
 }
 
 Status Device::flushSweepFree() {
-    for (auto it = sweepFree_.begin(); it != sweepFree_.end();)  // a path that has an entry again (a pull placed it) is not freed
-        it = snap_.files.count(*it) ? sweepFree_.erase(it) : std::next(it);
+    for (auto it = sweepFree_.begin(); it != sweepFree_.end();) {  // a path that has an entry again (a pull placed it) is not freed
+        if (snap_.files.count(*it)) {
+            sweptEntries_.erase(*it);
+            it = sweepFree_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (sweepFree_.empty()) sweptEntries_.clear();
     if (sweepFree_.empty() || held_) return Status::good();
     if (!ownVerified_) {
         bool same = true;
@@ -3030,6 +3126,7 @@ Status Device::flushSweepFree() {
         forgetAnnounced(w.value);
         noteUnsaved(w.value);
         fold(snap_, w.value);
+        for (const FreeRecord &f : freed) sweptEntries_.erase(f.path);  // (their Free is written: the snapshot below may drop the entries)
         dirty_ = true;
         addToDrive(w.value);
         readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
@@ -4245,7 +4342,7 @@ bool Device::emptyNow(uint64_t &wouldDelete) {
             return false;
         }
         (void)refreshHeld();  // (a drive that cannot be read now keeps the count of the last look)
-        const uint64_t n = wouldDeleteCount(currentState(), {}, unlistable);
+        const uint64_t n = wouldDeleteCount(currentState(), unsureFreed(), unlistable);  // (a freed file is not one a Delete All deletes)
         if (n == 0) {  // a Delete All would delete nothing (another computer took the files off the drive): nothing is in question
             endHold();
             return false;
@@ -4264,7 +4361,7 @@ bool Device::emptyNow(uint64_t &wouldDelete) {
             unlistable.push_back(p);
         }
     }
-    wouldDelete = wouldDeleteCount(currentState(), {}, unlistable);
+    wouldDelete = wouldDeleteCount(currentState(), unsureFreed(), unlistable);
     if (wouldDelete == 0) return false;
     // A restore's own removals, waiting for their publish, are the person's act: no hold, when they are all there is to delete.
     if (ownCovers(ownRemovedPaths(), currentState(), {}, unlistable)) {
@@ -4303,6 +4400,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     // the person chose is in force while the folder still holds no recorded file.
     DeleteAllRecord answer = readDeleteAll();
     std::set<std::string> own = ownRemovedPaths();  // (a restore that was stopped is dropped here)
+    if (unsureActive()) sweepUnsureFreed(leaveOut, own);  // before any hold is judged (design 8, C5)
     if (snap_.files.empty()) {  // nothing is recorded: nothing to hold, nothing to delete
         endHold();
         if (answer.present) { dropDeleteAll(); answer = DeleteAllRecord(); }
@@ -4579,9 +4677,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
         for (auto it = snap_.files.begin(); it != snap_.files.end();) {
             const std::string &p = it->first;
             if (seenFiles.count(p) || seenOther.count(p) || leaveOut.count(p) || isBlocked(p) || parked_.count(p) || own.count(p) || !unsureCovers(p)) { ++it; continue; }
-            sweepFree_.insert(p);
-            it = snap_.files.erase(it);
-            dirty_ = true;
+            it = sweepEntry(it);
         }
     }
     bool driveRead = false;  // the drive was read for the guard: the read below is not made again
