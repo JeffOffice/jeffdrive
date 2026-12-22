@@ -6152,7 +6152,9 @@ struct Sim {
                 if (isTempName(kv.first)) fail("temp", kv.first, "a temporary file is left on " + dp->name, 1u << dp->idx);
     }
     // Nothing changes, so nothing is written.
+    bool inQuietCheck = false;   // no cleaner step comes between the steps of a computer's publish here: its own writes to the bucket are what this check counts
     void checkQuiet() {
+        struct Q { bool &f; explicit Q(bool &x) : f(x) { f = true; } ~Q() { f = false; } } quietScope(inQuietCheck);
         if (skipped("quiet")) return;
         std::map<std::string, Facts> before = scan(devs[0]->root);
         for (auto &dp : devs) {
@@ -6822,6 +6824,13 @@ struct Sim {
         c.settleOwn = [this, dp]() { return settleOwn(*dp); };
         c.hooks.stopAfterIntent = c.hooks.stopAfterCopy = c.hooks.stopAfterVerify = c.hooks.stopAfterRemove = c.hooks.stopAfterLook = c.hooks.stopAfterRecheck = cleanerHook(d);
         c.hooks.dropRule = [this](const char *rule) { return ruleDropped(rule); };
+        // Between the cleaner's reading of the journals and of gc/hold/ a restore may take its hold (the same with the rule "holds first" on or off).
+        c.hooks.afterJournals = [this]() {
+            if (inInterleave || writerStub() || !chance(20)) return;
+            inInterleave = true;
+            takeRestoreHold();
+            inInterleave = false;
+        };
         d.cleaner.reset(new jd::Cleaner(std::move(c)));
     }
     void makeSweeper(Dev &d) {
@@ -6889,7 +6898,7 @@ struct Sim {
     void removePack(const std::string &key) { cleanStore->remove(key); }
     // At a hook of a computer's publish a cleaner (another computer's, or its own as a thread of the program would) may take its next step.
     void interleaveAtPublish(Dev &d) {
-        if (inInterleave || writerStub() || !chance(10)) return;
+        if (inInterleave || inQuietCheck || writerStub() || !chance(10)) return;
         std::vector<Dev *> c;
         for (auto &dp : devs)
             if (!dp->down && !dp->offline && (dp->cleanerActive || dp.get() == &d)) c.push_back(dp.get());
@@ -6902,7 +6911,7 @@ struct Sim {
     }
     // At a hook of the engine's cleaner (between its steps): another computer's cleaner or sweeper takes a step, or a restore takes a hold.
     void interleaveAtCleaner(Dev &self) {
-        if (inInterleave || writerStub() || !chance(opt.plant.empty() ? 10 : 25)) return;
+        if (inInterleave || writerStub() || !chance(25)) return;
         inInterleave = true;
         ++nInterleaved;
         if (rnd(3) == 0) {
