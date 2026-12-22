@@ -224,6 +224,7 @@ BucketOutcome describe(const BucketReport &rep, const BucketRequest &request, co
     BucketOutcome o;
     o.usable = rep.usable;
     o.conditionalWritesHonored = rep.honorsConditionalPut;
+    o.cleanupAvailable = rep.cleanupAvailable;
     for (const std::string &line : reportLines(rep)) o.reportLines << QString::fromStdString(line);
     const QString at = where(request.company);
 

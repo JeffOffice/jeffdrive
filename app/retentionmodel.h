@@ -54,6 +54,11 @@ struct CleanupView {
     quint64 lastMoved = 0;            // ... what it moved to the drive's trash
     quint64 lastEmptied = 0;          // ... and what it removed from there for good
     bool lastPolicyWait = false;      // ... or why it did not go on: the setting was changed less than a day ago
+    quint64 lastRestored = 0;         // ... and what it put back from the trash because it was needed again
+    enum class LastRun { None, Done, PolicyWait, Refused, Waiting, Failed };
+    LastRun lastOutcome = LastRun::None;   // how the last real run ended
+    QDateTime lastChecked;            // the latest look at the drive, when it found nothing changed since the last run
+    bool lastUnchanged = false;
 };
 
 class RetentionModel : public QObject {

@@ -116,6 +116,10 @@ void RetentionModel::start(Op op, quint64 days, quint64 seenDays, const QByteArr
                         c.lastMoved = rep.value.lastMoved;
                         c.lastEmptied = rep.value.lastEmptied;
                         c.lastPolicyWait = rep.value.lastPolicyWait;
+                        c.lastRestored = rep.value.lastRestored;
+                        c.lastOutcome = static_cast<CleanupView::LastRun>(int(rep.value.lastOutcome));
+                        c.lastUnchanged = rep.value.lastUnchanged;
+                        if (rep.value.lastCheckedAt != 0) c.lastChecked = QDateTime::fromSecsSinceEpoch(rep.value.lastCheckedAt);
                         if (c.refused) {
                             const Refused &x = rep.value.refusal;
                             c.why = int(x.why);

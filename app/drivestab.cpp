@@ -342,12 +342,26 @@ void DrivesTab::setCleanup(const CleanupView &view)
         // Until the bucket has passed the list check nothing can be freed at all, so the figure does not say it can.
         lines << (view.listProven ? say("Can be freed now: %1. Held by pieces still in use: %2.").arg(freed, held)
                                   : say("Could be freed once this bucket passes the list check: %1. Held by pieces still in use: %2.").arg(freed, held));
-        if (view.lastRun.isValid())
-            lines << say("Last cleanup: %1. Moved %2 stored items to the trash on your drive and removed %3 from it for good.")
-                         .arg(dayText(view.lastRun)).arg(view.lastMoved).arg(view.lastEmptied);
-        else
-            lines << say("Nothing is removed yet.");
-        if (view.lastPolicyWait) lines << say("Cleanup is waiting: the setting was changed less than a day ago.");
+        if (view.lastRun.isValid() && view.lastOutcome != CleanupView::LastRun::None) {
+            const QString day = dayText(view.lastRun);
+            using LR = CleanupView::LastRun;
+            if (view.lastOutcome == LR::PolicyWait)
+                lines << say("Last cleanup on this computer: %1. It is waiting: the setting was changed less than a day ago.").arg(day);
+            else if (view.lastOutcome == LR::Waiting)
+                lines << say("Last cleanup on this computer: %1. It is waiting for the safety days to pass.").arg(day);
+            else if (view.lastOutcome == LR::Refused)
+                lines << say("Last cleanup on this computer: %1. It did not go on, because something on your drive needs attention.").arg(day);
+            else if (view.lastOutcome == LR::Failed)
+                lines << say("Last cleanup on this computer: %1. It could not finish and will try again.").arg(day);
+            else
+                lines << say("Last cleanup on this computer: %1. Moved %2 stored items to the trash on your drive and removed %3 from it for good.")
+                             .arg(day).arg(view.lastMoved).arg(view.lastEmptied);
+            if (view.lastRestored > 0) lines << say("Put back from the trash because they were needed again: %1.").arg(view.lastRestored);
+            if (view.lastUnchanged && view.lastChecked.isValid())
+                lines << say("Checked on %1: nothing has changed since then.").arg(dayText(view.lastChecked));
+        } else {
+            lines << say("This computer has not run a cleanup yet.");
+        }
     }
     QString about;   // the sentence about one computer (or the drive's list), with its way out
     if (view.refused) {

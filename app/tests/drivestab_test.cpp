@@ -315,17 +315,40 @@ private Q_SLOTS:
         v.known = true;
         v.figuresKnown = true;
         v.listProven = true;
+        tab.setCleanup(v);
+        QVERIFY2(note->text().contains("This computer has not run a cleanup yet."), qPrintable(note->text()));
+        QVERIFY(!note->text().contains("Nothing is removed yet."));
         v.lastRun = QDateTime(QDate(2026, 12, 20), QTime(9, 0));
+        v.lastOutcome = jd::CleanupView::LastRun::Done;
         v.lastMoved = 14;
         v.lastEmptied = 3;
         tab.setCleanup(v);
-        QVERIFY2(note->text().contains("Last cleanup: "), qPrintable(note->text()));
+        QVERIFY2(note->text().contains("Last cleanup on this computer: "), qPrintable(note->text()));
         QVERIFY2(note->text().contains("Moved 14 stored items to the trash on your drive and removed 3 from it for good."), qPrintable(note->text()));
-        QVERIFY(!note->text().contains("Nothing is removed yet."));
+        QVERIFY(!note->text().contains("This computer has not run a cleanup yet."));
         QVERIFY(!note->text().contains("less than a day ago"));
-        v.lastPolicyWait = true;
+        QVERIFY(!note->text().contains("Put back"));
+        v.lastRestored = 2;
+        v.lastUnchanged = true;
+        v.lastChecked = QDateTime(QDate(2026, 12, 21), QTime(9, 0));
         tab.setCleanup(v);
-        QVERIFY2(note->text().contains("Cleanup is waiting: the setting was changed less than a day ago."), qPrintable(note->text()));
+        QVERIFY2(note->text().contains("Put back from the trash because they were needed again: 2."), qPrintable(note->text()));
+        QVERIFY2(note->text().contains("Checked on "), qPrintable(note->text()));
+        // A run that did not go on says why, and not "moved 0".
+        using LR = jd::CleanupView::LastRun;
+        const std::pair<LR, const char *> says[] = {
+            {LR::PolicyWait, "It is waiting: the setting was changed less than a day ago."},
+            {LR::Waiting, "It is waiting for the safety days to pass."},
+            {LR::Refused, "It did not go on, because something on your drive needs attention."},
+            {LR::Failed, "It could not finish and will try again."}};
+        for (const auto &sy : says) {
+            v.lastOutcome = sy.first;
+            v.lastMoved = 0;
+            v.lastEmptied = 0;
+            tab.setCleanup(v);
+            QVERIFY2(note->text().contains(sy.second), qPrintable(note->text()));
+            QVERIFY2(!note->text().contains("Moved 0"), qPrintable(note->text()));
+        }
     }
     // The cleanup line under the setting: figures when every computer's records could be read, the pause with its way out when not.
     void theCleanupLineShowsTheFiguresOrThePauseAndItsWayOut()

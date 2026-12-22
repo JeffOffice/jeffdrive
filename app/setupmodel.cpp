@@ -2,6 +2,7 @@
 
 #include "bucketcheck.h"
 #include "bucketcheck_hooks.h"
+#include "listproven.h"
 #include "drivekey.h"
 #include "drivestore.h"
 #include "journal.h"
@@ -1382,10 +1383,11 @@ void SetupModel::startFinish()
     const auto hold = std::static_pointer_cast<Hold>(m_secretHold);
     const bool joining = m_joining;
     const bool encrypted = config.encrypted;
+    const bool cleanupAvailable = m_outcome.cleanupAvailable;   // what the bucket test showed
     Q_EMIT changed();
     // Its own thread, not one of the others: cancel and the destructor wait for it, because it takes back what it did. Every
     // call it waits for is time-bounded (callWithLimit), so that wait ends.
-    m_finishThread = std::thread([this, config, hold, joining, encrypted, reenter]() mutable {
+    m_finishThread = std::thread([this, config, hold, joining, encrypted, reenter, cleanupAvailable]() mutable {
         if (m_s.trace) m_s.trace("finish");
         const std::atomic<bool> &cancel = m_cancelFlag;
         const std::shared_ptr<SecretStore> secrets = m_s.secrets;
@@ -1574,6 +1576,8 @@ void SetupModel::startFinish()
                 return false;
             }
             if (!ask->ok) return fail(say("JeffDrive could not save its settings. Nothing was set up."));
+            // The drive's cleanup of old versions runs only where the bucket test showed it may; the sync reads this when it starts.
+            saveListAfterWriteProven(m_s.stateFolder.toStdString(), cleanupAvailable);
             return true;
         };
         out.ok = work();

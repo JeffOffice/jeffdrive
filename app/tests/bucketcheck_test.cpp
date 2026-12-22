@@ -97,6 +97,7 @@ private Q_SLOTS:
         QVERIFY(!o.cancelled);
         QVERIFY(!o.warning);
         QCOMPARE(o.headline, QString("This bucket works with JeffDrive"));
+        QVERIFY(o.cleanupAvailable);   // (the engine's answer for cleanup reaches the outcome)
         QCOMPARE(o.groups.size(), 3);
         QCOMPARE(o.groups[0].text, QString("The keys are accepted"));
         QCOMPARE(o.groups[1].text, QString("Files can be written, read back, and deleted"));

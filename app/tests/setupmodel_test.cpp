@@ -1485,6 +1485,24 @@ private Q_SLOTS:
         m->cancel();
     }
 
+    // The bucket test's cleanup answer is kept in the drive's state folder for the sync to read when it starts.
+    void theBucketTestsCleanupAnswerIsKeptForTheSync()
+    {
+        for (int available = 0; available < 2; ++available) {
+            SetupRig r;
+            r.check = [available](const jd::BucketRequest &, const std::function<void(int, int)> &, const std::atomic<bool> &) {
+                jd::BucketOutcome o = SetupRig::usable();
+                o.cleanupAvailable = available != 0;
+                return o;
+            };
+            auto m = r.make();
+            STEP(newEncryptedDrive(r, *m));
+            const QByteArray raw = readAll(r.stateDir() + "/list-proven");
+            QVERIFY(raw.size() > 8);
+            QCOMPARE(int(raw.at(8)), available);
+        }
+    }
+
     // ---- cancel
     // Cancelling BEFORE the finish step: nothing has been written to the password store, the bucket, or the settings at
     // any of these steps, so the checks of those three are only "still empty". Cancel while finish runs: the tests
