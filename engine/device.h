@@ -145,6 +145,7 @@ enum class OnlineDeleteResult : uint8_t {
     LeftOut,        // the name is on the Leave Out list
     HeadMoved,      // the drive's head is not the listed version (another computer changed it): skipped
     Conflict,       // more than one version of the name is live: a Delete of one would bring another back
+    OnThisComputer,  // the disk has a file there (a lost record makes a held file look online-only): never removed from the drive from here
     PiecesMissing,  // the head's pieces are not all in the bucket (or could not be asked about): removing it would lose it for good
     Refused,        // the whole call was refused (see DeleteOnlineSummary::refused) or the batch could not be written
     NotReached      // stopped before this one
@@ -771,6 +772,7 @@ private:
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
     friend struct DeviceHydrateAccess;  // tests: the snapshot's entries
     friend struct DeviceAdoptAccess;  // tests: the snapshot's entries, whether one is unverified
+    friend struct DeviceLostEntryAccess;  // tests: lose one snapshot entry in memory
     friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
     friend struct DeviceUnsureAccess;  // tests: the snapshot's entries, the sweep queue, a saved snapshot
     friend struct DeviceReaderAccess;  // tests: the readers that trust History (forgetMissingPacks, piecesInAnnouncedPacks), the index, the snapshot

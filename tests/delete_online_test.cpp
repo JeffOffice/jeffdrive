@@ -16,6 +16,12 @@
 #include "platform.h"
 
 
+namespace jd {
+struct DeviceLostEntryAccess {
+    static void lose(Device &d, const std::string &p) { d.snap_.files.erase(p); }
+};
+}  // namespace jd
+
 using namespace jd;
 using jdtest::MemStore;
 namespace fs = std::filesystem;
@@ -387,4 +393,28 @@ TEST(delete_online_killed_before_the_batch_writes_nothing_and_after_it_loses_not
     CHECK_EQ(b.dev->onlineList().total, uint64_t(0));
     p.a->sync();
     CHECK(!fs::exists(p.a->root / "Photos" / "big.bin"));
+}
+
+// MUST 2: a file on this computer's disk is never removed from the drive as "online-only": a dropped snapshot (or the unsure marker's start-up) leaves a
+// held file with no entry, and it looks online-only. deleteOnline looks at the disk itself.
+TEST(delete_online_refuses_a_name_that_has_a_file_on_this_computer) {
+    Pair p("delo_ondisk");
+    Node &b = *p.b;
+    CHECK(b.dev->hydrate({"Photos/big.bin"}).ok());
+    CHECK(fs::exists(b.root / "Photos" / "big.bin"));
+    DeviceLostEntryAccess::lose(*b.dev, "Photos/big.bin");  // (what a dropped snapshot leaves: a held file, no record of it)
+    CHECK(fs::exists(b.root / "Photos" / "big.bin"));
+    CHECK(b.dev->isOnlineOnly("Photos/big.bin"));  // (it looks online-only: no entry, the folder is off)
+    auto asked = b.dev->onlineList();
+    OnlineDelete d{"Photos/big.bin", VersionId()};
+    for (const OnlineFile &f : asked.files)
+        if (f.path == d.path) d.version = f.version;
+    CHECK(!d.version.none());
+    auto r = b.dev->deleteOnline({d});
+    CHECK(r.ok());
+    CHECK(r.value.results[0] == OnlineDeleteResult::OnThisComputer);
+    CHECK_EQ(r.value.deleted, uint64_t(0));
+    CHECK_EQ(ownPuts(p.mem, p.a->dev->id()), size_t(2));
+    p.a->sync();
+    CHECK(fs::exists(p.a->root / "Photos" / "big.bin"));  // (nothing was deleted on the drive)
 }

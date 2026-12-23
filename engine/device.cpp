@@ -922,6 +922,9 @@ Result<DeleteOnlineSummary> Device::deleteOnline(const std::vector<OnlineDelete>
         if (snap_.files.count(f.path)) { sum.results[i] = OnlineDeleteResult::HasEntry; continue; }
         if (leaveOut()->matchesPath(f.path)) { sum.results[i] = OnlineDeleteResult::LeftOut; continue; }
         if (!isOnlineOnly(f.path)) { sum.results[i] = OnlineDeleteResult::NotOnlineOnly; continue; }
+        // The disk is looked at too: a lost record (a dropped snapshot, the unsure marker) makes a held file look online-only, and removing its name from
+        // the drive from here would take the person's file away at the next pull.
+        if (fileFacts(folder_ / fs::u8path(f.path)).kind != FileFacts::Missing) { sum.results[i] = OnlineDeleteResult::OnThisComputer; continue; }
         if (!(it->second.version == f.version)) { sum.results[i] = OnlineDeleteResult::HeadMoved; continue; }
         if (it->second.conflictCopy || drive_->liveHeads(f.path) > 1) { sum.results[i] = OnlineDeleteResult::Conflict; continue; }
         // The bytes must be restorable from Deleted Files: every piece of the head is in a pack the bucket still has.
