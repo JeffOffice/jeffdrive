@@ -303,3 +303,23 @@ TEST(folderpolicy_hasRuleAtOrAbove_cuts_at_a_slash) {
     CHECK(!p.hasRuleAtOrAbove("Docs2"));
     CHECK(!FolderPolicy::keepEverything().hasRuleAtOrAbove("Docs"));
 }
+
+TEST(folderpolicy_a_rule_shared_by_the_old_and_new_folder_does_not_block_the_move) {
+    FolderPolicy p;
+    p.byFolder["Work"] = FolderRule::Off;
+    p.byFolder["Work/Docs"] = FolderRule::Keep;
+    const FolderPolicy q = p.withRuleMoved("Work/Docs", "Work/Docs2");
+    CHECK(!q.byFolder.count("Work/Docs") && q.byFolder.at("Work/Docs2") == FolderRule::Keep && q.byFolder.at("Work") == FolderRule::Off);
+    // a rule only the new place has still wins
+    FolderPolicy r = p;
+    r.byFolder["Other"] = FolderRule::Off;
+    CHECK(r.withRuleMoved("Work/Docs", "Other/Docs") == r);
+}
+
+TEST(folderpolicy_withRenameFollowed_writes_off_for_a_folder_off_by_an_ancestor_arriving_kept) {
+    FolderPolicy p = FolderPolicy::keepEverything();
+    p.byFolder["Archive"] = FolderRule::Off;
+    const FolderPolicy q = p.withRenameFollowed("Archive/Old", "Docs/Old");
+    CHECK(q.byFolder.size() == 2 && q.byFolder.at("Docs/Old") == FolderRule::Off);
+    CHECK(p.withRenameFollowed("Archive/Old", "Archive/Older") == p);  // the same rule on both sides: nothing to write
+}

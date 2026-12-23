@@ -46,12 +46,17 @@ public:
 
     // True if a rule line sits at `folder` itself or at a folder above it (the rule a folder's own place would give it).
     bool hasRuleAtOrAbove(const std::string &folder) const;
+    // True if a rename from `from` to `to` arrives where a rule of its own governs: a rule at `to` itself, or at a folder above `to` that is
+    // neither `from` nor above it (a rule both places share does not count: the folder stayed in it).
+    bool renameBlocked(const std::string &from, const std::string &to) const;
     // A folder renamed from `from` to `to` (design 7, "Effect"; the lead's amendment of Dec 22): the rule at `from` and every rule below it are
-    // added under `to` (`from/x` becomes `to/x`) and, unless `keepOld`, dropped from where they were. A rule already at or above `to` makes it
+    // added under `to` (`from/x` becomes `to/x`) and, unless `keepOld`, dropped from where they were. A rule that governs `to` by itself (renameBlocked) makes it
     // the same policy, and so does having no rule at or below `from`; a rule that already sits under `to` stays as it is.
     FolderPolicy withRuleMoved(const std::string &from, const std::string &to, bool keepOld = false) const;
     // withRuleMoved, and for another computer's rename (C4): a folder kept only by a rule above `from` (none at `from`) that arrives at a place
-    // nothing keeps gets a keep rule at `to`. Nothing changes if `to` has a rule at or above it.
+    // nothing keeps gets a keep rule at `to`, and (the mirror) one off only by a rule above it that arrives
+    // where this computer keeps things gets an off rule there: a rename elsewhere does not change what this computer holds. Nothing
+    // changes if renameBlocked.
     FolderPolicy withRenameFollowed(const std::string &from, const std::string &to, bool keepOld = false) const;
 
     bool operator==(const FolderPolicy &o) const { return defaultRule == o.defaultRule && byFolder == o.byFolder; }

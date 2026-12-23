@@ -45,9 +45,21 @@ bool FolderPolicy::hasRuleAtOrAbove(const std::string &folder) const {
     return false;
 }
 
+bool FolderPolicy::renameBlocked(const std::string &from, const std::string &to) const {
+    if (byFolder.empty()) return false;
+    if (byFolder.count(to)) return true;
+    for (size_t at = to.rfind('/'); at != std::string::npos && at > 0; at = to.rfind('/', at - 1)) {
+        const std::string above = to.substr(0, at);
+        if (!byFolder.count(above)) continue;
+        const bool sharedWithFrom = from == above || (from.size() > above.size() && from.compare(0, above.size(), above) == 0 && from[above.size()] == '/');
+        if (!sharedWithFrom) return true;
+    }
+    return false;
+}
+
 FolderPolicy FolderPolicy::withRuleMoved(const std::string &from, const std::string &to, bool keepOld) const {
     FolderPolicy p = *this;
-    if (from == to || hasRuleAtOrAbove(to)) return p;
+    if (from == to || renameBlocked(from, to)) return p;
     // The rule at `from` and every rule below it, in the order of the map (a path and what is below it are next to each other).
     std::vector<std::pair<std::string, FolderRule>> moving;
     for (auto it = byFolder.lower_bound(from); it != byFolder.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
@@ -64,8 +76,11 @@ FolderPolicy FolderPolicy::withRuleMoved(const std::string &from, const std::str
 FolderPolicy FolderPolicy::withRenameFollowed(const std::string &from, const std::string &to, bool keepOld) const {
     FolderPolicy p = withRuleMoved(from, to, keepOld);
     // R7-5 for another computer's rename: a folder kept only by an enclosing rule, arriving where nothing keeps it, is kept at its new name.
-    if (from != to && !hasRuleAtOrAbove(to) && !byFolder.count(from) && ruleFor(from, true) == FolderRule::Keep && ruleFor(to, true) == FolderRule::Off)
-        p.byFolder[to] = FolderRule::Keep;
+    // The mirror: a folder off only by an enclosing rule, arriving where this computer keeps things, is off at its new name.
+    if (from != to && !renameBlocked(from, to) && !byFolder.count(from)) {
+        const FolderRule was = ruleFor(from, true), now = ruleFor(to, true);
+        if (was != now) p.byFolder[to] = was;
+    }
     return p;
 }
 

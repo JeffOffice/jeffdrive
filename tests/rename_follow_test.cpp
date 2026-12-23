@@ -265,3 +265,171 @@ TEST(rename_follow_a_move_into_a_folder_that_has_files_is_not_a_rename) {
     CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Photos", FolderRule::Off}}));
     CHECK(fs::exists(p.b.root / "Pictures" / "one.bin"));  // an ordinary arrival, by the rule of its place
 }
+
+std::string ownHex(const Node &n) {
+    std::ifstream in(n.state / "device");
+    std::string head, id;
+    std::getline(in, head);
+    std::getline(in, id);
+    return id;
+}
+
+// S5 review, MUST 1: a rename inside one parent moves the rule even though the shared parent has a rule of its own.
+TEST(rename_follow_a_rename_inside_a_parent_with_its_own_rule_moves_the_rule) {
+    Pair p("rename_follow_same_parent");
+    writeFile(p.a.root / "Work" / "Docs" / "a.txt", k1);
+    writeFile(p.a.root / "Work" / "other.txt", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Work", FolderRule::Off}, {"Work/Docs", FolderRule::Keep}})).ok());
+    p.b.sync();
+    CHECK(fs::exists(p.b.root / "Work" / "Docs" / "a.txt"));
+    fs::rename(p.a.root / "Work" / "Docs", p.a.root / "Work" / "Docs2");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Work", FolderRule::Off}, {"Work/Docs2", FolderRule::Keep}}));
+    CHECK(fs::exists(p.b.root / "Work" / "Docs2" / "a.txt"));
+}
+
+// MUST 2: this computer still holds something under the old folder that the rename did not carry: the rule is copied, not moved.
+TEST(rename_follow_a_file_not_yet_published_under_the_old_folder_keeps_the_old_rule) {
+    Pair p("rename_follow_unpublished");
+    writeFile(p.a.root / "Docs" / "a.txt", k1);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(FolderPolicy::chooseFolders({"Docs"})).ok());
+    p.b.sync();
+    writeFile(p.b.root / "Docs" / "mine.txt", k3);  // not published yet
+    fs::rename(p.a.root / "Docs", p.a.root / "Docs2");
+    p.a.sync();
+    auto g = p.b.dev->pull();
+    CHECK(g.ok());
+    CHECK(p.b.dev->folderPolicy() == FolderPolicy::chooseFolders({"Docs", "Docs2"}));
+    CHECK(fs::exists(p.b.root / "Docs" / "mine.txt"));
+}
+
+// MUST 3: a folder off only by a rule above it that arrives where this computer keeps things is written off at its new name.
+TEST(rename_follow_a_folder_off_by_an_ancestor_arriving_in_a_kept_place_gets_an_off_rule) {
+    Pair p("rename_follow_off_arrives_kept");
+    writeFile(p.a.root / "Archive" / "Old" / "x.bin", k1);
+    writeFile(p.a.root / "Archive" / "keep.txt", k2);
+    writeFile(p.a.root / "Docs" / "d.txt", k3);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Archive", FolderRule::Off}})).ok());
+    p.b.sync();
+    CHECK(!fs::exists(p.b.root / "Archive"));
+    fs::rename(p.a.root / "Archive" / "Old", p.a.root / "Docs" / "Old");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Archive", FolderRule::Off}, {"Docs/Old", FolderRule::Off}}));
+    CHECK(!fs::exists(p.b.root / "Docs" / "Old"));
+    CHECK(paths(p.b.dev->onlineList()).count("Docs/Old/x.bin") == 1);
+}
+
+// MUST 4: batches of an identity this computer gave up are its own, not another computer's.
+TEST(rename_follow_a_retired_identity_of_this_computer_is_not_another_computer) {
+    Pair p("rename_follow_retired");
+    writeFile(p.a.root / "Photos" / "one.bin", k1);
+    writeFile(p.a.root / "Photos" / "two.bin", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Photos", FolderRule::Off}})).ok());
+    p.b.sync();
+    std::string id, line;
+    {
+        std::ifstream in(p.a.state / "device");
+        std::getline(in, line);
+        std::getline(in, id);
+    }
+    std::ofstream(p.b.state / "retired", std::ios::trunc) << id << "\n";
+    p.b.restart();
+    fs::rename(p.a.root / "Photos", p.a.root / "Pictures");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Photos", FolderRule::Off}}));
+}
+
+// SHOULD 5: a cache that was lost does not make the old batches new.
+TEST(rename_follow_a_lost_cache_does_not_pair_old_batches_again) {
+    Pair p("rename_follow_lost_cache");
+    writeFile(p.b.root / "mine.txt", k4);  // this computer has a journal of its own, so the drive is not empty when it starts
+    writeFile(p.a.root / "Photos" / "one.bin", k1);
+    writeFile(p.a.root / "Photos" / "two.bin", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Photos", FolderRule::Off}})).ok());
+    p.b.sync();
+    fs::rename(p.a.root / "Photos", p.a.root / "Pictures");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Pictures", FolderRule::Off}}));
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Photos", FolderRule::Off}})).ok());  // the person's own choice afterwards
+    p.b.dev.reset();
+    std::error_code ec;
+    for (fs::directory_iterator it(p.b.state / "cache", ec), end; !ec && it != end; it.increment(ec)) {  // what the cache held of the other computer is gone
+        const std::string n = it->path().filename().string();
+        if (n.compare(0, 2, "j-") == 0 && n.find(ownHex(p.b)) != 2) fs::remove(it->path(), ec);
+    }
+    p.b.restart();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Photos", FolderRule::Off}}));
+}
+
+// SHOULD 6: shapes of renames that are easy to get wrong.
+TEST(rename_follow_a_chain_of_renames_in_one_refresh_ends_at_the_last_name) {
+    Pair p("rename_follow_chain");
+    writeFile(p.a.root / "Photos" / "one.bin", k1);
+    writeFile(p.a.root / "Photos" / "two.bin", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Photos", FolderRule::Off}})).ok());
+    p.b.sync();
+    fs::rename(p.a.root / "Photos", p.a.root / "Pics");
+    p.a.sync();
+    fs::rename(p.a.root / "Pics", p.a.root / "Pictures");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Pictures", FolderRule::Off}}));
+}
+
+TEST(rename_follow_a_swap_of_two_folders_pairs_nothing) {
+    Pair p("rename_follow_swap");
+    writeFile(p.a.root / "X" / "one.bin", k1);
+    writeFile(p.a.root / "Y" / "two.bin", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"X", FolderRule::Off}})).ok());
+    p.b.sync();
+    fs::rename(p.a.root / "X", p.a.root / "T");
+    fs::rename(p.a.root / "Y", p.a.root / "X");
+    fs::rename(p.a.root / "T", p.a.root / "Y");
+    p.a.sync();
+    p.b.sync();
+    // Neither folder's files arrive under the other with the same names and bytes, so nothing pairs: each place keeps its own rule.
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"X", FolderRule::Off}}));
+}
+
+TEST(rename_follow_a_rename_and_a_rename_back_ends_where_it_began) {
+    Pair p("rename_follow_back");
+    writeFile(p.a.root / "Photos" / "one.bin", k1);
+    writeFile(p.a.root / "Photos" / "two.bin", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Photos", FolderRule::Off}})).ok());
+    p.b.sync();
+    fs::rename(p.a.root / "Photos", p.a.root / "Pictures");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Pictures", FolderRule::Off}}));
+    fs::rename(p.a.root / "Pictures", p.a.root / "Photos");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Photos", FolderRule::Off}}));
+}
+
+TEST(rename_follow_a_rename_into_a_left_out_folder_moves_nothing) {
+    Pair p("rename_follow_left_out");
+    writeFile(p.a.root / "Photos" / "one.bin", k1);
+    writeFile(p.a.root / "Photos" / "two.bin", k2);
+    p.a.sync();
+    CHECK(p.b.dev->setPolicy(keepAllExcept({{"Photos", FolderRule::Off}})).ok());
+    p.b.sync();
+    p.a.dev->setLeaveOut({"Pictures"});
+    fs::rename(p.a.root / "Photos", p.a.root / "Pictures");
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == keepAllExcept({{"Photos", FolderRule::Off}}));
+}

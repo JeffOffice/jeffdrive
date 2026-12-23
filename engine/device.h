@@ -37,6 +37,8 @@
 
 namespace jd {
 
+struct RenamePair;
+
 class History;
 class ExportRun;
 
@@ -1053,6 +1055,8 @@ private:
     uint64_t batchesReadOfOthers_ = 0;  // running counts, for poll()
     // Other computers' batches refreshInner added to drive_ and followRenames has not looked at yet (device, sequence); not filled by the cache replay.
     std::vector<std::pair<DeviceId, uint64_t>> refreshNew_;
+    std::set<DeviceId> firstReadOf_;  // open(): computers whose batches the cache lacked; the first refresh pairs nothing for them
+    bool heldBeyondRename(const RenamePair &p, const State &state);
     bool readingFirst_ = false;  // the drive was empty when the refresh that has not yet finished began: a first read pairs nothing
     uint64_t devicesFound_ = 0;
     uint64_t rosterNext_ = 1;        // the roster number to ask for next (roster.h)

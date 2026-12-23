@@ -337,6 +337,7 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
 const char kSegMagic[8] = {'J', 'D', 'J', 'C', 'A', 'C', 0x01, '\n'};
 const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
 const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
+constexpr size_t kRenameHeldScan = 200000;  // files looked at under one renamed folder before it counts as held (real folders hold a few thousand)
 constexpr int64_t kGapAskMs = 60 * 1000;  // the service's time is asked at most this often by the gap rule (local monotonic time)
 constexpr int64_t kPolicyRefreshAwakeMs = int64_t(6) * 3600 * 1000;  // as the runner's: a walk after a longer gap reads policy/ first
 constexpr int64_t kCleanupEveryMs = int64_t(6) * 3600 * 1000;   // runCleanup: at most this often (suspend-inclusive clock)
@@ -2797,6 +2798,12 @@ Status Device::open() {
     // the snapshot lacks are folded into it either way. The writer is made again once the end is known.
     writer_.reset(new JournalWriter(*store_, id_, name_, snap_.lastSequence + 1, snap_.lamport, crypto()));
     loadCache();
+    // A cache that is gone (all of it, or what it held of a computer this one knows of) does not make the drive's old batches new: what is read
+    // for such a computer in this first refresh pairs no rename. A computer found only now is new.
+    firstReadOf_.clear();
+    for (const auto &kv : readSeq_)
+        if (kv.second == 0 && kv.first != id_) firstReadOf_.insert(kv.first);
+    if (readSeq_.empty()) readingFirst_ = true;
     writer_->observe(drive_->maxLamport());
     // A computer with nothing of its own to go on starts from a drive checkpoint, if there is a good one.
     checkpointUsed_ = false;
@@ -2805,7 +2812,9 @@ Status Device::open() {
     if (!ignoredCache) tryCheckpoint();
     // What the cache lacks is read from the bucket: each known computer's next batch, and the list of computers.
     refreshNew_.clear();  // (what an earlier try left: the cache and the bucket are read again below)
-    if (Status st = refresh(true, true); !st.ok()) return st;
+    const Status firstRefresh = refresh(true, true);
+    firstReadOf_.clear();
+    if (!firstRefresh.ok()) return firstRefresh;
     if (ooSettle_)  // a Free record was read from the journals: the pin and the policy are looked at again
         if (Status st = settleOo(); !st.ok()) return st;
     if (Status st = reconcileIndex(); !st.ok()) return st;
@@ -3756,6 +3765,16 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
     }
     // Each known computer is asked for its next batch by name: one small request when there is none.
     JournalReader strict(*store_, crypto());  // no memory: a refused batch is checked with a list every time
+    std::set<std::string> retired;            // this computer's own given-up ids are not another computer (read once, only if a rename could be followed)
+    bool retiredRead = false;
+    const auto ofOthers = [&](const DeviceId &d) {
+        if (d == id_) return false;
+        if (!retiredRead) {
+            retired = retiredIds();
+            retiredRead = true;
+        }
+        return retired.count(toHex(d)) == 0;
+    };
     for (auto &known : readSeq_) {
         const DeviceId &d = known.first;
         if (d == id_ && !ownToo) continue;
@@ -3787,7 +3806,7 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
                                 if (c.kind == Change::Put && !c.base.none()) keepCandidates_.push_back({c.path, c.base});
                         }
                     }
-                    if (addToDrive(std::move(b)) && d != id_) refreshNew_.push_back({d, batchSeq});
+                    if (addToDrive(std::move(b)) && options_.folderChoice && !firstReadOf_.count(d) && ofOthers(d)) refreshNew_.push_back({d, batchSeq});
                 }
                 if (!got.ok()) {
                     if (damagedKey.empty()) return got.status;  // the store failed
@@ -3813,6 +3832,29 @@ Status Device::refreshInner(bool findNew, bool ownToo, bool roster) {
     return Status::good();
 }
 
+// True if this computer still has something under the old folder of a followed rename that the rename did not carry (it is not at the new
+// folder on the drive): a file on the disk, an entry of the index, or one the sweep freed. Then the old rule stays beside the new one.
+bool Device::heldBeyondRename(const RenamePair &p, const State &state) {
+    const std::string under = p.from + "/";
+    const auto carried = [&](const std::string &path) { return state.files.count(p.to + "/" + path.substr(under.size())) != 0; };
+    const auto scan = [&](const std::map<std::string, Entry> &entries) {
+        for (auto it = entries.lower_bound(under); it != entries.end() && it->first.compare(0, under.size(), under) == 0; ++it)
+            if (!carried(it->first)) return true;
+        return false;
+    };
+    if (scan(snap_.files) || scan(sweptEntries_)) return true;
+    std::error_code ec;
+    if (!fs::is_directory(folder_ / fs::u8path(p.from), ec)) return false;
+    size_t seen = 0;
+    for (fs::recursive_directory_iterator it(folder_ / fs::u8path(p.from), fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec)) continue;
+        if (++seen > kRenameHeldScan) return true;  // (a folder this big is not worth finding out: keeping the rule loses nothing)
+        std::string rel = it->path().lexically_relative(folder_).generic_u8string();
+        if (!carried(rel)) return true;
+    }
+    return bool(ec);
+}
+
 Status Device::followRenames(bool firstRead) {
     if (refreshNew_.empty()) return Status::good();
     if (firstRead || !options_.folderChoice || !oo() || policyLost_) {
@@ -3836,7 +3878,7 @@ Status Device::followRenames(bool firstRead) {
         // C3: the old folder's rules stay if the drive still has files under it (pairing says none do; this is the lead's rule, kept in case)
         auto at = state.files.lower_bound(p.from + "/");
         const bool keepOld = at != state.files.end() && at->first.size() > p.from.size() && at->first.compare(0, p.from.size() + 1, p.from + "/") == 0;
-        next = next.withRenameFollowed(p.from, p.to, keepOld);  // C4 in it; a pair seen before changes nothing
+        next = next.withRenameFollowed(p.from, p.to, keepOld || heldBeyondRename(p, state));  // C4 in it; a pair seen before changes nothing
     }
     if (next != policy_ && next.valid()) {
         if (Status st = writeFolderPolicy(next); !st.ok()) return st;
