@@ -184,12 +184,14 @@ done
 rout="$root/build/sim/plant-rule"
 rm -rf "$rout"; mkdir -p "$rout"
 for c in $rule_plants; do
-    n=0; caught=""; other=0; normal=""
+    n=0; caught=""; other=0; normal=""; s0=$seed
+    # the copy plant needs a judged-dead pack whose needed piece has no other copy (packs/, the local file): after R6a the 600 seeds from 10 have none; seed 640 (4 computers) has one
+    [ "$c" = "no-lost-piece-copy" ] && [ "$seed" = 10 ] && s0=640
     while [ "$n" -lt "$ruleruns" ] && [ -z "$caught" ]; do
         b=$jobs; [ $((ruleruns - n)) -lt "$b" ] && b=$((ruleruns - n))
-        seq $((seed + n)) $((seed + n + b - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-rule-one "$c" {} "$rulesteps" "$limit" "$mode"
+        seq $((s0 + n)) $((s0 + n + b - 1)) | xargs -P "$jobs" -I{} sh "$0" --run-rule-one "$c" {} "$rulesteps" "$limit" "$mode"
         for k in $(seq 0 $((b - 1))); do
-            sd=$((seed + n + k))
+            sd=$((s0 + n + k))
             grep -q '^FAILED' "$rout/$c.$sd.log" 2>/dev/null || continue   # passed, or timed out: nothing to say
             sh "$0" --run-rule-one "$c" "$sd" "$rulesteps" "$limit" "$mode" off
             if [ "$(cat "$rout/$c.$sd.off.code" 2>/dev/null)" = "0" ]; then caught=$sd; used=$((n + k + 1)); break; fi
@@ -199,7 +201,7 @@ for c in $rule_plants; do
         [ -n "$caught" ] || rm -f "$rout/$c".*
     done
     if [ -z "$caught" ]; then
-        echo "plant $c: NOT CAUGHT (the $ruleruns runs from seed $seed: none failed with the plant on and passed with it off)"
+        echo "plant $c: NOT CAUGHT (the $ruleruns runs from seed $s0: none failed with the plant on and passed with it off)"
         [ -n "$normal" ] && echo "plant $c: seeds that fail with NO plant too (a possible engine bug, not a catch):$normal"
         failed=$((failed + 1))
         continue
