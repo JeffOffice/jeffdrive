@@ -5701,6 +5701,11 @@ struct Sim {
                     const std::string &P = fk.first;
                     const auto f = drive.files.find(P);
                     if ( f == drive.files.end() || fileFacts(dp->root / P).kind != FileFacts::Missing) continue;
+                    {   // (a name with another live head or a conflict copy keeps a file when this head is deleted: the Delete would not take the file from the drive)
+                        bool shared = !f->second.conflictOf.empty();
+                        for (const auto &ck : drive.files) shared = shared || ck.second.conflictOf == P;
+                        if (shared) continue;
+                    }
                     {   // (a path the check no longer holds as freed: a person wrote it since, or a pull or a rule brought it back)
                         bool touched = false;
                         const auto uw = userWrote[dp->idx].find(P);
