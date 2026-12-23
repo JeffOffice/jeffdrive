@@ -901,6 +901,9 @@ Result<DeleteOnlineSummary> Device::deleteOnline(const std::vector<OnlineDelete>
         readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
         saveCache();
         if (unannouncedDirty_) saveUnannounced();
+        if (observer.published)
+            for (const Change &c : w.value.changes)
+                if (c.kind == Change::Delete) observer.published(c.path, Note::Deleted);
         for (size_t k : chunkAt) sum.results[k] = OnlineDeleteResult::Deleted;
         sum.deleted += chunkAt.size();
         sum.deletedBytes += chunkBytes;

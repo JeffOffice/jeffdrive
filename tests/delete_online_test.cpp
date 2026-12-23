@@ -418,3 +418,19 @@ TEST(delete_online_refuses_a_name_that_has_a_file_on_this_computer) {
     p.a->sync();
     CHECK(fs::exists(p.a->root / "Photos" / "big.bin"));  // (nothing was deleted on the drive)
 }
+
+// SHOULD 4: the recent-changes list is told of every file removed from the drive here.
+TEST(delete_online_tells_the_observer_what_it_removed) {
+    Pair p("delo_observer");
+    Node &b = *p.b;
+    std::vector<std::pair<std::string, Device::Note>> notes;
+    b.dev->observer.published = [&](const std::string &path, Device::Note n) { notes.push_back({path, n}); };
+    auto r = b.dev->deleteOnline({ask(b, "Photos/big.bin")});
+    CHECK(r.ok());
+    CHECK(r.value.results[0] == OnlineDeleteResult::Deleted);
+    CHECK_EQ(notes.size(), size_t(1));
+    if (notes.size() == 1) {
+        CHECK(notes[0].first == "Photos/big.bin");
+        CHECK(notes[0].second == Device::Note::Deleted);
+    }
+}
