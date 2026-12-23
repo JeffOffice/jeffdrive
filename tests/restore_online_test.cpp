@@ -381,3 +381,60 @@ TEST(restore_reports_a_file_it_could_not_record_as_not_finished) {
     CHECK(!o.detail.empty());
     CHECK(!DeviceAdoptAccess::hasEntry(*b.dev, kPath));
 }
+
+// SHOULD 5: another computer changes the name between the H line and the start-up reconcile: the restored file is an edit of the OLD head, so the
+// publish finds a conflict and keeps both files.
+TEST(restore_killed_at_placed_then_the_head_moves_keeps_both_as_a_conflict_copy) {
+    Two t("adopt_headmoves");
+    Node &b = *t.p.b;
+    auto o = t.restore([](const std::string &point, const std::string &) { return point == "placed"; });
+    CHECK(o.result == RestoreResult::Killed);
+    writeFile(t.p.a->root / "Photos" / "big.bin", kOther);
+    t.p.a->sync();  // (the head moves)
+    b.restart();
+    CHECK(b.dev->open().ok());
+    CHECK(DeviceAdoptAccess::hasEntry(*b.dev, kPath));
+    t.p.b->sync();
+    t.p.a->sync();
+    t.p.b->sync();
+    CHECK_EQ(t.conflictCopies(), size_t(2));  // (one copy on each computer's folder)
+    auto has = [&](Node &n, const Bytes &want) {
+        for (auto &e : fs::recursive_directory_iterator(n.root))
+            if (e.is_regular_file() && e.path().parent_path().filename() == "Photos" && readFile(e.path()) == want) return true;
+        return false;
+    };
+    for (Node *n : {t.p.a.get(), t.p.b.get()}) {
+        CHECK(has(*n, kBig));
+        CHECK(has(*n, kOther));
+    }
+}
+
+// SHOULD 5: after a stop at "placed" the person writes other bytes of the same size and sets the same time: the file is published as an edit.
+TEST(restore_killed_at_placed_then_same_size_and_time_but_other_bytes_is_published_as_an_edit) {
+    Two t("adopt_sametime");
+    Node &b = *t.p.b;
+    auto o = t.restore([](const std::string &point, const std::string &) { return point == "placed"; });
+    CHECK(o.result == RestoreResult::Killed);
+    const fs::path f = b.root / "Photos" / "big.bin";
+    const FileFacts facts = fileFacts(f);
+    Bytes other = randomBytes(99, kBig.size());
+    CHECK(other != kBig);
+    {
+        std::ofstream out(f, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(other.data()), std::streamsize(other.size()));
+    }
+    setModifiedTime(f, facts.mtimeMs);
+    CHECK_EQ(fileFacts(f).size, facts.size);
+    CHECK_EQ(fileFacts(f).mtimeMs, facts.mtimeMs);
+    b.restart();
+    CHECK(b.dev->open().ok());
+    auto pub = b.dev->publish();
+    CHECK(pub.ok());
+    CHECK_EQ(pub.value.putsJournaled, uint64_t(1));
+    const std::vector<VersionId> bases = t.basesOfPuts(b);
+    CHECK_EQ(bases.size(), size_t(1));
+    CHECK(bases[0] == t.headV);
+    t.p.a->sync();
+    CHECK(readFile(t.p.a->root / "Photos" / "big.bin") == other);
+    CHECK_EQ(t.conflictCopies(), size_t(0));
+}
