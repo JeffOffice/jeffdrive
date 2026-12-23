@@ -18,6 +18,8 @@
 namespace jd {
 struct DeviceAdoptAccess {
     static bool hasEntry(Device &d, const std::string &p) { return d.snap_.files.count(p) != 0; }
+    static void park(Device &d, const std::string &p) { d.parked_[p] = d.folder_ / ".parked-by-the-test"; }
+    static void lose(Device &d, const std::string &p) { d.snap_.files.erase(p); }
     static bool unverified(Device &d, const std::string &p) { auto it = d.snap_.files.find(p); return it != d.snap_.files.end() && it->second.unverified && it->second.recordedAtMs == 0; }
 };
 }  // namespace jd
@@ -329,4 +331,40 @@ TEST(restore_on_a_computer_with_the_feature_off_is_as_it_was) {
     CHECK(!c.dev->oo());
     CHECK(!DeviceAdoptAccess::unverified(*c.dev, kPath));
     CHECK(!c.dev->adoptAsEdit(kPath));
+}
+
+// MUST 1 (C14: isOnlineOnly is the only predicate): a parked name in a kept folder has no entry and the drive has a head, but it is not online-only:
+// the restore takes the old path (no H line, no adoption).
+TEST(restore_over_a_parked_name_in_a_kept_folder_adopts_nothing) {
+    Pair p("adopt_parked");
+    const std::string path = "Work/new.txt";
+    writeFile(p.a->root / path, kPlan);
+    p.a->sync();
+    writeFile(p.a->root / path, kNew);
+    p.a->sync();
+    p.b->sync();
+    CHECK(DeviceAdoptAccess::hasEntry(*p.b->dev, path));
+    DeviceAdoptAccess::lose(*p.b->dev, path);
+    fs::remove(p.b->root / path);
+    DeviceAdoptAccess::park(*p.b->dev, path);
+    CHECK(!DeviceAdoptAccess::hasEntry(*p.b->dev, path));
+    CHECK(!p.b->dev->isOnlineOnly(path));
+    History h(*p.b->dev);
+    auto page = h.versions(path, 0, 100);
+    CHECK(page.ok());
+    VersionId old;
+    for (const VersionInfo &v : page.value.items)
+        if (!v.isCurrent && !v.isDelete) old = v.id;
+    CHECK(!old.none());
+    auto countH = [&]() {
+        size_t n = 0;
+        for (const SpareLine &l : indexOf(*p.b))
+            if (l.kind == 'H' && l.path == path) ++n;
+        return n;
+    };
+    const size_t before = countH();
+    auto o = h.restoreVersion(path, old);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK_EQ(countH(), before);
+    CHECK(!DeviceAdoptAccess::unverified(*p.b->dev, path));
 }

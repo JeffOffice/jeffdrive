@@ -764,11 +764,11 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         return o;
     }
     if (killAt && killAt("settled", w.target)) { o.result = RestoreResult::Killed; return o; }
-    // Online-only (design 4.8, C12): this computer has no record of the name and the drive has a file there (it is online-only, or a name this
-    // computer has not pulled). The restored file becomes an edit based on the drive's head, so the H line goes down first, flushed, as a pull's
+    // Online-only (design 4.8, C12, C14): the name is online-only here (Device::isOnlineOnly, the one predicate: a parked or waiting name in a kept
+    // folder is not). The restored file becomes an edit based on the drive's head, so the H line goes down first, flushed, as a pull's
     // does: a stop between the rename and the record leaves the file with its facts and the start-up reconcile makes the entry, never a no-base put.
     bool adopt = false;
-    if (d_.oo() && d_.snap_.files.find(w.target) == d_.snap_.files.end()) {
+    if (d_.isOnlineOnly(w.target)) {
         const State &drive = d_.currentState();
         const auto head = drive.files.find(w.target);
         if (head != drive.files.end() && !head->second.conflictCopy) {
