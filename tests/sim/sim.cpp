@@ -4062,10 +4062,20 @@ struct Sim {
         syncClean(d);
         if (d.down || !d.dev) return;
         if (hydrated.waiting != 0 || hydrated.failed != 0 || hydrated.noRoom != 0 || hydrated.nameClashTotal != 0 || hydrated.busyTotal != 0) return;  // (not all of it could be done: not judged)
+        // (a plant targets only what checkHydrateAll will judge: a computer that has not read every batch, or a path the drive lacks or this computer leaves out, is skipped
+        // there, and the flipped or removed file would then be found by another check first)
+        std::set<std::string> judged;
+        if ((opt.plant == "hydrate-all" || opt.plant == "hydrate-all-missing") && !plantFired && !skipped("hydrate-all") && readsWholeDrive(d)) {
+            DriveState pds;
+            readAll(pds);
+            const State pdrive = pds.state();
+            for (const std::string &p : ask)
+                if (pdrive.files.count(p) && !isLeft(d, p)) judged.insert(p);
+        }
         if (opt.plant == "hydrate-all" && !plantFired) {  // the program's file has other bytes than the drive's
             for (const std::string &p : ask) {
                 Bytes b = readFile(d.root / p);
-                if (b.empty() || fileFacts(d.root / p).kind != FileFacts::File) continue;
+                if (!judged.count(p) || b.empty() || fileFacts(d.root / p).kind != FileFacts::File) continue;
                 b[0] ^= 1;
                 std::ofstream o(d.root / p, std::ios::binary | std::ios::trunc);
                 o.write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
@@ -4076,7 +4086,7 @@ struct Sim {
         } else if (opt.plant == "hydrate-all-missing" && !plantFired) {  // the file the program said it brought is not there
             std::error_code pec;
             for (const std::string &p : ask)
-                if (fileFacts(d.root / p).kind == FileFacts::File && fs::remove(d.root / p, pec)) {
+                if (judged.count(p) && fileFacts(d.root / p).kind == FileFacts::File && fs::remove(d.root / p, pec)) {
                     plantFired = true;
                     log(~0u, "-- planted for hydrate-all: " + p + " removed from " + d.name + " after it was brought");
                     break;
