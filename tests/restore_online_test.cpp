@@ -368,3 +368,16 @@ TEST(restore_over_a_parked_name_in_a_kept_folder_adopts_nothing) {
     CHECK_EQ(countH(), before);
     CHECK(!DeviceAdoptAccess::unverified(*p.b->dev, path));
 }
+
+// SHOULD 3: when the record of the restored file cannot be made (the file went just after it was put in place), the restore says it did not finish.
+TEST(restore_reports_a_file_it_could_not_record_as_not_finished) {
+    Two t("adopt_unrecorded");
+    Node &b = *t.p.b;
+    auto o = t.restore([&](const std::string &point, const std::string &) {
+        if (point == "inplace") fs::remove(b.root / "Photos" / "big.bin");
+        return false;
+    });
+    CHECK(o.result == RestoreResult::Failed);
+    CHECK(!o.detail.empty());
+    CHECK(!DeviceAdoptAccess::hasEntry(*b.dev, kPath));
+}

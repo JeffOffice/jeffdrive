@@ -914,7 +914,13 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
     }
     // The record of it: the drive's head with a stamp of 0, so that the next publish reads the file and journals an edit based on the head.
     if (adopt) {
-        d_.adoptAsEdit(w.target);
+        if (killAt && killAt("inplace", w.target)) { o.result = RestoreResult::Killed; return o; }
+        if (!d_.adoptAsEdit(w.target)) {
+            // (the file is in place and the H line names it, so the next start makes the record; the person is told it did not finish)
+            o.result = RestoreResult::Failed;
+            o.detail = "the file was put back, but it changed just after, so it was not marked as your edit; check the file";
+            return o;
+        }
         if (killAt && killAt("adopted", w.target)) { o.result = RestoreResult::Killed; return o; }
     }
     syncFolder(dest.parent_path());
