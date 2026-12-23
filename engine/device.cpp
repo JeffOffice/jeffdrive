@@ -817,6 +817,26 @@ OnlineList Device::onlineList(const std::string &folder, size_t limit) {
     return out;
 }
 
+bool Device::adoptAsEdit(const std::string &path) {
+    if (!drive_ || !oo() || snap_.files.count(path)) return false;
+    const State &drive = currentState();
+    const auto head = drive.files.find(path);
+    if (head == drive.files.end() || head->second.conflictCopy) return false;
+    const FileFacts f = fileFacts(folder_ / fs::u8path(path));
+    if (f.kind != FileFacts::File) return false;
+    Entry e;
+    e.mtimeMs = f.mtimeMs;
+    e.executable = hasExecutableFlag() ? f.executable : head->second.executable;
+    e.version = head->second.version;
+    e.recipe = head->second.recipe();
+    e.recordedAtMs = 0;   // never trusted: the file is read again and compared
+    e.unverified = true;  // made from a record, not from a look
+    snap_.files[path] = std::move(e);
+    dirty_ = true;
+    if (saveSnapshot().ok()) dirty_ = false;
+    return true;
+}
+
 bool Device::isOnlineOnly(const std::string &path) {
     if (!drive_ || !oo() || policyLost_) return false;
     const State &drive = currentState();
@@ -3344,7 +3364,7 @@ Status Device::reconcileHydrated() {
             const FileFacts f = fileFacts(folder_ / fs::u8path(l.path));
             if (f.kind != FileFacts::File || f.size != l.size || f.mtimeMs != l.mtimeMs) continue;  // not placed (or a person's own file): the scan decides
             for (const HistoryEntry &h : drive_->history(l.path)) {
-                if (!(h.version == l.version) || h.kind != Change::Put || h.recipe.size != l.size) continue;
+                if (!(h.version == l.version) || h.kind != Change::Put) continue;  // (a restore's line has the facts of the restored bytes, not of V's)
                 Entry e;
                 e.mtimeMs = f.mtimeMs;
                 e.executable = hasExecutableFlag() ? f.executable : h.executable;

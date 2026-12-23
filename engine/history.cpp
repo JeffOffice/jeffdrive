@@ -7,6 +7,7 @@
 #include <map>
 #include <queue>
 #include <set>
+#include "freedindex.h"
 #include "pack.h"
 #include "platform.h"
 
@@ -763,12 +764,42 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         return o;
     }
     if (killAt && killAt("settled", w.target)) { o.result = RestoreResult::Killed; return o; }
+    // Online-only (design 4.8, C12): this computer has no record of the name and the drive has a file there (it is online-only, or a name this
+    // computer has not pulled). The restored file becomes an edit based on the drive's head, so the H line goes down first, flushed, as a pull's
+    // does: a stop between the rename and the record leaves the file with its facts and the start-up reconcile makes the entry, never a no-base put.
+    bool adopt = false;
+    if (d_.oo() && d_.snap_.files.find(w.target) == d_.snap_.files.end()) {
+        const State &drive = d_.currentState();
+        const auto head = drive.files.find(w.target);
+        if (head != drive.files.end() && !head->second.conflictCopy) {
+            const FileFacts sf = fileFacts(stage);
+            SpareLine l;
+            l.kind = 'H';
+            l.atMs = d_.clockMs();
+            l.path = w.target;
+            l.version = head->second.version;
+            l.size = sf.size;
+            l.mtimeMs = sf.mtimeMs;
+            if (Status hs = appendFreedIndex(d_.folder_, d_.id_, {l}); !hs.ok()) {
+                fs::remove(stage, ec);
+                o.result = RestoreResult::Failed;
+                o.detail = "the disk would not save the note that this file is being restored";
+                return o;
+            }
+            adopt = true;
+            if (killAt && killAt("hline", w.target)) { o.result = RestoreResult::Killed; return o; }
+        }
+    }
     bool placed = false;
     for (int attempt = 0; attempt < 3 && !placed; ++attempt) {
         const FileFacts before = fileFacts(dest);
         if (before.kind == FileFacts::Missing) {
             const MoveResult m = moveNoReplace(stage, dest);
-            if (m == MoveResult::Moved) { placed = true; break; }
+            if (m == MoveResult::Moved) {
+                placed = true;
+                if (adopt && killAt && killAt("placed", w.target)) { o.result = RestoreResult::Killed; return o; }
+                break;
+            }
             if (m == MoveResult::Exists) continue;  // a file appeared in the instant since the look
             fs::remove(stage, ec);
             o.result = RestoreResult::Failed;
@@ -880,6 +911,11 @@ RestoreOutcome History::placeOne(const Want &w, const fs::path &tmp, Check &safe
         o.result = RestoreResult::Failed;
         o.detail = "the file is not in place";
         return o;
+    }
+    // The record of it: the drive's head with a stamp of 0, so that the next publish reads the file and journals an edit based on the head.
+    if (adopt) {
+        d_.adoptAsEdit(w.target);
+        if (killAt && killAt("adopted", w.target)) { o.result = RestoreResult::Killed; return o; }
     }
     syncFolder(dest.parent_path());
     o.result = RestoreResult::Restored;

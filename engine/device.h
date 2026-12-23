@@ -724,6 +724,11 @@ public:
     // read from the disk or the bucket. Empty while oo() is false. With the policy lost it lists every drive file this computer has no record
     // of (none of them is brought here), and says so. Call it only from the thread that runs the passes, between passes (like knownFileCount).
     OnlineList onlineList(const std::string &folder = std::string(), size_t limit = kOnlineListDefaultLimit);
+    // History's restore of a version over a name this computer has no record of and the drive has a file at (an online-only name): records the
+    // placed file as the drive's head with a stamp of 0 and an unverified flag, so the next publish reads it and journals an edit based on that head
+    // (equal bytes are adopted clean). Never freed (invariant 6). False, nothing recorded, when oo() is false, the name has a record, the drive has no
+    // file or only a conflict copy there, or no file is on the disk. Saves the snapshot.
+    bool adoptAsEdit(const std::string &path);
     // True if `path` is an online-only file of the drive here: a drive file, no record on this computer, not parked, not left out, its folder
     // off by the policy, and not this computer's own conflict copy. False while oo() is false and while the policy is lost (nothing is known
     // then). From memory, like onlineList(): the app asks it before share ("download it first"). Same thread rule as onlineList().
@@ -765,6 +770,7 @@ private:
     friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
     friend struct DeviceHydrateAccess;  // tests: the snapshot's entries
+    friend struct DeviceAdoptAccess;  // tests: the snapshot's entries, whether one is unverified
     friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
     friend struct DeviceUnsureAccess;  // tests: the snapshot's entries, the sweep queue, a saved snapshot
     friend struct DeviceReaderAccess;  // tests: the readers that trust History (forgetMissingPacks, piecesInAnnouncedPacks), the index, the snapshot
