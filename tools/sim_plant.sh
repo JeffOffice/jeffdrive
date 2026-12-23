@@ -36,6 +36,8 @@ if [ "$1" = "--run-one" ]; then
     [ "$check" = "restore-shadow" ] && { first=29201; mode="--plain"; }
     # restore-hold needs a restore killed while it removes the folder's only file: seed 29822 (encrypted, restore-heavy, 4 computers) has one
     [ "$check" = "restore-hold" ] && { first=29822; mode="--encrypted"; }
+    # the hydrate plants need a hydrate step that reaches its comparison before any other check fails: seed 11 (encrypted, 5 computers); on seed 10 the plant's flipped file was published first
+    case "$check" in hydrate-all|hydrate-all-missing) first=11 ;; esac
     out0=$3
     out="$root/build/sim/plant-$out0"
     cap=""
