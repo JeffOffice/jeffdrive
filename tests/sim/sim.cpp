@@ -4549,6 +4549,123 @@ struct Sim {
         if (mode < 2 && d.hookFired) ++nDeleteOnlineKilled;
         logDev(d, "removed from the drive: " + (said.empty() ? std::string("nothing") : said) + (deletedOnline.refused.empty() ? "" : ", refused: " + deletedOnline.refused));
     }
+    // ---- online-only S7b: "restore a version" of an online-only name (design 4.8, C12; kinds 0 and 3 of the restore step). A person restores one version
+    // of a file this computer keeps online-only, over its name (kind 0; kind 3, a copy under a new name, is not run: two computers' copies of one name made the no-stale-put check fire on a late publish, see the report). The program downloads that version, as a hydrate
+    // does (C11: promise 22 allows it, so the path joins oracleHydrated), writes the H line, places the file and records it as an edit based on the drive's
+    // head: after the settle the drive's head at the name has the restored bytes, no conflict copy was made, no version was lost, and every computer
+    // agrees (the settle's own checks). A person's act (restoreWatchEnd logs the written file). Killed at a point now and then; the program starts again and
+    // the retry finishes it. Kinds 1 and 2 stay held. Nothing here runs, and no random number is drawn for it, on a computer that is off.
+    uint64_t nRestoreOnline = 0, nRestoreOnlineKilled = 0, nRestoreOnlineChecked = 0;
+    void restoreOnlineStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted) return;
+        NoFlag flag(d);
+        if (skipped("restore")) return;
+        healFlips();
+        if (!converge()) return;
+        if (!d.dev) makeDevice(d);
+        if (d.down || !d.dev || !d.dev->open().ok() || d.dev->held() || fileFacts(d.state / "unsure").kind == FileFacts::File) return;
+        DriveState ds;
+        readAll(ds);
+        const State drive = ds.state();
+        if (!(d.dev->knownDriveState() == drive)) return;  // this computer is not (yet) seeing every journal: it cannot be asked to look back
+        std::set<std::string> conflicted, pendingElsewhere;
+        for (const auto &kv : drive.files)
+            if (!kv.second.conflictOf.empty()) conflicted.insert(kv.second.conflictOf);
+        for (auto &dp : devs)
+            if (dp.get() != &d)
+                for (const auto &kv : dp->ledger) pendingElsewhere.insert(kv.first);  // another computer's unpublished change there would be a conflict of its own
+        std::vector<std::string> cands;
+        for (const std::string &p : oracleOnline(d, drive, scanVisible(d)))
+            if (pathFault(p) == PathFault::None && !isTempName(p) && !isProgramCopyName(p) && !isLeft(d, p) && !d.ledger.count(p) && !conflicted.count(p) && !pendingElsewhere.count(p) &&
+                !drive.files.at(p).conflictOf.size())
+                cands.push_back(p);
+        if (cands.empty()) return;
+        const std::string target0 = pick(cands);
+        std::vector<VersionRef> puts;
+        for (const VersionRef &v : ds.versionRefs(target0))
+            if (v.kind == Change::Put) puts.push_back(v);
+        if (puts.empty()) return;
+        const VersionRef ver = pick(puts);
+        std::string saveAs;
+        const std::string wrote = saveAs.empty() ? target0 : saveAs;
+        const int interrupt = chance(55) ? int(1 + rnd(2)) : 0;  // 1 killed at a point, 2 connection lost
+        static const char *const kPoints[6] = {"fetched", "staged", "settled", "hline", "placed", "adopted"};
+        const std::string point = kPoints[rnd(saveAs.empty() ? 6 : 3)];
+        const VersionKeys before = versionKeys();
+        size_t conflictsBefore = 0;
+        for (const auto &kv : drive.files) if (kv.second.conflictOf == target0) ++conflictsBefore;
+        std::map<std::string, std::string> beforeDisk;
+        for (const auto &kv : scanVisible(d))
+            if (!kv.second.dir && !isTempName(kv.first)) beforeDisk[kv.first] = keyOfBytes(readFile(d.root / kv.first));
+        hydratedPaths[d.idx].insert(target0);  // C11: restoring a single file of an online-only name downloads that version
+        History h(*d.dev);
+        HistoryOptions ho;
+        ho.retentionMs = 0;
+        h.setOptions(ho);
+        logDev(d, "restores a version of " + target0 + (saveAs.empty() ? " over its online-only name" : " as a copy " + saveAs) +
+                      (interrupt ? " (interrupted, kind " + std::to_string(interrupt) + (interrupt == 1 ? " at " + point : std::string()) + ")" : ""));
+        ++nRestoreOnline;
+        RestoreOutcome outcome;
+        if (interrupt == 1) h.killAt = [&](const std::string &where, const std::string &) { return where == point; };
+        if (interrupt == 2) d.store->arm(1 + int(rnd(6)), chance(40), 0);
+        outcome = h.restoreVersion(target0, ver.version, saveAs, RestoreControl());
+        d.store->disarm();
+        h.killAt = nullptr;
+        const bool killed = outcome.result == RestoreResult::Killed;
+        if (killed) ++nRestoreOnlineKilled;
+        if (killed || outcome.result == RestoreResult::Failed || outcome.result == RestoreResult::Cancelled) {
+            // The program starts again on the same folders; whatever is on the disk is whole, nothing is left over, and no name holds other bytes.
+            d.dev.reset();
+            makeDevice(d);
+            d.checkKnown = true;
+            d.dev->open();
+            std::set<std::string> okKeys;
+            for (const auto &kv : beforeDisk) okKeys.insert(kv.second);
+            okKeys.insert(keyOfRecipe(ver.change().recipe));
+            for (const auto &kv : scanVisible(d)) {
+                if (kv.second.dir) continue;
+                if (isTempName(kv.first)) fail("restore", kv.first, "a temporary file is left after a stopped restore of an online-only name, and the program started again");
+                if (!okKeys.count(keyOfBytes(readFile(d.root / kv.first))))
+                    fail("restore", kv.first, "a file is neither an old version nor the restored one after a stopped restore of an online-only name");
+            }
+            History again(*d.dev);
+            again.setOptions(ho);
+            outcome = again.restoreVersion(target0, ver.version, saveAs, RestoreControl());
+        }
+        const bool placed = outcome.result == RestoreResult::Restored || outcome.result == RestoreResult::AlreadyThere;
+        if (!placed && outcome.result != RestoreResult::MissingPiece && outcome.result != RestoreResult::InTheWay && outcome.result != RestoreResult::NameNotAllowed &&
+            outcome.result != RestoreResult::OutsideFolder)
+            fail("restore", target0, "a restore of an online-only name that nothing stopped did not finish: result " + std::to_string(int(outcome.result)) + " " + outcome.detail, 1u << d.idx);
+        if (outcome.result == RestoreResult::MissingPiece && !rotEver && !lostBy(ver))
+            fail("restore", target0, "a version said a piece is missing, and no step lost one: " + outcome.detail, 1u << d.idx);
+        const bool converged = lightConverge();  // (restoreWatchEnd: the file the restore wrote is logged as the person's)
+        if (!converged || !placed || !rotAllLost(rotted, lost) || lostBy(ver)) return;
+        ++nRestoreOnlineChecked;
+        if (fileFacts(d.root / wrote).kind != FileFacts::File || keyOfBytes(readFile(d.root / wrote)) != keyOfRecipe(ver.change().recipe))
+            fail("restore", wrote, d.name + " does not hold the restored bytes of an online-only name after the settle (result " + std::to_string(int(outcome.result)) + ", interrupt " + std::to_string(interrupt) + " at " + point + ")", 1u << d.idx);
+        DriveState later;
+        readAll(later);
+        const State st = later.state();
+        const auto head = st.files.find(wrote);
+        if (head == st.files.end() || keyOfRecipe(head->second.recipe()) != keyOfRecipe(ver.change().recipe))
+            fail("restore", wrote, "the drive's file does not have the bytes that " + d.name + " restored over an online-only name (a restore is an edit of the head)", 1u << d.idx);
+        size_t conflictsAfter = 0;
+        for (const auto &kv : st.files) if (kv.second.conflictOf == target0) ++conflictsAfter;
+        if (conflictsAfter > conflictsBefore)
+            fail("restore", target0, "a restore of an online-only name made a conflict copy; it must be one new version based on the drive's head (interrupt " + std::to_string(interrupt) + " at " + point + ")", 1u << d.idx);
+        for (const auto &kv : scanVisible(d))
+            if (!kv.second.dir && !beforeDisk.count(kv.first) && kv.first != wrote && isProgramCopyName(kv.first))
+                fail("restore", kv.first, d.name + " kept a copy beside an online-only name it restored: nothing unpublished was there", 1u << d.idx);
+        const VersionKeys after = versionKeys();
+        for (const auto &v : before)
+            if (!after.count(v)) fail("restore", v.first, "a version that existed before a restore of an online-only name is missing afterward");
+    }
+    void restoreOnlineStepWatched(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted || skipped("restore")) return;  // (nothing watched when nothing is tried)
+        restoreWatch = &d;
+        restoreOnlineStep(d);
+        if (restoreWatch) restoreWatchEnd();
+    }
     bool onStep(Dev &d) {
         const uint64_t r = rnd(1000);
         if (r < 10) policyStep(d);
@@ -5208,7 +5325,8 @@ struct Sim {
                     else if (k == 12) leaveOutStep(d);
                     else if (k == 13) stateLossStep(d);
                     else if (onlineRestoreHeld()) {
-                        ++nRestoreOnlineHeld;  // online-only files do not take part in a restore before S7 (deleteOnline, adoptAsEdit)
+                        ++nRestoreOnlineHeld;  // kinds 1 and 2 (a deleted file, a day) do not take part in a restore while online-only files may exist (S7c)
+                        restoreOnlineStepWatched(d);  // S7b: kinds 0 and 3 do, for an online-only name
                     } else {
                         if (!opt.plant.empty()) plantRestoreStart(d);
                         restoreStepWatched(d);
