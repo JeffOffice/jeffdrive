@@ -867,6 +867,7 @@ struct Dev {
     // Faults of the system under this computer's program.
     std::map<std::string, int> refused;  // paths the system will not describe, with network steps left
     bool emptiedWhileOff = false;        // the person emptied the folder while no program was looking: the answer is due at the next publish that holds
+    bool deleteAllPending = false;       // the person clicked Delete All and no publish has carried it out yet: if the program asks again (a pull ended the hold and dropped the click), the person answers again
     bool listBreakArmed = false;         // the next folder listing breaks off before name number listBreakK
     bool checkKnown = false;             // the program has started again: its next successful pull is checked against the bucket
     int listBreakK = 0;
@@ -2057,6 +2058,7 @@ struct Sim {
             ++nHolds;
             ++nClicks;
             d.dev->recordDeleteAll(files);
+            d.deleteAllPending = true;
         } else {
             d.emptiedWhileOff = true;  // a program that has not looked yet (it stopped, and opens on its next publish): answered then
         }
@@ -5889,7 +5891,7 @@ struct Sim {
         resolveAway(d);
         auto p = d.dev->publish();
         if (!p.ok()) fail("settle", "", d.name + " publish failed with nothing to blame: " + p.status.message, 1u << d.idx);
-        if (p.value.held && d.emptiedWhileOff) {
+        if (p.value.held && (d.emptiedWhileOff || d.deleteAllPending)) {
             // The person emptied this folder while the program was off and answers its question now that it runs: Delete All.
             // (Only after a person's step, never after a fault.)
             uint64_t files = 0;
@@ -5902,6 +5904,7 @@ struct Sim {
             }
         }
         d.emptiedWhileOff = false;
+        if (!p.value.held) d.deleteAllPending = false;
         answerNotice(d, p);
         if (p.value.held) {
             ++nHeldPublishes;
