@@ -4177,23 +4177,38 @@ struct Sim {
         for (const auto &kv : f.byFolder) p.byFolder[kv.first] = kv.second == FolderRule::Keep ? Rule::Keep : Rule::Off;
         return p;
     }
-    // The policy after the folder `from` became `to` on another computer: nothing if a rule sits at or above `to`; else the rules at and below
-    // `from` move to `to`; a folder kept only by a rule above it that arrives where nothing keeps it gets its own keep rule (C4).
-    static Policy modelFollow(const Policy &m, const std::string &from, const std::string &to) {
+    // The policy after the folder `from` became `to` on another computer: nothing if `to` has a rule of its own (a rule at `to`, or above it where
+    // `from` is not under it too); else the rules at and below `from` move to `to` (stay as well when this computer still holds something under
+    // `from`, `keepOld`); a folder whose only rule is the one above it that arrives where the other rule applies gets its own rule there (C4,
+    // and its mirror: off where this computer keeps things).
+    static Policy modelFollow(const Policy &m, const std::string &from, const std::string &to, bool keepOld = false) {
         Policy p = m;
-        for (std::string f = to;; f = parentOf(f)) {
-            if (m.byFolder.count(f)) return p;
-            if (f.empty() || parentOf(f).empty()) break;
-        }
+        if (m.byFolder.count(to)) return p;
+        for (std::string f = parentOf(to); !f.empty(); f = parentOf(f))
+            if (m.byFolder.count(f) && f != from && !under(from, f)) return p;
         const bool own = m.byFolder.count(from) != 0;
         const Rule effFrom = ruleOf(m, from, true), effTo = ruleOf(m, to, true);
         for (const auto &kv : m.byFolder)
             if (kv.first == from || under(kv.first, from)) {
-                p.byFolder.erase(kv.first);
+                if (!keepOld) p.byFolder.erase(kv.first);
                 p.byFolder.emplace(to + kv.first.substr(from.size()), kv.second);
             }
-        if (!own && effFrom == Rule::Keep && effTo == Rule::Off) p.byFolder[to] = Rule::Keep;
+        if (!own && effFrom != effTo) p.byFolder[to] = effFrom;
         return p;
+    }
+    // Does this computer still hold something under `from` that the rename did not carry (the drive has nothing at `to` for it): a file on its disk,
+    // a version of its own not published yet (the ledger), or a file it freed (the freed log)?
+    bool heldBeyondRename(Dev &d, const std::string &from, const std::string &to, const State &drive) {
+        const auto uncarried = [&](const std::string &path) { return under(path, from) && !drive.files.count(to + path.substr(from.size())); };
+        for (const auto &kv : scan(d.root))
+            if (!kv.second.dir && uncarried(kv.first)) return true;
+        for (const auto &kv : d.ledger)
+            if (uncarried(kv.first)) return true;
+        auto log = freedLog.find(d.idx);
+        if (log != freedLog.end())
+            for (const auto &kv : log->second)
+                if (uncarried(kv.first)) return true;
+        return false;
     }
     // Every way the engine may have named the pair for a rename of `from` to `to`: the folder itself, and each folder above it that held
     // nothing else on the drive (the same ending of both names), deepest first.
@@ -4224,6 +4239,11 @@ struct Sim {
     bool explainRulePair(Dev &d, const Policy &engine) {
         Policy m = d.policy;
         size_t used = 0;
+        bool haveDrive = false;
+        State drive;
+        // Two passes over the log: the folders named by the renames themselves first, and only then the guessed inner folders (a guess made early
+        // could take the place of the rename that really explains the same rule).
+        for (int pass = 0; pass < 2; ++pass)
         for (size_t i = 0; i < renameLog.size(); ++i) {
             const RenameLogged &e = renameLog[i];
             if (e.dev == d.idx) continue;
@@ -4238,22 +4258,33 @@ struct Sim {
                 cur = {x.from, cur.second + x.to.substr(cur.first.size())};
                 cands.push_back(cur);
             }
-            bool took = false;
+            // One rename can leave several pairs (each inner folder that left while other files stayed): each is taken in turn.
+            for (int again = 0, took = 1; took && again < 16; ++again) {
+            took = 0;
             for (const auto &c : cands) {
                 auto shapes = renameShapes(c.first, c.second);
                 // A folder inside the renamed one that left it while other files stayed behind (another computer's files that this one had not
                 // seen move): the pair is named for that inner folder, and the engine's new rule says which.
+                if (pass == 1)
                 for (const auto &kv : engine.byFolder)
                     if (!m.byFolder.count(kv.first) && under(kv.first, c.second)) shapes.push_back({c.first + kv.first.substr(c.second.size()), kv.first});
                 for (const auto &shape : shapes) {
-                    const Policy t = modelFollow(m, shape.first, shape.second);
+                    if (!haveDrive) {
+                        DriveState ds;
+                        readAll(ds);
+                        drive = ds.state();
+                        haveDrive = true;
+                    }
+                    const bool held = heldBeyondRename(d, shape.first, shape.second, drive);
+                    const Policy t = modelFollow(m, shape.first, shape.second, held);
                     if (samePolicy(t, m) || !followsChange(m, t, engine)) continue;
                     m = t;
                     ++used;
-                    took = true;
+                    took = 1;
                     break;
                 }
                 if (took) break;
+            }
             }
         }
         if (!samePolicy(m, engine)) {
