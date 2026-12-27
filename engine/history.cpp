@@ -892,12 +892,18 @@ std::string History::findKeptCopy(const fs::path &dest, const std::string &targe
     std::error_code ec;
     const uint64_t size = fileFacts(like).size;
     const std::string leaf = dest.filename().u8string();
+    const size_t dot = leaf.rfind('.');
+    const size_t stem = dot == std::string::npos || dot == 0 || dot + 1 == leaf.size() ? leaf.size() : dot;  // as the conflict name splits it
     const size_t slash = target.rfind('/');
     const std::string dir = slash == std::string::npos ? std::string() : target.substr(0, slash + 1);
     int seen = 0;
     for (fs::directory_iterator it(dest.parent_path(), ec), end; !ec && it != end && seen < 5000; it.increment(ec), ++seen) {
         const std::string name = it->path().filename().u8string();
-        if (name == leaf || name.compare(0, 4, ".jd-") == 0 || (name.find(" (changed on ") == std::string::npos && name.find(" (kept copy ") == std::string::npos)) continue;
+        if (name == leaf || name.compare(0, 4, ".jd-") == 0) continue;
+        // Only a copy of this very file: what comes before the last mark is the start of its name (a long name is cut).
+        const size_t m1 = name.rfind(" (changed on "), m2 = name.rfind(" (kept copy ");
+        const size_t mark = m1 == std::string::npos ? m2 : m2 == std::string::npos ? m1 : std::max(m1, m2);
+        if (mark == std::string::npos || mark > stem || leaf.compare(0, mark, name, 0, mark) != 0 || mark < std::min<size_t>(stem, 20)) continue;
         const FileFacts f = fileFacts(it->path());
         if (f.kind != FileFacts::File || f.size != size || !sameBytes(it->path(), like)) continue;
         return dir + name;

@@ -599,6 +599,21 @@ TEST(history_restore_never_overwrites_unpublished_bytes) {
 }
 
 // A restore may replace bytes without a copy only when a version with those bytes has all its pieces in the bucket.
+TEST(history_restore_does_not_take_another_files_conflict_copy_for_the_kept_copy) {
+    KeptRig r("hist_restore_decoy");
+    // A conflict copy of a different file that happens to hold the same bytes is not the kept copy of f.txt.
+    const std::string decoy = "g (changed on Desktop, 2100-01-01).txt";
+    put(r.p.root(1) / decoy, r.mine);
+    History h(r.p.dev(1));
+    auto o = h.restoreVersion("f.txt", r.first);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(slurp(r.p.root(1) / "f.txt") == r.v1);
+    CHECK(!o.keptAs.empty());
+    CHECK(o.keptAs != decoy);
+    CHECK(o.keptAs.find("f (changed on Desktop, ") == 0);
+    if (!o.keptAs.empty()) CHECK(slurp(r.p.root(1) / o.keptAs) == r.mine);
+}
+
 TEST(history_restore_keeps_bytes_of_an_old_version_whose_pack_is_gone) {
     SafeRig r("hist_safe_old_gone");
     History h(r.p.dev(1));
