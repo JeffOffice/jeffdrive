@@ -3229,7 +3229,7 @@ Status Device::reconcileHydrated() {
             c.atMs = clockMs();
             c.path = l.path;
             st.lines.push_back(c);
-            if (snap_.files.count(l.path)) continue;
+            if (snap_.files.count(l.path) || snap_.parked.count(l.path)) continue;  // (a parked entry is newer than the line: the name is left out)
             const FileFacts f = fileFacts(folder_ / fs::u8path(l.path));
             if (f.kind != FileFacts::File || f.size != l.size || f.mtimeMs != l.mtimeMs) continue;  // not placed (or a person's own file): the scan decides
             for (const HistoryEntry &h : drive_->history(l.path)) {

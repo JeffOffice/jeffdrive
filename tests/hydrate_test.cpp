@@ -237,6 +237,47 @@ TEST(hydrate_killed_after_the_rename_with_the_state_folder_rewound_loses_nothing
     CHECK(readFile(b.root / "Photos" / "big.bin") == kNew);
 }
 
+TEST(hydrate_an_h_line_does_not_replace_the_entry_of_a_left_out_name_the_drive_then_deleted) {
+    Pair p("hydrate_h_parked");
+    Node &b = *p.b;
+    const std::string path = "Work/more.txt";
+    const Bytes mine = randomBytes(7, kOther.size());  // the same size as the drive's file
+    writeFile(p.a->root / path, kOther);
+    p.a->sync();
+    b.sync();
+    CHECK_EQ(newestKind(b, path), 'H');  // (settled at the next open, which comes below)
+    // A person changes the file in place and keeps its size and time: the H line's facts still fit it.
+    const int64_t mtime = fileFacts(b.root / path).mtimeMs;
+    {
+        std::ofstream o(b.root / path, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char *>(mine.data()), std::streamsize(mine.size()));
+    }
+    setModifiedTime(b.root / path, mtime);
+    b.sync();  // journals the edit; the entry is B's own version
+    p.a->sync();
+    CHECK(readFile(p.a->root / path) == mine);
+    b.dev->setLeaveOut({"more.txt"});
+    b.sync();  // the entry is set aside
+    CHECK(fs::remove(p.a->root / path));
+    p.a->sync();
+    b.sync();  // left out: the drive's delete does nothing here
+    CHECK(readFile(b.root / path) == mine);
+    b.options.leaveOut = {"more.txt"};
+    b.restart();
+    CHECK(b.dev->open().ok());  // the H line of the first pull still stands; its version is the one the edit replaced
+    b.sync();  // the name is still left out
+    CHECK(readFile(b.root / path) == mine);
+    b.dev->setLeaveOut({});
+    const size_t before = ownPuts(p.mem, b.dev->id());
+    b.sync();
+    p.a->sync();
+    b.sync();
+    // B never changed the file after its own edit, so the drive's delete stands: nothing is put back.
+    CHECK_EQ(ownPuts(p.mem, b.dev->id()), before);
+    CHECK(!fs::exists(b.root / path));
+    CHECK(!fs::exists(p.a->root / path));
+}
+
 TEST(hydrate_an_h_line_without_its_facts_is_dropped_and_a_persons_file_is_left_alone) {
     Pair p("hydrate_h_dropped");
     Node &b = *p.b;
