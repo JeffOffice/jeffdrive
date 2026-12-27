@@ -4302,6 +4302,13 @@ struct Sim {
                 cur = {x.from, cur.second + x.to.substr(cur.first.size())};
                 cands.push_back(cur);
             }
+            // The other order: a folder renamed and, soon after, a folder inside its new place renamed (d2 to m2, then m2/d1 to m2/s0): the pair
+            // the engine names is the folder as it was inside the old name, to the last new name (d2/d1 to m2/s0). Tried before the plain rename.
+            for (size_t j = i; j-- > 0 && i - j <= 8;) {
+                const RenameLogged &x = renameLog[j];
+                if (x.dev != e.dev || !under(e.from, x.to)) continue;
+                cands.insert(cands.begin(), {x.from + e.from.substr(x.to.size()), e.to});
+            }
             // One rename can leave several pairs (each inner folder that left while other files stayed): each is taken in turn.
             for (int again = 0, took = 1; took && again < 16; ++again) {
             took = 0;
