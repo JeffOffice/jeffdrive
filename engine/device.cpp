@@ -826,7 +826,7 @@ bool Device::adoptAsEdit(const std::string &path) {
     if (f.kind != FileFacts::File) return false;
     Entry e;
     e.mtimeMs = f.mtimeMs;
-    e.executable = hasExecutableFlag() ? f.executable : head->second.executable;
+    e.executable = head->second.executable;  // the head's flag, not the file's: a restore that changed only the flag is an edit the publish finds
     e.version = head->second.version;
     e.recipe = head->second.recipe();
     e.recordedAtMs = 0;   // never trusted: the file is read again and compared
@@ -3373,7 +3373,7 @@ Status Device::reconcileHydrated() {
                 if (!(h.version == l.version) || h.kind != Change::Put) continue;  // (a restore's line has the facts of the restored bytes, not of V's)
                 Entry e;
                 e.mtimeMs = f.mtimeMs;
-                e.executable = hasExecutableFlag() ? f.executable : h.executable;
+                e.executable = h.executable;  // (the version's flag: a file with another flag is an edit the scan finds)
                 e.version = h.version;
                 e.recipe = h.recipe;
                 e.recordedAtMs = 0;   // never trusted: the file is read again and compared

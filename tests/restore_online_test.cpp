@@ -209,6 +209,83 @@ TEST(restore_of_the_head_over_an_online_only_name_is_adopted_with_no_new_version
     CHECK_EQ(t.conflictCopies(), size_t(0));
 }
 
+size_t conflictCopiesOf(Pair &p) {
+    size_t n = 0;
+    for (Node *x : {p.a.get(), p.b.get()})
+        for (auto &e : fs::recursive_directory_iterator(x->root))
+            n += e.path().filename().string().find(" (changed on ") != std::string::npos;
+    return n;
+}
+
+// The drive has two versions with the same bytes: the old one without the executable flag, the head with it. B holds the name online-only.
+struct Flag {
+    Pair p;
+    VersionId oldV, headV;
+    explicit Flag(const std::string &name) : p(name) {
+        setExecutable(p.a->root / "Photos" / "big.bin", true);  // (the same bytes: only the flag changes)
+        p.a->sync();
+        p.b->sync();
+        CHECK(!fs::exists(p.b->root / kPath));
+        History h(*p.b->dev);
+        auto page = h.versions(kPath, 0, 100);
+        CHECK(page.ok());
+        for (const VersionInfo &v : page.value.items) {
+            if (v.isCurrent) headV = v.id;
+            else if (!v.isDelete) oldV = v.id;
+        }
+        CHECK(!oldV.none() && !headV.none());
+    }
+};
+
+TEST(restore_of_the_same_bytes_with_the_other_flag_over_an_online_only_name_publishes_the_flag) {
+    if (!hasExecutableFlag()) return;
+    Flag t("adopt_flag");
+    Node &b = *t.p.b;
+    History h(*b.dev);
+    auto o = h.restoreVersion(kPath, t.oldV);
+    CHECK(o.result == RestoreResult::Restored);
+    CHECK(!fileFacts(b.root / "Photos" / "big.bin").executable);
+    auto pub = b.dev->publish();
+    CHECK(pub.ok());
+    CHECK_EQ(pub.value.putsJournaled, uint64_t(1));
+    t.p.a->sync();
+    CHECK(readFile(t.p.a->root / "Photos" / "big.bin") == kBig);
+    CHECK(!fileFacts(t.p.a->root / "Photos" / "big.bin").executable);
+    CHECK(!fileFacts(b.root / "Photos" / "big.bin").executable);
+    History ha(*t.p.a->dev);
+    auto page = ha.versions(kPath, 0, 100);
+    CHECK(page.ok());
+    bool headChecked = false;
+    for (const VersionInfo &v : page.value.items)
+        if (v.isCurrent) {
+            headChecked = true;
+            CHECK(!(v.id == t.headV));
+        }
+    CHECK(headChecked);
+    CHECK(!t.p.a->dev->knownDriveState().files.at(kPath).executable);
+    CHECK_EQ(conflictCopiesOf(t.p), size_t(0));
+}
+
+TEST(restore_of_the_other_flag_killed_after_the_placement_still_publishes_the_flag) {
+    if (!hasExecutableFlag()) return;
+    for (const char *point : {"placed", "adopted"}) {
+        Flag t(std::string("adopt_flag_kill_") + point);
+        Node &b = *t.p.b;
+        History h(*b.dev);
+        h.killAt = [&](const std::string &at, const std::string &) { return at == point; };
+        CHECK(h.restoreVersion(kPath, t.oldV).result == RestoreResult::Killed);
+        b.restart();
+        CHECK(b.dev->open().ok());
+        CHECK(b.dev->publish().ok());
+        t.p.a->sync();
+        CHECK(readFile(t.p.a->root / "Photos" / "big.bin") == kBig);
+        CHECK(!fileFacts(t.p.a->root / "Photos" / "big.bin").executable);
+        CHECK(!fileFacts(b.root / "Photos" / "big.bin").executable);
+        CHECK(!t.p.a->dev->knownDriveState().files.at(kPath).executable);
+        CHECK_EQ(conflictCopiesOf(t.p), size_t(0));
+    }
+}
+
 TEST(restore_writes_the_h_line_before_the_placement_and_names_the_head) {
     Two t("adopt_hline");
     Node &b = *t.p.b;
