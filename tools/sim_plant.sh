@@ -34,7 +34,7 @@
 root=$(cd "$(dirname "$0")/.." && pwd)
 seed=10; steps=2000; jobs=8; limit=1200; mode="--encrypted"; tries=10; ruleruns=600; rulesteps=3000
 rule_plants="no-lost-piece-hold no-lost-piece-holdorder no-lost-piece-settle no-lost-piece-copy no-lost-piece-sweep"
-plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back no-lost-piece-head no-lost-piece-version hydrate-all hydrate-all-missing no-lost-piece-jump rename-followed rename-no-false-pair"
+plants="vanish journal same state history pieces temp quiet join secrecy restore restore-shadow restore-hold no-lost-delete no-stale-put off-is-today settings settings-order settings-policy-lost settings-policy-silent settings-rule same-online state-online state-online-list join-online quiet-online temp-online off-means-off off-fetch records-lost records-lost-back no-lost-piece-head no-lost-piece-version hydrate-all hydrate-all-missing no-lost-piece-jump rename-followed rename-no-false-pair own-rename-keeps move-online"
 
 if [ "$1" = "--run-rule-one" ]; then
     # internal: one seed of a rule plant. Arguments: plant seed steps limit mode [off]. Writes build/sim/plant-rule/<plant>.<seed>.log (and .code, the exit code).
@@ -150,6 +150,8 @@ for c in $plants; do
         settings) needle="pin-one-way" ;;
         rename-followed) needle="is not the rules the rename gives" ;;
         rename-no-false-pair) needle="no rename of another computer explains" ;;
+        own-rename-keeps) needle="renamed a folder itself and its policy is not the rules" ;;
+        move-online) needle="renamed an online-only folder on the drive and its policy is not the rules" ;;
         state-online-list) want=state-online; needle="onlineList" ;;
         records-lost) want=records-lost-or-rewound; needle="journaled a Delete of it" ;;
         records-lost-back) want=records-lost-or-rewound; needle="is on its disk again" ;;

@@ -15,6 +15,9 @@
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <thread>
 #include "checkpoint.h"
 #include "cleaner.h"
@@ -876,6 +879,14 @@ struct Dev {
     bool folderChoice = false;  // the simulator's own field (the engine has no such option yet): may this computer keep folders off its disk
     bool online = false;        // it has freed folders now
     Policy policy;              // a mirror of the rules the computer was given
+    // The own-rename model (S5c) works from the simulator's own record, never from the engine's snapshot: `entries` is what the computer had on its disk
+    // and not as an unpublished change of the person at the end of its last network step (path -> content key), so the files a rename took away
+    // can be told. `unreadable`: names the simulator made unreadable for the moment. `brokeRel`/`brokeK`: the folder whose listing broke off and before which name.
+    std::map<std::string, std::string> entries;
+    bool entriesBlind = false;  // its state was lost or put back: what the program holds is only what its own journal says, until the next network step
+    std::set<std::string> unreadable;
+    std::string brokeRel;
+    int brokeK = -1;
     // The settings steps (online-only S4a). `onCapable`: this computer was made one that may choose folders (the option, as it started);
     // `folderChoice` above is what its program is given now (a feature-off restart turns it off for a while).
     bool onCapable = false;
@@ -1287,9 +1298,11 @@ struct Sim {
         };
         d.dev->hooks.stopAfterGroupRestored = [hit]() { return hit("stopAfterGroupRestored"); };
         d.dev->hooks.stopAfterGroupDurable = [hit]() { return hit("stopAfterGroupDurable"); };
-        d.dev->hooks.breakListing = [dp](const std::string &, size_t listed) {
+        d.dev->hooks.breakListing = [dp](const std::string &rel, size_t listed) {
             if (!dp->listBreakArmed || int(listed) != dp->listBreakK) return false;
             dp->listBreakArmed = false;
+            dp->brokeRel = rel;
+            dp->brokeK = int(listed);
             return true;
         };
         d.dev->hooks.clock = [this]() { return kClockBase + int64_t(step) * 1000; };
@@ -1298,6 +1311,10 @@ struct Sim {
             dp->diskFail = false;
             dp->hookFired = true;  // counts as a fault that fired
             return true;
+        };
+        d.dev->hooks.afterOwnRulePair = [this, dp, hit]() {
+            onOwnRulePair(*dp);  // (the policy file is written: the model moves first, a power cut comes after)
+            if (hit("afterOwnRulePair")) throw PowerCut();
         };
         d.dev->hooks.afterRulePair = [this, dp, hit]() {
             onRulePair(*dp);  // (the policy file is written: the model moves first, a power cut comes after)
@@ -1313,6 +1330,8 @@ struct Sim {
             d.dev->hooks.afterHLine = [hit]() { return hit("afterHLine"); };
             d.dev->hooks.beforeDeleteOnlineBatch = [hit]() { return hit("beforeDeleteOnlineBatch"); };
             d.dev->hooks.afterDeleteOnlineBatch = [hit]() { return hit("afterDeleteOnlineBatch"); };
+            d.dev->hooks.beforeMoveOnlineBatch = [hit]() { return hit("beforeMoveOnlineBatch"); };
+            d.dev->hooks.afterMoveOnlineBatch = [hit]() { return hit("afterMoveOnlineBatch"); };
             auto before = d.dev->observer.applied;
             d.dev->observer.applied = [dp, before](const std::string &path, Device::Note kind, const std::string &by, const std::string &copyOf, uint64_t size, int64_t mtime) {
                 if (!dp->policySet) dp->appliedBeforePolicy = true;
@@ -1374,10 +1393,12 @@ struct Sim {
     // FUTURE (online-only; the engine has none of these yet, so nothing calls them and they do nothing): a person's rename of an
     // online-only file (`moveOnline`, whose put is exempt from all three clauses), a file hydrated, a spare returned beside its name
     // (each arrives bytes: arrived[computer][path] = nextTick). Do not give them behavior before the engine has the feature.
-    void oracleMoveOnline(Dev &, const std::string &, const std::string &) {}
+    // The files a moveOnline step expects the program to put at their new names: (computer, new path, key of the recipe). Never cleared.
+    std::set<std::tuple<int, std::string, std::string>> moveExpect;
+    void oracleMoveOnline(Dev &d, const std::string &dest, const std::string &key) { moveExpect.insert({d.idx, dest, key}); }
     void oracleHydrated(Dev &, const std::string &) {}
     void oracleSpareReturned(Dev &, const std::string &) {}
-    bool isMoveOnlinePut(const Dev &, const Change &) const { return false; }
+    bool isMoveOnlinePut(const Dev &d, const Change &c) const { return c.kind == Change::Put && moveExpect.count({d.idx, c.path, keyOfRecipe(c.recipe)}) != 0; }
     // What the oracle knows of every put the journals of this run hold (by version).
     struct PutInfo { std::string path, key; bool exec; };
     std::map<VersionId, PutInfo> putInfo;
@@ -2295,6 +2316,9 @@ struct Sim {
     std::vector<std::string> hydrateAsk;  // the paths of the hydrate step now running (net kind 'h')
     std::vector<OnlineDelete> deleteAsk;  // the files of the delete-online step now running (net kind 'x')
     DeleteOnlineSummary deletedOnline;    // what it said
+    std::string moveFrom, moveTo;         // the folder the move-online step now running renames (net kind 'm')
+    std::vector<OnlineDelete> moveAsk;    // what the person was shown under it
+    MoveOnlineResult movedOnline;         // what it said
     PullSummary hydrated;                 // what its hydrate said
     // One network step of one computer: 's' sync, 'p' publish, 'g' pull, 'h' hydrate (the paths in hydrateAsk).
     // `fault` plans one fault into it.
@@ -2303,9 +2327,11 @@ struct Sim {
         if (d.down || d.offline) { logDev(d, "is not running or offline: no network step"); return; }
         if (!d.dev) makeDevice(d);
         d.hookFired = false;
+        d.brokeRel.clear();
+        d.brokeK = -1;
         d.store->arm(0, false, 0);
         for (auto it = d.refused.begin(); it != d.refused.end();) it = --it->second <= 0 ? d.refused.erase(it) : std::next(it);
-        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : kind == 'h' ? "hydrates " + std::to_string(hydrateAsk.size()) + " file(s)" : kind == 'x' ? "removes " + std::to_string(deleteAsk.size()) + " online-only file(s) from the drive" : "pulls";
+        std::string what = kind == 's' ? "syncs" : kind == 'p' ? "publishes" : kind == 'r' ? "pulls, then publishes" : kind == 'h' ? "hydrates " + std::to_string(hydrateAsk.size()) + " file(s)" : kind == 'x' ? "removes " + std::to_string(deleteAsk.size()) + " online-only file(s) from the drive" : kind == 'm' ? "renames the online-only folder " + moveFrom + " to " + moveTo + " on the drive" : "pulls";
         if (fault == Fault::Connection) {
             ++nConn;
             int k = 1 + int(rnd(1 + rnd(40)));
@@ -2350,9 +2376,21 @@ struct Sim {
                 auto top = reader.highestSequence(idBefore);
                 if (top.ok()) seqBefore = top.value;
             }
+            Policy predicted = d.policy;
+            bool predict = false;
+            if (clean && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted && !d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File) {
+                OutOfDevice out(*this);
+                predicted = modelOwnRename(d, driveNow(), d.policy);
+                predict = !samePolicy(predicted, d.policy);
+                if (predict) ++nOwnPredicted;
+            }
             InDevice scope(*this, d);
             resolveAway(d);
             auto p = d.dev->publish();
+            if (p.ok() && predict && !p.value.held && !d.dev->held() && !d.store->failed && !d.store->cut && !d.hookFired && !samePolicy(predicted, d.policy)) {
+                OutOfDevice out(*this);
+                ownBad.push_back(d.name + " renamed a folder and the policy it wrote for it is not what the model gives (the model expected a rule written for the rename, and none was)");
+            }
             if (p.ok()) {
                 // A computer whose own journal was damaged takes a new id: its new journal starts at 1.
                 syncId(d);
@@ -2418,8 +2456,19 @@ struct Sim {
             syncId(d);
             if (!g.ok()) failure = "delete-online: " + g.status.message;
         };
+        auto doMoveOnline = [&]() {
+            Result<MoveOnlineResult> g;
+            {
+                InDevice scope(*this, d);
+                g = d.dev->moveOnline(moveFrom, moveTo, moveAsk);
+            }
+            movedOnline = g.value;
+            syncId(d);
+            if (!g.ok()) failure = "move-online: " + g.status.message;
+        };
         try {
             if (kind == 'x') doDeleteOnline();
+            else if (kind == 'm') doMoveOnline();
             else if (kind == 's') { doPublish(); if (failure.empty()) doPull(); }
             else if (kind == 'r') { doPull(); if (failure.empty()) doPublish(); }
             else if (kind == 'p') doPublish();
@@ -2439,6 +2488,7 @@ struct Sim {
         else if (cut) powerLost(d);
         checkLedger(d, "after a network step");
         if (d.onCapable) watchPin(d);
+        if (d.onCapable && !d.down) noteEntries(d);
     }
 
     // A delete this computer's publish has just journaled for a file must be for a file that is gone.
@@ -3564,7 +3614,7 @@ struct Sim {
                 d.store->arm(0, false, 0);
                 try {
                     resolveAway(d);
-                    (void)d.dev->publish();
+                    { (void)d.dev->publish(); noteEntries(d); }
                 } catch (const PowerCut &) {
                     lost = true;
                 }
@@ -3827,14 +3877,14 @@ struct Sim {
         if (how == 4) {
             const fs::path backup = opt.dir / d.name / "prefree";
             if (readFile(backup / "device") == readFile(d.state / "device")) {
-                fs::remove_all(d.state, ec);
+                fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
                 copyDir(backup, d.state);
                 what = "and its state folder from just before the free is put back";
                 d.stateLost = true;
             }
         }
         if (how == 1 || how == 3) { fs::remove_all(d.state / "cache", ec); what = "and its cache is removed"; }
-        if (how == 2 || how == 3 || snapshotLastSequence(d.state) >= seq) { fs::remove(d.state / "snapshot", ec); d.stateLost = true; what += (how == 2 || how == 3 ? ", its snapshot too" : ", and its snapshot (which had seen it) goes"); }
+        if (how == 2 || how == 3 || snapshotLastSequence(d.state) >= seq) { fs::remove(d.state / "snapshot", ec); d.entries.clear(); d.entriesBlind = true; d.stateLost = true; what += (how == 2 || how == 3 ? ", its snapshot too" : ", and its snapshot (which had seen it) goes"); }
         logDev(d, "loses its last batch (a Free) from the bucket (" + what + ")");
         afterLoss(d);
     }
@@ -3853,7 +3903,7 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         std::error_code ec;
-        fs::remove_all(d.state, ec);
+        fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
         copyDir(backup, d.state);
         resetPolicyMirror(d);
         d.stateLost = true;
@@ -3884,7 +3934,7 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         std::error_code ec;
-        fs::remove_all(d.state, ec);
+        fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
         fs::create_directories(d.state, ec);
         DeviceId nid{};
         std::mt19937_64 ig(opt.seed * 104729 + uint64_t(d.idx) * 31 + (++d.newIds) * 1000003);
@@ -4146,7 +4196,7 @@ struct Sim {
         d.lostFreeBatch = true;
         d.lastFreeSeq = 0;
         std::error_code ec;
-        fs::remove_all(d.state, ec);
+        fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
         copyDir(backup, d.state);
         d.stateLost = true;
         ++nRetire;
@@ -4162,7 +4212,7 @@ struct Sim {
                 net(d, 's', Fault::None);
                 if (!d.dev) makeDevice(d);
                 if (d.dev && !d.down) {
-                    (void)d.dev->publish();
+                    { (void)d.dev->publish(); noteEntries(d); }
                     if (!d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File)
                         fail("unsure-period", blockedDir, "unsure-period: " + d.name + " retired its identity, and the folder " + blockedDir + " is denied, but no unsure marker stands", 1u << d.idx);
                     // unsure-delete: a published file elsewhere that a person deletes goes out as a Delete at once, never swept.
@@ -4182,7 +4232,7 @@ struct Sim {
                         logUserDeleted(d, was, "delete");
                         logDev(d, "deletes " + p + " while the unsure marker stands (unsure-delete)");
                         ++nUnsureDelete;
-                        (void)d.dev->publish();
+                        { (void)d.dev->publish(); noteEntries(d); }
                         DriveState after;
                         readAll(after);
                         if (!d.dev->held() && after.state().files.count(p) && fileFacts(d.state / "unsure").kind == FileFacts::File && !skipped("unsure-period"))
@@ -4351,6 +4401,274 @@ struct Sim {
         nRenameFollowed += used;
         return true;
     }
+    // ---- online-only S5c: the folder a person renames on THIS computer (design 7, R7-5; plan C1-C3). The simulator's own model, worked out from its own
+    // record of the computer (`entries`, the disk as it is now, its faults, the drive's files and the policy mirror), never from the engine and never from
+    // `renameLog`: it holds for any way a folder's files leave one name and arrive under another (a folder renamed, or deleted and written again by the
+    // same names). The rule: O is the topmost folder of a file that has gone that is no longer on the disk; N is a folder along the path of a put (or of an
+    // unreadable name), from the topmost folder under which the drive has no file down to the put's own folder, whose relative path matches a gone
+    // file's under O. The rules at and below O follow to N (the rules of another computer's rename move the same way: modelFollow) when
+    //  - the evidence is strong: at least one put has the bytes of the gone file at the same relative path, at least half of O's gone files came back so,
+    //    every name under N is one of them, this computer has no record under N, and nothing under N is left out; or
+    //  - O is kept and N would be off (the person's kept folder never turns off by a rename, even with a name that could not be read).
+    // O's own rules stay beside N's when the drive or this computer holds a file under O that the rename did not carry (C3). Nothing is written for a
+    // folder that has a rule of its own (N follows its place, C2). Pairs are taken by N, then by O, each seeing what the earlier ones wrote.
+    static bool ownDbg() { const char *e = getenv("JD_OWNDBG"); return e && *e; }
+    struct OutOfDevice {  // the model looks at the disk as the person does, not through the faults of the system
+        Sim &s;
+        bool was;
+        explicit OutOfDevice(Sim &sim) : s(sim), was(sim.inDevice) { s.inDevice = false; }
+        ~OutOfDevice() { s.inDevice = was; }
+    };
+    struct OwnWalk {
+        std::set<std::string> files, dirs, seenOther, blocked, leftNames, skipped;
+        std::map<std::string, std::string> puts;  // path -> content key
+    };
+    OwnWalk modelWalk(Dev &d, const std::map<std::string, std::string> &E) {
+        OwnWalk w;
+        std::vector<std::string> pending{std::string()};
+        while (!pending.empty()) {
+            const std::string rel = pending.back();
+            pending.pop_back();
+            std::error_code ec;
+            std::vector<fs::path> kids;
+            for (fs::directory_iterator it(rel.empty() ? d.root : d.root / rel, ec), end; !ec && it != end; it.increment(ec)) kids.push_back(it->path());
+            std::sort(kids.begin(), kids.end());
+            size_t children = 0;
+            bool broke = false;
+            for (size_t i = 0; i < kids.size(); ++i) {
+                if (rel == d.brokeRel && d.brokeK >= 0 && int(i) == d.brokeK) { broke = true; break; }
+                const std::string name = kids[i].filename().u8string();
+                const std::string childRel = join(rel, name);
+                if (name.compare(0, 4, ".jd-") == 0) continue;
+                if (!d.left.empty() && d.left.matches(name)) { ++children; w.leftNames.insert(childRel); continue; }
+                if (pathFault(childRel) != PathFault::None) continue;
+                if (d.refused.count(childRel)) { w.seenOther.insert(childRel); w.blocked.insert(childRel); continue; }
+                const FileFacts f = fileFacts(kids[i]);
+                if (f.kind == FileFacts::Folder) { ++children; w.dirs.insert(childRel); pending.push_back(childRel); continue; }
+                if (f.kind != FileFacts::File) continue;
+                ++children;
+                w.files.insert(childRel);
+                const auto known = E.find(childRel);
+                const std::string key = known != E.end() && !d.ledger.count(childRel) ? known->second : std::string();
+                if (!key.empty() && keyOfBytes(readFile(kids[i])) == key) continue;  // the record's own bytes: nothing to put
+                if (d.unreadable.count(childRel)) { w.skipped.insert(childRel); continue; }
+                w.puts[childRel] = keyOfBytes(readFile(kids[i]));
+            }
+            if (broke) w.blocked.insert(rel);
+            (void)children;
+        }
+        return w;
+    }
+    // What a computer whose state was lost or put back still holds: what its own journal says it saved and did not remove.
+    std::map<std::string, std::string> ownJournalEntries(Dev &d) {
+        std::map<std::string, std::string> out;
+        JournalReader reader(truth, cr());
+        for (const Batch &b : reader.readAfter(d.id, 0).value) {
+            for (const Change &c : b.changes) {
+                if (c.kind == Change::Put) out[c.path] = keyOfRecipe(c.recipe);
+                else out.erase(c.path);
+            }
+            for (const FreeRecord &f : b.freed) out.erase(f.path);
+        }
+        return out;
+    }
+    Policy modelOwnRename(Dev &d, const State &drive, const Policy &before) {
+        Policy next = before;
+        if (!d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted) return next;
+        const std::map<std::string, std::string> E = d.entriesBlind ? ownJournalEntries(d) : d.entries;
+        if (E.empty()) return next;
+        {   // (cheap first: nothing is gone while every recorded file is a file of the disk)
+            bool any = false;
+            for (const auto &kv : E)
+                if (fileFacts(d.root / kv.first).kind != FileFacts::File) { any = true; break; }
+            if (!any) return next;
+        }
+        const OwnWalk w = modelWalk(d, E);
+        if (ownDbg()) {
+            std::string e;
+            for (const auto &kv : E) e += " " + kv.first;
+            fprintf(stderr, "OWNDBG entries:%s\n", e.c_str());
+            std::string dr;
+            for (const auto &kv : drive.files) dr += " " + kv.first;
+            fprintf(stderr, "OWNDBG drive:%s\n", dr.c_str());
+        }
+        if (w.puts.empty() && w.skipped.empty()) return next;
+        const auto isBlocked = [&](const std::string &p) {
+            for (const std::string &b : w.blocked)
+                if (b.empty() || p == b || under(p, b)) return true;
+            return false;
+        };
+        std::map<std::string, std::string> gone;  // path -> the key this computer's record had
+        for (const auto &kv : E)
+            if (!w.files.count(kv.first) && !w.seenOther.count(kv.first) && !isLeft(d, kv.first) && !isBlocked(kv.first)) gone.emplace(kv.first, kv.second);
+        if (fileFacts(d.state / "unsure").kind == FileFacts::File) {  // (under the unsure marker a freed file that is not there is swept: it counts as gone)
+            const auto fl = freedLog.find(d.idx);
+            if (fl != freedLog.end())
+                for (const auto &kv : fl->second)
+                    if (!w.files.count(kv.first) && !w.seenOther.count(kv.first) && !isLeft(d, kv.first) && !isBlocked(kv.first)) gone.emplace(kv.first, kv.second.key);
+        }
+        if (ownDbg()) {
+            std::string g, pu;
+            for (const auto &kv : gone) g += " " + kv.first;
+            for (const auto &kv : w.puts) pu += " " + kv.first;
+            fprintf(stderr, "OWNDBG model: gone:%s\n puts:%s\n", g.c_str(), pu.c_str());
+            std::string r;
+            for (const auto &kv : d.refused) r += " " + kv.first;
+            for (const auto &kv : d.ledger) r += " L:" + kv.first;
+            fprintf(stderr, " refused/ledger:%s blocked:%d\n", r.c_str(), int(w.blocked.size()));
+            for (const auto &kv : w.puts) if (kv.first.find("m1/private-a.txt") != std::string::npos) fprintf(stderr, " a.txt key %s entry %s drivehas=%d\n", kv.second.c_str(), E.count(kv.first) ? E.at(kv.first).c_str() : "-", int(drive.files.count(kv.first)));
+        }
+        if (gone.empty()) return next;
+        const auto topGone = [&](const std::string &file) {
+            std::string top;
+            for (std::string f = parentOf(file); !f.empty() && !w.dirs.count(f); f = parentOf(f)) top = f;
+            return top;
+        };
+        std::map<std::string, std::map<std::string, std::string>> goneByO;
+        std::map<std::string, std::set<std::string>> osOfRel;
+        for (const auto &kv : gone) {
+            const std::string o = topGone(kv.first);
+            if (o.empty()) continue;
+            const std::string rel = kv.first.substr(o.size() + 1);
+            goneByO[o][rel] = kv.second;
+            osOfRel[rel].insert(o);
+        }
+        if (goneByO.empty()) return next;
+        const auto driveHasUnder = [&](const std::string &f) {
+            auto it = drive.files.lower_bound(f + "/");
+            return it != drive.files.end() && under(it->first, f);
+        };
+        struct Arrival { std::string rel, key; bool real; };
+        std::map<std::string, std::vector<Arrival>> arrivals;  // N -> what came under it
+        const auto arrive = [&](const std::string &path, const std::string &key, bool real) {
+            std::vector<std::string> chain;  // the folders above the path, topmost first
+            for (std::string f = parentOf(path); !f.empty(); f = parentOf(f)) chain.insert(chain.begin(), f);
+            size_t from = chain.size();
+            for (size_t i = 0; i < chain.size(); ++i)
+                if (!driveHasUnder(chain[i])) { from = i; break; }
+            for (size_t i = from; i < chain.size(); ++i) arrivals[chain[i]].push_back({path.substr(chain[i].size() + 1), key, real});
+        };
+        for (const auto &kv : w.puts) arrive(kv.first, kv.second, true);
+        for (const std::string &p : w.skipped) arrive(p, std::string(), false);
+        size_t pairs = 0;
+        std::set<std::string> pairedO, pairedN;  // an old folder is paired once, with the topmost (and, among unrelated ones, first by name) new folder that takes it
+        for (const auto &an : arrivals) {
+            const std::string &n = an.first;
+            bool inside = false;
+            for (const std::string &q : pairedN) inside = inside || n == q || under(n, q);
+            if (inside) continue;
+            size_t recorded = 0;
+            for (const auto &e : E) if (under(e.first, n)) ++recorded;
+            bool stranger = false;  // a name left out under N
+            for (const std::string &l : w.leftNames) if (l == n || under(l, n)) stranger = true;
+            std::set<std::string> os;
+            for (const Arrival &a : an.second) {
+                const auto at = osOfRel.find(a.rel);
+                if (at != osOfRel.end()) os.insert(at->second.begin(), at->second.end());
+            }
+            for (const std::string &o : os) {
+                if (o == n || under(n, o) || under(o, n) || pairedO.count(o)) continue;
+                if (++pairs > 1000) break;
+                const auto &lost = goneByO[o];
+                size_t byPath = 0, byBytes = 0;
+                for (const Arrival &a : an.second) {
+                    const auto g = lost.find(a.rel);
+                    if (g == lost.end()) continue;
+                    ++byPath;
+                    if (a.real && a.key == g->second) ++byBytes;
+                }
+                if (ownDbg()) fprintf(stderr, "OWNDBG pair o=%s n=%s byPath=%zu byBytes=%zu arrivals=%zu lost=%zu recorded=%zu stranger=%d\n", o.c_str(), n.c_str(), byPath, byBytes, an.second.size(), lost.size(), recorded, int(stranger));
+                if (byPath == 0) continue;
+                const bool strong = byBytes >= 1 && 2 * byBytes >= lost.size() && byPath == an.second.size() && recorded == 0 && !stranger;
+                const bool keepFollows = ruleOf(next, o, true) == Rule::Keep && ruleOf(next, n, true) == Rule::Off;
+                if (!strong && !keepFollows) continue;
+                bool keepOld = false;
+                for (auto it = drive.files.lower_bound(o + "/"); !keepOld && it != drive.files.end() && under(it->first, o); ++it) keepOld = !gone.count(it->first);
+                for (auto it = E.lower_bound(o + "/"); !keepOld && it != E.end() && under(it->first, o); ++it) keepOld = !gone.count(it->first);
+                if (ownDbg()) {
+                    std::string why;
+                    for (auto it = drive.files.lower_bound(o + "/"); it != drive.files.end() && under(it->first, o); ++it) if (!gone.count(it->first)) why += " drive:" + it->first;
+                    for (auto it = E.lower_bound(o + "/"); it != E.end() && under(it->first, o); ++it) if (!gone.count(it->first)) why += " entry:" + it->first;
+                    fprintf(stderr, "OWNDBG follow %s -> %s keepOld=%d%s\n", o.c_str(), n.c_str(), int(keepOld), why.c_str());
+                }
+                next = modelFollow(next, o, n, keepOld);
+                pairedO.insert(o);
+                pairedN.insert(n);
+            }
+        }
+        return next;
+    }
+    std::vector<std::string> ownBad;      // what check own-rename-keeps (7b) found wrong
+    std::set<int> ownRenamedBy, moveOnlineBy;           // computers whose policy was written for a rename they made themselves
+    uint64_t nOwnRule = 0, nOwnRuleStep = 0, nOwnPredicted = 0;
+    State driveNow() {
+        DriveState ds;
+        readAll(ds);
+        return ds.state();
+    }
+    // The engine says it wrote this computer's policy for a rename of its own.
+    void onOwnRulePair(Dev &d) {
+        OutOfDevice out(*this);
+        FolderPolicy f;
+        if (!d.onCapable || !d.folderChoice || d.policyRotted) {
+            renameBad.push_back(d.name + " edited its folder policy for a rename of its own" + (d.folderChoice ? " with its policy lost" : " with the option off") + ": no rename of another computer explains it");
+            return;
+        }
+        if (!FolderPolicy::decode(readFile(d.state / "policy"), f)) { ownBad.push_back(d.name + " wrote a policy file for its own rename that does not decode"); return; }
+        const Policy engine = fromEngine(f);
+        if (ownDbg()) {
+            std::string was, now;
+            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            fprintf(stderr, "OWNDBG hook step %d policy(default %d):%s\n engine(default %d):%s\n", int(step), int(d.policy.defaultRule == Rule::Keep), was.c_str(), int(engine.defaultRule == Rule::Keep), now.c_str());
+        }
+        const Policy t = modelOwnRename(d, driveNow(), d.policy);
+        ++nOwnRule;
+        if (samePolicy(t, d.policy) && ownDbg()) {
+            std::string e;
+            for (const auto &kv : d.entries) e += " " + kv.first;
+            std::string k;
+            for (const auto &kv : scan(d.root)) k += " " + kv.first + (kv.second.dir ? "/" : "");
+            { std::string oj; for (const auto &kv : ownJournalEntries(d)) oj += " " + kv.first; fprintf(stderr, "OWNDBG ownjournal:%s blind=%d\n", oj.c_str(), int(d.entriesBlind)); }
+            fprintf(stderr, "OWNDBG entries:%s\n disk:%s\n unsure:%d left:%d\n", e.c_str(), k.c_str(), int(fileFacts(d.state / "unsure").kind == FileFacts::File), int(!d.left.empty()));
+        }
+        if (samePolicy(t, d.policy)) renameBad.push_back(d.name + " wrote a folder policy for a rename of its own that no rename explains: the model finds none (no rename of another computer explains it either)");
+        else if (!samePolicy(t, engine)) {
+            std::string was, now, mod;
+            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const auto &kv : t.byFolder) mod += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            ownBad.push_back(d.name + " wrote a folder policy for its own rename that is not what the model gives. Before:" + was + " | engine wrote:" + now + " | model:" + mod);
+        }
+        d.policy = t;
+        ownRenamedBy.insert(d.idx);
+    }
+    // The entries of the model: the disk at the end of a network step, but for what the person changed and has not published.
+    void noteEntries(Dev &d) {
+        if (!d.onCapable) return;
+        OutOfDevice out(*this);
+        std::map<std::string, std::string> now;
+        std::map<std::string, std::string> own;
+        bool haveDrive = false;
+        for (const auto &kv : scanVisible(d)) {
+            if (kv.second.dir || isTempName(kv.first)) continue;
+            const auto old = d.entries.find(kv.first);
+            if (d.unreadable.count(kv.first) || isLeft(d, kv.first)) continue;  // (a left-out name is never saved: the program has no record of it)
+            const std::string key = keyOfBytes(readFile(d.root / kv.first));
+            if (d.ledger.count(kv.first)) {
+                // A version the person made that the program may or may not have saved: this computer's own journal holding these bytes at the name says it did (a
+                // publish that skipped something keeps its ledger, and saves the rest).
+                if (!haveDrive) { own = ownJournalEntries(d); haveDrive = true; }
+                const auto fe = own.find(kv.first);
+                if (fe != own.end()) now[kv.first] = fe->second;
+                else if (old != d.entries.end()) now[kv.first] = old->second;
+                continue;
+            }
+            now[kv.first] = key;
+        }
+        d.entries = std::move(now);
+        d.entriesBlind = false;
+    }
     void onRulePair(Dev &d) {
         FolderPolicy f;
         if (!d.onCapable || !d.folderChoice || d.policyRotted) {
@@ -4482,6 +4800,21 @@ struct Sim {
     void checkRenames() {
         Scope prof("checkRenames");
         if (!renameBad.empty()) fail("rename-no-false-pair", "", "rename-no-false-pair: " + renameBad.front(), ~0u);
+        if (!ownBad.empty()) fail("own-rename-keeps", "", "own-rename-keeps: " + ownBad.front(), ~0u);
+        for (int idx : ownRenamedBy) {  // 7b, the policy of a computer that renamed a folder itself is the rules its own rename gives, key by key
+            Dev &d = *devs[size_t(idx)];
+            if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+            if (!(d.dev->folderPolicy() == toEngine(d.policy)))
+                fail("own-rename-keeps", "", "own-rename-keeps: " + d.name + " renamed a folder itself and its policy is not the rules the rename gives (" + std::to_string(d.dev->folderPolicy().byFolder.size()) + " rule lines, the model has " + std::to_string(d.policy.byFolder.size()) + ")", 1u << d.idx);
+        }
+        for (int idx : moveOnlineBy) {
+            Dev &d = *devs[size_t(idx)];
+            FolderPolicy f;
+            if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted || !FolderPolicy::decode(readFile(d.state / "policy"), f)) continue;
+            if (!(f == toEngine(d.policy)))
+                fail("move-online", "", "move-online: " + d.name + " renamed an online-only folder on the drive and its policy is not the rules the rename gives (" + std::to_string(f.byFolder.size()) + " rule lines, the model has " + std::to_string(d.policy.byFolder.size()) + ")", 1u << d.idx);
+        }
+        if (!keptBad.empty()) fail("own-rename-keeps", "", "own-rename-keeps: " + keptBad.front(), ~0u);
         for (int idx : renameFollowedBy) {
             Dev &d = *devs[size_t(idx)];
             if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
@@ -4555,6 +4888,273 @@ struct Sim {
             }
         if (mode < 2 && d.hookFired) ++nDeleteOnlineKilled;
         logDev(d, "removed from the drive: " + (said.empty() ? std::string("nothing") : said) + (deletedOnline.refused.empty() ? "" : ", refused: " + deletedOnline.refused));
+    }
+    // ---- online-only S5c, the steps: a person renames, on this computer, a folder this computer keeps. Variants: 0 the folder is renamed (to a place no rule covers);
+    // 1 one of its files cannot be read while the program looks; 2 a folder kept only by a rule above it is moved to the top, where nothing keeps it. The
+    // simulator's own promise 7b is judged at once: the new folder is kept (the program's rule says keep) and every file is still on the disk. The model
+    // of the policy is the one above (onOwnRulePair, modelOwnRename); a power cut after the policy file (afterOwnRulePair) is tried now and then.
+    std::vector<std::string> keptBad;
+    uint64_t ownSeq = 0;
+    void ownRenameStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted) return;
+        if (!d.dev) makeDevice(d);
+        syncClean(d);
+        if (d.down || !d.dev || d.dev->held() || fileFacts(d.state / "unsure").kind == FileFacts::File || !d.refused.empty() || !d.ledger.empty()) return;
+        const uint64_t variant = rnd(3);
+        const auto covered = [&](const std::string &f) {
+            for (const auto &kv : d.policy.byFolder)
+                if (kv.first == f || under(f, kv.first)) return true;
+            return false;
+        };
+        std::vector<std::string> cands;
+        for (const std::string &f : visibleDirs(d)) {
+            if (isLeft(d, f) || ruleOf(d.policy, f, true) != Rule::Keep || filesAt(d, f).empty()) continue;
+            if (variant == 2 && (d.policy.byFolder.count(f) || parentOf(f).empty())) continue;
+            cands.push_back(f);
+        }
+        if (cands.empty()) return;
+        const std::string from = pick(cands);
+        const std::string to = variant == 2 ? "o" + std::to_string(++ownSeq) : join(parentOf(from), "r" + std::to_string(++ownSeq));
+        if (covered(to) || ruleOf(d.policy, to, true) != Rule::Off || fileFacts(d.root / to).kind != FileFacts::Missing) return;
+        const State before = driveNow();
+        if (before.files.lower_bound(to + "/") != before.files.end() && under(before.files.lower_bound(to + "/")->first, to)) return;  // (a folder the drive has files in is no new folder)
+        const auto was = filesAt(d, from);
+        for (const auto &w : was)
+            if (!d.entries.count(w.first) || isTempName(w.first) || isLeft(d, w.first)) return;  // (only what the program has published)
+        std::error_code ec;
+        fs::rename(d.root / from, d.root / to, ec);
+        if (ec) return;
+        ledgerMove(d, from, to);
+        logUserDeleted(d, was, "folder-rename-away");
+        logUserMoved(d, was, from, to);
+        renameLog.push_back({d.idx, from, to});
+        ++nRenameLogged;
+        ++nOwnRuleStep;
+        std::string locked;
+        fs::perms keepPerms{};
+        #ifdef _WIN32
+        const bool isRoot = true;
+#else
+        const bool isRoot = geteuid() == 0;
+#endif
+        if (variant == 1 && !isRoot && !was.empty()) {
+            locked = to + was[size_t(rnd(was.size()))].first.substr(from.size());
+            keepPerms = fs::status(d.root / locked, ec).permissions();
+            fs::permissions(d.root / locked, fs::perms::none, ec);
+            if (ec) locked.clear();
+            else d.unreadable.insert(locked);
+        }
+        logDev(d, "renames the kept folder " + from + " to " + to + (locked.empty() ? "" : ", one file of it cannot be read (" + locked + ")") + " (own-rename)");
+        const bool cutIt = chance(20);
+        if (cutIt) { d.cutHook = "afterOwnRulePair"; d.cutCount = 1; }
+        net(d, 'p', Fault::None);
+        const bool judge = !cutIt || !d.hookFired;
+        if (!locked.empty()) {
+            fs::permissions(d.root / locked, keepPerms, ec);
+            d.unreadable.erase(locked);
+        }
+        if (judge && !d.down && d.dev && d.refused.empty() && !d.dev->held()) {
+            // 7b: the rename kept its rule and its files
+            const FolderPolicy now = d.dev->folderPolicy();
+            if (now.ruleFor(to, true) != FolderRule::Keep)
+                keptBad.push_back(d.name + " renamed the kept folder " + from + " to " + to + " and the new folder is not kept by its policy");
+            for (const auto &w : was)
+                if (fileFacts(d.root / (to + w.first.substr(from.size()))).kind != FileFacts::File)
+                    keptBad.push_back(d.name + " renamed the kept folder " + from + " to " + to + " and " + to + w.first.substr(from.size()) + " is not on its disk");
+        }
+        if (d.down || !d.dev) return;
+        net(d, 'p', Fault::None);
+        if (Dev *o = otherOn(d, from)) net(*o, 'g', Fault::None);
+    }
+
+    // ---- online-only S5d: "rename" of an off folder (design 4.8, C5, C6). A person renames, in the program, a folder none of whose files is on this
+    // computer: the program journals a Delete at each old name and a Put of the same recipe at the new one, in one batch, no bytes. The simulator picks the
+    // folder and the new name, shows the program the versions it listed, and expects (from the drive's own heads, never from the engine) which files move:
+    // those whose head is the listed version. A person's act for check 1; the puts are exempt from check 3 by (computer, new path, bytes). The policy is
+    // worked out here: the new folder gets the old folder's rules (nothing if a rule of its own covers it) and an off rule of its own unless it has a rule;
+    // the old rules go only when nothing is left under the old folder on the drive. A power cut before or after the batch is tried now and then.
+    uint64_t nMoveOnline = 0, nMoveOnlineFiles = 0, nMoveOnlineKilled = 0, nMoveOnlinePartial = 0, moveSeq = 0;
+    // The rules after `from` became `to` by a rename of an off folder: its rules copied (not when a rule covers `to` by itself), and `to` off if no rule of its own is there.
+    static Policy modelMoved(const Policy &m, const std::string &from, const std::string &to, bool &copied) {
+        Policy p = m;
+        copied = true;
+        if (m.byFolder.count(to)) copied = false;
+        for (std::string f = parentOf(to); copied && !f.empty(); f = parentOf(f))
+            if (m.byFolder.count(f) && f != from && !under(from, f)) copied = false;
+        if (copied)
+            for (const auto &kv : m.byFolder)
+                if (kv.first == from || under(kv.first, from)) p.byFolder.emplace(to + kv.first.substr(from.size()), kv.second);
+        if (ruleOf(p, to, true) != Rule::Off && !p.byFolder.count(to)) p.byFolder[to] = Rule::Off;
+        return p;
+    }
+    void moveOnlineStep(Dev &d) {
+        if (d.down || d.offline || !d.onCapable || !d.folderChoice || !d.policySet || d.policyRotted) return;
+        if (!d.dev) makeDevice(d);
+        syncClean(d);
+        if (d.down || !d.dev || d.dev->held() || fileFacts(d.state / "unsure").kind == FileFacts::File) return;
+        const State drive = driveNow();
+        const auto disk = scanVisible(d);
+        {
+            FolderPolicy f0;
+            if (FolderPolicy::decode(readFile(d.state / "policy"), f0) && !(f0 == toEngine(d.policy)))
+                fail("move-online", "", "move-online: " + d.name + " has a policy that is not the model's before the step starts (" + std::to_string(f0.byFolder.size()) + " rule lines, the model has " + std::to_string(d.policy.byFolder.size()) + ")" + (ownBad.empty() ? "" : "; earlier: " + ownBad.front()) + (renameBad.empty() ? "" : "; earlier: " + renameBad.front()), 1u << d.idx);
+        }
+        const std::set<std::string> online = oracleOnline(d, drive, disk);
+        std::set<std::string> folders;  // the folders every drive file under which is online-only here (and none is a copy or left out)
+        std::set<std::string> bad;
+        for (const auto &kv : drive.files)
+            for (std::string f = parentOf(kv.first); !f.empty(); f = parentOf(f)) {
+                if (!online.count(kv.first) || disk.count(kv.first) || d.ledger.count(kv.first) || !kv.second.conflictOf.empty() || isLeft(d, kv.first) || isTempName(kv.first) || isProgramCopyName(kv.first) || pathFault(kv.first) != PathFault::None) bad.insert(f);
+                folders.insert(f);
+            }
+        std::vector<std::string> cands;
+        for (const std::string &f : folders)
+            if (!bad.count(f) && !disk.count(f) && !isLeft(d, f)) cands.push_back(f);
+        if (cands.empty()) return;
+        const std::string from = pick(cands);
+        std::string to;
+        const uint64_t where = rnd(4);
+        if (where == 0) to = "mv" + std::to_string(++moveSeq);
+        else if (where == 1 && !d.policy.byFolder.empty()) to = join(d.policy.byFolder.begin()->first, "mv" + std::to_string(++moveSeq));
+        else to = join(parentOf(from), "mv" + std::to_string(++moveSeq));
+        if (to == from || under(to, from) || under(from, to) || pathFault(to) != PathFault::None || fileFacts(d.root / to).kind != FileFacts::Missing || drive.files.count(to) || drive.folders.count(to)) return;
+        for (const auto &kv : drive.files)
+            if (under(kv.first, to)) return;
+        const OnlineList listed = d.dev->onlineList(std::string(), size_t(-1));
+        std::map<std::string, VersionId> versionOf;
+        for (const OnlineFile &f : listed.files) versionOf[f.path] = f.version;
+        std::vector<std::string> names;
+        for (const auto &kv : drive.files)
+            if (under(kv.first, from)) names.push_back(kv.first);
+        if (names.empty() || names.size() > 12) return;
+        for (const std::string &p : names) {
+            const std::string dest = to + p.substr(from.size());
+            if (pathFault(dest) != PathFault::None) return;
+            bool taken = false;
+            for (size_t at = dest.find('/'); !taken && at != std::string::npos; at = dest.find('/', at + 1)) taken = drive.files.count(dest.substr(0, at)) != 0;
+            if (taken) return;
+        }
+        moveAsk.clear();
+        std::string omitted;
+        for (const std::string &p : names) {
+            const auto v = versionOf.find(p);
+            if (v == versionOf.end()) return;  // (the program's list and the oracle disagree: check 18 says so)
+            if (names.size() > 1 && omitted.empty() && chance(15)) { omitted = p; continue; }
+            moveAsk.push_back({p, v->second});
+        }
+        // Another computer edits one of the files after the person looked: its head moves.
+        std::string edited;
+        if (chance(30)) {
+            for (auto &op : devs) {
+                if (op.get() == &d || op->down || op->offline || op->ledger.size() > 0 || !op->dev) continue;
+                for (const std::string &p : names)
+                    if (edited.empty() && fileFacts(op->root / p).kind == FileFacts::File && !isLeft(*op, p) && !isProgramCopyName(p)) {
+                        if (!writeUser(*op, p, someContent(), false)) continue;
+                        net(*op, 'p', Fault::None);
+                        edited = p;
+                    }
+                if (!edited.empty()) break;
+            }
+        }
+        DriveState nowState;
+        readAll(nowState);
+        const State now = nowState.state();  // the heads as the program will find them
+        std::map<std::string, std::string> keyOf;
+        std::vector<std::string> expectMoved;
+        for (const std::string &p : names) {
+            const auto fe = now.files.find(p);
+            if (fe == now.files.end()) continue;
+            keyOf[p] = keyOfRecipe(fe->second.recipe());
+            const auto asked = std::find_if(moveAsk.begin(), moveAsk.end(), [&](const OnlineDelete &a) { return a.path == p; });
+            if (asked != moveAsk.end() && asked->version == fe->second.version && fe->second.conflictOf.empty() && nowState.liveHeads(p) == 1) expectMoved.push_back(p);
+        }
+        const bool all = expectMoved.size() == names.size();
+        for (const std::string &p : expectMoved) oracleMoveOnline(d, to + p.substr(from.size()), keyOf[p]);
+        const uint64_t mode = rnd(6);  // 0: killed before the batch; 1: killed after it; else clean
+        if (mode == 0) { d.cutHook = "beforeMoveOnlineBatch"; d.cutCount = 1; }
+        else if (mode == 1) { d.cutHook = "afterMoveOnlineBatch"; d.cutCount = 1; }
+        const DeviceId idBefore = d.id;
+        uint64_t seqBefore = 0;
+        {
+            JournalReader reader(truth, cr());
+            auto top = reader.highestSequence(idBefore);
+            if (top.ok()) seqBefore = top.value;
+        }
+        moveFrom = from;
+        moveTo = to;
+        movedOnline = MoveOnlineResult();
+        ++nMoveOnline;
+        net(d, 'm', Fault::None);
+        const bool killedBefore = d.hookFired && mode == 0, killedAfter = d.hookFired && mode == 1;
+        JournalReader reader(truth, cr());
+        std::string said;
+        for (const Batch &b : reader.readAfter(idBefore, seqBefore).value)
+            for (const Change &c : b.changes) {
+                if (c.kind != Change::Delete || c.base.none()) continue;
+                const auto k = keyOf.find(c.path);
+                if (k == keyOf.end()) continue;
+                userDeleted[d.idx][c.path] = "move-online";
+                removedKeys.insert({c.path, k->second});
+                freedLog[d.idx].erase(c.path);
+                goneSinceSettle.push_back(c.path);
+                said += (said.empty() ? "" : " ") + c.path;
+                ++nMoveOnlineFiles;
+            }
+        if (killedBefore || killedAfter) ++nMoveOnlineKilled;
+        if (!movedOnline.refused.empty()) {
+            logDev(d, "renames the online-only folder " + from + " to " + to + " on the drive: refused (" + movedOnline.refused + ")");
+            return;
+        }
+        // What the drive holds now: each file the model says moved is at its new name with the same bytes, the others are where they were.
+        const State after = driveNow();
+        std::string said2 = " [the program moved " + std::to_string(movedOnline.moved) + ", skipped " + std::to_string(movedOnline.skipped.size()) + ", the model expects " + std::to_string(expectMoved.size()) + " of " + std::to_string(names.size()) + ", mode " + std::to_string(mode) + (d.hookFired ? " (hook fired)" : "");
+        for (const auto &sk : movedOnline.skipped) said2 += "; " + sk.path + ": " + sk.reason;
+        said2 += "]";
+        const bool batchDone = !killedBefore && !expectMoved.empty();
+        for (const std::string &p : names) {
+            const bool moved = batchDone && std::find(expectMoved.begin(), expectMoved.end(), p) != expectMoved.end();
+            const std::string dest = to + p.substr(from.size());
+            const auto at = after.files.find(p), nw = after.files.find(dest);
+            if (moved) {
+                if (at != after.files.end()) fail("move-online", p, "move-online: " + d.name + " moved " + p + " on the drive and the old name is still there" + said2, 1u << d.idx);
+                if (nw == after.files.end() || keyOfRecipe(nw->second.recipe()) != keyOf[p])
+                    fail("move-online", dest, "move-online: " + d.name + " moved " + p + " on the drive and the new name does not hold its bytes", 1u << d.idx);
+            } else {
+                if (nw != after.files.end() && !killedBefore) fail("move-online", dest, "move-online: " + d.name + " put a file at " + dest + " that the model says is not moved (head moved, not shown, or copy)", 1u << d.idx);
+                if (at == after.files.end()) fail("move-online", p, "move-online: " + d.name + " took " + p + " off the drive and the model says it is not moved", 1u << d.idx);
+            }
+        }
+        // The policy: the new rule is written before the batch; the old rules go after it, only when every file moved and nothing is left under the old folder.
+        if (!expectMoved.empty()) {
+            bool copied = false;
+            Policy next = modelMoved(d.policy, from, to, copied);
+            if (!killedBefore && !killedAfter && all) {
+                if (copied)
+                    for (auto it = next.byFolder.lower_bound(from); it != next.byFolder.end() && it->first.compare(0, from.size(), from) == 0;)
+                        it = it->first.size() == from.size() || it->first[from.size()] == '/' ? next.byFolder.erase(it) : std::next(it);
+            }
+            d.policy = next;
+            moveOnlineBy.insert(d.idx);
+            if (!killedBefore && !killedAfter && all) {
+                renameLog.push_back({d.idx, from, to});
+                ++nRenameLogged;
+            }
+            if (!all) ++nMoveOnlinePartial;
+            FolderPolicy f;
+            if (!FolderPolicy::decode(readFile(d.state / "policy"), f) || !(f == toEngine(d.policy)))
+                fail("move-online", "", "move-online: " + d.name + " renamed the online-only folder " + from + " to " + to + " and its policy is not the rules the rename gives (" + std::to_string(f.byFolder.size()) + " rule lines, the model has " + std::to_string(d.policy.byFolder.size()) + ")" + [&] {
+                    std::string t = "; engine:";
+                    for (const auto &kv : f.byFolder) t += std::string(" ") + (kv.second == FolderRule::Keep ? "keep " : "off ") + kv.first;
+                    t += "; model:";
+                    for (const auto &kv : d.policy.byFolder) t += std::string(" ") + (kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+                    return t + said2;
+                }(), 1u << d.idx);
+        }
+        logDev(d, "renamed the online-only folder " + from + " to " + to + " on the drive: " + std::to_string(movedOnline.moved) + " moved, " + std::to_string(movedOnline.skipped.size()) + " skipped" +
+                      (edited.empty() ? "" : ", " + edited + " edited elsewhere meanwhile") + (omitted.empty() ? "" : ", " + omitted + " not shown") + (killedBefore ? ", stopped before the batch" : killedAfter ? ", stopped after the batch" : ""));
+        if (!killedBefore && !killedAfter && !d.down && d.dev && movedOnline.moved != expectMoved.size())
+            fail("move-online", "", "move-online: " + d.name + " moved " + std::to_string(movedOnline.moved) + " file(s) of " + from + " and the model says " + std::to_string(expectMoved.size()), 1u << d.idx);
+        if (Dev *o = otherOn(d)) net(*o, 'g', Fault::None);
     }
     // ---- online-only S7b: "restore a version" of an online-only name (design 4.8, C12; kinds 0 and 3 of the restore step). A person restores one version
     // of a file this computer keeps online-only, over its name (kind 0; kind 3, a copy under a new name, is not run: two computers' copies of one name made the no-stale-put check fire on a late publish, see the report). The program downloads that version, as a hydrate
@@ -5172,6 +5772,8 @@ struct Sim {
         else if (r < 160) folderRenameStep(d);
         else if (r < 172) renameNegativeStep(d);
         else if (r < 184) deleteOnlineStep(d);
+        else if (r < 194) ownRenameStep(d);
+        else if (r < 206) moveOnlineStep(d);
         else return false;
         return true;
     }
@@ -5184,6 +5786,7 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         fs::remove(d.state / "snapshot", ec);
+        d.entries.clear(); d.entriesBlind = true;
         // The doubt marker stays (only the snapshot is lost): a marker from an earlier, unfinished doubt window lists paths as "put or
         // pulled since", and the engine must not trust that list for a snapshot lost a second time (it drops it).
         const bool placingToo = chance(25);
@@ -6296,6 +6899,26 @@ struct Sim {
                 break;
             }
             if (did.empty()) plantWhy = "no computer followed a rename";
+        } else if (what == "own-rename-keeps") {
+            // 7b: the model's policy of a computer that renamed a folder itself gains a rule the engine's file does not have
+            for (int idx : ownRenamedBy) {
+                Dev &d = *devs[size_t(idx)];
+                if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+                d.policy.byFolder["planted-rule"] = Rule::Keep;
+                did = "a rule added to the model's policy of " + d.name + ", which renamed a folder itself";
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer renamed a folder itself and had its policy written for it";
+        } else if (what == "move-online") {
+            // the model's policy of a computer that renamed an online-only folder on the drive gains a rule the engine's file does not have
+            for (int idx : moveOnlineBy) {
+                Dev &d = *devs[size_t(idx)];
+                if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+                d.policy.byFolder["planted-rule"] = Rule::Keep;
+                did = "a rule added to the model's policy of " + d.name + ", which renamed an online-only folder on the drive";
+                break;
+            }
+            if (did.empty()) plantWhy = "no computer renamed an online-only folder on the drive";
         } else if (what == "rename-no-false-pair") {
             // 8: the engine's policy file of a computer gains a rule no rename explains, as a false pair would write it
             for (auto &dp : devs) {
@@ -6625,6 +7248,7 @@ struct Sim {
         nR3d += g.value.foldersKept;
         checkLedger(d, "while settling");
         lastGuardHit = p.value.guardHit;
+        noteEntries(d);
         return p.value.batchesWritten + p.value.guardHit + p.value.adopted + g.value.fetched + g.value.deleted + g.value.adopted +
                g.value.foldersMade + g.value.foldersRemoved;
     }
@@ -7320,6 +7944,8 @@ struct Sim {
         checkSettings();
         plantAt("rename-followed");
         plantAt("rename-no-false-pair");
+        plantAt("own-rename-keeps");
+        plantAt("move-online");
         checkRenames();
         plantAt("records-lost");
         plantAt("records-lost-back");
@@ -8247,7 +8873,7 @@ RunResult run(const Options &options) {
     // for good (plan() refuses the whole drive for those and nothing is ever removed); the others keep every fault.
     if (o.retention && o.pretendDelete && o.seed % 2 == 0)
         for (const char *n : {"junk", "moved", "plain-plant", "flip", "roster"}) o.off.insert(n);
-    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back" || o.plant == "hydrate-all" || o.plant == "hydrate-all-missing" || o.plant == "rename-followed" || o.plant == "rename-no-false-pair")
+    if (o.plant.compare(0, 8, "settings") == 0 || (o.plant.size() > 7 && o.plant.compare(o.plant.size() - 7, 7, "-online") == 0) || o.plant == "state-online-list" || o.plant == "off-means-off" || o.plant == "off-fetch" || o.plant == "records-lost" || o.plant == "records-lost-back" || o.plant == "hydrate-all" || o.plant == "hydrate-all-missing" || o.plant == "rename-followed" || o.plant == "rename-no-false-pair" || o.plant == "own-rename-keeps" || o.plant == "move-online")
         o.folderChoice = true;  // its target is a computer that has chosen folders
     randombytes_set_implementation(&gDetImpl);
     gDet.state = o.seed * 0x2545F4914F6CDD1DULL + 777;
