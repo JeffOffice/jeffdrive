@@ -64,6 +64,8 @@ if [ "$1" = "--run-one" ]; then
     [ "$check" = "restore-hold" ] && { first=29822; mode="--encrypted"; }
     # the hydrate plants need a hydrate step that reaches its comparison before any other check fails: seed 11 (encrypted, 5 computers); on seed 10 the plant's flipped file was published first
     case "$check" in hydrate-all|hydrate-all-missing) first=11 ;; esac
+    # a followed folder rename is rare (about 1 seed in 10, and which seeds move whenever a step draws another random number): that plant tries 40 seeds
+    [ "$check" = "rename-followed" ] && [ "$tries" -lt 40 ] && tries=40
     out0=$3
     out="$root/build/sim/plant-$out0"
     cap=""
@@ -171,7 +173,7 @@ for c in $plants; do
                 echo "plant $c: NOT CAUGHT (applied; the run passed)$at"; failed=$((failed + 1))
             fi ;;
         "no target"*)
-            echo "plant $c: NO TARGET on any of $tries seeds from $seed"; failed=$((failed + 1)) ;;
+            echo "plant $c: NO TARGET on any of the seeds tried from $seed"; failed=$((failed + 1)) ;;
         "")
             echo "plant $c: NOT CAUGHT (no result: the run was cut off or crashed)$at"; failed=$((failed + 1)) ;;
         *)
