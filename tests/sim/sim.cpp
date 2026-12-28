@@ -5129,9 +5129,13 @@ struct Sim {
             bool copied = false;
             Policy next = modelMoved(d.policy, from, to, copied);
             if (!killedBefore && !killedAfter && all) {
-                if (copied)
-                    for (auto it = next.byFolder.lower_bound(from); it != next.byFolder.end() && it->first.compare(0, from.size(), from) == 0;)
-                        it = it->first.size() == from.size() || it->first[from.size()] == '/' ? next.byFolder.erase(it) : std::next(it);
+                // the old folder's own rule goes; a rule below it goes only where the new folder has its counterpart (copied, or there before): one a
+                // rule at the new place kept from being copied stays (nothing is lost to a rename)
+                const Policy kept = next;
+                for (auto it = kept.byFolder.lower_bound(from); it != kept.byFolder.end() && it->first.compare(0, from.size(), from) == 0; ++it) {
+                    if (it->first.size() != from.size() && it->first[from.size()] != '/') continue;
+                    if (it->first.size() == from.size() || kept.byFolder.count(to + it->first.substr(from.size()))) next.byFolder.erase(it->first);
+                }
             }
             d.policy = next;
             moveOnlineBy.insert(d.idx);
