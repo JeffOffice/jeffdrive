@@ -4737,6 +4737,12 @@ struct Sim {
             return;
         }
         if (!FolderPolicy::decode(readFile(d.state / "policy"), f)) { renameBad.push_back(d.name + " wrote a policy file for a followed rename that does not decode"); return; }
+        if (ownDbg()) {
+            std::string was, now;
+            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const auto &kv : fromEngine(f).byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            fprintf(stderr, "OWNDBG followhook %s step %d (default %d) id changed=%d priors=%zu:%s\n engine:%s\n", d.name.c_str(), int(step), int(d.policy.defaultRule == Rule::Keep), int(d.dev && !(d.dev->id() == d.id)), d.priorIds.size(), was.c_str(), now.c_str());
+        }
         explainRulePair(d, fromEngine(f));
     }
     // `folder-rename` (S5b): a person renames a whole folder, the computer publishes it as it stands, and another computer reads it.
@@ -5127,7 +5133,7 @@ struct Sim {
             if (fe == now.files.end()) continue;
             keyOf[p] = keyOfRecipe(fe->second.recipe());
             const auto asked = std::find_if(moveAsk.begin(), moveAsk.end(), [&](const OnlineDelete &a) { return a.path == p; });
-            if (asked != moveAsk.end() && asked->version == fe->second.version && fe->second.conflictOf.empty() && nowState.liveHeads(p) == 1) expectMoved.push_back(p);
+            if (asked != moveAsk.end() && asked->version == fe->second.version && fe->second.conflictOf.empty() && nowState.liveHeads(p) == 1 && !isLeft(d, to + p.substr(from.size()))) expectMoved.push_back(p);  // (a new name on the Leave Out list is skipped)
         }
         const bool all = expectMoved.size() == names.size();
         for (const std::string &p : expectMoved) oracleMoveOnline(d, to + p.substr(from.size()), keyOf[p]);
