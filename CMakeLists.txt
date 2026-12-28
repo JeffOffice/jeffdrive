@@ -180,6 +180,7 @@ add_executable(drivetests
   tests/rename_pair_test.cpp
   tests/rename_follow_test.cpp
   tests/own_rename_test.cpp
+  tests/move_online_test.cpp
   tests/freedindex_test.cpp
   tests/free_fold_test.cpp
   tests/index_reconcile_test.cpp

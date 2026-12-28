@@ -138,6 +138,20 @@ struct OnlineDelete {
     std::string path;
     VersionId version;
 };
+// One file of the folder that moveOnline() did not move, and why (a plain sentence for the person).
+struct OnlineMoveSkip {
+    std::string path;
+    std::string reason;
+};
+// What Device::moveOnline() did.
+struct MoveOnlineResult {
+    uint64_t moved = 0;                   // files now at the new folder (a Delete at the old name and a Put at the new one, in one batch)
+    std::vector<OnlineMoveSkip> skipped;  // the files left where they were (the old rule stays beside the new one when any)
+    bool ruleMoved = false;               // the folder rule was moved too (every file moved and none left under the old folder)
+    // Why nothing was tried (the empty-folder hold stands, the policy is lost, online-only files are not in use, the folder has files on this
+    // computer, or it is too big for one batch); empty when it ran.
+    std::string refused;
+};
 // What Device::deleteOnline() did with one path.
 enum class OnlineDeleteResult : uint8_t {
     Deleted,        // a Delete based on the listed version is on the drive
@@ -426,6 +440,9 @@ public:
         // deleteOnline(): the Deletes of one batch are chosen, none is written yet / the batch is durable, the snapshot is not yet. true: stop here, as if killed.
         std::function<bool()> beforeDeleteOnlineBatch;
         std::function<bool()> afterDeleteOnlineBatch;
+        // moveOnline(): the batch of Deletes and Puts is chosen, none written / the batch is durable, the snapshot is not yet. true: stop here, as if killed.
+        std::function<bool()> beforeMoveOnlineBatch;
+        std::function<bool()> afterMoveOnlineBatch;
         // pull(): true makes the group's durable step fail (the disk refused).
         std::function<bool()> failGroupSync;
         // pull(): replaces the system's answer about the room on the folder's disk.
@@ -744,6 +761,18 @@ public:
     // the rest is NotReached. Refused (nothing written, the reason in `refused`) while the empty-folder hold stands, when the policy is lost,
     // and when oo() is false; allowed while the unsure marker stands (no file is read here). Call it from the thread that runs the passes.
     Result<DeleteOnlineSummary> deleteOnline(const std::vector<OnlineDelete> &files, const std::function<bool()> &stop = nullptr);
+    // "Rename" of an off folder (design 4.8, C5, C6): the folder is not on this disk, so the program does it on the drive. `expected` is what the
+    // person was shown under `from` (the listed versions). For each online-only file under `from` whose drive head is the listed version, one
+    // batch journals a Delete of the old name (based on that version) and then a Put at the same place under `to` with the same recipe: no bytes
+    // are read or uploaded, the pieces are in the bucket already (asked about first, as deleteOnline does). A file that is listed no longer,
+    // whose head moved, that has another live version, whose new name the drive already has, or whose pieces are missing is skipped and reported.
+    // The rule: first `to` gets an off rule (additive, so nothing downloads), then, if every file moved and nothing is left under `from` on the
+    // drive, the rule at and below `from` goes (withRuleMoved); with skipped files the old rules stay (C5b). Refused, nothing written, while the
+    // hold stands, when the policy is lost, when oo() is false, when a file under `from` has a record or a file on this computer (rename it on
+    // the disk: the next publish follows the rename), when `to` is not a folder name, is under `from`, or when there are more files than half a
+    // batch (kMoveOnlineMaxChanges). The Deletes are the person's (the caller tells check 1). Allowed under the unsure marker. Call it from the
+    // thread that runs the passes.
+    Result<MoveOnlineResult> moveOnline(const std::string &from, const std::string &to, const std::vector<OnlineDelete> &expected);
 
     // The empty-folder guard. Call these only from the thread that runs the passes, between passes.
     // True from the walk that finds no file where the snapshot records files a Delete All would delete, until a recorded file is back
@@ -952,6 +981,15 @@ private:
     // policy only under oo() with the option on and the policy readable; a failure leaves refreshNew_ for the next refresh.
     Status followRenames(bool firstRead);
     // Design 7, own renames (see device.cpp): publishInner calls it after the gone lists are built and before anything is journaled.
+    // The no-upload batch writer (S5d; S7d's putOnline uses it too): journals `changes` (Deletes with a base, Puts of a recipe the drive already holds,
+    // in the order given) as ONE batch of this computer's own journal, so a power cut leaves all of it or none. Nothing is read from the disk or
+    // uploaded; the caller has made sure the pieces are in the bucket, and a Put leaves no record here (its path has no file on the disk). Steps (as deleteOnline's batches): the batch is durable, then folded into the
+    // snapshot and the drive state, the cache and the snapshot saved. `before`/`after` are test hooks (true: stop there, as if killed; the device is
+    // then unusable until opened again). The caller calls readyForNoUploadWrite() first.
+    Status writeNoUploadBatch(std::vector<Change> changes, const std::function<bool()> &before, const std::function<bool()> &after);
+    // Reads the drive again (the heads the caller checks are current) and verifies this computer's own journal against its cache, as every writer of
+    // its own batches must; on failure the device is closed (opened_ false) and the status says why.
+    Status readyForNoUploadWrite();
     Status ownRenameRule(const std::vector<std::string> &goneFiles, const std::vector<Change> &puts, const std::set<std::string> &skippedNames,
                          const std::unordered_set<std::string> &dirs, const State &drive);
     // The policy file and the pin, in the first-use order; no check of the option (setPolicy checks it).

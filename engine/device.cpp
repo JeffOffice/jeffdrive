@@ -955,6 +955,157 @@ Result<DeleteOnlineSummary> Device::deleteOnline(const std::vector<OnlineDelete>
     return r;
 }
 
+constexpr size_t kMoveOnlineMaxChanges = 10000;  // one batch (the cap of a batch's changes): a Delete and a Put for each file, so half as many files
+
+Status Device::readyForNoUploadWrite() {
+    killed_ = false;
+    ownDiverged_ = false;
+    if (Status st = refresh(true, false, false); !st.ok()) { opened_ = false; return st; }
+    if (!ownVerified_) {
+        bool same = true;
+        if (Status st = verifyOwnJournal(same); !st.ok()) { opened_ = false; return st; }
+        if (!same) {
+            ownDiverged_ = cacheSuspect_ = dropSnapshot_ = true;
+            opened_ = false;
+            return io("this computer's journal differs from its local cache");
+        }
+    }
+    return Status::good();
+}
+
+Status Device::writeNoUploadBatch(std::vector<Change> changes, const std::function<bool()> &before, const std::function<bool()> &after) {
+    if (changes.empty()) return Status::good();
+    if (before && before()) { killed_ = true; return io("stopped before the batch (test)"); }
+    joinRoster();
+    const size_t announce = std::min(unannounced_.size(), kMaxAnnouncedPacks);
+    auto w = writer_->append(std::move(changes), clockMs(), std::vector<Fingerprint>(unannounced_.begin(), unannounced_.begin() + std::ptrdiff_t(announce)));
+    if (!w.ok()) {
+        if (w.status.code == Status::Exists) ownDiverged_ = cacheSuspect_ = true;
+        return w.status;
+    }
+    forgetAnnounced(w.value);
+    noteUnsaved(w.value);
+    fold(snap_, w.value);
+    // A Put of bytes this disk does not hold makes no record here (a record without its file would be journaled as a Delete by the next walk):
+    // the entry fold made for it goes, as a pull leaves none for a file it did not place.
+    for (const Change &c : w.value.changes)
+        if (c.kind == Change::Put && fileFacts(folder_ / fs::u8path(c.path)).kind == FileFacts::Missing) snap_.files.erase(c.path);
+    dirty_ = true;
+    addToDrive(w.value);
+    readSeq_[id_] = std::max(readSeq_[id_], w.value.sequence);
+    saveCache();
+    if (unannouncedDirty_) saveUnannounced();
+    if (observer.published)
+        for (const Change &c : w.value.changes)
+            observer.published(c.path, c.kind == Change::Delete ? Note::Deleted : Note::Added);
+    if (after && after()) { killed_ = true; return io("stopped after the batch (test)"); }
+    if (Status s = saveSnapshot(); !s.ok()) return s;
+    dirty_ = false;
+    return Status::good();
+}
+
+Result<MoveOnlineResult> Device::moveOnline(const std::string &from, const std::string &to, const std::vector<OnlineDelete> &expected) {
+    Result<MoveOnlineResult> r;
+    MoveOnlineResult &sum = r.value;
+    if (!opened_) {
+        if (Status st = open(); !st.ok()) { r.status = st; return r; }
+    }
+    if (!oo()) { sum.refused = "online-only files are not in use on this computer"; return r; }
+    if (policyLost_) { sum.refused = "this computer does not know which folders it keeps"; return r; }
+    if (held_) { sum.refused = "the folder is empty where files are recorded; nothing is moved on the drive until the person answers"; return r; }
+    const auto folderName = [](const std::string &f) { return !f.empty() && f.front() != '/' && f.back() != '/' && validPath(f); };
+    if (!folderName(from) || !folderName(to) || from == to || to.compare(0, from.size() + 1, from + "/") == 0 || from.compare(0, to.size() + 1, to + "/") == 0) {
+        sum.refused = "that is not a folder name that can be used";
+        return r;
+    }
+    if (Status st = readyForNoUploadWrite(); !st.ok()) { r.status = st; return r; }
+    std::map<std::string, VersionId> listed;
+    for (const OnlineDelete &e : expected) listed[e.path] = e.version;
+    const std::string under = from + "/";
+    const State &drive = currentState();
+    // Every file of the drive under the folder: a file with a record or a file on the disk here is no online-only file, and the person renames
+    // a folder that is partly on this disk with the file manager (the next publish follows it); nothing is written then.
+    std::vector<std::string> names;
+    for (auto it = drive.files.lower_bound(under); it != drive.files.end() && it->first.compare(0, under.size(), under) == 0; ++it) names.push_back(it->first);
+    if (names.empty()) { sum.refused = "there are no files of the drive under that folder"; return r; }
+    if (names.size() * 2 > std::min<size_t>(kMoveOnlineMaxChanges, options_.changesPerBatch)) {
+        sum.refused = "that folder has too many files to rename here at once";
+        return r;
+    }
+    for (const std::string &p : names)
+        if (snap_.files.count(p) || parked_.count(p) || fileFacts(folder_ / fs::u8path(p)).kind != FileFacts::Missing) {
+            sum.refused = "some of its files are on this computer: rename the folder in your file manager instead";
+            return r;
+        }
+    HistoryOptions ho;
+    ho.packsExist = ho.searchPacks = true;
+    History asking(*this, ho);
+    PackAsk packThere;
+    std::vector<Change> deletes, puts;
+    const auto skip = [&](const std::string &p, const char *why) { sum.skipped.push_back({p, why}); };
+    for (const std::string &p : names) {
+        const FileEntry &fe = drive.files.at(p);
+        const std::string dest = to + "/" + p.substr(under.size());
+        auto l = listed.find(p);
+        if (l == listed.end()) { skip(p, "it was not in the list you were shown"); continue; }
+        if (leaveOut()->matchesPath(p)) { skip(p, "it is on the Leave Out list"); continue; }
+        if (!isOnlineOnly(p)) { skip(p, "it is not an online-only file of this computer"); continue; }
+        if (!(fe.version == l->second)) { skip(p, "another computer changed it since you saw it"); continue; }
+        if (fe.conflictCopy || drive_->liveHeads(p) > 1) { skip(p, "it has more than one version that is current"); continue; }
+        if (pathFault(dest) != PathFault::None) { skip(p, "its new name cannot be used"); continue; }
+        bool taken = drive.files.count(dest) != 0 || drive.folders.count(dest) != 0;  // a file or a folder is at the new name
+        for (size_t at = dest.find('/'); !taken && at != std::string::npos; at = dest.find('/', at + 1)) taken = drive.files.count(dest.substr(0, at)) != 0;
+        if (taken) { skip(p, "there is already something at its new name"); continue; }
+        bool there = false;
+        {
+            auto page = asking.versions(p, 0, size_t(1) << 20, &packThere);
+            if (page.ok())
+                for (const VersionInfo &vi : page.value.items)
+                    if (vi.id == fe.version) there = vi.available == Availability::Yes;
+        }
+        if (!there) { skip(p, "its pieces are not all in the storage"); continue; }
+        Change d;
+        d.kind = Change::Delete;
+        d.path = p;
+        d.base = fe.version;
+        deletes.push_back(std::move(d));
+        Change c;
+        c.kind = Change::Put;
+        c.path = dest;
+        c.recipe = fe.recipe();
+        c.mtimeMs = fe.mtimeMs;
+        c.executable = fe.executable;
+        puts.push_back(std::move(c));
+    }
+    sum.moved = deletes.size();
+    const bool all = sum.skipped.empty() && !deletes.empty();
+    // The rule first, and only added to: a power cut between the two writes leaves the new name off and the old rule where it was (nothing downloads).
+    FolderPolicy next = policy_;
+    if (!deletes.empty()) {
+        next = policy_.withRuleMoved(from, to, true);
+        if (next.ruleFor(to, true) != FolderRule::Off && !next.byFolder.count(to)) next.byFolder[to] = FolderRule::Off;  // (C6 i: the person renamed an off folder)
+        if (next != policy_ && next.valid())
+            if (Status st = writeFolderPolicy(next); !st.ok()) { r.status = st; return r; }
+    }
+    std::vector<Change> batch = std::move(deletes);  // deletes first, then the puts
+    for (Change &c : puts) batch.push_back(std::move(c));
+    if (Status st = writeNoUploadBatch(std::move(batch), hooks.beforeMoveOnlineBatch, hooks.afterMoveOnlineBatch); !st.ok()) {
+        opened_ = false;
+        sum.moved = 0;
+        r.status = st;
+        return r;
+    }
+    if (all) {  // C5: with every file moved the old rules go; with skipped ones they stay beside the new
+        FolderPolicy done = next;  // (the new rule is there already, so withRuleMoved would see a rule of its own at `to`: the old ones are dropped here)
+        for (auto it = done.byFolder.lower_bound(from); it != done.byFolder.end() && it->first.compare(0, from.size(), from) == 0;)
+            it = it->first.size() == from.size() || it->first[from.size()] == '/' ? done.byFolder.erase(it) : std::next(it);
+        if (done != next && done.valid())
+            if (Status st = writeFolderPolicy(done); !st.ok()) { r.status = st; return r; }
+        sum.ruleMoved = true;
+    }
+    return r;
+}
+
 Status Device::loadIdentity() {
     const fs::path file = state_ / "device";
     identityMinted_ = false;
