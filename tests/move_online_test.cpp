@@ -5,12 +5,19 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <sys/stat.h>
 #include "check.h"
 #include "device.h"
 #include "journal.h"
 #include "memstore.h"
 #include "pack.h"
 #include "platform.h"
+
+namespace jd {
+struct DeviceMoveAccess {
+    static void park(Device &d, const std::string &p) { d.parked_[p] = d.folder_ / ".parked-by-the-test"; }
+};
+}  // namespace jd
 
 using namespace jd;
 using jdtest::MemStore;
@@ -258,4 +265,172 @@ TEST(move_online_into_a_kept_place_gets_an_off_rule_so_nothing_downloads) {
     const PullSummary s = p.b.sync();
     CHECK_EQ(s.fetched, uint64_t(0));
     CHECK(!fs::exists(p.b.root / "Notes" / "Photos"));
+}
+
+Bytes readWhole(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+bool skippedHas(const MoveOnlineResult &r, const std::string &path) {
+    for (const OnlineMoveSkip &s : r.skipped)
+        if (s.path == path && !s.reason.empty()) return true;
+    return false;
+}
+
+// MUST 6: a destination with anything on this computer's disk (a file, or a folder), a record, or a parked name is skipped, with a reason.
+TEST(move_online_a_destination_on_this_computers_disk_is_skipped_file_or_folder) {
+    Pair p("move_online_dest_disk");
+    writeFile(p.b.root / "Pictures" / "one.bin", k3);  // a file the person made, not yet published
+    fs::create_directories(p.b.root / "Pictures" / "sub" / "two.bin");  // a folder at the other name
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(0));
+    CHECK(skippedHas(r.value, "Photos/one.bin"));
+    CHECK(skippedHas(r.value, "Photos/sub/two.bin"));
+    CHECK(!r.value.ruleMoved);
+    p.a.sync();
+    CHECK(fs::exists(p.a.root / "Photos" / "one.bin") && fs::exists(p.a.root / "Photos" / "sub" / "two.bin"));
+}
+
+TEST(move_online_a_destination_with_a_record_here_is_skipped) {
+    Pair p("move_online_dest_record");
+    writeFile(p.a.root / "Pictures" / "one.bin", k3);
+    p.a.sync();
+    p.b.sync();  // B has Pictures/one.bin on its disk and a record of it
+    CHECK(fs::exists(p.b.root / "Pictures" / "one.bin"));
+    writeFile(p.a.root / "Pictures" / "one.bin", k3);
+    fs::remove(p.a.root / "Pictures" / "one.bin");
+    p.a.sync();  // the drive no longer has the name; B has not pulled that
+    fs::remove(p.b.root / "Pictures" / "one.bin");  // gone from B's disk by hand: only the record is left
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(1));
+    CHECK(skippedHas(r.value, "Photos/one.bin"));
+}
+
+TEST(move_online_a_parked_destination_is_skipped) {
+    Pair p("move_online_dest_parked");
+    DeviceMoveAccess::park(*p.b.dev, "Pictures/one.bin");
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(1));
+    CHECK(skippedHas(r.value, "Photos/one.bin"));
+}
+
+// MUST 7: a destination the Leave Out list matches is skipped; one under the person's own keep rule is still moved (the new name gets an off rule).
+TEST(move_online_a_destination_on_the_leave_out_list_is_skipped_but_an_own_keep_rule_is_not) {
+    {
+        Pair p("move_online_dest_leaveout");
+        p.b.dev->setLeaveOut({"Pictures"});  // (matches the new folder's name, not the old one's)
+        auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+        CHECK(r.ok());
+        CHECK_EQ(r.value.moved, uint64_t(0));
+        CHECK(skippedHas(r.value, "Photos/one.bin") && skippedHas(r.value, "Photos/sub/two.bin"));
+        p.a.sync();
+        CHECK(fs::exists(p.a.root / "Photos" / "one.bin") && !fs::exists(p.a.root / "Pictures"));
+    }
+    {
+        Pair p("move_online_dest_ownkeep");
+        FolderPolicy keep = offRules({"Photos"});
+        keep.byFolder["Pictures"] = FolderRule::Keep;
+        CHECK(p.b.dev->setPolicy(keep).ok());
+        auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+        CHECK(r.ok());
+        CHECK_EQ(r.value.moved, uint64_t(2));
+        CHECK(r.value.skipped.empty());
+    }
+}
+
+// SHOULD 8: the old rule goes only when the drive has nothing left under the old folder; a rule below it that was not copied stays.
+TEST(move_online_a_rule_below_the_old_folder_that_could_not_be_copied_stays) {
+    Pair p("move_online_rule_below");
+    FolderPolicy rules = offRules({"Photos"});
+    rules.byFolder["Pictures"] = FolderRule::Off;      // the new place has a rule of its own: the rules below Photos are not copied
+    rules.byFolder["Photos/deep"] = FolderRule::Keep;  // no file under it
+    CHECK(p.b.dev->setPolicy(rules).ok());
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK(r.value.ruleMoved);
+    CHECK(p.b.dev->folderPolicy().byFolder.count("Photos/deep") == 1);  // not erased: renameBlocked kept it from being copied
+    CHECK(p.b.dev->folderPolicy().byFolder.count("Photos") == 0);
+}
+
+TEST(move_online_keeps_the_old_rule_when_another_computer_adds_a_file_under_it_meanwhile) {
+    Pair p("move_online_late_file");
+    p.b.dev->hooks.beforeMoveOnlineBatch = [&] {
+        writeFile(p.a.root / "Photos" / "late.bin", k3);
+        CHECK(p.a.dev->publish().ok());
+        return false;
+    };
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(2));
+    CHECK(!r.value.ruleMoved);
+    CHECK(p.b.dev->folderPolicy() == offRules({"Photos", "Pictures"}));
+}
+
+// SHOULD 9: the batch is durable and the snapshot save fails: the files are moved, and the result says so beside the error.
+TEST(move_online_a_failed_save_after_the_batch_still_reports_the_files_moved) {
+    Pair p("move_online_save_fails");
+    p.b.dev->hooks.afterMoveOnlineBatch = [&] {
+        chmod(p.b.state.c_str(), 0555);
+        return false;
+    };
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    chmod(p.b.state.c_str(), 0755);
+    CHECK(!r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(2));
+    p.b.restart();
+    p.a.sync();
+    CHECK(fs::exists(p.a.root / "Pictures" / "one.bin") && !fs::exists(p.a.root / "Photos" / "one.bin"));
+}
+
+// C5a: another computer saves a new version between the check and the batch. The Delete is based on the old version, so it takes only that one:
+// V2 stays at the old name, V1 is at the new one, nothing is lost.
+TEST(move_online_a_head_that_moves_between_the_check_and_the_batch_loses_nothing) {
+    Pair p("move_online_race_head");
+    p.b.dev->hooks.beforeMoveOnlineBatch = [&] {
+        writeFile(p.a.root / "Photos" / "one.bin", k3);  // V2
+        CHECK(p.a.dev->publish().ok());
+        return false;
+    };
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(2));
+    CHECK(!r.value.ruleMoved);  // a file is still under the old name
+    p.b.sync();
+    p.a.sync();
+    CHECK(fs::exists(p.a.root / "Photos" / "one.bin") && readWhole(p.a.root / "Photos" / "one.bin") == k3);  // V2 at the old path
+    CHECK(fs::exists(p.a.root / "Pictures" / "one.bin") && readWhole(p.a.root / "Pictures" / "one.bin") == k1);  // V1 at the new one
+    CHECK(fs::exists(p.a.root / "Pictures" / "sub" / "two.bin") && readWhole(p.a.root / "Pictures" / "sub" / "two.bin") == k2);
+    CHECK(!fs::exists(p.a.root / "Photos" / "sub"));
+    CHECK(paths(p.b.dev->onlineList()).count("Photos/one.bin") == 1);  // still off here: Photos keeps its rule
+}
+
+// Another computer renames the same folder between the check and the batch. Both renames are on the drive: Photos is gone, the files are at both
+// new names with the bytes they had (a visible second copy, nothing lost), and the Delete of the already deleted version changes nothing.
+TEST(move_online_another_computer_renaming_the_same_folder_at_the_same_time_loses_nothing) {
+    Pair p("move_online_race_rename");
+    p.b.dev->hooks.beforeMoveOnlineBatch = [&] {
+        fs::rename(p.a.root / "Photos", p.a.root / "Pictures2");
+        CHECK(p.a.dev->publish().ok());
+        return false;
+    };
+    auto r = p.b.dev->moveOnline("Photos", "Pictures", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(2));
+    p.b.sync();
+    p.a.sync();
+    p.b.sync();
+    for (const char *dir : {"Pictures", "Pictures2"}) {
+        CHECK(fs::exists(p.a.root / dir / "one.bin") && readWhole(p.a.root / dir / "one.bin") == k1);
+        CHECK(fs::exists(p.a.root / dir / "sub" / "two.bin") && readWhole(p.a.root / dir / "sub" / "two.bin") == k2);
+    }
+    CHECK(!fs::exists(p.a.root / "Photos"));
+    CHECK(fs::exists(p.a.root / "Notes" / "n.txt"));
+    CHECK(p.a.dev->publish().ok());
+    CHECK(fs::exists(p.a.root / "Pictures2" / "one.bin"));
+    // On B both stay off and nothing downloads: B read A's rename while Photos still had its rule, so Pictures2 took it.
+    CHECK(!fs::exists(p.b.root / "Pictures") && !fs::exists(p.b.root / "Pictures2"));
 }

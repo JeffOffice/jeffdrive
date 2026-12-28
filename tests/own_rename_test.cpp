@@ -315,3 +315,69 @@ TEST(own_rename_is_not_looked_at_while_the_folder_is_held) {
     CHECK_EQ(fired, 0);
     CHECK(p.b.dev->folderPolicy() == FolderPolicy::chooseFolders({"Docs"}));
 }
+
+// MUST 1: a folder moved into a NEW parent (Docs to Archive/Docs): the topmost new folder is Archive, yet the pair is Docs and Archive/Docs.
+TEST(own_rename_into_a_new_parent_folder_keeps_the_rule_at_the_new_place) {
+    Pair p("own_rename_new_parent");
+    writeFile(p.a.root / "Docs" / "a.bin", k1);
+    writeFile(p.a.root / "Docs" / "b.bin", k2);
+    writeFile(p.a.root / "Other" / "o.bin", k3);
+    p.start(FolderPolicy::chooseFolders({"Docs"}));
+    CHECK(fs::exists(p.b.root / "Docs" / "a.bin"));
+    fs::create_directories(p.b.root / "Archive");
+    fs::rename(p.b.root / "Docs", p.b.root / "Archive" / "Docs");
+    p.b.sync();
+    CHECK(p.b.dev->folderPolicy() == FolderPolicy::chooseFolders({"Archive/Docs"}));
+    CHECK(fs::exists(p.b.root / "Archive" / "Docs" / "a.bin"));
+    p.a.sync();
+    CHECK(fs::exists(p.a.root / "Archive" / "Docs" / "a.bin") && !fs::exists(p.a.root / "Docs"));
+}
+
+// MUST 2: names that could not be read match by path only: with every name locked there is no real recipe match, so no strong evidence and an
+// off folder's rule does not follow.
+TEST(own_rename_only_unreadable_names_are_no_strong_evidence) {
+    Pair p("own_rename_only_locked");
+    writeFile(p.a.root / "Big" / "a.bin", k1);
+    writeFile(p.a.root / "Big" / "b.bin", k2);
+    p.a.sync();
+    p.b.sync();
+    CHECK(p.b.dev->setPolicy(rules(FolderRule::Keep, {{"Big", FolderRule::Off}})).ok());
+    fs::rename(p.b.root / "Big", p.b.root / "Big2");
+    chmod((p.b.root / "Big2" / "a.bin").c_str(), 0);
+    chmod((p.b.root / "Big2" / "b.bin").c_str(), 0);
+    auto pub = p.b.dev->publish();
+    CHECK(pub.ok());
+    CHECK(pub.value.skipped > 0);
+    CHECK(p.b.dev->folderPolicy() == rules(FolderRule::Keep, {{"Big", FolderRule::Off}}));
+    chmod((p.b.root / "Big2" / "a.bin").c_str(), 0644);
+    chmod((p.b.root / "Big2" / "b.bin").c_str(), 0644);
+}
+
+// SHOULD 3: a file under N that the Leave Out list keeps out of the walk is a stranger: strong evidence fails (an off folder's rule stays), while a
+// kept folder is still kept (weak evidence is enough there).
+TEST(own_rename_a_left_out_file_under_the_new_folder_is_a_stranger) {
+    {
+        Pair p("own_rename_leftout_off");
+        writeFile(p.a.root / "Big" / "a.bin", k1);
+        writeFile(p.a.root / "Big" / "b.bin", k2);
+        p.a.sync();
+        p.b.sync();
+        p.b.dev->setLeaveOut({"*.tmp"});
+        CHECK(p.b.dev->setPolicy(rules(FolderRule::Keep, {{"Big", FolderRule::Off}})).ok());
+        fs::rename(p.b.root / "Big", p.b.root / "Big2");
+        writeFile(p.b.root / "Big2" / "scratch.tmp", k4);
+        p.b.sync();
+        CHECK(p.b.dev->folderPolicy() == rules(FolderRule::Keep, {{"Big", FolderRule::Off}}));
+    }
+    {
+        Pair p("own_rename_leftout_keep");
+        writeFile(p.a.root / "Docs" / "a.bin", k1);
+        writeFile(p.a.root / "Docs" / "b.bin", k2);
+        p.start(FolderPolicy::chooseFolders({"Docs"}));
+        p.b.dev->setLeaveOut({"*.tmp"});
+        fs::rename(p.b.root / "Docs", p.b.root / "Docs2");
+        writeFile(p.b.root / "Docs2" / "scratch.tmp", k4);
+        p.b.sync();
+        CHECK(p.b.dev->folderPolicy().ruleFor("Docs2/a.bin") == FolderRule::Keep);
+    }
+}

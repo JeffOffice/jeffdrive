@@ -973,7 +973,8 @@ Status Device::readyForNoUploadWrite() {
     return Status::good();
 }
 
-Status Device::writeNoUploadBatch(std::vector<Change> changes, const std::function<bool()> &before, const std::function<bool()> &after) {
+Status Device::writeNoUploadBatch(std::vector<Change> changes, const std::function<bool()> &before, const std::function<bool()> &after, bool *durable) {
+    if (durable) *durable = false;
     if (changes.empty()) return Status::good();
     if (before && before()) { killed_ = true; return io("stopped before the batch (test)"); }
     joinRoster();
@@ -983,6 +984,7 @@ Status Device::writeNoUploadBatch(std::vector<Change> changes, const std::functi
         if (w.status.code == Status::Exists) ownDiverged_ = cacheSuspect_ = true;
         return w.status;
     }
+    if (durable) *durable = true;
     forgetAnnounced(w.value);
     noteUnsaved(w.value);
     fold(snap_, w.value);
@@ -1056,6 +1058,18 @@ Result<MoveOnlineResult> Device::moveOnline(const std::string &from, const std::
         bool taken = drive.files.count(dest) != 0 || drive.folders.count(dest) != 0;  // a file or a folder is at the new name
         for (size_t at = dest.find('/'); !taken && at != std::string::npos; at = dest.find('/', at + 1)) taken = drive.files.count(dest.substr(0, at)) != 0;
         if (taken) { skip(p, "there is already something at its new name"); continue; }
+        if (leaveOut()->matchesPath(dest)) { skip(p, "its new name is on the Leave Out list"); continue; }
+        // This computer's own view of the new name: a file or a folder on the disk, a record, or a file waiting to be pulled there. The drive does not
+        // show these yet, and a Put there would meet them (a download, a conflict copy, or a name the person is using).
+        bool here = fileFacts(folder_ / fs::u8path(dest)).kind != FileFacts::Missing;
+        const std::string below = dest + "/";
+        const auto inside = [&](const auto &m) {
+            if (m.count(dest)) return true;
+            auto it = m.lower_bound(below);
+            return it != m.end() && it->first.compare(0, below.size(), below) == 0;
+        };
+        here = here || inside(snap_.files) || inside(parked_);
+        if (here) { skip(p, "there is already something at its new name on this computer"); continue; }
         bool there = false;
         {
             auto page = asking.versions(p, 0, size_t(1) << 20, &packThere);
@@ -1078,30 +1092,43 @@ Result<MoveOnlineResult> Device::moveOnline(const std::string &from, const std::
         puts.push_back(std::move(c));
     }
     sum.moved = deletes.size();
-    const bool all = sum.skipped.empty() && !deletes.empty();
     // The rule first, and only added to: a power cut between the two writes leaves the new name off and the old rule where it was (nothing downloads).
     FolderPolicy next = policy_;
     if (!deletes.empty()) {
         next = policy_.withRuleMoved(from, to, true);
         if (next.ruleFor(to, true) != FolderRule::Off && !next.byFolder.count(to)) next.byFolder[to] = FolderRule::Off;  // (C6 i: the person renamed an off folder)
         if (next != policy_ && next.valid())
-            if (Status st = writeFolderPolicy(next); !st.ok()) { r.status = st; return r; }
+            if (Status st = writeFolderPolicy(next); !st.ok()) { sum.moved = 0; r.status = st; return r; }
     }
     std::vector<Change> batch = std::move(deletes);  // deletes first, then the puts
     for (Change &c : puts) batch.push_back(std::move(c));
-    if (Status st = writeNoUploadBatch(std::move(batch), hooks.beforeMoveOnlineBatch, hooks.afterMoveOnlineBatch); !st.ok()) {
+    bool durable = false;
+    if (Status st = writeNoUploadBatch(std::move(batch), hooks.beforeMoveOnlineBatch, hooks.afterMoveOnlineBatch, &durable); !st.ok()) {
         opened_ = false;
-        sum.moved = 0;
+        if (!durable) sum.moved = 0;  // (a save that failed after the batch was written leaves the files moved: the count stands beside the error)
         r.status = st;
         return r;
     }
-    if (all) {  // C5: with every file moved the old rules go; with skipped ones they stay beside the new
-        FolderPolicy done = next;  // (the new rule is there already, so withRuleMoved would see a rule of its own at `to`: the old ones are dropped here)
-        for (auto it = done.byFolder.lower_bound(from); it != done.byFolder.end() && it->first.compare(0, from.size(), from) == 0;)
-            it = it->first.size() == from.size() || it->first[from.size()] == '/' ? done.byFolder.erase(it) : std::next(it);
-        if (done != next && done.valid())
-            if (Status st = writeFolderPolicy(done); !st.ok()) { r.status = st; return r; }
-        sum.ruleMoved = true;
+    // C5, as the drive is now: with nothing left under the old folder its rules go (a file another computer added under it meanwhile, or one that was
+    // skipped, keeps them beside the new). A rule below the old folder that was not copied (the new place has rules of its own) stays.
+    bool left = refresh(true, false, false).ok() ? false : true;  // (the drive is read again: a file another computer put there meanwhile counts; unread, the rules stay)
+    if (!left) {
+        const State &now = currentState();
+        auto it = now.files.lower_bound(under);
+        left = it != now.files.end() && it->first.compare(0, under.size(), under) == 0;
+    }
+    if (sum.moved > 0) {
+        if (!left) {
+            FolderPolicy done = policy_;  // (as it is now: the refresh above may have followed another computer's rename)
+            for (auto it = done.byFolder.lower_bound(from); it != done.byFolder.end() && it->first.compare(0, from.size(), from) == 0;) {
+                const bool inFrom = it->first.size() == from.size() || it->first[from.size()] == '/';
+                if (inFrom && policy_.byFolder.count(to + it->first.substr(from.size()))) it = done.byFolder.erase(it);
+                else ++it;
+            }
+            if (done != policy_ && done.valid())
+                if (Status st = writeFolderPolicy(done); !st.ok()) { r.status = st; return r; }
+            sum.ruleMoved = true;
+        }
     }
     return r;
 }
@@ -4198,20 +4225,36 @@ Status Device::ownRenameRule(const std::vector<std::string> &goneFiles, const st
         return std::string();
     };
     struct Arrival { std::string rel; const Recipe *recipe; };  // a put (its recipe) or an unreadable name (none)
-    std::map<std::string, std::vector<Arrival>> arrivals;       // N -> what came
-    for (const Change &c : puts) {
-        const std::string n = topNew(c.path);
-        if (!n.empty()) arrivals[n].push_back({c.path.substr(n.size() + 1), &c.recipe});
-    }
-    for (const std::string &p : skippedNames) {
-        const std::string n = topNew(p);
-        if (!n.empty()) arrivals[n].push_back({p.substr(n.size() + 1), nullptr});
-    }
+    // The folder N of a pair may be the new folder itself or any folder below it down to the name's parent (Docs moved to Archive/Docs: the topmost
+    // new folder is Archive, the pair is at Archive/Docs): each of them gets the name, with its path relative to that folder.
+    std::map<std::string, std::vector<Arrival>> arrivals;  // candidate N -> what came
+    const auto arrive = [&](const std::string &path, const Recipe *recipe) {
+        const std::string top = topNew(path);
+        if (top.empty()) return;
+        for (size_t at = top.size(); at != std::string::npos; at = path.find('/', at + 1)) arrivals[path.substr(0, at)].push_back({path.substr(at + 1), recipe});
+    };
+    for (const Change &c : puts) arrive(c.path, &c.recipe);
+    for (const std::string &p : skippedNames) arrive(p, nullptr);
     if (arrivals.empty()) return Status::good();
+    // A file the Leave Out list keeps out of the walk is no put and no unreadable name, yet it is a stranger under N.
+    const auto leftOutUnder = [&](const std::string &n) {
+        std::error_code ec;
+        size_t seen = 0;
+        for (fs::recursive_directory_iterator it(folder_ / fs::u8path(n), fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_directory(ec)) continue;
+            if (++seen > kRenameHeldScan) return true;
+            if (leaveOut()->matchesPath(it->path().lexically_relative(folder_).generic_u8string())) return true;
+        }
+        return bool(ec);
+    };
+    std::set<std::string> pairedO, pairedN;
     FolderPolicy next = policy_;
     size_t pairs = 0;
-    for (const auto &an : arrivals) {
+    for (const auto &an : arrivals) {  // (shorter folders first: the topmost match of an O is its pair)
         const std::string &n = an.first;
+        bool insidePair = false;
+        for (const std::string &q : pairedN) insidePair = insidePair || isUnder(n, q);
+        if (insidePair) continue;
         size_t entriesUnder = 0;  // names of this computer's own record already under N: nothing of O's
         for (auto it = snap_.files.lower_bound(n + "/"); it != snap_.files.end() && isUnder(it->first, n); ++it) ++entriesUnder;
         std::set<std::string> os;
@@ -4220,7 +4263,7 @@ Status Device::ownRenameRule(const std::vector<std::string> &goneFiles, const st
             if (at != osOfRel.end()) os.insert(at->second.begin(), at->second.end());
         }
         for (const std::string &o : os) {
-            if (o == n || isUnder(n, o) || isUnder(o, n)) continue;
+            if (o == n || isUnder(n, o) || isUnder(o, n) || pairedO.count(o)) continue;
             if (++pairs > kOwnRenameMaxPairs) break;
             const auto &lost = goneByO[o];
             size_t byPath = 0, byRecipe = 0;
@@ -4228,16 +4271,18 @@ Status Device::ownRenameRule(const std::vector<std::string> &goneFiles, const st
                 auto g = lost.find(a.rel);
                 if (g == lost.end()) continue;
                 ++byPath;
-                if (!a.recipe || sameRecipe(*a.recipe, *g->second)) ++byRecipe;
+                if (a.recipe && sameRecipe(*a.recipe, *g->second)) ++byRecipe;  // (a name that could not be read matches by path only)
             }
             if (byPath == 0) continue;
-            const bool strong = 2 * byRecipe >= lost.size() && byPath == an.second.size() && entriesUnder == 0;
+            const bool strong = byRecipe > 0 && 2 * byRecipe >= lost.size() && byPath == an.second.size() && entriesUnder == 0 && !leftOutUnder(n);
             const bool keepFollows = next.ruleFor(o, true) == FolderRule::Keep && next.ruleFor(n, true) == FolderRule::Off;
             if (!strong && !keepFollows) continue;
             bool keepOld = false;  // C3: the drive, or this computer, still has something under O that the rename did not carry
             for (auto it = drive.files.lower_bound(o + "/"); !keepOld && it != drive.files.end() && isUnder(it->first, o); ++it) keepOld = !gone.count(it->first);
             for (auto it = snap_.files.lower_bound(o + "/"); !keepOld && it != snap_.files.end() && isUnder(it->first, o); ++it) keepOld = !gone.count(it->first);
             next = next.withRenameFollowed(o, n, keepOld);
+            pairedO.insert(o);
+            pairedN.insert(n);
         }
     }
     if (next == policy_ || !next.valid()) return Status::good();

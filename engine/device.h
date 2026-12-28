@@ -803,6 +803,7 @@ private:
     friend struct DevicePutAccess;    // tests: the snapshot's entries, the doubt marker
     friend struct DeviceEmptyAccess;  // tests: the snapshot's entries
     friend struct DeviceHydrateAccess;  // tests: the snapshot's entries
+    friend struct DeviceMoveAccess;  // tests: park a name
     friend struct DeviceAdoptAccess;  // tests: the snapshot's entries, whether one is unverified
     friend struct DeviceLostEntryAccess;  // tests: lose one snapshot entry in memory
     friend struct DeviceIndexAccess;  // tests: the snapshot's entries, the sweep queue, L0
@@ -986,7 +987,8 @@ private:
     // uploaded; the caller has made sure the pieces are in the bucket, and a Put leaves no record here (its path has no file on the disk). Steps (as deleteOnline's batches): the batch is durable, then folded into the
     // snapshot and the drive state, the cache and the snapshot saved. `before`/`after` are test hooks (true: stop there, as if killed; the device is
     // then unusable until opened again). The caller calls readyForNoUploadWrite() first.
-    Status writeNoUploadBatch(std::vector<Change> changes, const std::function<bool()> &before, const std::function<bool()> &after);
+    // `durable` (when given) tells whether the batch is written, also when a later save failed and the status is an error.
+    Status writeNoUploadBatch(std::vector<Change> changes, const std::function<bool()> &before, const std::function<bool()> &after, bool *durable = nullptr);
     // Reads the drive again (the heads the caller checks are current) and verifies this computer's own journal against its cache, as every writer of
     // its own batches must; on failure the device is closed (opened_ false) and the status says why.
     Status readyForNoUploadWrite();
