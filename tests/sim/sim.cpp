@@ -4690,7 +4690,8 @@ struct Sim {
         OutOfDevice out(*this);
         std::map<std::string, std::string> now;
         std::map<std::string, std::string> own;
-        bool haveDrive = false;
+        bool haveDrive = false, haveDriveState = false;
+        std::map<std::string, std::string> driveFiles;
         for (const auto &kv : scanVisible(d)) {
             if (kv.second.dir || isTempName(kv.first)) continue;
             const auto old = d.entries.find(kv.first);
@@ -4704,6 +4705,17 @@ struct Sim {
                 if (fe != own.end()) now[kv.first] = fe->second;
                 else if (old != d.entries.end()) now[kv.first] = old->second;
                 continue;
+            }
+            if (old == d.entries.end() && !d.entriesBlind) {
+                // A name the record did not have, with no unpublished version of the person's: bytes that came from the drive or that a publish saved under it
+                // are recorded. A file the person renamed into place is not, until a publish has saved it (a publish cut short did not).
+                if (!haveDrive) { own = ownJournalEntries(d); haveDrive = true; }
+                const auto fe = own.find(kv.first);
+                if (fe == own.end() || fe->second != key) {
+                    if (!haveDriveState) { driveFiles.clear(); for (const auto &f : driveNow().files) driveFiles[f.first] = keyOfRecipe(f.second.recipe()); haveDriveState = true; }
+                    const auto df = driveFiles.find(kv.first);
+                    if (df == driveFiles.end() || df->second != key) continue;
+                }
             }
             now[kv.first] = key;
         }
