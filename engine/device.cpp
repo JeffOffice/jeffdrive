@@ -337,6 +337,7 @@ Status writeAtomic(const fs::path &dest, const Bytes &data) {
 const char kSegMagic[8] = {'J', 'D', 'J', 'C', 'A', 'C', 0x01, '\n'};
 const char kMetaMagic[8] = {'J', 'D', 'M', 'E', 'T', 'A', 0x01, '\n'};
 const char kUnannMagic[8] = {'J', 'D', 'U', 'N', 'A', 'N', 0x01, '\n'};
+constexpr size_t kOwnRenameMaxPairs = 1000;  // pairs of an own-rename walk looked at (a person's folders renamed in one pass are a few)
 constexpr size_t kRenameHeldScan = 200000;  // files looked at under one renamed folder before it counts as held (real folders hold a few thousand)
 constexpr int64_t kGapAskMs = 60 * 1000;  // the service's time is asked at most this often by the gap rule (local monotonic time)
 constexpr int64_t kPolicyRefreshAwakeMs = int64_t(6) * 3600 * 1000;  // as the runner's: a walk after a longer gap reads policy/ first
@@ -3992,6 +3993,108 @@ bool Device::heldBeyondRename(const RenamePair &p, const State &state) {
     return bool(ec);
 }
 
+// Design 7, "Own renames" (R7-5; plan C1-C3, C6): a rename this computer made itself never turns a kept folder off, and follows the person's rules.
+// O is the topmost folder that is no longer there and held the gone files (`goneFiles`, and the entries the unsure sweep took this walk), N the topmost
+// folder of a put or an unreadable name that had no drive file before; a pair needs one name at the same relative path. The rule moves as another
+// computer's rename moves it (withRenameFollowed: the rules at and below O, C4's keep and off) when the evidence is strong (at least half of O's files
+// came back at N with the same bytes or unreadable, and N holds nothing else), and on weaker evidence only where O is kept and N would be off. Nothing is
+// written for a pair that renameBlocked (N has a rule of its own: it follows its place, C2) or that was written before (N then has a rule: a crash
+// between this write and the Delete runs the walk again). C3: O's rule stays beside N's when the drive or this computer holds files under O that
+// the rename did not carry. Written before any Delete or Put of this walk; no Delete or Put is changed by it.
+Status Device::ownRenameRule(const std::vector<std::string> &goneFiles, const std::vector<Change> &puts, const std::set<std::string> &skippedNames,
+                             const std::unordered_set<std::string> &dirs, const State &drive) {
+    if (!options_.folderChoice || !oo() || policyLost_) return Status::good();
+    if (puts.empty() && skippedNames.empty()) return Status::good();
+    std::map<std::string, const Recipe *> gone;  // path -> the recipe this computer had for it
+    for (const std::string &p : goneFiles) {
+        auto at = snap_.files.find(p);
+        if (at != snap_.files.end()) gone.emplace(p, &at->second.recipe);
+    }
+    for (const auto &kv : sweptEntries_)
+        if (!snap_.files.count(kv.first)) gone.emplace(kv.first, &kv.second.recipe);
+    if (gone.empty()) return Status::good();
+    const auto parentOf = [](const std::string &p) { const size_t at = p.rfind('/'); return at == std::string::npos ? std::string() : p.substr(0, at); };
+    const auto isUnder = [](const std::string &p, const std::string &f) { return p.size() > f.size() && p.compare(0, f.size(), f) == 0 && p[f.size()] == '/'; };
+    // O of a gone file: the topmost folder above it that is not on the disk now ("" if its own folder is).
+    std::map<std::string, std::string> topOf;
+    const auto topGone = [&](const std::string &file) {
+        const std::string parent = parentOf(file);
+        auto hit = topOf.find(parent);
+        if (hit != topOf.end()) return hit->second;
+        std::string top;
+        for (std::string f = parent; !f.empty() && !dirs.count(f); f = parentOf(f)) top = f;
+        topOf.emplace(parent, top);
+        return top;
+    };
+    std::map<std::string, std::map<std::string, const Recipe *>> goneByO;  // O -> relative path -> recipe
+    std::unordered_map<std::string, std::vector<std::string>> osOfRel;      // relative path -> the Os that lost it
+    for (const auto &kv : gone) {
+        const std::string o = topGone(kv.first);
+        if (o.empty()) continue;
+        const std::string rel = kv.first.substr(o.size() + 1);
+        goneByO[o].emplace(rel, kv.second);
+        osOfRel[rel].push_back(o);
+    }
+    if (goneByO.empty()) return Status::good();
+    // N of a name: the topmost folder above it under which the drive has no file ("" if every folder above it has one).
+    const auto topNew = [&](const std::string &file) {
+        std::string f;
+        for (size_t at = file.find('/'); at != std::string::npos; at = file.find('/', at + 1)) {
+            f = file.substr(0, at);
+            auto it = drive.files.lower_bound(f + "/");
+            if (it == drive.files.end() || it->first.compare(0, f.size() + 1, f + "/") != 0) return f;
+        }
+        return std::string();
+    };
+    struct Arrival { std::string rel; const Recipe *recipe; };  // a put (its recipe) or an unreadable name (none)
+    std::map<std::string, std::vector<Arrival>> arrivals;       // N -> what came
+    for (const Change &c : puts) {
+        const std::string n = topNew(c.path);
+        if (!n.empty()) arrivals[n].push_back({c.path.substr(n.size() + 1), &c.recipe});
+    }
+    for (const std::string &p : skippedNames) {
+        const std::string n = topNew(p);
+        if (!n.empty()) arrivals[n].push_back({p.substr(n.size() + 1), nullptr});
+    }
+    if (arrivals.empty()) return Status::good();
+    FolderPolicy next = policy_;
+    size_t pairs = 0;
+    for (const auto &an : arrivals) {
+        const std::string &n = an.first;
+        size_t entriesUnder = 0;  // names of this computer's own record already under N: nothing of O's
+        for (auto it = snap_.files.lower_bound(n + "/"); it != snap_.files.end() && isUnder(it->first, n); ++it) ++entriesUnder;
+        std::set<std::string> os;
+        for (const Arrival &a : an.second) {
+            auto at = osOfRel.find(a.rel);
+            if (at != osOfRel.end()) os.insert(at->second.begin(), at->second.end());
+        }
+        for (const std::string &o : os) {
+            if (o == n || isUnder(n, o) || isUnder(o, n)) continue;
+            if (++pairs > kOwnRenameMaxPairs) break;
+            const auto &lost = goneByO[o];
+            size_t byPath = 0, byRecipe = 0;
+            for (const Arrival &a : an.second) {
+                auto g = lost.find(a.rel);
+                if (g == lost.end()) continue;
+                ++byPath;
+                if (!a.recipe || sameRecipe(*a.recipe, *g->second)) ++byRecipe;
+            }
+            if (byPath == 0) continue;
+            const bool strong = 2 * byRecipe >= lost.size() && byPath == an.second.size() && entriesUnder == 0;
+            const bool keepFollows = next.ruleFor(o, true) == FolderRule::Keep && next.ruleFor(n, true) == FolderRule::Off;
+            if (!strong && !keepFollows) continue;
+            bool keepOld = false;  // C3: the drive, or this computer, still has something under O that the rename did not carry
+            for (auto it = drive.files.lower_bound(o + "/"); !keepOld && it != drive.files.end() && isUnder(it->first, o); ++it) keepOld = !gone.count(it->first);
+            for (auto it = snap_.files.lower_bound(o + "/"); !keepOld && it != snap_.files.end() && isUnder(it->first, o); ++it) keepOld = !gone.count(it->first);
+            next = next.withRenameFollowed(o, n, keepOld);
+        }
+    }
+    if (next == policy_ || !next.valid()) return Status::good();
+    if (Status st = writeFolderPolicy(next); !st.ok()) return st;
+    if (hooks.afterOwnRulePair) hooks.afterOwnRulePair();
+    return Status::good();
+}
+
 Status Device::followRenames(bool firstRead) {
     if (refreshNew_.empty()) return Status::good();
     if (firstRead || !options_.folderChoice || !oo() || policyLost_) {
@@ -4768,6 +4871,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     std::vector<std::string> blocked;
     std::vector<std::string> unlistable;  // the part of `blocked` that is a subfolder the system would not list
     std::set<std::string> doubtSkipped;  // what this walk could not decide (held back, left out, unreadable, changed while read)
+    std::set<std::string> skippedNames;  // of those: the names it looked at and could not read or read whole (the own-rename rule counts them as there)
     std::set<std::string> unsureNow;     // of those: files whose old version the drive could not be asked about (held, nothing published)
     std::set<std::string> awaitNow;      // of those: files the drive deleted whose bytes are gone from it: they wait for the person's choice
     std::map<std::string, AwaitInfo> awaitInfoNow;
@@ -4935,14 +5039,14 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 if (trusted(known->second, facts)) { known->second.unverified = false; continue; }
                 ++sum.filesRechecked;
                 Result<Recipe> cut = cutRecipe(entry, crypto());
-                if (!cut.ok()) { ++sum.skipped; countWhy(sum, entry); doubtSkipped.insert(childRel); continue; }  // not readable now; try again next round
+                if (!cut.ok()) { ++sum.skipped; countWhy(sum, entry); doubtSkipped.insert(childRel); skippedNames.insert(childRel); continue; }  // not readable now; try again next round
                 if (sameRecipe(cut.value, known->second.recipe)) {
                     const FileFacts after = fileFacts(entry);
                     if (after.kind != FileFacts::File || after.size != facts.size || after.mtimeMs != facts.mtimeMs ||
                         after.changeNs != facts.changeNs || after.inode != facts.inode) {
                         ++sum.skipped;  // it moved while we read; the next round takes it
                         ++sum.skippedChangedWhileReading;
-                        doubtSkipped.insert(childRel);
+                        doubtSkipped.insert(childRel); skippedNames.insert(childRel);
                         continue;
                     }
                     stamp(known->second, after, looked);
@@ -4954,7 +5058,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
             if (whyUnreadable(entry) != ReadFault::None) {
                 ++sum.skipped;  // not readable now; try again next round
                 countWhy(sum, entry);
-                doubtSkipped.insert(childRel);
+                doubtSkipped.insert(childRel); skippedNames.insert(childRel);
                 continue;
             }
             progress_.setCurrentFile(childRel);
@@ -4964,7 +5068,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 if (whyUnreadable(entry) != ReadFault::None) {
                     ++sum.skipped;  // it went away or was locked while we read
                     countWhy(sum, entry);
-                    doubtSkipped.insert(childRel);
+                    doubtSkipped.insert(childRel); skippedNames.insert(childRel);
                     continue;
                 }
                 return stored.status;  // the store failed
@@ -4981,7 +5085,7 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
                 again.changeNs != facts.changeNs || again.inode != facts.inode || stored.value.size != facts.size) {
                 ++sum.skipped;
                 ++sum.skippedChangedWhileReading;
-                doubtSkipped.insert(childRel);
+                doubtSkipped.insert(childRel); skippedNames.insert(childRel);
                 continue;
             }
             auto drive = onDrive;
@@ -5103,6 +5207,10 @@ Status Device::publishInner(PublishSummary &sum, const std::set<std::string> &le
     if (!driveRead && (!puts.empty() || !goneFiles.empty() || !goneFolders.empty() || !newLeaves.empty()))
         if (Status s = refresh(true, false, false); !s.ok()) return s;  // the whole drive, new computers too: a keep needs it (no roster: this runs beside uploads)
     const State &drive = currentState();
+
+    // Design 7, own renames: a folder this computer renamed itself keeps its rule. The policy is written before anything is journaled.
+    if (!heldWalk)
+        if (Status s = ownRenameRule(goneFiles, puts, skippedNames, dirs, drive); !s.ok()) return s;
 
     // A put at a path whose record is in doubt (nothing says a person wrote these bytes, because the snapshot was lost, the
     // identity retired, or a pull's record cannot be read) is decided from what the drive holds, never from dates:

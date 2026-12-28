@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <vector>
 #include "drivecrypto.h"
@@ -456,6 +457,8 @@ public:
         std::function<void()> afterSweepBatch;
         // refresh(): a followed folder rename has been written to the policy, and the cache is not saved yet. A test may throw here.
         std::function<void()> afterRulePair;
+        // publish(): the policy has been written for a folder this computer renamed itself, and nothing of the walk is journaled yet. A test may throw here.
+        std::function<void()> afterOwnRulePair;
     };
 
     // `stateFolder` must be outside `folder`; it is made if it is not there.
@@ -948,6 +951,9 @@ private:
     // Design 7: the folder renames other computers made in what refreshInner read (refreshNew_) move this computer's rules. Writes the
     // policy only under oo() with the option on and the policy readable; a failure leaves refreshNew_ for the next refresh.
     Status followRenames(bool firstRead);
+    // Design 7, own renames (see device.cpp): publishInner calls it after the gone lists are built and before anything is journaled.
+    Status ownRenameRule(const std::vector<std::string> &goneFiles, const std::vector<Change> &puts, const std::set<std::string> &skippedNames,
+                         const std::unordered_set<std::string> &dirs, const State &drive);
     // The policy file and the pin, in the first-use order; no check of the option (setPolicy checks it).
     Status writeFolderPolicy(const FolderPolicy &policy);
     void settleProbation(bool asked);
