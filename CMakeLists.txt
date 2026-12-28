@@ -186,6 +186,7 @@ add_executable(drivetests
   tests/hydrate_test.cpp
   tests/delete_online_test.cpp
   tests/restore_online_test.cpp
+  tests/restore_day_online_test.cpp
   tests/online_pull_test.cpp
   tests/nameclash_test.cpp
   tests/export_test.cpp

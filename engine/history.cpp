@@ -466,6 +466,7 @@ Result<DiffTotals> History::diffAsOf(int64_t timeMs, const std::string &folder, 
             FileFacts seen;
             it.unsaved = newerFate(e.path, false, contested, why, seen, check) == NewerFate::Keep;
             if (it.unsaved) ++t.newerUnsavedFiles;
+            else if (seen.kind == FileFacts::Missing && d_.isOnlineOnly(e.path)) { it.onlineOnly = true; ++t.newerOnlineFiles; }
         }
         if (sink && !sink(it)) go = false;
     };
@@ -1094,29 +1095,87 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
     Check safeCheck;
     const std::shared_ptr<const LeaveOutList> left = d_.leaveOut();
     std::set<std::string> parents;
-    for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from); b != now.files.end(); ++b) {
-        if (!from.empty() && b->first.compare(0, from.size(), from) != 0) break;
-        if (then.files.count(b->first)) continue;
-        if (!left->empty() && left->matchesPath(b->first)) {   // left out here: never taken out of this folder
-            if (!(options.afterInRemovals && !options.after.empty() && b->first <= options.after)) ++f.leftOut;
+    // Online-only newer files (design 4.8, C14: only Device::isOnlineOnly) have no file here: they go with deleteOnline, a chunk at a time, one batch each.
+    // The resume point does not pass a name whose Delete is not durable yet: while a chunk waits, later names only move `afterChunk`.
+    std::vector<OnlineDelete> chunk;
+    std::vector<uint64_t> chunkBytes;
+    std::string afterChunk;
+    auto advance = [&](const std::string &p) { (chunk.empty() ? f.resumeAfter : afterChunk) = p; };
+    // False: stop here (cancelled, or the batch failed: `f.status` says). The chunk is gone either way; what was not made durable is redone by a resume.
+    auto flushChunk = [&]() -> bool {
+        if (chunk.empty()) return true;
+        std::vector<OnlineDelete> asked;
+        asked.swap(chunk);
+        const std::string last = afterChunk;
+        Result<DeleteOnlineSummary> r = d_.deleteOnline(asked, stop);
+        if (!r.ok()) { f.status = r.status; f.cancelled = true; return false; }
+        const DeleteOnlineSummary &sum = r.value;
+        if (!sum.refused.empty()) { f.status = Status::error(Status::BadArgument, sum.refused); f.cancelled = true; return false; }
+        if (sum.stopped) { f.cancelled = true; return false; }
+        f.resumeAfter = last;
+        for (size_t i = 0; i < asked.size(); ++i) {
+            RestoreOutcome o;
+            o.path = asked[i].path;
+            o.bytes = chunkBytes[i];
+            if (sum.results[i] == OnlineDeleteResult::Deleted) {
+                o.result = RestoreResult::MovedToDeleted;
+                ++f.movedToDeleted;
+                if (removed) removed->insert(o.path);
+            } else {
+                o.result = RestoreResult::NewerKept;
+                switch (sum.results[i]) {
+                case OnlineDeleteResult::HeadMoved: o.detail = "another computer changed it since the plan was made"; break;
+                case OnlineDeleteResult::Conflict: o.detail = "the name has a conflict, with more than one version of it live"; break;
+                case OnlineDeleteResult::PiecesMissing: o.detail = "the drive no longer holds all the pieces of this version"; break;
+                case OnlineDeleteResult::OnThisComputer: case OnlineDeleteResult::HasEntry: o.detail = "this computer has a file of that name"; break;
+                default: o.detail = "it is no longer an online-only file"; break;
+                }
+                ++f.newerKept;
+                if (f.failures.size() < 1000) f.failures.push_back(o);
+            }
+            if (control.onFile) control.onFile(o);
+            if (o.result == RestoreResult::MovedToDeleted && killAt && killAt("removed", o.path)) { f.cancelled = true; return false; }
+        }
+        chunkBytes.clear();
+        return true;
+    };
+    std::string lastSeen;
+    for (auto b = from.empty() ? now.files.begin() : now.files.lower_bound(from);;) {
+        if (chunk.size() >= d_.options_.changesPerBatch) {
+            if (!flushChunk()) return;
+            b = d_.currentState().files.upper_bound(lastSeen);   // (the drive's state was rebuilt: the old position is not safe to use)
+        }
+        if (b == now.files.end()) break;
+        const auto cur = b++;
+        lastSeen = cur->first;
+        if (!from.empty() && cur->first.compare(0, from.size(), from) != 0) break;
+        if (then.files.count(cur->first)) continue;
+        if (!left->empty() && left->matchesPath(cur->first)) {   // left out here: never taken out of this folder
+            if (!(options.afterInRemovals && !options.after.empty() && cur->first <= options.after)) ++f.leftOut;
             continue;
         }
-        for (size_t slash = b->first.find('/'); slash != std::string::npos; slash = b->first.find('/', slash + 1)) {
-            const std::string dir = b->first.substr(0, slash);
+        for (size_t slash = cur->first.find('/'); slash != std::string::npos; slash = cur->first.find('/', slash + 1)) {
+            const std::string dir = cur->first.substr(0, slash);
             if (dir.size() + 1 >= from.size() && (folder.empty() || dir.size() >= folder.size())) parents.insert(dir);
         }
-        if (options.afterInRemovals && !options.after.empty() && b->first <= options.after) continue;
-        const std::string &path = b->first;
+        if (options.afterInRemovals && !options.after.empty() && cur->first <= options.after) continue;
+        const std::string &path = cur->first;
         if (stop()) { f.cancelled = true; return; }
-        if (control.onStart) control.onStart(path, b->second.size);
+        if (control.onStart) control.onStart(path, cur->second.size);
         if (killAt && killAt("removing", path)) { f.cancelled = true; return; }
         RestoreOutcome o;
         o.path = path;
-        o.bytes = b->second.size;
+        o.bytes = cur->second.size;
         std::string why;
         FileFacts seen;
         NewerFate fate = newerFate(path, true, contested, why, seen, safeCheck);
         const fs::path dest = d_.folder_ / fs::u8path(path);
+        if (fate == NewerFate::Gone && seen.kind == FileFacts::Missing && d_.isOnlineOnly(path)) {
+            chunk.push_back({path, cur->second.version});
+            chunkBytes.push_back(cur->second.size);
+            afterChunk = path;
+            continue;
+        }
         if (fate == NewerFate::Safe) {
             // Still the file that was judged? Then it goes.
             const FileFacts last = fileFacts(dest);
@@ -1129,7 +1188,7 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
                 why = "it could not be removed";
             }
         }
-        if (fate == NewerFate::Gone) { f.resumeAfter = path; continue; }   // already gone (an earlier run took it out)
+        if (fate == NewerFate::Gone) { advance(path); continue; }   // already gone (an earlier run took it out)
         if (fate == NewerFate::Keep) {
             o.result = RestoreResult::NewerKept;
             o.detail = why;
@@ -1142,9 +1201,10 @@ void History::removeNewerFiles(const State &then, const State &now, const std::s
             ++f.movedToDeleted;
             if (removed) removed->insert(path);
         }
-        f.resumeAfter = path;
+        advance(path);
         if (control.onFile) control.onFile(o);
     }
+    if (!flushChunk()) return;
     // Deepest first, so a folder that held only another folder goes after it.
     std::vector<std::string> dirs;
     for (const std::string &dir : parents)

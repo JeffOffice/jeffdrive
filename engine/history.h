@@ -127,12 +127,16 @@ struct DiffItem {
     // Newer only: the file on this computer is not known to be what this computer last synced (it may have changes the
     // drive does not have), so an apply with removeNewer would leave it in place.
     bool unsaved = false;
+    // Newer only: the name is online-only on this computer (no file of it here, its folder is off). An apply with removeNewer takes it out of
+    // the drive with a Delete (nothing is read from the disk, so it is never `unsaved`).
+    bool onlineOnly = false;
 };
 
 struct DiffTotals {
     uint64_t bringBackFiles = 0, bringBackBytes = 0;
     uint64_t goBackFiles = 0, goBackBytes = 0;
     uint64_t newerFiles = 0, newerBytes = 0;     // exist now, did not then
+    uint64_t newerOnlineFiles = 0;               // of those: online-only here (removeNewer takes them out of the drive)
     uint64_t newerUnsavedFiles = 0;              // of those: on this computer, not known to be saved to the drive (removeNewer keeps them)
     uint64_t sameFiles = 0;                      // already as they were
     uint64_t leftOutFiles = 0;                   // not counted above: their names are on this computer's Leave Out list (an apply skips them)
