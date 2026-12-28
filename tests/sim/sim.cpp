@@ -883,6 +883,9 @@ struct Dev {
     // and not as an unpublished change of the person at the end of its last network step (path -> content key), so the files a rename took away
     // can be told. `unreadable`: names the simulator made unreadable for the moment. `brokeRel`/`brokeK`: the folder whose listing broke off and before which name.
     std::map<std::string, std::string> entries;
+    struct Away { std::string key; size_t deletes; };  // an entry the person took off the disk: the program keeps its record until a Delete of it is journaled
+    std::map<std::string, Away> away;
+    std::vector<DeviceId> priorIds;  // the ids this computer gave up while keeping its state (its own journal under them is still its own)
     bool entriesBlind = false;  // its state was lost or put back: what the program holds is only what its own journal says, until the next network step
     std::set<std::string> unreadable;
     std::string brokeRel;
@@ -1367,10 +1370,18 @@ struct Sim {
     }
     // Logs the paths in `was` that a person's act has taken off this computer's disk (those no longer a file there).
     void logUserDeleted(Dev &d, const std::vector<std::pair<std::string, std::string>> &was, const char *how) {
+        std::map<std::string, size_t> deletes;
+        bool haveDeletes = false;
         for (const auto &w : was)
             if (fileFacts(d.root / w.first).kind != FileFacts::File) {
                 userDeleted[d.idx][w.first] = how;
                 removedKeys.insert(w);
+                const auto e = d.entries.find(w.first);
+                if (d.onCapable && e != d.entries.end() && !d.away.count(w.first)) {
+                    if (!haveDeletes) { deletes = ownDeleteCounts(d); haveDeletes = true; }
+                    const auto n = deletes.find(w.first);
+                    d.away[w.first] = {e->second, n == deletes.end() ? size_t(0) : n->second};
+                }
             }
     }
 
@@ -1997,7 +2008,10 @@ struct Sim {
     // its bytes are safe in the bucket.
     // The id a computer works under now (it takes a new one if its own journal is found damaged).
     void syncId(Dev &d) {
-        if (d.dev && d.dev->id() != DeviceId{}) d.id = d.dev->id();
+        if (d.dev && d.dev->id() != DeviceId{}) {
+            if (!(d.dev->id() == d.id) && d.id != DeviceId{}) d.priorIds.push_back(d.id);  // (its state is kept: what it saved under the old id it still holds)
+            d.id = d.dev->id();
+        }
     }
     void checkLedger(Dev &d, const char *when) {
         Scope prof("checkLedger");
@@ -3877,14 +3891,14 @@ struct Sim {
         if (how == 4) {
             const fs::path backup = opt.dir / d.name / "prefree";
             if (readFile(backup / "device") == readFile(d.state / "device")) {
-                fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
+                fs::remove_all(d.state, ec); d.entries.clear(); d.away.clear(); d.entriesBlind = true;
                 copyDir(backup, d.state);
                 what = "and its state folder from just before the free is put back";
                 d.stateLost = true;
             }
         }
         if (how == 1 || how == 3) { fs::remove_all(d.state / "cache", ec); what = "and its cache is removed"; }
-        if (how == 2 || how == 3 || snapshotLastSequence(d.state) >= seq) { fs::remove(d.state / "snapshot", ec); d.entries.clear(); d.entriesBlind = true; d.stateLost = true; what += (how == 2 || how == 3 ? ", its snapshot too" : ", and its snapshot (which had seen it) goes"); }
+        if (how == 2 || how == 3 || snapshotLastSequence(d.state) >= seq) { fs::remove(d.state / "snapshot", ec); d.entries.clear(); d.away.clear(); d.entriesBlind = true; d.stateLost = true; what += (how == 2 || how == 3 ? ", its snapshot too" : ", and its snapshot (which had seen it) goes"); }
         logDev(d, "loses its last batch (a Free) from the bucket (" + what + ")");
         afterLoss(d);
     }
@@ -3903,7 +3917,7 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         std::error_code ec;
-        fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
+        fs::remove_all(d.state, ec); d.entries.clear(); d.away.clear(); d.entriesBlind = true;
         copyDir(backup, d.state);
         resetPolicyMirror(d);
         d.stateLost = true;
@@ -3934,7 +3948,7 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         std::error_code ec;
-        fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
+        fs::remove_all(d.state, ec); d.entries.clear(); d.away.clear(); d.entriesBlind = true;
         fs::create_directories(d.state, ec);
         DeviceId nid{};
         std::mt19937_64 ig(opt.seed * 104729 + uint64_t(d.idx) * 31 + (++d.newIds) * 1000003);
@@ -4196,7 +4210,7 @@ struct Sim {
         d.lostFreeBatch = true;
         d.lastFreeSeq = 0;
         std::error_code ec;
-        fs::remove_all(d.state, ec); d.entries.clear(); d.entriesBlind = true;
+        fs::remove_all(d.state, ec); d.entries.clear(); d.away.clear(); d.entriesBlind = true;
         copyDir(backup, d.state);
         d.stateLost = true;
         ++nRetire;
@@ -4463,13 +4477,28 @@ struct Sim {
     std::map<std::string, std::string> ownJournalEntries(Dev &d) {
         std::map<std::string, std::string> out;
         JournalReader reader(truth, cr());
-        for (const Batch &b : reader.readAfter(d.id, 0).value) {
-            for (const Change &c : b.changes) {
-                if (c.kind == Change::Put) out[c.path] = keyOfRecipe(c.recipe);
-                else out.erase(c.path);
+        std::vector<DeviceId> ids = d.priorIds;
+        ids.push_back(d.id);
+        for (const DeviceId &id : ids)
+            for (const Batch &b : reader.readAfter(id, 0).value) {
+                for (const Change &c : b.changes) {
+                    if (c.kind == Change::Put) out[c.path] = keyOfRecipe(c.recipe);
+                    else out.erase(c.path);
+                }
+                for (const FreeRecord &f : b.freed) out.erase(f.path);
             }
-            for (const FreeRecord &f : b.freed) out.erase(f.path);
-        }
+        return out;
+    }
+    // How many Deletes of each path this computer's own journal holds (under every id it has had).
+    std::map<std::string, size_t> ownDeleteCounts(Dev &d) {
+        std::map<std::string, size_t> out;
+        JournalReader reader(truth, cr());
+        std::vector<DeviceId> ids = d.priorIds;
+        ids.push_back(d.id);
+        for (const DeviceId &id : ids)
+            for (const Batch &b : reader.readAfter(id, 0).value)
+                for (const Change &c : b.changes)
+                    if (c.kind != Change::Put) ++out[c.path];
         return out;
     }
     Policy modelOwnRename(Dev &d, const State &drive, const Policy &before) {
@@ -4665,6 +4694,14 @@ struct Sim {
                 continue;
             }
             now[kv.first] = key;
+        }
+        if (!d.away.empty()) {  // what the person took away and the program has not yet journaled as deleted is still in its record
+            const std::map<std::string, size_t> deletes = ownDeleteCounts(d);
+            for (auto it = d.away.begin(); it != d.away.end();) {
+                const auto n = deletes.find(it->first);
+                if (now.count(it->first) || fileFacts(d.root / it->first).kind == FileFacts::File || (n != deletes.end() ? n->second : size_t(0)) > it->second.deletes) it = d.away.erase(it);
+                else { now.emplace(it->first, it->second.key); ++it; }
+            }
         }
         d.entries = std::move(now);
         d.entriesBlind = false;
@@ -5790,7 +5827,7 @@ struct Sim {
         d.dev.reset();
         d.checkKnown = true;
         fs::remove(d.state / "snapshot", ec);
-        d.entries.clear(); d.entriesBlind = true;
+        d.entries.clear(); d.away.clear(); d.entriesBlind = true;
         // The doubt marker stays (only the snapshot is lost): a marker from an earlier, unfinished doubt window lists paths as "put or
         // pulled since", and the engine must not trust that list for a snapshot lost a second time (it drops it).
         const bool placingToo = chance(25);
