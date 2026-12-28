@@ -2403,7 +2403,7 @@ struct Sim {
             auto p = d.dev->publish();
             if (p.ok() && predict && !p.value.held && !d.dev->held() && !d.store->failed && !d.store->cut && !d.hookFired && !samePolicy(predicted, d.policy)) {
                 OutOfDevice out(*this);
-                ownBad.push_back(d.name + " renamed a folder and the policy it wrote for it is not what the model gives (the model expected a rule written for the rename, and none was)");
+                ownBad.push_back(d.name + " renamed a folder and the policy it wrote for it is not what the model gives (the model expected a rule written for the rename, and none was)" + (ownDbg() ? " at step " + std::to_string(step) : std::string()));
             }
             if (p.ok()) {
                 // A computer whose own journal was damaged takes a new id: its new journal starts at 1.
@@ -2415,6 +2415,7 @@ struct Sim {
                     if (p.value.skipped != 0) ++nSkipped;
                 } else if (p.value.skipped == 0) commitLedger(d);
                 else ++nSkipped;
+                if (!p.value.held && !p.value.paused && !d.store->failed && !d.store->cut && !d.hookFired) dropAway(d);
                 if (clean && !d.store->failed && !d.store->cut && p.value.batchesWritten > 0) noteOwed(d);
                 nKeeps += p.value.keepsJournaled;
             } else failure = "publish: " + p.status.message;
@@ -3628,7 +3629,7 @@ struct Sim {
                 d.store->arm(0, false, 0);
                 try {
                     resolveAway(d);
-                    { (void)d.dev->publish(); noteEntries(d); }
+                    { const auto pr = d.dev->publish(); if (pr.ok() && !pr.value.held && !pr.value.paused) dropAway(d); noteEntries(d); }
                 } catch (const PowerCut &) {
                     lost = true;
                 }
@@ -4226,7 +4227,7 @@ struct Sim {
                 net(d, 's', Fault::None);
                 if (!d.dev) makeDevice(d);
                 if (d.dev && !d.down) {
-                    { (void)d.dev->publish(); noteEntries(d); }
+                    { const auto pr = d.dev->publish(); if (pr.ok() && !pr.value.held && !pr.value.paused) dropAway(d); noteEntries(d); }
                     if (!d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File)
                         fail("unsure-period", blockedDir, "unsure-period: " + d.name + " retired its identity, and the folder " + blockedDir + " is denied, but no unsure marker stands", 1u << d.idx);
                     // unsure-delete: a published file elsewhere that a person deletes goes out as a Delete at once, never swept.
@@ -4246,7 +4247,7 @@ struct Sim {
                         logUserDeleted(d, was, "delete");
                         logDev(d, "deletes " + p + " while the unsure marker stands (unsure-delete)");
                         ++nUnsureDelete;
-                        { (void)d.dev->publish(); noteEntries(d); }
+                        { const auto pr = d.dev->publish(); if (pr.ok() && !pr.value.held && !pr.value.paused) dropAway(d); noteEntries(d); }
                         DriveState after;
                         readAll(after);
                         if (!d.dev->held() && after.state().files.count(p) && fileFacts(d.state / "unsure").kind == FileFacts::File && !skipped("unsure-period"))
@@ -4488,6 +4489,17 @@ struct Sim {
                 for (const FreeRecord &f : b.freed) out.erase(f.path);
             }
         return out;
+    }
+    // A publish that finished handled every name that was gone, but the ones its walk did not look at: a Delete is journaled for a name the drive holds, and the
+    // record of a name the drive does not hold (or holds as another version) is dropped without one. A name left out, one the system would not describe, and one
+    // under a folder whose listing broke off stay in the record.
+    void dropAway(Dev &d) {
+        for (auto it = d.away.begin(); it != d.away.end();) {
+            const std::string &p = it->first;
+            bool skipped = isLeft(d, p) || d.refused.count(p) != 0;
+            if (!skipped && d.brokeK >= 0 && (d.brokeRel.empty() || p == d.brokeRel || under(p, d.brokeRel))) skipped = true;
+            it = skipped ? std::next(it) : d.away.erase(it);
+        }
     }
     // How many Deletes of each path this computer's own journal holds (under every id it has had).
     std::map<std::string, size_t> ownDeleteCounts(Dev &d) {
