@@ -2172,8 +2172,20 @@ struct Sim {
             FileFacts t = fileFacts(d.root / to);
             if (t.kind == FileFacts::Folder) return;
             const auto was = filesAt(d, from);
+            // The last file of a folder moved into another folder under the same name: when the new folder is empty where the other computers look, the
+            // engine's pairing reads it as that folder renamed (S5b), so it counts as a possible rename for the checks (what the drive holds under the new
+            // folder when they look is not known here).
+            const std::string fromDir = parentOf(from);
+            bool lastFile = !fromDir.empty() && !dir.empty() && fromDir != dir && !under(dir, fromDir) && !under(fromDir, dir) && leafOf(to) == leafOf(from);
+            if (lastFile) {
+                const auto inFrom = scan(d.root / fromDir);
+                lastFile = std::count_if(inFrom.begin(), inFrom.end(), [](const auto &kv) { return !kv.second.dir; }) == 1;
+            }
             fs::rename(d.root / from, d.root / to, ec);
-            if (!ec) { ledgerMove(d, from, to); logUserDeleted(d, was, "move-away"); logUserMoved(d, was, from, to); logDev(d, "moves " + from + " to " + to); }
+            if (!ec) {
+                ledgerMove(d, from, to); logUserDeleted(d, was, "move-away"); logUserMoved(d, was, from, to); logDev(d, "moves " + from + " to " + to);
+                if (lastFile) { renameLog.push_back({d.idx, fromDir, dir}); ++nRenameLogged; }
+            }
             return;
         }
         if (r < 48) {  // delete
@@ -2394,7 +2406,7 @@ struct Sim {
             bool predict = false;
             if (clean && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted && !d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File) {
                 OutOfDevice out(*this);
-                predicted = modelOwnRename(d, driveKnownBy(d), d.policy);
+                predicted = modelOwnRename(d, d.entriesBlind ? driveNow() : driveKnownBy(d), d.policy);
                 predict = !samePolicy(predicted, d.policy);
                 if (predict) ++nOwnPredicted;
             }
