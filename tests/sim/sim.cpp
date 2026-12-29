@@ -2394,7 +2394,7 @@ struct Sim {
             bool predict = false;
             if (clean && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted && !d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File) {
                 OutOfDevice out(*this);
-                predicted = modelOwnRename(d, driveNow(), d.policy);
+                predicted = modelOwnRename(d, driveKnownBy(d), d.policy);
                 predict = !samePolicy(predicted, d.policy);
                 if (predict) ++nOwnPredicted;
             }
@@ -4647,6 +4647,24 @@ struct Sim {
         readAll(ds);
         return ds.state();
     }
+    // The drive as a computer knows it: its own journals whole, the others' up to the last batch it has read (a publish does not read the news first).
+    State driveKnownBy(Dev &d) {
+        if (!d.dev) return driveNow();
+        JournalReader reader(truth, cr());
+        DriveState ds;
+        auto ids = reader.devices();
+        if (!ids.ok()) return driveNow();
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            uint64_t known = 0;
+            const bool mine = id == d.dev->id() || std::find(d.priorIds.begin(), d.priorIds.end(), id) != d.priorIds.end();
+            if (!mine && (!d.dev->knownSequence(id, known) || known == 0)) continue;
+            auto got = reader.readAfter(id, 0, mine ? SIZE_MAX : size_t(known));
+            if (!got.ok()) return driveNow();
+            for (Batch &b : got.value) ds.addBatch(std::move(b));
+        }
+        return ds.state();
+    }
     // The engine says it wrote this computer's policy for a rename of its own.
     void onOwnRulePair(Dev &d) {
         OutOfDevice out(*this);
@@ -4663,7 +4681,7 @@ struct Sim {
             for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
             fprintf(stderr, "OWNDBG hook step %d policy(default %d):%s\n engine(default %d):%s\n", int(step), int(d.policy.defaultRule == Rule::Keep), was.c_str(), int(engine.defaultRule == Rule::Keep), now.c_str());
         }
-        const Policy t = modelOwnRename(d, driveNow(), d.policy);
+        const Policy t = modelOwnRename(d, driveKnownBy(d), d.policy);
         ++nOwnRule;
         if (samePolicy(t, d.policy) && ownDbg()) {
             std::string e;
@@ -4737,12 +4755,6 @@ struct Sim {
             return;
         }
         if (!FolderPolicy::decode(readFile(d.state / "policy"), f)) { renameBad.push_back(d.name + " wrote a policy file for a followed rename that does not decode"); return; }
-        if (ownDbg()) {
-            std::string was, now;
-            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
-            for (const auto &kv : fromEngine(f).byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
-            fprintf(stderr, "OWNDBG followhook %s step %d (default %d) id changed=%d priors=%zu:%s\n engine:%s\n", d.name.c_str(), int(step), int(d.policy.defaultRule == Rule::Keep), int(d.dev && !(d.dev->id() == d.id)), d.priorIds.size(), was.c_str(), now.c_str());
-        }
         explainRulePair(d, fromEngine(f));
     }
     // `folder-rename` (S5b): a person renames a whole folder, the computer publishes it as it stands, and another computer reads it.
