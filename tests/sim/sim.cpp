@@ -7061,6 +7061,7 @@ struct Sim {
             for (int idx : renameFollowedBy) {
                 Dev &d = *devs[size_t(idx)];
                 if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+                ownRenamedBy.erase(idx); moveOnlineBy.erase(idx);   // (the planted rule is for this check alone: the checks of its own rename and of a move on the drive come first and would fail on it)
                 d.policy.byFolder["planted-rule"] = Rule::Keep;
                 did = "a rule added to the model's policy of " + d.name + ", which followed a rename";
                 break;
@@ -7081,6 +7082,7 @@ struct Sim {
             for (int idx : moveOnlineBy) {
                 Dev &d = *devs[size_t(idx)];
                 if (!d.dev || !d.onCapable || !d.policySet || d.policyRotted) continue;
+                ownRenamedBy.erase(idx);   // (the planted rule is for this check alone: the check of its own rename comes first and would fail on it)
                 d.policy.byFolder["planted-rule"] = Rule::Keep;
                 did = "a rule added to the model's policy of " + d.name + ", which renamed an online-only folder on the drive";
                 break;
