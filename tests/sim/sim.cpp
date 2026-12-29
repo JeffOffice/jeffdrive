@@ -2406,7 +2406,7 @@ struct Sim {
             bool predict = false;
             if (clean && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted && !d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File) {
                 OutOfDevice out(*this);
-                predicted = modelOwnRename(d, driveNow(), d.policy);
+                predicted = modelOwnRename(d, driveAtWalk(d), d.policy);
                 predict = !samePolicy(predicted, d.policy);
                 if (predict) ++nOwnPredicted;
             }
@@ -4693,6 +4693,36 @@ struct Sim {
         }
         return ds.state();
     }
+    // The drive as the walk of a publish has it when it looks for a rename of its own: before the walk, the engine reads every computer's journal on from the last batch it has
+    // (refresh, new computers too). What it reads is what the bucket really holds: the batches a bit flip hides (and the ones after them) and a gap stop that journal. So: the batches
+    // the computer has read, then the rest as the bucket shows them (`mem`, not `truth`, which keeps the unflipped bytes). Its own journals are whole.
+    State driveAtWalk(Dev &d) {
+        if (!d.dev) return driveNow();
+        JournalReader reader(truth, cr()), raw(mem, cr());
+        DriveState ds;
+        auto ids = reader.devices();
+        if (!ids.ok()) return driveNow();
+        for (const DeviceId &id : ids.value) {
+            if (junkIds.count(id)) continue;
+            uint64_t known = 0;
+            const bool mine = id == d.dev->id() || std::find(d.priorIds.begin(), d.priorIds.end(), id) != d.priorIds.end();
+            if (mine) {
+                auto got = reader.readAfter(id, 0);
+                if (!got.ok()) return driveNow();
+                for (Batch &b : got.value) ds.addBatch(std::move(b));
+                continue;
+            }
+            if (!d.dev->knownSequence(id, known)) known = 0;
+            if (known > 0) {
+                auto got = reader.readAfter(id, 0, size_t(known));
+                if (!got.ok()) return driveNow();
+                for (Batch &b : got.value) ds.addBatch(std::move(b));
+            }
+            auto more = raw.readAfter(id, known);  // (a damaged or missing batch ends it: the value holds the good ones before)
+            for (Batch &b : more.value) ds.addBatch(std::move(b));
+        }
+        return ds.state();
+    }
     // The engine says it wrote this computer's policy for a rename of its own.
     void onOwnRulePair(Dev &d) {
         OutOfDevice out(*this);
@@ -4709,7 +4739,7 @@ struct Sim {
             for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
             fprintf(stderr, "OWNDBG hook step %d policy(default %d):%s\n engine(default %d):%s\n", int(step), int(d.policy.defaultRule == Rule::Keep), was.c_str(), int(engine.defaultRule == Rule::Keep), now.c_str());
         }
-        const Policy t = modelOwnRename(d, driveNow(), d.policy);
+        const Policy t = modelOwnRename(d, driveKnownBy(d), d.policy);
         ++nOwnRule;
         if (samePolicy(t, d.policy) && ownDbg()) {
             std::string e;
