@@ -4287,6 +4287,8 @@ struct Sim {
     // hook says a followed rename wrote the policy file, the rules are moved here the way the design says (the rule at the old folder and the
     // ones below it, the old folder being the topmost one with no file left, C4's keep rule) and the engine's file must be exactly that.
     struct RenameLogged { int dev; std::string from, to; };
+    struct TakenOut { int dev; std::string path, key; };
+    std::vector<TakenOut> restoreTakenOut;     // files a restore of the drive took out (newer than its moment): path and bytes, for the restores that put them back elsewhere
     std::vector<RenameLogged> renameLog;
     std::set<int> renameFollowedBy;           // computers whose policy followed at least one rename
     std::vector<std::string> renameBad;       // what check rename-no-false-pair found wrong (judged at the next check)
@@ -5569,6 +5571,32 @@ struct Sim {
             JournalReader reader(truth, cr());
             auto top = reader.highestSequence(idBefore);
             if (top.ok()) seqBefore = top.value;
+        }
+        {
+            // A restore that takes files out from under O, with a restore (this one or a later one of the same computer) putting the same relative
+            // paths with the same bytes under N, reads to another computer's pair finder as O renamed to N (S5b): it counts as a possible rename,
+            // logged before the restore runs (the other computers follow it while it is settled). Only that case is logged.
+            if (removeNewer) {
+                for (const auto &g : newerSafe) restoreTakenOut.push_back({d.idx, g.first, g.second});
+                for (const auto &g : newerOnlineDel) restoreTakenOut.push_back({d.idx, g.first, g.second});
+            }
+            if (restoreTakenOut.size() > 400) restoreTakenOut.erase(restoreTakenOut.begin(), restoreTakenOut.end() - 400);
+            std::map<std::string, std::string> puts;   // what the restore will put: path -> bytes
+            if (kind == 2) {
+                for (const auto &kv : ds.stateAsOf(moment).files)
+                    if (!isTempName(kv.first) && !isLeft(d, kv.first)) puts[kv.first] = keyOfRecipe(kv.second.recipe());
+            } else puts[wrote] = keyOfRecipe(ver.change().recipe);
+            std::set<std::pair<std::string, std::string>> logged;
+            for (const auto &gone : restoreTakenOut) {
+                if (gone.dev != d.idx) continue;
+                for (const auto &put : puts) {
+                    if (put.second != gone.key || put.first == gone.path) continue;
+                    std::string o = gone.path, n = put.first;
+                    while (!parentOf(o).empty() && !parentOf(n).empty() && leafOf(o) == leafOf(n)) { o = parentOf(o); n = parentOf(n); }
+                    if (o == gone.path || o.empty() || n.empty() || o == n || under(o, n) || under(n, o)) continue;   // (the names share the file's own name, below two different folders)
+                    if (logged.insert({o, n}).second) { renameLog.push_back({d.idx, o, n}); ++nRenameLogged; }
+                }
+            }
         }
         const int64_t keep = moment;
         if (removeNewer) restoredSinceSettle.push_back(moment);
