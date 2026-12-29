@@ -1122,7 +1122,7 @@ Result<MoveOnlineResult> Device::moveOnline(const std::string &from, const std::
             FolderPolicy done = policy_;  // (as it is now: the refresh above may have followed another computer's rename)
             for (auto it = done.byFolder.lower_bound(from); it != done.byFolder.end() && it->first.compare(0, from.size(), from) == 0;) {
                 const bool inFrom = it->first.size() == from.size() || it->first[from.size()] == '/';
-                if (inFrom && policy_.byFolder.count(to + it->first.substr(from.size()))) it = done.byFolder.erase(it);
+                if (inFrom && (it->first.size() == from.size() || policy_.byFolder.count(to + it->first.substr(from.size())))) it = done.byFolder.erase(it);  // (the folder's own rule goes even when a rule above the new name covers it)
                 else ++it;
             }
             if (done != policy_ && done.valid())

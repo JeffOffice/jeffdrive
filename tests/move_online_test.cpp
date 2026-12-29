@@ -356,6 +356,18 @@ TEST(move_online_a_rule_below_the_old_folder_that_could_not_be_copied_stays) {
     CHECK(p.b.dev->folderPolicy().byFolder.count("Photos") == 0);
 }
 
+// SHOULD 8: with every file moved and nothing left under the old folder, its own rule goes even when the new name is covered by a rule above it
+// (a rule that is not copied there, and need not be: the new name is off already).
+TEST(move_online_the_old_folders_own_rule_goes_when_a_rule_above_the_new_name_covers_it) {
+    Pair p("move_online_covered_new_name");
+    CHECK(p.b.dev->setPolicy(offRules({"Photos", "Archive"})).ok());
+    auto r = p.b.dev->moveOnline("Photos", "Archive/Photos", listed(p.b, "Photos"));
+    CHECK(r.ok());
+    CHECK_EQ(r.value.moved, uint64_t(2));
+    CHECK(r.value.ruleMoved);
+    CHECK(p.b.dev->folderPolicy() == offRules({"Archive"}));
+}
+
 TEST(move_online_keeps_the_old_rule_when_another_computer_adds_a_file_under_it_meanwhile) {
     Pair p("move_online_late_file");
     p.b.dev->hooks.beforeMoveOnlineBatch = [&] {
