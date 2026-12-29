@@ -2184,7 +2184,7 @@ struct Sim {
             fs::rename(d.root / from, d.root / to, ec);
             if (!ec) {
                 ledgerMove(d, from, to); logUserDeleted(d, was, "move-away"); logUserMoved(d, was, from, to); logDev(d, "moves " + from + " to " + to);
-                if (lastFile) { renameLog.push_back({d.idx, fromDir, dir}); ++nRenameLogged; }
+                if (lastFile) { renameLog.push_back({d.idx, fromDir, dir, true}); ++nRenameLogged; }
             }
             return;
         }
@@ -4286,7 +4286,7 @@ struct Sim {
     // follow, kept apart from the engine: `renameLog` holds every folder rename a person made (computer, old and new name). When the engine's
     // hook says a followed rename wrote the policy file, the rules are moved here the way the design says (the rule at the old folder and the
     // ones below it, the old folder being the topmost one with no file left, C4's keep rule) and the engine's file must be exactly that.
-    struct RenameLogged { int dev; std::string from, to; };
+    struct RenameLogged { int dev; std::string from, to; bool lastFile = false; };   // lastFile: a plain move of a folder's last file (a rename only to a computer that knew nothing else under `to`)
     struct TakenOut { int dev; std::string path, key; };
     std::vector<TakenOut> restoreTakenOut;     // files a restore of the drive took out (newer than its moment): path and bytes, for the restores that put them back elsewhere
     std::vector<RenameLogged> renameLog;
@@ -4381,14 +4381,20 @@ struct Sim {
     bool explainRulePairBy(Dev &d, const Policy &engine, bool exactOnly, Policy &m, size_t &used) {
         m = d.policy;
         used = 0;
-        bool haveDrive = false;
-        State drive;
+        bool haveDrive = false, haveKnown = false;
+        State drive, known;
         // Two passes over the log: the folders named by the renames themselves first, and only then the guessed inner folders (a guess made early
         // could take the place of the rename that really explains the same rule).
         for (int pass = 0; pass < 2; ++pass)
         for (size_t i = 0; i < renameLog.size(); ++i) {
             const RenameLogged &e = renameLog[i];
             if (e.dev == d.idx) continue;
+            if (e.lastFile) {   // the engine pairs a one-file move only when it knows no other file under the new folder: what this computer has read of the drive says so
+                if (!haveKnown) { known = driveKnownBy(d); haveKnown = true; }
+                size_t under_n = 0;
+                for (auto it = known.files.lower_bound(e.to + "/"); it != known.files.end() && under(it->first, e.to); ++it) ++under_n;
+                if (under_n != 1) continue;
+            }
             // The renames of one computer that a pair can join: a folder renamed and, soon after, the folder around it renamed (the pair is
             // the first old name and the last new one).
             std::vector<std::pair<std::string, std::string>> cands{{e.from, e.to}};
