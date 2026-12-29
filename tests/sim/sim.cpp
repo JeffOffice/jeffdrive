@@ -4345,9 +4345,28 @@ struct Sim {
     }
     // The engine wrote `engine` as the policy of `d` for followed renames. True (and the mirror moved) if logged renames of other computers
     // explain exactly that; false (and a note for check rename-no-false-pair) if not.
+    // (A rename that moves the rules to exactly what the engine wrote is the one that explains it: when the first rename that fits a rule leaves another rule behind,
+    // the search is made again taking only a rename whose result is the engine's file.)
     bool explainRulePair(Dev &d, const Policy &engine) {
-        Policy m = d.policy;
+        Policy m;
         size_t used = 0;
+        bool found = explainRulePairBy(d, engine, false, m, used) || explainRulePairBy(d, engine, true, m, used);
+        if (!found) {
+            std::string was, now, logged;
+            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
+            for (const RenameLogged &e : renameLog) logged += " [" + std::to_string(e.dev) + ": " + e.from + " > " + e.to + "]";
+            renameBad.push_back(d.name + " wrote a folder policy for a followed rename that no rename of another computer explains (" + std::to_string(renameLog.size()) + " logged). Model before:" + was + " | engine wrote:" + now + " | log:" + logged);
+            return false;
+        }
+        d.policy = m;
+        if (used) renameFollowedBy.insert(d.idx);
+        nRenameFollowed += used;
+        return true;
+    }
+    bool explainRulePairBy(Dev &d, const Policy &engine, bool exactOnly, Policy &m, size_t &used) {
+        m = d.policy;
+        used = 0;
         bool haveDrive = false;
         State drive;
         // Two passes over the log: the folders named by the renames themselves first, and only then the guessed inner folders (a guess made early
@@ -4393,7 +4412,7 @@ struct Sim {
                     }
                     const bool held = heldBeyondRename(d, shape.first, shape.second, drive);
                     const Policy t = modelFollow(m, shape.first, shape.second, held);
-                    if (samePolicy(t, m) || !followsChange(m, t, engine)) continue;
+                    if (samePolicy(t, m) || !followsChange(m, t, engine) || (exactOnly && !samePolicy(t, engine))) continue;
                     m = t;
                     ++used;
                     took = 1;
@@ -4403,18 +4422,7 @@ struct Sim {
             }
             }
         }
-        if (!samePolicy(m, engine)) {
-            std::string was, now, logged;
-            for (const auto &kv : d.policy.byFolder) was += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
-            for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
-            for (const RenameLogged &e : renameLog) logged += " [" + std::to_string(e.dev) + ": " + e.from + " > " + e.to + "]";
-            renameBad.push_back(d.name + " wrote a folder policy for a followed rename that no rename of another computer explains (" + std::to_string(renameLog.size()) + " logged). Model before:" + was + " | engine wrote:" + now + " | log:" + logged);
-            return false;
-        }
-        d.policy = m;
-        if (used) renameFollowedBy.insert(d.idx);
-        nRenameFollowed += used;
-        return true;
+        return samePolicy(m, engine);
     }
     // ---- online-only S5c: the folder a person renames on THIS computer (design 7, R7-5; plan C1-C3). The simulator's own model, worked out from its own
     // record of the computer (`entries`, the disk as it is now, its faults, the drive's files and the policy mirror), never from the engine and never from
