@@ -2406,7 +2406,7 @@ struct Sim {
             bool predict = false;
             if (clean && d.onCapable && d.folderChoice && d.policySet && !d.policyRotted && !d.dev->held() && fileFacts(d.state / "unsure").kind != FileFacts::File) {
                 OutOfDevice out(*this);
-                predicted = modelOwnRename(d, d.entriesBlind ? driveNow() : driveKnownBy(d), d.policy);
+                predicted = modelOwnRename(d, driveNow(), d.policy);
                 predict = !samePolicy(predicted, d.policy);
                 if (predict) ++nOwnPredicted;
             }
@@ -4703,7 +4703,7 @@ struct Sim {
             for (const auto &kv : engine.byFolder) now += " " + std::string(kv.second == Rule::Keep ? "keep " : "off ") + kv.first;
             fprintf(stderr, "OWNDBG hook step %d policy(default %d):%s\n engine(default %d):%s\n", int(step), int(d.policy.defaultRule == Rule::Keep), was.c_str(), int(engine.defaultRule == Rule::Keep), now.c_str());
         }
-        const Policy t = modelOwnRename(d, driveKnownBy(d), d.policy);
+        const Policy t = modelOwnRename(d, driveNow(), d.policy);
         ++nOwnRule;
         if (samePolicy(t, d.policy) && ownDbg()) {
             std::string e;
